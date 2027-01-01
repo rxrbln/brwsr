@@ -365,8 +365,8 @@ void AsyncBrowserHost::engine_loop() {
                     });
                 } else {
                     int wait_ms = (idle_streak == 0) ? 16 : std::min(200, 16 + idle_streak * 24);
-                    if (const double js_ms = browser->next_js_wakeup_ms(); js_ms >= 0.0)
-                        wait_ms = static_cast<int>(std::ceil(std::clamp<double>(js_ms, 1.0, wait_ms)));
+                    if (const double due = browser->next_wakeup_ms(); due >= 0.0)
+                        wait_ms = static_cast<int>(std::ceil(std::clamp<double>(due, 1.0, wait_ms)));
                     _cmd_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [this]() {
                         return !_cmds.empty() ||
                                _async_wakeup.load(std::memory_order_acquire) ||

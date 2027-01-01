@@ -19,5 +19,8 @@ bool recorder_type_supported(std::string_view mime);
 
 // True if frames of the codec come out as the specification wants them
 bool decodes_video(media::CodecId codec);
+void note_video_decode(media::CodecId codec, uint32_t width, uint32_t height, double seconds);
+void note_video_presentation(media::CodecId codec, uint32_t width, uint32_t height, double interval, bool dropped);
+bool smooth_video_decode(std::string_view mime, double width, double height, double fps);
 
 } // namespace brwsr

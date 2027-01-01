@@ -5,6 +5,7 @@
 #pragma once
 
 #include "gfx/image.h"
+#include "media/types.h"
 #include "html/dom.h"
 #include "platform/platform.h"
 
@@ -124,7 +125,7 @@ public:
 
     // Advances playback clock, feeds PlatformAudio, and updates target_node->media_image / media_ui.
     bool tick(double dt_sec, PlatformAudio* audio_out, Node* target_node,
-              bool& out_timeupdate, bool& out_ended);
+              bool& out_timeupdate, bool& out_ended, bool exclusive_audio = true);
 
     void sync_node_ui(Node* target_node) const;
 
@@ -141,6 +142,13 @@ public:
     double duration = 0.0;
     int    ready_state = 0;   // HTMLMediaElement.HAVE_NOTHING(0)..HAVE_ENOUGH_DATA(4)
     int    network_state = 0; // NETWORK_EMPTY(0)..NETWORK_NO_SOURCE(3)
+    struct VideoQuality {
+        uint32_t presented = 0, dropped = 0;
+        uint32_t width = 0, height = 0;
+        double pts = 0, decode_seconds = 0;
+        bool pending = false;
+    } video_quality;
+    bool video_frame_requested = false;
     uint32_t video_width = 0;
     uint32_t video_height = 0;
     std::string current_src;
@@ -185,6 +193,9 @@ private:
     void append_live_pcm_bounded(const float* samples, size_t sample_count);
 
     struct DecodedVideo {
+        media::CodecId codec{};
+        bool presented = false;
+        double decode_seconds = 0;
         double pts_sec = 0.0;
         uint32_t w = 0, h = 0;
         size_t byte_size = 0;
@@ -201,6 +212,8 @@ private:
     uint32_t                  _audio_ch = 2;
     size_t                    _audio_base_frame = 0;           // global frame index of _audio_pcm[0]
     size_t                    _audio_cursor_frame = 0;         // current playback cursor (global frames)
+    size_t                    _audio_queued_until = 0;         // end of PCM submitted to the device
+    float                     _audio_queued_gain = -1.0f;
     size_t                    _audio_decoded_total_frames = 0; // highest decoded frame count
     int64_t                   _audio_decoded_end_us = 0;       // timestamp end of decoded audio
     int64_t                   _audio_last_pkt_pts_us = -1;     // last decoded packet pts_us (<0 if none)

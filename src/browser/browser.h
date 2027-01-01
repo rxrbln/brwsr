@@ -340,7 +340,18 @@ public:
     size_t active_transition_count() const { return _transitions.size(); }
     bool has_animated_images() const { return _has_animated_images; }
     bool has_active_work() const;
-    double next_js_wakeup_ms() const { return _js.next_wakeup_ms(); }
+    double next_wakeup_ms() const {
+        const double js = _js.next_wakeup_ms();
+        // Leave time for rendering within a 60 Hz frame. Audio-only
+        // playback can sleep longer while the device drains its queue.
+        double due = js;
+        for (const auto& [id, player] : _media_players) {
+            if (!player || player->paused) continue;
+            const double interval = player->video_width ? 8.0 : 20.0;
+            if (due < 0.0 || due > interval) due = interval;
+        }
+        return due;
+    }
     void set_cancel_token(CancelToken token) { _http.set_cancel_token(token); }
     void clear_cancel_token() { _http.clear_cancel_token(); }
     // `source`: the activated element, which may belong to a frame

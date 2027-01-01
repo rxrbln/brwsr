@@ -5630,7 +5630,12 @@ R"JS(
     _mop(op, arg) {
       return typeof _H.__brwsr_media_op === 'function' ? _H.__brwsr_media_op(this, op, arg === undefined ? '' : String(arg)) : '';
     }
-    load() { this._mop('load'); _settlePlay(this, 'AbortError'); }
+    load() {
+      if (!this.getAttribute('src') && this._attachedMediaSource)
+        this._attachedMediaSource._detach();
+      this._mop('load');
+      _settlePlay(this, 'AbortError');
+    }
     play() {
       const paused = this.paused, res = this._mop('play'), starts = res === '1';
       if (res === 'failed') return Promise.reject(_playError('NotSupportedError'));
@@ -5666,6 +5671,7 @@ R"JS(
         const msId = _H.__brwsr_mse_lookup_url(s);
         if (msId > 0) ms = _H.__brwsr_mse_objs.get(msId) || null;
       }
+      if (this._attachedMediaSource) this._attachedMediaSource._detach();
       if (ms) {
         ms._attach(this);
       } else {
@@ -5706,7 +5712,9 @@ R"JS(
       return _mediaErrors.get(this);
     }
     get buffered() {
-      const raw = this._mop('getBuffered', '');
+      return this._mediaRanges(this._mop('getBuffered', ''));
+    }
+    _mediaRanges(raw) {
       const ranges = [];
       if (raw) {
         const parts = raw.split(';');
@@ -5717,9 +5725,6 @@ R"JS(
             if (isFinite(s) && isFinite(e) && e >= s) ranges.push([s, e]);
           }
         }
-      } else {
-        const d = this.duration;
-        if (isFinite(d) && d > 0 && this.readyState > 0) ranges.push([0, d]);
       }
       return {
         get length() { return ranges.length; },
@@ -5735,7 +5740,11 @@ R"JS(
         }
       };
     }
-    get seekable() { return this.buffered; }
+    get seekable() {
+      const d = this.duration;
+      return isFinite(d) && d > 0 && this.readyState > 0
+        ? this._mediaRanges('0,' + d) : this.buffered;
+    }
     get played() {
       const t = this.currentTime;
       const has = isFinite(t) && t > 0;
@@ -5781,7 +5790,37 @@ R"JS(
 
   for (const names of ['HAVE_NOTHING HAVE_METADATA HAVE_CURRENT_DATA HAVE_FUTURE_DATA HAVE_ENOUGH_DATA', 'NETWORK_EMPTY NETWORK_IDLE NETWORK_LOADING NETWORK_NO_SOURCE'])
     names.split(' ').forEach((name, value) => { for (const o of [HTMLMediaElement, HTMLMediaElement.prototype]) Object.defineProperty(o, name, { value, enumerable: true }); });
+  const _frameRequests = new WeakMap();
+  _H.__brwsr_video_frame = (el, mediaTime, width, height, presentedFrames, processingDuration) => {
+    const state = _frameRequests.get(el);
+    if (!state || !state.callbacks.size) return;
+    const now = G.performance.now();
+    // Snapshot handles so cancellation takes effect immediately and callbacks
+    // registered from a callback wait for a subsequent frame.
+    for (const id of Array.from(state.callbacks.keys())) {
+      const cb = state.callbacks.get(id);
+      if (!cb) continue;
+      state.callbacks.delete(id);
+      try {
+        cb(now, { mediaTime, width, height, presentedFrames, processingDuration,
+                  presentationTime: now, expectedDisplayTime: now });
+      } catch (e) { G.reportError(e); }
+    }
+  };
   class HTMLVideoElement extends HTMLMediaElement {
+    requestVideoFrameCallback(callback) {
+      if (typeof callback !== 'function') throw new TypeError('Expected a video frame callback');
+      let state = _frameRequests.get(this);
+      if (!state) _frameRequests.set(this, state = { next: 0, callbacks: new Map() });
+      const id = ++state.next;
+      state.callbacks.set(id, callback);
+      this._mop('watchVideoFrame');
+      return id;
+    }
+    cancelVideoFrameCallback(id) {
+      const state = _frameRequests.get(this);
+      if (state) state.callbacks.delete(Number(id) >>> 0);
+    }
     get videoWidth() { return parseInt(this._mop('getVideoWidth'), 10) || 0; }
     get videoHeight() { return parseInt(this._mop('getVideoHeight'), 10) || 0; }
     get disablePictureInPicture() { return _hasAttribute(this, 'disablepictureinpicture'); }
@@ -5802,9 +5841,11 @@ R"JS(
       return Promise.resolve(win);
     }
     getVideoPlaybackQuality() {
+      const counts = this._mop('videoQuality').split(',');
       return {
-        creationTime: (G.performance && G.performance.now) ? G.performance.now() : 0,
-        totalVideoFrames: 0, droppedVideoFrames: 0, corruptedVideoFrames: 0
+        creationTime: G.performance.now(),
+        totalVideoFrames: Number(counts[0]) || 0, droppedVideoFrames: Number(counts[1]) || 0,
+        corruptedVideoFrames: 0
       };
     }
   }
@@ -9756,6 +9797,37 @@ R"JS(
   G.Lock = Lock;
   G.LockManager = LockManager;
   const _navLocks = new LockManager();
+  class MediaCapabilities {
+    async decodingInfo(config) {
+      if (!config || !['file', 'media-source', 'webrtc'].includes(config.type) ||
+          (!config.video && !config.audio)) throw new TypeError('Invalid decoding configuration');
+      const positive = n => Number.isFinite(Number(n)) && Number(n) > 0;
+      let supported = config.type !== 'webrtc' && !config.keySystemConfiguration;
+      let smooth = true;
+      for (const kind of ['audio', 'video']) {
+        const track = config[kind];
+        if (track === undefined) continue;
+        if (!track || typeof track.contentType !== 'string' ||
+            !new RegExp('^' + kind + '/[a-z0-9.+_-]+(?:\\s*;.*)?$', 'i').test(track.contentType.trim()))
+          throw new TypeError('Invalid media content type');
+        const mime = track.contentType;
+        if (kind === 'video') {
+          if (![track.width, track.height, track.bitrate, track.framerate].every(positive))
+            throw new TypeError('Invalid video dimensions, bitrate or frame rate');
+          smooth = !!_H.__brwsr_smooth_video(mime, +track.width, +track.height, +track.framerate);
+        }
+        supported = supported && (config.type === 'media-source'
+          ? !!_H.__brwsr_mse_is_supported(mime) : !!_H.__brwsr_can_play_type(mime));
+      }
+      // The current playback pipeline uses software decoders only.
+      return { supported, smooth: supported && smooth, powerEfficient: false, keySystemAccess: null };
+    }
+  }
+  G.MediaCapabilities = MediaCapabilities;
+  const _navMediaCapabilities = new MediaCapabilities();
+  Object.defineProperty(Navigator.prototype, 'mediaCapabilities', {
+    get() { return _navMediaCapabilities; }, enumerable: true, configurable: true
+  });
   const _navLanguages = Object.freeze(')JS" BRWSR_LANGUAGES R"JS('.split(','));
   const _navPlugins = [];
   const _navMimeTypes = [];
@@ -16594,7 +16666,22 @@ constexpr const char* kLazyMedia = R"JS(
         _H.__brwsr_mse_set_duration(this._id, d);
       }
     }
+    _detach() {
+      const el = this._mediaEl;
+      if (!el) return;
+      this._mediaEl = null;
+      this._readyState = 'closed';
+      this._duration = NaN;
+      el._attachedMediaSource = null;
+      el._mop('mseDetach');
+      for (const sb of this._sourceBuffers.slice()) {
+        sb.abort();
+        this.removeSourceBuffer(sb);
+      }
+      _sys.setTimeout(() => _fireEv(this, _own('Event', 'sourceclose')), 0);
+    }
     _attach(el) {
+      el._attachedMediaSource = this;
       this._mediaEl = el;
       this._readyState = 'open';
       if (typeof _H.__brwsr_mse_attach === 'function') {
@@ -16603,7 +16690,9 @@ constexpr const char* kLazyMedia = R"JS(
       if (isFinite(this._duration) && this._duration >= 0 && typeof _H.__brwsr_mse_set_duration === 'function') {
         _H.__brwsr_mse_set_duration(this._id, this._duration);
       }
-      Promise.resolve().then(() => _fireEv(this, _own('Event', 'sourceopen')));
+      Promise.resolve().then(() => {
+        if (this._mediaEl === el) _fireEv(this, _own('Event', 'sourceopen'));
+      });
     }
     addSourceBuffer(mime) {
       const m = String(mime || '');
@@ -23433,6 +23522,7 @@ void init_dom_bindings(DomBridge* b) {
         std::string arg = (argc >= 3) ? r->toString(a[2]) : std::string{};
         Node* n = n_ref.get();
         if (!n) return fromPtr(TAG_STR, r->newString(""));
+        if (op == "mseDetach") br->mse.detach_node(n);
         std::string res = (*br->media_op_handler)(n, op, arg);
         return fromPtr(TAG_STR, r->newString(res));
     }, "__brwsr_media_op"));
@@ -23497,6 +23587,9 @@ void init_dom_bindings(DomBridge* b) {
         return MseRegistry::is_type_supported(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_mse_is_supported"));
 
+    set_hook(b, rt, "__brwsr_smooth_video", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc >= 4 && smooth_video_decode(r->toString(a[0]), toNumber(a[1]), toNumber(a[2]), toNumber(a[3])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_smooth_video"));
     set_hook(b, rt, "__brwsr_can_play_type", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const MediaSupport s = argc < 1 ? MediaSupport::No : play_support(r->toString(a[0]));
         return fromPtr(TAG_STR, r->newString(s == MediaSupport::Probably ? "probably" : s == MediaSupport::Maybe ? "maybe" : ""));
@@ -27842,6 +27935,20 @@ std::string JsEngine::element_nonce(const Node& element) const {
     return r ? nonce_of(r->bridge, element) : std::string(element.attr("nonce"));
 }
 
+void JsEngine::video_frame(Node* media, double pts, unsigned width, unsigned height, unsigned presented, double decode_seconds) {
+    host_call(_impl->of(media), false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[] = {get_hook(&br, &rt, "__brwsr_video_frame"), wrap_node(&br, media),
+                         fromNum(pts), fromNum(width), fromNum(height), fromNum(presented), fromNum(decode_seconds)};
+        if (!isTag(roots[0], TAG_FUNC)) return false;
+        GcFrame gf{rt.gcTop, roots, 7};
+        rt.gcTop = &gf;
+        rt.call(roots[0], rt.globalThisVal, &roots[1], 6);
+        rt.drainMicrotasks();
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
 void JsEngine::settle_play(Node* media, std::string_view error) {
     if (!media) return;
     host_call(_impl->of(media), false, [&](DomBridge& br, JSRuntime& rt) {
@@ -29191,6 +29298,7 @@ void JsEngine::note_start(const Node*) {}
 void JsEngine::empty_document(Document& doc) { doc.root->clear_children(); }
 void JsEngine::markup_added(Document&, const ParsedNodes&) {}
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)>) {}
+void JsEngine::video_frame(Node*, double, unsigned, unsigned, unsigned, double) {}
 void JsEngine::settle_play(Node*, std::string_view) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}

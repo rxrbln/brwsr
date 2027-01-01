@@ -7,6 +7,9 @@
 #include "core/str.h"
 
 #include <string>
+#ifndef BRWSR_KRNL
+#include <mutex>
+#endif
 
 namespace brwsr {
 namespace {
@@ -23,6 +26,20 @@ constexpr Decoder kDecoders[] = {
     {CodecId::Aac, false, true},   {CodecId::Opus, false, true}, {CodecId::Flac, false, true},
     {CodecId::Mp3, false, true},   {CodecId::PcmS16LE, false, true},
 };
+
+// Estimate software decode cost separately for each decoder. The async
+// decoder and the page thread can update and query this concurrently.
+struct DecodeCost {
+    double seconds_per_pixel = 0;
+    unsigned samples = 0;
+    uint32_t width = 0, height = 0;
+    double interval = 0, drop_rate = 0;
+    unsigned outcomes = 0;
+};
+DecodeCost costs[sizeof(kDecoders) / sizeof(kDecoders[0])];
+#ifndef BRWSR_KRNL
+std::mutex costs_mutex;
+#endif
 
 struct CodecName { std::string_view name; bool prefix; CodecId id; };
 constexpr CodecName kNames[] = {
@@ -143,6 +160,67 @@ bool recorder_type_supported(std::string_view mime) {
     const bool video = t.container->type.starts_with("video/");
     return !t.has_codecs ||
            all_codecs(t.codecs, [&](CodecId id) { return id == audio || (video && id == CodecId::H264); });
+}
+
+void note_video_decode(CodecId codec, uint32_t width, uint32_t height, double seconds) {
+    if (!width || !height || !(seconds > 0)) return;
+    for (const auto& d : kDecoders) {
+        if (d.id != codec || !d.video) continue;
+#ifndef BRWSR_KRNL
+        std::lock_guard lock(costs_mutex);
+#endif
+        auto& cost = costs[&d - kDecoders];
+        if (cost.samples < 32) ++cost.samples;
+        cost.seconds_per_pixel += (seconds / width / height - cost.seconds_per_pixel) / cost.samples;
+        return;
+    }
+}
+
+void note_video_presentation(CodecId codec, uint32_t width, uint32_t height, double interval, bool dropped) {
+    if (!(interval > 0 && interval < 1)) return;
+    for (const auto& d : kDecoders) {
+        if (d.id != codec || !d.video) continue;
+#ifndef BRWSR_KRNL
+        std::lock_guard lock(costs_mutex);
+#endif
+        auto& cost = costs[&d - kDecoders];
+        if (width != cost.width || height != cost.height) {
+            cost.width = width;
+            cost.height = height;
+            cost.outcomes = 0;
+        }
+        if (cost.outcomes < 120) ++cost.outcomes;
+        cost.interval += (interval - cost.interval) / cost.outcomes;
+        cost.drop_rate += (double(dropped) - cost.drop_rate) / cost.outcomes;
+        return;
+    }
+}
+
+bool smooth_video_decode(std::string_view mime, double width, double height, double fps) {
+    const auto t = parse_media_type(mime);
+    if (!t.container || !(width > 0 && height > 0 && fps > 0)) return false;
+    CodecId codec{};
+    if (t.has_codecs) {
+        if (!codec_of(trim_view(t.codecs), codec)) return false;
+    } else {
+        for (auto id : t.container->usual)
+            if (decodes_video(id)) { codec = id; break; }
+    }
+    for (const auto& d : kDecoders) {
+        if (d.id != codec || !d.video || !d.good) continue;
+#ifndef BRWSR_KRNL
+        std::lock_guard lock(costs_mutex);
+#endif
+        const auto& cost = costs[&d - kDecoders];
+        // Decode time misses compositing and scheduling delays. For a matching
+        // resolution and cadence, also require at least 95% of frames to make it.
+        if (width == cost.width && height == cost.height && cost.outcomes >= 60 &&
+            fps * cost.interval >= 0.95 && fps * cost.interval <= 1.05 && cost.drop_rate > 0.05)
+            return false;
+        // Wait for a few frames and reserve 20% of the budget for presentation.
+        return cost.samples >= 8 && cost.seconds_per_pixel * width * height * fps <= 0.8;
+    }
+    return false;
 }
 
 bool decodes_video(CodecId codec) {

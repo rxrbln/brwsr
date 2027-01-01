@@ -1854,8 +1854,27 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (op == "getPlaybackRate") return std::to_string(mp->playback_rate);
         if (op == "getReadyState") return std::to_string(mp->ready_state);
         if (op == "getNetworkState") return std::to_string(mp->network_state);
+        if (op == "videoQuality") {
+            const auto& q = mp->video_quality;
+            return std::to_string(q.presented + q.dropped) + "," + std::to_string(q.dropped);
+        }
+        if (op == "watchVideoFrame") {
+            mp->video_frame_requested = true;
+            return "1";
+        }
         if (op == "getVideoWidth") return std::to_string(mp->video_width);
         if (op == "getVideoHeight") return std::to_string(mp->video_height);
+        if (op == "mseDetach") {
+            if (!mp->is_mse_mode()) return "1";
+            if (!_headless && !mp->paused) _audio.clear();
+            mp->pause();
+            mp->clear();
+            mp->current_src.clear();
+            n->media_image.reset();
+            mp->sync_node_ui(n);
+            if (_doc) _doc->dirty_layout = _doc->dirty_paint = true;
+            return "1";
+        }
         if (op == "mseAttach") {
             if (arg != "reopen") {
                 mp->pause();
@@ -1905,9 +1924,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         MediaElementPlayer* mp = ensure_media_player(n);
         if (!mp) return false;
         const int prev_ready = mp->ready_state;
+        const auto old_width = mp->video_width;
+        const auto old_height = mp->video_height;
         bool ok = mp->append_bytes(data, len, n, mime_type);
         if (ok && _doc) {
-            _doc->dirty_layout = true;
+            // More media at the same intrinsic size only needs a repaint.
+            if (prev_ready == 0 || old_width != mp->video_width || old_height != mp->video_height)
+                _doc->dirty_layout = true;
             _doc->dirty_paint = true;
             const NodeRef ref(n);
             if (prev_ready < 1 && mp->ready_state >= 1) _js.dispatch_event(ref, "loadedmetadata");
@@ -8831,6 +8854,11 @@ bool Browser::tick_media_players(float dt_sec) {
         nodes.emplace_back(_doc->find_by_node_id(it->first));
         it = nodes.back() ? std::next(it) : _media_players.erase(it);
     }
+    // The device reports the depth of the whole queue, not of individual elements.
+    const bool exclusive_audio = std::count_if(_media_players.begin(), _media_players.end(), [](const auto& entry) {
+        const auto& p = entry.second;
+        return p && !p->paused && !p->muted && p->volume > 0.0f;
+    }) <= 1;
     for (const NodeRef& n : nodes) {
         MediaElementPlayer* player = player_of(n);
         if (!player) continue;
@@ -8862,7 +8890,7 @@ bool Browser::tick_media_players(float dt_sec) {
         if (!(player = player_of(n))) continue;
         const int prev_ready = player->ready_state;
         bool timeupdate = false, ended = false;
-        if (player->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended)) {
+        if (player->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended, exclusive_audio)) {
             any_dirty = true;
         }
         const bool starts = player->play_waiting && player->ready_state > 0;
@@ -8885,6 +8913,15 @@ bool Browser::tick_media_players(float dt_sec) {
         }
         if (timeupdate) _js.dispatch_event(n, "timeupdate");
         if (ended) _js.dispatch_event(n, "ended");
+        player = player_of(n);
+        if (player && player->video_quality.pending) {
+            auto& q = player->video_quality;
+            q.pending = false;
+            if (player->video_frame_requested) {
+                player->video_frame_requested = false;
+                _js.video_frame(n, q.pts, q.width, q.height, q.presented, q.decode_seconds);
+            }
+        }
     }
     for (const auto& kv : _attached_streams) {
         Node* n = _doc->find_by_node_id(kv.first);

@@ -10,6 +10,7 @@
 #include "media/live_stream.h"
 #include "media/media.h"
 #include "media/player.h"
+#include "media/media_types.h"
 #include "media/web_audio.h"
 #include "net/brotli.h"
 #include "net/http2.h"
@@ -2179,7 +2180,58 @@ void test_rivr_media_jit_and_binary_streaming() {
     CHECK(mp.append_bytes(h264_vid.data(), h264_vid.size(), &vnode, "video/mp4; codecs=\"avc1.42E01E\""));
     CHECK(mp.append_bytes(ogg_opus.data(), ogg_opus.size(), &vnode, "audio/ogg; codecs=\"opus\""));
     CHECK(mp.decoded_video_frames() >= 1 && mp.decoded_audio_frames() == 960);
+    const auto playable = mp.buffered_ranges();
+    CHECK(playable.size() == 1 && std::abs(playable[0].end - 0.020) < 0.001);
+    const auto video_ranges = mp.buffered_ranges("video/mp4");
+    CHECK(video_ranges.size() == 1 && video_ranges[0].end > 0.030);
     CHECK(vnode.media_image && vnode.media_image->valid() && vnode.media_image->width == 16 && vnode.media_image->rgba[0] >= 220);
+    CHECK(mp.video_quality.presented == 1 && mp.video_quality.dropped == 0);
+    mp.clear();
+    CHECK(mp.video_quality.presented == 0 && !mp.video_quality.pending);
+
+    const char* vp9 = "video/webm; codecs=vp9";
+    for (int i = 0; i < 128; ++i)
+        brwsr::note_video_decode(media::CodecId::Vp9, 1280, 720, 0.005);
+    CHECK(brwsr::smooth_video_decode(vp9, 1280, 720, 60));
+    CHECK(!brwsr::smooth_video_decode(vp9, 3840, 2160, 60));
+    for (int i = 0; i < 120; ++i)
+        brwsr::note_video_presentation(media::CodecId::Vp9, 1280, 720, 1.0 / 60, i % 4 == 0);
+    CHECK(!brwsr::smooth_video_decode(vp9, 1280, 720, 60));
+    CHECK(brwsr::smooth_video_decode(vp9, 1280, 720, 30));
+
+#ifdef BRWSR_HAS_RIVR_JS
+    brwsr::Browser browser(320, 240, true);
+    browser.load_html("<video id='clip'></video>", brwsr::Url::parse("https://example.test/"));
+    std::string bytes, result;
+    for (auto x : h264_vid) bytes += std::to_string(x) + ",";
+    CHECK(browser.js_engine().eval(R"JS(
+        var clip = document.getElementById('clip'), seen = [], info, invalid, unsupported;
+        var config = {type:'media-source', video:{contentType:'video/webm; codecs="vp9"',
+            width:1280, height:720, bitrate:3000000, framerate:60},
+            audio:{contentType:'audio/mp4; codecs="mp4a.40.2"'}};
+        navigator.mediaCapabilities.decodingInfo(config).then(r => info = r);
+        navigator.mediaCapabilities.decodingInfo({type:'file', audio:{contentType:'audio/webm; codecs="unknown"'}})
+          .then(r => unsupported = r);
+        navigator.mediaCapabilities.decodingInfo({type:'file'}).catch(e => invalid = e.name);
+        clip.requestVideoFrameCallback((now, m) => {
+            seen.push(m.presentedFrames, m.width, m.height, m.processingDuration >= 0, now >= m.presentationTime);
+            clip.cancelVideoFrameCallback(cancel);
+            clip.requestVideoFrameCallback(() => seen.push('duplicate'));
+        });
+        var cancel = clip.requestVideoFrameCallback(() => seen.push('cancelled'));
+        var source = new MediaSource();
+        source.onsourceopen = () => {
+            var track = source.addSourceBuffer('video/mp4; codecs="avc1.42E01E"');
+            track.appendBuffer(new Uint8Array([)JS" + bytes + R"JS(]).buffer);
+        };
+        clip.src = URL.createObjectURL(source);
+    )JS", &result));
+    for (int i = 0; i < 6; ++i) browser.tick_frame(false, 0.05f);
+    CHECK(browser.js_engine().eval("seen.join(',')", &result) && result == "1,16,16,true,true");
+    CHECK(browser.js_engine().eval("String(clip.getVideoPlaybackQuality().totalVideoFrames)", &result) && result == "1");
+    CHECK(browser.js_engine().eval("[info.supported, info.powerEfficient, unsupported.supported, invalid].join(',')", &result)
+          && result == "true,false,false,TypeError");
+#endif
 }
 
 void test_hit_test_live_stream_webrtc_and_benchmarks() {
@@ -10491,6 +10543,47 @@ static void test_web_audio_dsp_and_mse_streaming() {
     };
 
     const std::vector<uint8_t> wav_known = make_wav_s16(16000, 1600, 0.5f, -0.25f); // 100ms exact stereo
+#if defined(BRWSR_HAS_SDL2) && !defined(BRWSR_KRNL)
+    // Exercise the device queue without sending a test signal to the speakers.
+    if (const char* driver = std::getenv("SDL_AUDIODRIVER"); driver && std::string_view(driver) == "dummy") {
+        PlatformAudio device;
+        MediaElementPlayer player;
+        const auto wav = make_wav_s16(48000, 48000, 0.25f, -0.25f);
+        CHECK(player.load_bytes(wav.data(), wav.size(), nullptr));
+        CHECK(device.open() && player.play());
+        bool update = false, ended = false;
+        auto tick = [&] { player.tick(0.016, &device, nullptr, update, ended); };
+        tick();
+        CHECK(device.queued_bytes() > 48000 * 4 / 20 && player.current_time == 0.0);
+        player.pause();
+        tick();
+        CHECK(device.queued_bytes() == 0);
+        player.seek(0.5, nullptr);
+        CHECK(player.play());
+        tick();
+        CHECK(device.queued_bytes() > 0 && player.current_time == 0.5);
+        player.muted = true;
+        tick();
+        CHECK(device.queued_bytes() == 0);
+        player.muted = false;
+        player.seek(0.95, nullptr);
+        tick();
+        CHECK(device.queued_bytes() > 0);
+        device.clear(); // simulate the device consuming the last block
+        tick();
+        CHECK(ended && device.queued_bytes() == 0);
+
+        // A script blocking MSE for 190 ms should not exhaust the device queue.
+        MediaElementPlayer stream;
+        CHECK(stream.append_bytes(wav.data(), wav.size(), nullptr, "audio/wav"));
+        CHECK(stream.play());
+        stream.tick(0.016, &device, nullptr, update, ended);
+        CHECK(device.queued_bytes() >= 48000 * 4 / 5);
+        stream.pause();
+        stream.tick(0.016, &device, nullptr, update, ended);
+        CHECK(device.queued_bytes() == 0);
+    }
+#endif
     auto bytes_to_js_arr = [](const std::vector<uint8_t>& v) {
         std::string s = "new Uint8Array([";
         for (size_t i = 0; i < v.size(); ++i) {
@@ -10745,11 +10838,19 @@ static void test_web_audio_dsp_and_mse_streaming() {
             "Math.round(window.__sb.buffered.start(1)*1000) + '-' + Math.round(window.__sb.buffered.end(1)*1000)", &s) &&
               s == "2:0-50,120-200");
 
+        CHECK(b.js_engine().eval("Math.round(window.__aud.seekable.end(0)*1000) + ':' + window.__aud.seekable.length", &s) &&
+              s == "200:1");
         // Start playback while MSE stream is STILL open: ticking 300ms (> 200ms duration) must NOT prematurely fire 'ended'
         CHECK(b.js_engine().eval("window.__aud.play(); 'ok'", &s) && s == "ok");
         for (int i = 0; i < 6; ++i) b.tick_frame(false, 0.05f);
         CHECK(b.js_engine().eval("String(window.__aud.ended) + ',' + Math.round(window.__aud.currentTime*1000)", &s) &&
               s == "false,200");
+
+        // Removing the last samples must not synthesize [0, duration] in the JS getter.
+        CHECK(b.js_engine().eval("window.__sb.remove(0, 1); 'ok'", &s) && s == "ok");
+        b.js_engine().tick_timers(10.0);
+        CHECK(b.js_engine().eval("window.__aud.buffered.length + ':' + window.__aud.seekable.length", &s) &&
+              s == "0:1");
 
         // Now call mediaSource.endOfStream(): sets readyState='ended', fires 'sourceended', and next tick fires 'ended' on <audio>!
         CHECK(b.js_engine().eval("window.__ms.endOfStream(); window.__ms.readyState", &s) && s == "ended");
@@ -10765,6 +10866,24 @@ static void test_web_audio_dsp_and_mse_streaming() {
             "window.__aud.src = u2;"
             "[window.__aud.currentSrc === u2, window.__aud.currentTime, window.__aud.readyState, window.__aud.ended].join(',')", &s) &&
               s == "true,0,0,false");
+
+        // A site may remove src and call load() with a live MSE buffer after a playback error.
+        CHECK(b.js_engine().eval(
+            "window.closedCount = 0; ms2.addEventListener('sourceclose', () => ++window.closedCount);"
+            "const sb2 = ms2.addSourceBuffer('audio/wav');"
+            "sb2.appendBuffer(" + bytes_to_js_arr(chunk1) + ".buffer); window.__ms.readyState", &s) && s == "closed");
+        b.js_engine().tick_timers(10.0);
+        CHECK(b.js_engine().eval("window.__aud.play(); window.__aud.buffered.length", &s) && s == "1");
+        b.tick_frame(false, 0.05f);
+        CHECK(b.js_engine().eval(
+            "sb2.appendBuffer(" + bytes_to_js_arr(chunk2) + ".buffer);"
+            "window.__aud.removeAttribute('src'); window.__aud.load();"
+            "[ms2.readyState,ms2.sourceBuffers.length,sb2.updating,window.__aud.paused,window.__aud.readyState,"
+            "window.__aud.currentTime,window.__aud.currentSrc === ''].join(',')", &s) && s == "closed,0,false,true,0,0,true");
+        b.js_engine().tick_timers(10.0);
+        b.tick_frame(false, 0.05f);
+        CHECK(b.js_engine().eval("[window.closedCount,window.__aud.buffered.length,window.__aud.currentTime].join(',')", &s)
+              && s == "1,0,0");
 
         // Verify 'media' reflected property only exists on link/style/source (not video/audio/div — required by hls.js attachMedia)
         CHECK(b.js_engine().eval(
@@ -10823,15 +10942,20 @@ static void test_web_audio_dsp_and_mse_streaming() {
 
         MediaElementPlayer player;
         player.set_mse_mode(true);
+        player.set_mse_duration(2224.0);
         // Append init segment alone -> HAVE_METADATA (ready_state >= 1)
         CHECK(player.append_bytes(init_seg.data(), init_seg.size(), nullptr, "audio/mp4; codecs=\"mp4a.40.2\""));
         CHECK(player.ready_state >= 1);
+        CHECK(player.buffered_ranges().empty());
+        CHECK(player.buffered_ranges("audio/mp4").empty());
         // Append moof+mdat media segment -> decodes AAC frames immediately, ready_state == 4, buffered > 0!
         CHECK(player.append_bytes(media_seg.data(), media_seg.size(), nullptr, "audio/mp4; codecs=\"mp4a.40.2\""));
         CHECK(player.ready_state == 4);
         CHECK(player.decoded_audio_frames() > 0u);
         auto brs = player.buffered_ranges("audio/mp4");
-        CHECK(brs.size() == 1u && brs[0].end > 0.01);
+        CHECK(brs.size() == 1u && std::abs(brs[0].end - 2 * frame_dur_us * 1e-6) < 0.001);
+        CHECK(player.duration == 2224.0);
+        CHECK(player.buffered_ranges().size() == 1u && player.buffered_ranges()[0].end < 0.05);
         player.mse_end_of_stream();
         CHECK(player.is_mse_eos());
     }
