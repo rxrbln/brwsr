@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "file_server.h"
 #include "common/image_png.h"
 #include "core/memory_profile.h"
 #include "css/css.h"
@@ -2910,6 +2911,96 @@ void test_mask_elements() {
     CHECK(p.is(40, 25, 255, 0, 0) && p.is(47, 25, 255, 255, 255));
 }
 
+// <use> with parts of files (SVG 2, 5.5), in a shadow root and in a frame as well. Colours and events are those of Chromium.
+void test_use_of_files() {
+    const std::string type = "image/svg+xml", open = "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'>";
+    const std::string second = open + "<symbol id='two' viewBox='0 0 10 10'><rect width='10' height='10' fill='#f80'/></symbol></svg>";
+    const std::string sprite = open + R"SVG(<style>.k{fill:#0a0}</style>
+<defs><linearGradient id="g"><stop offset=".5" stop-color="#00f"/><stop offset=".5" stop-color="#ff0"/></linearGradient><clipPath id="c"><rect width="5" height="10"/></clipPath></defs>
+<symbol id="plain" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/><script>parent.ran = 1</script></symbol>
+<symbol id="grad" viewBox="0 0 10 10"><rect width="10" height="10" fill="url(#g)"/></symbol>
+<symbol id="styled" viewBox="0 0 10 10"><rect class="k" width="10" height="10"/></symbol>
+<symbol id="cur" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></symbol>
+<symbol id="var" viewBox="0 0 10 10"><rect width="10" height="10" style="fill:var(--c,red)"/></symbol>
+<symbol id="same" viewBox="0 0 10 10"><use xlink:href="#inner"/></symbol><rect id="inner" width="10" height="10" fill="#f0f"/>
+<symbol id="clip" viewBox="0 0 10 10"><rect width="10" height="10" fill="red" clip-path="url(#c)"/></symbol>
+<symbol id="other" viewBox="0 0 10 10"><use href="second.svg#two"/></symbol>
+<symbol id="loop" viewBox="0 0 10 10"><use href="loop.svg#l"/></symbol></svg>)SVG";
+    const std::string loop = open + "<symbol id='l' viewBox='0 0 10 10'><rect width='10' height='10' fill='#08f'/><use href='icons.svg#loop'/></symbol></svg>";
+    const FileServer other({{"/second.svg", {type + "\r\nAccess-Control-Allow-Origin: *", second}}});
+    struct Case { std::string href; uint32_t left, right; char event; };
+    const uint32_t none = 0xffffff;
+    const std::vector<Case> cases = {
+        {"icons.svg#plain", 0xff0000, 0xff0000, 'L'}, {"icons.svg#grad", 0x0000ff, 0xffff00, 'L'}, {"icons.svg#styled", 0x00aa00, 0x00aa00, 'L'},
+        {"icons.svg#cur", 0x0044cc, 0x0044cc, 'L'}, {"icons.svg#var", 0x00cccc, 0x00cccc, 'L'}, {"icons.svg#same", 0xff00ff, 0xff00ff, 'L'},
+        {"icons.svg#clip", 0xff0000, none, 'L'}, {"icons.svg#other", 0xff8800, 0xff8800, 'L'}, {"icons.svg#loop", 0x0088ff, 0x0088ff, 'L'},
+        {"icons.svg#none", none, none, 'L'}, {"second.xml#two", 0xff8800, 0xff8800, 'L'}, {"second.txt#two", none, none, 'E'},
+        {other.origin + "/second.svg#two", none, none, 'E'}, {"missing.svg#two", none, none, 'E'},
+    };
+    std::string body = "<!doctype html><style>body{margin:0}svg{position:absolute;color:#04c;--c:#0cc}.k{fill:red}</style>", want;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        body += "<svg style='left:" + std::to_string(i * 50) + "px;top:0' width=40 height=40><use " + (i % 2 ? "xlink:" : "") + "href='" + cases[i].href + "' width=40 height=40 /></svg>";
+        want += cases[i].event;
+    }
+    // The IDs of the page are others
+    body += "<svg style='left:0;top:100px' width=40 height=40><g id=inner><rect width=40 height=40 /></g><symbol id=plain></symbol><linearGradient id=g></linearGradient></svg>"
+            "<script>for (const u of document.querySelectorAll('use')) { u.onload = () => u.e = 'L'; u.onerror = () => u.e = 'E' }</script>";
+    const FileServer own({{"/icons.svg", {type, sprite}}, {"/second.svg", {type, second}}, {"/loop.svg", {type, loop}}, {"/second.xml", {"text/xml", second}},
+                          {"/second.txt", {"text/plain", second}}, {"/frame.html", {"text/html", body}}});
+    for (const bool headless : {true, false}) {
+        Browser b(800, 300, headless);
+        auto is = [&](int x, int y, uint32_t rgb) {
+            const auto& sw = b.software_renderer();
+            const uint8_t* p = sw.pixels() + ((static_cast<size_t>(y) + static_cast<size_t>(b.chrome_height())) * sw.width() + static_cast<size_t>(x)) * 4u;
+            auto near = [](int a, uint32_t c) { return std::abs(a - static_cast<int>(c & 255u)) <= 3; };
+            return near(p[0], rgb >> 16) && near(p[1], rgb >> 8) && near(p[2], rgb);
+        };
+        auto run = [&](auto&& done) { // files come later in a window
+            for (int i = 0; i < 500; ++i) {
+                b.tick_frame(false, 0.016f);
+                b.update();
+                b.render_software();
+                if (done()) return true;
+                if (!headless) ::usleep(4000);
+            }
+            return false;
+        };
+        auto shown = [&] {
+            for (size_t i = 0; i < cases.size(); ++i)
+                if (const int x = static_cast<int>(i) * 50; !is(x + 10, 20, cases[i].left) || !is(x + 30, 20, cases[i].right)) return false;
+            return true;
+        };
+        auto value = [&](const char* js) {
+            std::string out, err;
+            b.js_engine().eval(js, &out, &err);
+            return out;
+        };
+        const Url at = Url::parse(own.origin + "/");
+        b.load_html(body, at);
+        CHECK(run([&] { return shown() && value("[...document.querySelectorAll('use')].map(u => u.e || '-').join('')") == want; }));
+        for (size_t i = 0; i < cases.size(); ++i) {
+            const int x = static_cast<int>(i) * 50;
+            CHECK(is(x + 10, 20, cases[i].left) && is(x + 30, 20, cases[i].right));
+        }
+        CHECK(value("String(window.ran)") == "undefined");
+        // Another reference, and none
+        value("document.querySelector('use').setAttribute('href', 'second.svg#two')");
+        CHECK(run([&] { return is(10, 20, 0xff8800); }));
+        value("document.querySelector('use').removeAttribute('href')");
+        CHECK(run([&] { return is(10, 20, none); }));
+        b.load_html("<!doctype html><body style='margin:0'><iframe style='border:0;width:800px;height:100px;display:block' src=frame.html></iframe>", at);
+        CHECK(run(shown));
+        b.load_html("<!doctype html><body style='margin:0'><div id=h></div><script>h.attachShadow({mode: 'open'}).innerHTML = "
+                    "'<svg style=\"display:block\" width=40 height=40><use href=\"icons.svg#styled\" width=40 height=40 /></svg>'</script>", at);
+        CHECK(run([&] { return is(20, 20, 0x00aa00); }));
+        b.load_html("<!doctype html><meta http-equiv=Content-Security-Policy content=\"img-src 'none'\"><body style='margin:0'>"
+                    "<svg style='display:block' width=40 height=40><use id=u href='icons.svg#plain' width=40 height=40 onerror='this.e = 1'/></svg>", at);
+        run([&] { return value("String(u.e)") == "1"; });
+        CHECK(value("String(u.e)") == "1" && is(20, 20, none));
+        if (b.document()) const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+    }
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -2934,6 +3025,7 @@ void run_gfx_tests() {
     test_svg_viewports();
     test_svg_viewport_clip();
     test_mask_elements();
+    test_use_of_files();
     test_css_masks();
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();

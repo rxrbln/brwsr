@@ -9,7 +9,9 @@
 #include "core/segment.h"
 #include "core/stack.h"
 #include "core/str.h"
+#include "core/url.h"
 #include "gfx/svg.h"
+#include "gfx/svg_file.h"
 
 #include <algorithm>
 #include <array>
@@ -115,7 +117,9 @@ void hash_fnv1a_bytes(uint64_t& h, std::string_view s) {
     h *= 1099511628211ull;
 }
 
-void collect_svg_id_refs(std::string_view val, std::vector<std::string>& out_refs) {
+// Calls f(start, length) for each ID in the url(#id) of a value.
+template <class F>
+void for_each_url_id(std::string_view val, F&& f) {
     size_t p = 0;
     while (p < val.size()) {
         size_t pos = val.find("url(", p);
@@ -126,7 +130,7 @@ void collect_svg_id_refs(std::string_view val, std::vector<std::string>& out_ref
             ++pos;
             size_t st = pos;
             while (pos < val.size() && val[pos] != ')' && val[pos] != '"' && val[pos] != '\'' && !is_ascii_space(val[pos])) ++pos;
-            if (pos > st) out_refs.emplace_back(val.substr(st, pos - st));
+            if (pos > st) f(st, pos - st);
         }
         p = pos;
     }
@@ -139,16 +143,34 @@ void for_each_svg_property(const Node* n, F&& f) {
     if (n->svg_css) for (const auto& kv : *n->svg_css) f(kv.first, kv.second);
 }
 
-void collect_svg_refs(std::string_view name, std::string_view value, std::vector<std::string>& refs) {
-    if (ascii_ieq(name, "href") || ascii_ieq(name, "xlink:href")) {
-        value = trim_view(value);
-        if (value.size() > 1 && value[0] == '#') refs.emplace_back(value.substr(1));
-    } else {
-        collect_svg_id_refs(value, refs);
+bool is_svg_href(std::string_view name) { return ascii_ieq(name, "href") || ascii_ieq(name, "xlink:href"); }
+
+// An element that an <svg> refers to, in the page or in a file
+struct SvgRef {
+    std::shared_ptr<const Image> file;
+    std::string id;
+
+    const SvgDocument* doc() const { return file ? file->svg_doc.get() : nullptr; }
+    const Node* target(const Document* page) const {
+        return file ? svg_file_target(*file->svg_doc, id) : page ? page->get_element_by_id(id) : nullptr;
     }
+};
+
+// Those of one element, which is in `file` or in the page
+void collect_svg_refs(const Node* n, const std::shared_ptr<const Image>& file, std::vector<SvgRef>& refs) {
+    if (auto other = svg_file_of(n, file ? file->svg_doc.get() : nullptr)) {
+        const std::string_view href = svg_href(n);
+        const size_t hash = href.find('#');
+        refs.push_back({std::move(other), hash == std::string_view::npos ? std::string() : Url::percent_decode(href.substr(hash + 1))});
+    }
+    for_each_svg_property(n, [&](const std::string& name, const std::string& text) {
+        if (!is_svg_href(name)) return for_each_url_id(text, [&](size_t at, size_t len) { refs.push_back({file, text.substr(at, len)}); });
+        const std::string_view value = trim_view(text);
+        if (value.size() > 1 && value[0] == '#') refs.push_back({file, std::string(value.substr(1))});
+    });
 }
 
-void hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std::vector<std::string>& refs,
+void hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, const CustomPropMap* vars, uint64_t& h, std::vector<SvgRef>& refs,
                    std::unordered_set<const Node*>& seen) {
     std::string value;
     walk_nodes(top, false, [&](const Node* n) {
@@ -165,23 +187,25 @@ void hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std:
                     replace_vars(text, vars, value);
                     hash_fnv1a_bytes(h, value);
                 }
-                collect_svg_refs(name, text, refs);
             });
+            collect_svg_refs(n, file, refs);
         } else if (n->is_text()) {
             hash_fnv1a_bytes(h, n->text);
         }
     });
 }
 
-// Everything that decides what an <svg> looks like, with what it refers to elsewhere in the document
-uint64_t hash_svg(const Node* svg, const CustomPropMap* vars) {
+// Everything that decides what an <svg> looks like, with what it refers to elsewhere; `files` tells if that is in other files
+uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, bool* files = nullptr) {
     uint64_t h = 14695981039346656037ull;
-    std::vector<std::string> refs;
+    std::vector<SvgRef> refs;
     std::unordered_set<const Node*> seen;
-    hash_svg_tree(svg, vars, h, refs, seen);
-    for (size_t i = 0; svg->owner_doc && i < refs.size(); ++i) {
-        const Node* target = svg->owner_doc->get_element_by_id(refs[i]);
-        if (target && seen.insert(target).second) hash_svg_tree(target, vars, h, refs, seen);
+    hash_svg_tree(svg, nullptr, vars, h, refs, seen);
+    for (size_t i = 0; i < refs.size(); ++i) {
+        const SvgRef ref = refs[i]; // the list grows
+        if (files && ref.file) *files = true;
+        const Node* target = ref.target(svg->owner_doc);
+        if (target && seen.insert(target).second) hash_svg_tree(target, ref.file, vars, h, refs, seen);
     }
     return h;
 }
@@ -334,9 +358,12 @@ std::shared_ptr<Image> draw_svg_mask_cached(const SvgMaskUse& use, FontEngine* f
     return img ? store_svg(key, std::move(img), at) : nullptr;
 }
 
+std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node);
+
 std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, const SvgColors& colors,
                                              const std::shared_ptr<const CustomPropMap>& vars, FontEngine* fonts) {
-    const uint64_t chash = hash_svg(node, vars.get());
+    bool files = false;
+    const uint64_t chash = hash_svg(node, vars.get(), &files);
     const SvgCacheKey key{chash, tw, th, colors};
     {
 #ifndef BRWSR_KRNL
@@ -351,69 +378,111 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, co
         }
     }
     auto svg_img = std::make_shared<Image>();
+    std::shared_ptr<const Node> copy; // has the parts of other files in it
+    if (files && (copy = clone_svg_subtree_detached(node))) node = copy.get();
     if (!rasterize_svg_node(node, tw, th, colors, *svg_img, fonts, vars)) return nullptr;
     return store_svg(key, std::move(svg_img));
 }
 
-std::unique_ptr<Node> clone_svg_node_rec(const Node* src, std::unordered_set<std::string>& local_ids,
-                                         std::vector<std::string>& ref_ids) {
-    if (!src || stack_low()) return nullptr;
-    auto dst = std::make_unique<Node>();
-    dst->type = src->type;
-    dst->tag = src->tag;
-    dst->text = src->text;
-    dst->attrs = src->attrs;
-    // Intentionally leave dst->owner_doc == nullptr (zero raw pointers back into live Document!)
-    if (src->is_element()) {
-        std::string_view id = src->id_attr();
-        if (!id.empty()) local_ids.emplace(id);
-        for_each_svg_property(src, [&](const std::string& k, const std::string& v) { collect_svg_refs(k, v, ref_ids); });
-        if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
-    }
-    for (const auto& ch : src->children) {
-        if (auto c = clone_svg_node_rec(ch.get(), local_ids, ref_ids)) {
-            c->parent = dst.get();
-            dst->children.push_back(std::move(c));
+// Copies an <svg> with all that it refers to, which goes into a <defs> of its own. IDs of files get the number of the file
+// before them, so that those of the page and of other files stay apart.
+class SvgCloner {
+public:
+    explicit SvgCloner(const Document* page) : _page(page) {}
+
+    std::shared_ptr<const Node> clone(const Node* svg) {
+        auto root = copy(svg, nullptr, nullptr);
+        if (!root) return nullptr;
+        std::unique_ptr<Node> defs;
+        for (size_t i = 0; i < _refs.size(); ++i) {
+            const SvgRef ref = _refs[i]; // the list grows
+            if (ref.id.empty() && !ref.file) continue;
+            const std::string name = name_of(ref.doc(), ref.id);
+            if (!_names.insert(name).second) continue;
+            auto target = copy(ref.target(_page), ref.file, ref.file ? &name : nullptr);
+            if (!target) continue;
+            if (!defs) {
+                defs = std::make_unique<Node>();
+                defs->type = NodeType::Element;
+                defs->tag = "defs";
+                defs->parent = root.get();
+            }
+            target->parent = defs.get();
+            defs->children.push_back(std::move(target));
         }
+        if (defs) root->children.push_back(std::move(defs));
+        return std::shared_ptr<const Node>(std::move(root));
     }
-    return dst;
-}
 
-std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
-    if (!svg_node || !svg_node->is_element()) return nullptr;
-    std::unordered_set<std::string> local_ids;
-    std::vector<std::string> ref_ids;
-    auto root = clone_svg_node_rec(svg_node, local_ids, ref_ids);
-    if (!root) return nullptr;
+private:
+    std::string name_of(const SvgDocument* file, std::string_view id) {
+        if (!file) return std::string(id);
+        const auto it = std::find(_files.begin(), _files.end(), file);
+        const size_t number = static_cast<size_t>(it - _files.begin());
+        if (it == _files.end()) _files.push_back(file);
+        return '\x01' + std::to_string(number) + '\x01' + std::string(id);
+    }
 
-    // If the inline <svg> references external #id symbols/gradients/clipPaths in its Document,
-    // clone those referenced subtrees into a synthetic <defs> child so deferred rasterization
-    // remains completely self-contained even after the original Document is destroyed.
-    const Document* doc = svg_node->owner_doc;
-    if (doc && !ref_ids.empty()) {
-        std::unique_ptr<Node> ext_defs;
-        for (size_t i = 0; i < ref_ids.size(); ++i) {
-            const std::string rid = ref_ids[i]; // the list grows
-            if (rid.empty() || local_ids.find(rid) != local_ids.end()) continue;
-            local_ids.insert(rid);
-            if (const Node* target = doc->get_element_by_id(rid)) {
-                if (auto tc = clone_svg_node_rec(target, local_ids, ref_ids)) {
-                    if (!ext_defs) {
-                        ext_defs = std::make_unique<Node>();
-                        ext_defs->type = NodeType::Element;
-                        ext_defs->tag = "defs";
-                        ext_defs->parent = root.get();
-                    }
-                    tc->parent = ext_defs.get();
-                    ext_defs->children.push_back(std::move(tc));
-                }
+    // The value of a property of a file, with the new names
+    std::string renamed(const SvgDocument* file, std::string_view name, const std::string& value) {
+        if (name == "id") return name_of(file, value);
+        if (is_svg_href(name)) {
+            const std::string_view v = trim_view(value);
+            return v.size() > 1 && v[0] == '#' ? '#' + name_of(file, v.substr(1)) : value;
+        }
+        std::string out;
+        size_t done = 0;
+        for_each_url_id(value, [&](size_t at, size_t len) {
+            out.append(value, done, at - done);
+            out += name_of(file, std::string_view(value).substr(at, len));
+            done = at + len;
+        });
+        return out.append(value, done, std::string::npos);
+    }
+
+    std::unique_ptr<Node> copy(const Node* src, const std::shared_ptr<const Image>& file, const std::string* as) {
+        if (!src || stack_low()) return nullptr;
+        const SvgDocument* in = file ? file->svg_doc.get() : nullptr;
+        if (in && src->is_element() && (src->tag == "style" || src->tag == "script")) return nullptr; // its rules are in svg_css
+        auto dst = std::make_unique<Node>();
+        dst->type = src->type;
+        dst->tag = src->tag;
+        dst->text = src->text;
+        dst->attrs = src->attrs;
+        // Intentionally leave dst->owner_doc == nullptr (zero raw pointers back into live Document!)
+        if (src->is_element()) {
+            collect_svg_refs(src, file, _refs);
+            if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
+            if (in) {
+                if (!dst->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(); // no rules of the page
+                for (auto* list : {&dst->attrs, dst->svg_css.get()}) for (auto& [name, value] : *list) value = renamed(in, name, value);
+            }
+            if (const auto other = svg_file_of(src, in)) {
+                const std::string_view href = svg_href(src);
+                const size_t hash = href.find('#');
+                const std::string to = '#' + name_of(other->svg_doc.get(), hash == std::string_view::npos ? std::string() : Url::percent_decode(href.substr(hash + 1)));
+                for (auto& [name, value] : dst->attrs) if (is_svg_href(name)) value = to;
+            }
+            if (as) dst->set_attr("id", *as);
+            if (const std::string_view id = dst->id_attr(); !id.empty()) _names.emplace(id);
+        }
+        for (const auto& ch : src->children) {
+            if (auto c = copy(ch.get(), file, nullptr)) {
+                c->parent = dst.get();
+                dst->children.push_back(std::move(c));
             }
         }
-        if (ext_defs) {
-            root->children.push_back(std::move(ext_defs));
-        }
+        return dst;
     }
-    return std::shared_ptr<const Node>(std::move(root));
+
+    const Document* _page;
+    std::unordered_set<std::string> _names; // IDs in the copy
+    std::vector<SvgRef> _refs;
+    std::vector<const SvgDocument*> _files; // by their number
+};
+
+std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
+    return svg_node && svg_node->is_element() ? SvgCloner(svg_node->owner_doc).clone(svg_node) : nullptr;
 }
 
 size_t utf8_codepoint_count(std::string_view s) {

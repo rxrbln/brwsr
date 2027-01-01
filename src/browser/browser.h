@@ -433,6 +433,7 @@ private:
     bool scoped_request(const ResourceScope& scope, Url url, RequestDestination dest, RequestMode mode, HttpRequest& req);
     bool image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req);
     void attach_images(const ResourceScope& scope);
+    void collect_svg_files(const ResourceScope& scope);
     void collect_images(const ResourceScope& scope);
     void collect_visible_images();
     bool wants_update() const;

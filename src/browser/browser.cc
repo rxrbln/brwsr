@@ -7,9 +7,11 @@
 #include "core/file_name.h"
 #include "core/memory_profile.h"
 #include "core/segment.h"
+#include "core/stack.h"
 #include "core/str.h"
 #include "core/thread_pool.h"
 #include "gfx/paint.h"
+#include "gfx/svg_file.h"
 #include "html/parser.h"
 #include "media/jit_dsp.h"
 #include "media/media.h"
@@ -4075,6 +4077,85 @@ void Browser::attach_images(const ResourceScope& scope) {
     }, false);
 }
 
+// Before the URL of a file for <use> in the cache of images: one that an <img> loaded may come from another origin
+constexpr std::string_view kSvgFileKey = "use ";
+
+static std::string svg_file_key(const Url& base, std::string_view href) {
+    if (href.empty() || href[0] == '#') return {};
+    Url url = Url::resolve(base, href);
+    url.fragment.clear();
+    return url.valid ? std::string(kSvgFileKey) + url.str() : std::string();
+}
+
+static std::shared_ptr<Image> svg_file_from(const HttpResponse& res) {
+    return res.ok() && is_svg_file_type(res.content_type) ? load_svg_file(res.body.data(), res.body.size(), res.final_url.str()) : nullptr;
+}
+
+// Gives the <use> elements the files that they take parts of, and asks for those that are not there
+void Browser::collect_svg_files(const ResourceScope& scope) {
+    ImageCache& images = *scope.images;
+    std::vector<std::pair<std::string, HttpRequest>> wanted;
+    std::vector<std::shared_ptr<Image>> files;
+    std::unordered_set<const Image*> seen;
+    const bool remote = _initial_load_done || initial_load_elapsed_ms() < kInitialLoadTotalBudgetMs;
+    const auto find = [&](const Url& base, std::string_view href) -> std::shared_ptr<Image> {
+        const std::string key = svg_file_key(base, href);
+        if (key.empty()) return nullptr;
+        if (const auto it = images.find(key); it != images.end()) {
+            if (it->second && seen.insert(it->second.get()).second) files.push_back(it->second);
+            return it->second;
+        }
+        if (scope.attempted->count(key)) return nullptr;
+        if (!remote) {
+            _images_left_out = true;
+            return nullptr;
+        }
+        scope.attempted->insert(key);
+        _image_events_due = true;
+        HttpRequest req;
+        const Url url = Url::parse(std::string_view(key).substr(kSvgFileKey.size()));
+        if ((url.scheme == "http" || url.scheme == "https") && scoped_request(scope, url, RequestDestination::Image, RequestMode::SameOrigin, req))
+            wanted.emplace_back(key, std::move(req));
+        return nullptr;
+    };
+    walk_nodes(scope.doc->root.get(), true, [&](Node* n) {
+        if (!n->is_element()) return true;
+        if (n->tag == "noscript" || n->tag == "template") return false;
+        if (n->tag == "svg") if (const auto st = scope.styles->find(n); st != scope.styles->end() && st->second.display == Display::None) return false;
+        if (n->tag != "use") return true;
+        auto file = find(scope.base, svg_href(n));
+        if (file != n->media_image) scope.doc->dirty_layout = true;
+        n->media_image = std::move(file);
+        return true;
+    }, false);
+    for (size_t i = 0; i < files.size(); ++i) { // the list grows
+        const std::shared_ptr<Image> file = files[i];
+        const Url base = Url::parse(file->svg_doc->url);
+        for (auto& [n, use] : file->svg_doc->uses) {
+            const auto other = find(base, use.href);
+            if (other && use.file.lock() != other) scope.doc->dirty_layout = true;
+            use.file = other;
+        }
+    }
+    if (wanted.empty()) return;
+    if (!_headless) {
+        for (auto& [key, req] : wanted) _pending_async_images[_http.fetch_async_shared(req, 6)] = PendingImageFetch{key, key, scope.frame, 0, true};
+        return;
+    }
+    std::vector<HttpRequest> reqs;
+    for (const auto& w : wanted) reqs.push_back(w.second);
+    const auto got = fetch_resources(reqs, 8);
+    bool came = false;
+    for (const auto& [key, req] : wanted) {
+        const auto it = got.find(req.url.str());
+        if (auto file = it != got.end() && it->second ? svg_file_from(*it->second) : nullptr) {
+            images[key] = std::move(file);
+            came = true;
+        }
+    }
+    if (came && !stack_low()) collect_svg_files(scope);
+}
+
 void Browser::collect_visible_images() {
     if (_doc && _doc->root) collect_images(resource_scope(0u));
 }
@@ -4400,6 +4481,7 @@ void Browser::collect_images(const ResourceScope& scope) {
         }
     }
     attach_images(scope);
+    collect_svg_files(scope);
 }
 
 bool Browser::drain_async_fetches() {
@@ -4450,6 +4532,7 @@ bool Browser::drain_async_fetches() {
         std::shared_ptr<Image> decoded;
         uint32_t js_node_id = 0;
         uint32_t frame = 0;
+        std::string svg_file = {}; // URL of a file for <use>
     };
     struct FailedJsImg {
         uint32_t node_id = 0;
@@ -4553,12 +4636,15 @@ bool Browser::drain_async_fetches() {
         if (pit == _pending_async_images.end()) continue;
         PendingImageFetch pif = std::move(pit->second);
         _pending_async_images.erase(pit);
-        if (eff.ok() && !eff.body.empty()) {
+        const bool svg_file = pif.raw_key.starts_with(kSvgFileKey);
+        if (eff.ok() && !eff.body.empty() && (!svg_file || is_svg_file_type(eff.content_type))) {
+            std::string file_url = svg_file ? eff.final_url.str() : std::string();
             if (cf.shared_response) {
                 jobs.push_back({std::move(pif.raw_key), std::move(pif.resolved_url), std::move(cf.shared_response), {}, nullptr, pif.js_node_id, pif.frame});
             } else {
                 jobs.push_back({std::move(pif.raw_key), std::move(pif.resolved_url), nullptr, std::move(cf.response.body), nullptr, pif.js_node_id, pif.frame});
             }
+            jobs.back().svg_file = std::move(file_url);
         } else {
             if (!pif.resolved_url.empty()) _failed_image_urls.insert(pif.resolved_url);
             _image_events_due = true;
@@ -4585,6 +4671,10 @@ bool Browser::drain_async_fetches() {
             const std::shared_ptr<const std::vector<uint8_t>> file =
                 jobs[i].resp ? std::shared_ptr<const std::vector<uint8_t>>(jobs[i].resp, &jobs[i].resp->body)
                              : std::make_shared<const std::vector<uint8_t>>(std::move(jobs[i].bytes));
+            if (!jobs[i].svg_file.empty()) {
+                jobs[i].decoded = load_svg_file(file->data(), file->size(), std::move(jobs[i].svg_file));
+                return;
+            }
             auto img = std::make_shared<Image>();
             if (!decode_image(file->data(), file->size(), *img) || !img->valid()) return;
             keep_file(*img, file);
@@ -4599,6 +4689,11 @@ bool Browser::drain_async_fetches() {
     for (auto& j : jobs) {
         const ResourceScope scope = resource_scope(j.frame);
         if (!scope.doc) continue; // the frame is gone
+        if (j.decoded && j.raw_key.starts_with(kSvgFileKey)) { // the next collection gives it to its users
+            (*scope.images)[j.raw_key] = std::move(j.decoded);
+            scope.doc->resources_dirty = true;
+            continue;
+        }
         if (j.decoded && j.frame) {
             if (j.decoded->is_animated()) _has_animated_images = true;
             cross_nav_img_put(j.resolved_url, j.decoded);
@@ -5955,9 +6050,11 @@ bool Browser::fire_image_events() {
     std::vector<Event> events;
     for (const ResourceScope& scope : resource_scopes()) {
         walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
-            if (!node->is_element() || node->tag != "img") return true;
+            if (!node->is_element() || (node->tag != "img" && node->tag != "use")) return true;
             std::string_view url = node->attr("data-resolved-src");
             if (url.empty()) url = trim_view(node->attr("src"));
+            const std::string file = node->tag == "use" ? svg_file_key(scope.base, svg_href(node)) : std::string();
+            if (node->tag == "use") url = file;
             const uint32_t hash = image_url_hash(url);
             if (url.empty() || node->img_announced == hash) return true;
             const std::string key(url);
@@ -5971,7 +6068,8 @@ bool Browser::fire_image_events() {
     }
     for (Event& e : events) {
         const bool ok = e.image != nullptr;
-        if (e.node && _doc) _js.notify_image_loaded(e.node->id, {}, std::move(e.image), ok);
+        if (e.node && _doc && e.node->tag == "use") _js.dispatch_event(e.node, ok ? "load" : "error");
+        else if (e.node && _doc) _js.notify_image_loaded(e.node->id, {}, std::move(e.image), ok);
     }
     return !events.empty();
 }

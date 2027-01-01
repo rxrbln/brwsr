@@ -23,6 +23,7 @@
 namespace brwsr {
 
 struct Node;
+struct Document;
 struct CustomPropMap;
 
 void retire_image_id(uint64_t image_id);
@@ -46,9 +47,16 @@ struct DeferredSvgSpec {
 
 struct Image;
 
-// Text of an SVG file and what svg_at_size() made of it
+// Text of an SVG file and what svg_at_size() made of it, or its elements for <use>
 struct SvgDocument {
+    struct FileUse {
+        std::string href;
+        std::weak_ptr<const Image> file; // the cache of the page holds it, files may refer to each other
+    };
     std::string xml;
+    std::string url;                     // of `tree`
+    std::shared_ptr<const Document> tree;
+    mutable std::unordered_map<const Node*, FileUse> uses; // of `tree`, those with another file
     mutable std::vector<std::shared_ptr<Image>> sizes;
 #ifndef BRWSR_KRNL
     mutable std::mutex mu;
