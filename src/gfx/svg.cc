@@ -182,6 +182,8 @@ struct SvgContext {
     std::unordered_map<const Node*, std::shared_ptr<Image>> images; // decoded <image> elements
     bool css_transforms = false;      // rules of the picture itself have some
     const Node* bare = nullptr;       // whose own transform is left out
+    Mat2D content;                    // from the units of the root to its content box, in a picture of content_w x content_h
+    float content_w = 0.0f, content_h = 0.0f;
     int64_t canvas_px = 0;            // size of the picture
     int64_t live_px = 0;              // offscreen buffers that exist now
     int64_t layer_px = 0;             // cost of all offscreen buffers so far, in pixels
@@ -1663,13 +1665,14 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
         float nx = attr_f("x"), ny = attr_f("y");
         if (nx != 0.0f || ny != 0.0f) m = m.mul(Mat2D{1, 0, 0, 1, nx, ny});
         m = m.mul(viewport.enter(n, nullptr));
-    } else if (n->tag == "rect" || n->tag == "image") {
+    } else if (n->tag == "rect" || n->tag == "image" || n->tag == "foreignobject") {
         if (n->tag == "image" && (!n->has_attr("width") || !n->has_attr("height"))) {
             bounded = false;
             return;
         }
         float rw = attr_f("width"), rh = attr_f("height");
         if (rw > 0.0f && rh > 0.0f) expand_local_rect(attr_f("x"), attr_f("y"), rw, rh);
+        if (n->tag == "foreignobject") return;
     } else if (n->tag == "circle" || n->tag == "ellipse") {
         float cx = attr_f("cx"), cy = attr_f("cy");
         float rx = (n->tag == "circle") ? attr_f("r") : attr_f("rx");
@@ -2090,6 +2093,61 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
     raster_polys(rgba, w, h, rect_poly({x0, y0, x1 - x0, y1 - y0}, m), Color::white(), opacity, false, nullptr, &tile);
 }
 
+struct SvgPlace {
+    Mat2D all, near; // from the units of an element to those around the root, and to those of its viewport
+    SvgStyle st;
+    bool shown = true, drawn = true;
+    bool cut = false; // by something in the root
+};
+
+// Goes from the root with its matrix down to the element
+SvgPlace place_in_svg(const Node* n, const Node* root, const Mat2D& root_to, const SvgStyle& st, SvgContext& ctx) {
+    std::vector<const Node*> way;
+    for (const Node* e = n; e; e = e == root ? nullptr : e->parent) way.push_back(e);
+    std::reverse(way.begin(), way.end());
+    size_t port = 0; // the viewport that is nearest
+    for (size_t i = 1; i + 1 < way.size(); ++i) if (way[i]->tag == "svg") port = i;
+    std::deque<SvgViewport> ports;
+    SvgPlace p;
+    p.st = st;
+    for (size_t i = 0; i < way.size(); ++i) {
+        const Node* e = way[i];
+        SvgEffects fx;
+        apply_svg_style(e, p.st, ctx, fx);
+        p.shown = p.shown && !fx.display_none;
+        for (const char* tag : {"defs", "symbol", "clippath", "mask", "pattern", "marker"}) p.drawn = p.drawn && e->tag != tag;
+        p.cut = p.cut || (i > 0 && (!fx.clip_path.empty() || !fx.mask.empty() || !fx.filter.empty() || fx.opacity < 0.999f || (e->tag == "svg" && !fx.open)));
+        Mat2D m = own_transform(e, ctx);
+        if (i == 0 && e->tag == "svg") {
+            m = root_to.mul(m);
+        } else if (e->tag == "svg") {
+            m = m.mul(Mat2D{1, 0, 0, 1, svg_length(e, "x", ctx, 0.0f), svg_length(e, "y", ctx, 0.0f)});
+            m = m.mul(ports.emplace_back(ctx).enter(e, nullptr));
+        }
+        p.all = p.all.mul(m);
+        p.near = i == port ? m : p.near.mul(m);
+    }
+    return p;
+}
+
+// Draws the picture that the layout has made of a <foreignObject>; it has the size of the whole <svg>
+void draw_foreign(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, uint8_t* rgba, int w, int h) {
+    const std::shared_ptr<Image> img = n->media_image;
+    Mat2D inv;
+    if (!img || !img->valid() || !ctx.active.empty() || !m.invert(inv) || !(ctx.content_w > 0.0f) || !(ctx.content_h > 0.0f)) return;
+    PatternTile tile;
+    tile.repeat = false;
+    tile.premul = true;
+    tile.w = img->width;
+    tile.h = img->height;
+    tile.rgba = area_downscale_premul(img->rgba.data(), img->width, img->height, false, tile.w, tile.h);
+    const Mat2D to_picture = Mat2D{static_cast<float>(img->width) / ctx.content_w, 0, 0, static_cast<float>(img->height) / ctx.content_h, 0, 0}
+                                 .mul(place_in_svg(n, ctx.svg_root, ctx.content, {}, ctx).all);
+    tile.px_to_tile = to_picture.mul(inv);
+    const Rect at{svg_length(n, "x", ctx), svg_length(n, "y", ctx), svg_length(n, "width", ctx), svg_length(n, "height", ctx)};
+    raster_polys(rgba, w, h, rect_poly(at, m), Color::white(), opacity, false, nullptr, &tile);
+}
+
 void draw_svg_text(const SvgTextRun& run, const Node* site, const Mat2D& place, SvgContext& ctx, uint8_t* rgba, int w, int h) {
     const Mat2D m = run.turned() ? place.mul(run.turn()) : place;
     const SvgStyle& st = run.st;
@@ -2272,6 +2330,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             draw_image(n, m, st.opacity, ctx, rgba, w, h);
             return;
         }
+        if (n->tag == "foreignobject" && ctx.has_box) return draw_foreign(n, m, st.opacity, ctx, rgba, w, h);
         if (n->tag == "text" && ctx.fonts) {
             for (const SvgTextRun& run : SvgTextLayout(ctx, scale).runs(n, st)) draw_svg_text(run, n, m, ctx, rgba, w, h);
             return;
@@ -2354,7 +2413,7 @@ Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& c
     if (!n->is_element() || stack_low() || (!ctx.active.empty() && !ctx.may_repeat(n))) return all;
     const bool group = n->tag == "g" || n->tag == "a" || n->tag == "switch" || n->tag == "svg" || (is_ref_root && n->tag == "symbol");
     const bool shape = n->tag == "path" || n->tag == "rect" || n->tag == "circle" || n->tag == "ellipse" || n->tag == "line" ||
-                       n->tag == "polygon" || n->tag == "polyline" || n->tag == "text" || n->tag == "image";
+                       n->tag == "polygon" || n->tag == "polyline" || n->tag == "text" || n->tag == "image" || n->tag == "foreignobject";
     if (!group && !shape && n->tag != "use") return all;
     SvgEffects fx;
     apply_svg_style(n, st, ctx, fx);
@@ -2369,7 +2428,7 @@ Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& c
     };
     SvgViewport viewport(ctx);
     if (shape) {
-        if (!st.visible || (!st.has_fill && !st.has_stroke && n->tag != "image")) return all;
+        if (!st.visible || (!st.has_fill && !st.has_stroke && n->tag != "image" && n->tag != "foreignobject")) return all;
         all = shape_bounds(n, xf, ctx, is_ref_root);
         const float more = 1.0f + (st.has_stroke ? st.stroke_w * m.scale_factor() : 0.0f);
         if (!all.empty()) all.grow(more, more);
@@ -2416,6 +2475,14 @@ struct SvgPicture {
     Mat2D xf;
     SvgStyle style;
     SvgContext ctx;
+
+    // The matrix of the root for the exact size, not that of a picture
+    Mat2D exact(const SvgView& in) const {
+        if (view.empty() || !(in.w > 0.0f) || !(in.h > 0.0f)) return {};
+        const Rect fit = aspect_fit(in.svg->attr("preserveaspectratio"), {0.0f, 0.0f, in.w, in.h}, view.w, view.h);
+        const float sx = fit.w / view.w, sy = fit.h / view.h;
+        return {sx, 0, 0, sy, fit.x - view.x * sx, fit.y - view.y * sy};
+    }
 
     bool set_up(const Node* svg_node, int target_w, int target_h, const SvgColors& colors, FontEngine* fonts,
                 const std::shared_ptr<const CustomPropMap>& vars, bool as_image, bool open) {
@@ -2484,6 +2551,9 @@ struct SvgPicture {
         ctx.svg_root = svg_node;
         ctx.fonts = fonts;
         ctx.has_box = !as_image;
+        ctx.content = xf;
+        ctx.content_w = static_cast<float>(w);
+        ctx.content_h = static_cast<float>(h);
         ctx.values = colors.values.p.get();
         ctx.vars = vars;
         ctx.vb_w = vbw;
@@ -2591,35 +2661,9 @@ bool svg_geometry(const Node* n, SvgAsk ask, float at, const SvgView& in, FontEn
         return true;
     }
 
-    std::vector<const Node*> way; // from the root to the element
-    for (const Node* e = n; e; e = e == in.svg ? nullptr : e->parent) way.push_back(e);
-    std::reverse(way.begin(), way.end());
-    size_t port = 0; // the viewport that is nearest
-    for (size_t i = 1; i + 1 < way.size(); ++i) if (way[i]->tag == "svg") port = i;
-    Mat2D all, near;
-    std::deque<SvgViewport> ports;
-    SvgStyle st = p.style;
-    bool shown = in.shown, drawn = in.shown;
-    for (size_t i = 0; i < way.size(); ++i) {
-        const Node* e = way[i];
-        SvgEffects fx;
-        apply_svg_style(e, st, p.ctx, fx);
-        shown = shown && !fx.display_none;
-        for (const char* tag : {"defs", "symbol", "clippath", "mask", "pattern", "marker"}) drawn = drawn && e->tag != tag;
-        Mat2D m = own_transform(e, p.ctx);
-        if (i == 0 && e->tag == "svg") { // the exact size, not that of a picture
-            if (!p.view.empty()) {
-                const Rect fit = aspect_fit(e->attr("preserveaspectratio"), {0.0f, 0.0f, in.w, in.h}, p.view.w, p.view.h);
-                const float sx = fit.w / p.view.w, sy = fit.h / p.view.h;
-                if (in.w > 0.0f && in.h > 0.0f) m = Mat2D{sx, 0, 0, sy, fit.x - p.view.x * sx, fit.y - p.view.y * sy}.mul(m);
-            }
-        } else if (e->tag == "svg") {
-            m = m.mul(Mat2D{1, 0, 0, 1, svg_length(e, "x", p.ctx, 0.0f), svg_length(e, "y", p.ctx, 0.0f)});
-            m = m.mul(ports.emplace_back(p.ctx).enter(e, nullptr));
-        }
-        all = all.mul(m);
-        near = i == port ? m : near.mul(m);
-    }
+    const SvgPlace place = place_in_svg(n, in.svg, p.exact(in), p.style, p.ctx);
+    const Mat2D all = place.all, near = place.near;
+    const bool shown = in.shown && place.shown, drawn = shown && place.drawn;
     const auto add = [&](const Mat2D& m) { out.insert(out.end(), {m.a, m.b, m.c, m.d, m.e, m.f}); };
     if (ask == SvgAsk::Matrix) {
         add(near);
@@ -2671,6 +2715,27 @@ bool svg_geometry(const Node* n, SvgAsk ask, float at, const SvgView& in, FontEn
     }
     out.insert(out.end(), {box.x, box.y, box.w, box.h});
     return true;
+}
+
+std::vector<SvgForeign> svg_foreign_objects(const SvgView& in, FontEngine* fonts) {
+    std::vector<SvgForeign> out;
+    walk_nodes(in.svg, true, [&](const Node* n) {
+        if (!n->is_element() || n->tag != "foreignobject") return true;
+        out.push_back({n, {}, {}, false});
+        return false;
+    }, false);
+    if (out.empty()) return out;
+    SvgPicture p;
+    if (!p.set_up(in.svg, static_cast<int>(std::lround(std::min(in.w, 1e6f))), static_cast<int>(std::lround(std::min(in.h, 1e6f))), in.colors, fonts, in.vars, false, false)) return {};
+    std::erase_if(out, [&](SvgForeign& f) {
+        const SvgPlace place = place_in_svg(f.node, in.svg, p.exact(in), p.style, p.ctx);
+        f.at = {svg_length(f.node, "x", p.ctx), svg_length(f.node, "y", p.ctx), svg_length(f.node, "width", p.ctx), svg_length(f.node, "height", p.ctx)};
+        f.cut = place.cut;
+        const Mat2D& m = place.all;
+        for (size_t i = 0; const float v : {m.a, m.b, m.c, m.d, m.e, m.f}) f.to[i++] = v;
+        return !place.shown || !place.drawn || !(f.at.w > 0.0f) || !(f.at.h > 0.0f);
+    });
+    return out;
 }
 
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,

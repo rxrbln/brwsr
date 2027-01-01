@@ -6902,6 +6902,7 @@ constexpr std::string_view kUaCss = R"CSS(
         progress, meter { display: inline-block; }
         img:-brwsr-no-picture { display: inline; }
         svg, foreignobject { overflow: hidden; }
+        foreignobject { display: block; }
         progress, meter { box-sizing: border-box; width: 10em; height: 1em; vertical-align: -.2em; }
         meter { width: 5em; }
         video { object-fit: contain; }

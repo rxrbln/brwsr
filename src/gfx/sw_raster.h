@@ -48,6 +48,7 @@ public:
 
     int width() const { return _w; }
     int height() const { return _h; }
+    std::shared_ptr<Image> image() const; // what is drawn, not premultiplied
     const uint8_t* pixels() const { return _fb.empty() ? nullptr : _fb.data(); }
     uint8_t* pixels() { return _fb.empty() ? nullptr : _fb.data(); }
 

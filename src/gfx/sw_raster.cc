@@ -1321,6 +1321,20 @@ void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
 
 } // namespace
 
+std::shared_ptr<Image> SoftwareRenderer::image() const {
+    auto img = std::make_shared<Image>();
+    img->width = _w;
+    img->height = _h;
+    img->rgba = {_fb.begin(), _fb.end()};
+    uint8_t* px = img->rgba.data();
+    for (size_t i = 0; i + 4u <= img->rgba.size(); i += 4u) {
+        const uint32_t a = px[i + 3u];
+        if (a == 0u || a == 255u) continue;
+        for (size_t k = i; k < i + 3u; ++k) px[k] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[k]) * 255u + (a >> 1)) / a));
+    }
+    return img;
+}
+
 void SoftwareRenderer::resize(int width, int height) {
     _w = std::max(1, width);
     _h = std::max(1, height);

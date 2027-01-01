@@ -160,12 +160,12 @@ void sort_children_for_paint(const LayoutBox& parent, std::vector<const LayoutBo
 template <typename Fn>
 void for_each_paint_child(const LayoutBox& parent, Fn&& fn) {
     if (!parent.children_need_sort) {
-        for (const auto& ch : parent.children) fn(ch.get());
+        for (const auto& ch : parent.children) if (!ch->in_picture) fn(ch.get());
         return;
     }
     std::vector<const LayoutBox*> ordered;
     sort_children_for_paint(parent, ordered);
-    for (const LayoutBox* ch : ordered) fn(ch);
+    for (const LayoutBox* ch : ordered) if (!ch->in_picture) fn(ch);
 }
 
 // Puts a gradient into a box: its line, and stops at rising positions (CSS Images 4, 3.5)
@@ -1604,6 +1604,24 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     if (!fonts) return;
     note_fonts(out.cmds, *fonts);
     for (MovingLayer& l : out.layers) note_fonts(l.cmds, *fonts);
+}
+
+std::shared_ptr<Image> draw_box_picture(const LayoutBox& box, const Rect& area, int w, int h, FontEngine& fonts) {
+    if (w <= 0 || h <= 0 || area.empty()) return nullptr;
+    DisplayList list;
+    list.clear_color = Color::clear();
+    list.content_height = static_cast<float>(h);
+    const float sx = static_cast<float>(w) / area.w, sy = static_cast<float>(h) / area.h;
+    const float to[6] = {sx, 0.0f, 0.0f, sy, -area.x * sx, -area.y * sy};
+    DisplayList::push_transform_into(list.cmds, Planar(to), box.border_box);
+    PaintScratch scratch;
+    paint_stacking_context(box, list.cmds, 1.0f, {}, false, scratch, 0);
+    DisplayList::pop_transform_into(list.cmds);
+    note_fonts(list.cmds, fonts);
+    SoftwareRenderer canvas;
+    canvas.resize(w, h);
+    canvas.render(list, fonts);
+    return canvas.image();
 }
 
 } // namespace brwsr

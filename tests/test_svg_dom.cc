@@ -195,6 +195,31 @@ void test_files_with_a_doctype() {
     CHECK(c[0] == 255 && c[1] == 0 && c[2] == 0);
 }
 
+// HTML in an <svg>: a box of the page with the matrix of the <foreignObject>, or a part of the picture below a clip or opacity
+void test_foreign_objects() {
+    Browser b(200, 300, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0}svg{display:block}div{height:100%}</style>
+<svg width=200 height=100 viewBox="0 0 100 50"><rect width=100 height=50 fill=blue /><g transform="translate(5 0)"><foreignObject x=5 y=10 width=40 height=20><div id=a style="background:red;position:relative"><i id=i style="position:absolute;right:0;top:0;width:5px;height:5px"></i><p style="margin:0;width:90px;height:5px;background:lime"></p></div></foreignObject></g></svg>
+<svg width=200 height=100><clipPath id=c><circle cx=50 cy=50 r=30 /></clipPath><g clip-path="url(#c)"><foreignObject x=-500 y=-500 width=1000 height=1000 transform="matrix(0 .1 -.1 0 50 50)"><div style="background:linear-gradient(90deg,red 50%,blue 50%)"></div></foreignObject></g>
+<g opacity=.5><foreignObject x=100 width=40 height=100><div style="background:red"></div></foreignObject></g><foreignObject x=150 width=50 height=50 style="display:none"><div style="background:red"></div></foreignObject><defs><foreignObject width=200 height=100><div style="background:red"></div></foreignObject></defs></svg>)_", Url::parse("https://svg.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval("[a, i].map(e => { const r = e.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join() }).join(' ') + ' ' + document.elementFromPoint(40, 50).id + getComputedStyle(a.parentNode).display", &out, &err);
+    CHECK(out == "20,20,80,40 90,20,10,10 ablock");
+    b.render_software();
+    const auto color = [&](int x, int y) {
+        const uint8_t* c = b.software_renderer().pixels() + (y * 200 + x) * 4;
+        char hex[8];
+        std::snprintf(hex, sizeof hex, "%02x%02x%02x", c[0], c[1], c[2]);
+        return std::string(hex);
+    };
+    CHECK(color(50, 45) == "ff0000" && color(15, 45) == "0000ff" && color(50, 25) == "00ff00" && color(110, 25) == "0000ff"); // cut off at its box
+    CHECK(color(50, 130) == "ff0000" && color(50, 170) == "0000ff" && color(22, 122) == "ffffff");
+    const std::string half = color(120, 150);
+    CHECK(half == "ff8080" || half == "ff7f7f");
+    CHECK(color(170, 125) == "ffffff");
+}
+
 void test_geometry() {
     std::string page = kPage;
     page.replace(page.find("FONT"), 4, kFont);
@@ -224,4 +249,5 @@ void run_svg_dom_tests() {
     test_geometry();
     test_remote_images();
     test_files_with_a_doctype();
+    test_foreign_objects();
 }

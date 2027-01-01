@@ -136,6 +136,7 @@ struct LayoutBox {
     uint8_t text_trim = 0;        // text-box-trim, also of a box around it whose first or last line is here
     bool inline_fragment = false; // of an inline element, on one line
     bool block_part = false;      // one around blocks that divide the element
+    bool in_picture = false;      // a <foreignObject> that the picture of its <svg> shows
     bool lasting = false;         // of an inline element, also if its style draws nothing but text
     std::unique_ptr<std::vector<uint32_t>> hit_order;
     // Of many children in the order of painting: around 16 in the first level, around 16 of those in the next

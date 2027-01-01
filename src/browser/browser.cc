@@ -7905,23 +7905,7 @@ void Browser::draw_frame(Node& n, IframeState& st) {
     build_display_list(st.layout.get(), sdl, /*transparent_canvas=*/same_scheme, &_fonts);
     st.sw.resize(st.width, st.height);
     st.sw.render(sdl, _fonts, st.scroll_y);
-    auto img = std::make_shared<Image>();
-    img->width = st.width;
-    img->height = st.height;
-    const size_t nbytes = static_cast<size_t>(st.width) * static_cast<size_t>(st.height) * 4u;
-    img->rgba.assign(st.sw.pixels(), st.sw.pixels() + nbytes);
-    // SoftwareRenderer produces premultiplied RGBA on transparent canvases; un-premultiply
-    // translucent pixels so ImageSampler / GL texture upload see straight RGBA.
-    uint8_t* px = img->rgba.data();
-    for (size_t i = 0; i < nbytes; i += 4u) {
-        const uint32_t a = px[i + 3u];
-        if (a > 0u && a < 255u) {
-            px[i + 0u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 0u]) * 255u + (a >> 1)) / a));
-            px[i + 1u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 1u]) * 255u + (a >> 1)) / a));
-            px[i + 2u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 2u]) * 255u + (a >> 1)) / a));
-        }
-    }
-    n.media_image = std::move(img);
+    n.media_image = st.sw.image();
     sdoc->dirty_paint = false;
     n.owner_doc->dirty_paint = _doc->dirty_paint = true;
 }

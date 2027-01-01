@@ -12,6 +12,7 @@
 #include "core/str.h"
 #include "core/text.h"
 #include "core/url.h"
+#include "gfx/paint.h"
 #include "gfx/svg.h"
 #include "gfx/svg_file.h"
 
@@ -202,7 +203,7 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
                     hash_fnv1a_bytes(h, value);
                 }
             });
-            if (n->tag == "image" && !svg_href(n).empty() && !ascii_istarts_with(svg_href(n), "data:")) {
+            if (n->tag == "foreignobject" || (n->tag == "image" && !svg_href(n).empty() && !ascii_istarts_with(svg_href(n), "data:"))) {
                 h = (h ^ reinterpret_cast<uintptr_t>(n->media_image.get())) * 1099511628211ull;
                 fixed = false;
             }
@@ -489,7 +490,7 @@ private:
         if (src->is_element()) {
             collect_svg_refs(src, file, _refs);
             dst->svg_font = src->svg_font;
-            if (src->tag == "image") dst->media_image = src->media_image;
+            if (src->tag == "image" || src->tag == "foreignobject") dst->media_image = src->media_image;
             if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
             if (src->svg_shown) dst->svg_shown = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_shown);
             if (in) {
@@ -691,6 +692,8 @@ std::vector<size_t> balance_lines(const std::vector<BreakUnit>& units, float fir
 #define NOINLINE_LAMBDA __attribute__((noinline))
 
 constexpr float kCheckSize = 13.0f; // of check boxes and radio buttons
+
+SvgColors svg_colors(const ComputedStyle& st) { return {st.color, st.svg_fill, st.svg_fill_current, st.dark, st.svg}; }
 
 struct LayoutCtx {
     const StyleMap&   styles;
@@ -7105,6 +7108,35 @@ struct LayoutCtx {
         return box;
     }
 
+    // SVG 2, 12.3: the HTML in an <svg> has a box in that of the <svg>, with the matrix to it as its transform
+    void place_foreign(LayoutBox& box) {
+        if (box.node && box.node->is_element() && box.node->tag == "svg" && box.children.empty()) {
+            const Rect& in = box.content_box;
+            const ComputedStyle& st = box.style;
+            for (const SvgForeign& f : svg_foreign_objects({box.node, in.w, in.h, true, svg_colors(st), st.custom_props}, &fonts)) {
+                std::vector<PendingOof> pending;
+                auto* const abs = std::exchange(cur_pending_abs, &pending);
+                auto* const fixed = std::exchange(cur_pending_fixed, &pending);
+                auto b = layout_element_impl(f.node, f.at.w, f.at.h, 0.0f, 0.0f, false, f.at.w, f.at.h);
+                cur_pending_abs = abs;
+                cur_pending_fixed = fixed;
+                if (!b) continue;
+                resolve_pending_oof(pending, b->padding_box(), false);
+                offset_tree(*b, in.x + f.at.x - b->border_box.x, in.y + f.at.y - b->border_box.y);
+                b->style.clear_transform();
+                TransformOp op;
+                op.kind = TransformOp::Kind::Matrix;
+                std::copy(std::begin(f.to), std::end(f.to), op.v);
+                b->style.transforms.push_back(std::move(op));
+                b->style.transform_origin_x = Length::px(-f.at.x);
+                b->style.transform_origin_y = Length::px(-f.at.y);
+                b->in_picture = f.cut;
+                box.children.push_back(std::move(b));
+            }
+        }
+        for (auto& ch : box.children) place_foreign(*ch);
+    }
+
     // CSS Transforms L1: apply pure translations in layout after all parent positioning is finalized;
     // non-translation 2D affine transforms (rotate/scale/skew/matrix) are emitted via PushTransform in paint.
     void apply_transforms(LayoutBox& box) const {
@@ -8018,10 +8050,23 @@ const LayoutBox* LayoutBox::find_box(const Node* target) const {
     return nullptr;
 }
 
+// The picture keeps its address while it stays the same, as the cache goes by that
+static void draw_foreign_parts(LayoutBox& svg, FontEngine& fonts) {
+    for (const auto& ch : svg.children) {
+        if (!ch->in_picture || !ch->node) continue;
+        float w = svg.content_box.w, h = svg.content_box.h;
+        fit_svg_picture(w, h);
+        const Rect area{svg.content_box.x, svg.content_box.y, svg.content_box.w, svg.content_box.h};
+        auto img = draw_box_picture(*ch, area, static_cast<int>(w), static_cast<int>(h), fonts);
+        auto& kept = const_cast<Node*>(ch->node)->media_image;
+        if (!img || !kept || kept->width != img->width || kept->height != img->height || kept->rgba != img->rgba) kept = std::move(img);
+    }
+}
+
 void draw_svg_box(LayoutBox& b, FontEngine& fonts, SvgDrawing how) {
     if (!b.node || !b.style.visible || b.style.visually_hidden || b.content_box.w < 1.0f || b.content_box.h < 1.0f) return;
     const int tw = static_cast<int>(std::lround(std::min(b.content_box.w, 1e6f))), th = static_cast<int>(std::lround(std::min(b.content_box.h, 1e6f)));
-    const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current, b.style.dark, b.style.svg};
+    const SvgColors colors = svg_colors(b.style);
     const bool open = b.style.overflow_x == Overflow::Visible && b.style.overflow_y == Overflow::Visible;
     if (how != SvgDrawing::Later) {
         b.image = rasterize_svg_cached(b.node, tw, th, open, colors, b.style.custom_props, fonts, how == SvgDrawing::Now);
@@ -8277,6 +8322,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         if (!root_pending_abs.empty()) ctx.resolve_pending_oof(root_pending_abs, icb, false);
         if (!root_pending_fixed.empty()) ctx.resolve_pending_oof(root_pending_fixed, icb, true);
         ctx.place_top_layer(*root_box, icb);
+        ctx.place_foreign(*root_box);
         ctx.release_stand_ins(*root_box);
         ctx.apply_transforms(*root_box);
         ctx.place_sticky(*root_box, nullptr, nullptr, false);
@@ -8290,12 +8336,6 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         std::function<void(LayoutBox&)> finalize_box = [&](LayoutBox& b) {
             if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
             b.attach_fill_images(images);
-            if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
-                b.style.visible && !b.style.visually_hidden &&
-                b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {
-                const bool near_fold = b.border_box.y < viewport_h * 1.5f || b.style.position == Position::Fixed || b.is_sticky;
-                draw_svg_box(b, fonts, near_fold ? SvgDrawing::Now : SvgDrawing::Later);
-            }
             if (b.image && b.image->svg_doc) b.image->svg_doc->use_fonts(&fonts);
             if (b.border_image && b.border_image->svg_doc) b.border_image->svg_doc->use_fonts(&fonts);
             for (const auto* list : {&b.bg_images, &b.mask_images}) for (const auto& img : *list) if (img && img->svg_doc) img->svg_doc->use_fonts(&fonts);
@@ -8310,6 +8350,13 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 const LayoutBox& prev = *b.children[i - 1];
                 const int o = pfg ? flex_order(ch) : 0, before = pfg ? flex_order(prev) : 0;
                 need_sort = o != before ? o < before : ch.dom_order < prev.dom_order;
+            }
+            if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
+                b.style.visible && !b.style.visually_hidden &&
+                b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {
+                const bool near_fold = b.border_box.y < viewport_h * 1.5f || b.style.position == Position::Fixed || b.is_sticky;
+                draw_foreign_parts(b, fonts);
+                draw_svg_box(b, fonts, near_fold ? SvgDrawing::Now : SvgDrawing::Later);
             }
             b.children_need_sort = need_sort;
             if (need_sort) { // the order of painting, backwards; layers are sorted where they are collected

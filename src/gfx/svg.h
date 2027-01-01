@@ -51,6 +51,15 @@ struct SvgView {
 };
 bool svg_geometry(const Node* n, SvgAsk ask, float at, const SvgView& in, FontEngine* fonts, std::vector<float>& out);
 
+// A <foreignObject> that an <svg> shows
+struct SvgForeign {
+    const Node* node = nullptr;
+    Rect at;           // in its user units
+    float to[6] = {};  // from these to the content box of the <svg>
+    bool cut = false;  // by a clip, mask, filter or opacity of the <svg>: its picture is a part of that of the <svg>, see Node::media_image
+};
+std::vector<SvgForeign> svg_foreign_objects(const SvgView& in, FontEngine* fonts);
+
 // Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,
                 Image& out, FontEngine* fonts = nullptr);
