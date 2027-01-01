@@ -513,6 +513,7 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
             out.attrs.push_back(std::move(am));
             any = true;
         } else if (c == ':') {
+            if (any && ascii_istarts_with(s.substr(pos), "::part(")) break; // the next compound
             ++pos;
             bool dbl = false;
             if (pos < n && s[pos] == ':') { dbl = true; ++pos; }
@@ -552,6 +553,14 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                 ParsedPseudo pp = parse_pseudo_entry(pname);
                 out.parsed_pseudos.push_back(std::move(pp));
                 out.pseudos.push_back(std::move(pname));
+            } else if (dbl && pname.rfind("part(", 0) == 0) {
+                const std::string_view names = std::string_view(pname).substr(5, pname.size() - 6);
+                for (size_t at = 0;;) {
+                    while (at < names.size() && is_ascii_space(names[at])) ++at;
+                    if (at >= names.size()) break;
+                    if (!read_ident_token(names, at, out.part_names.emplace_back())) return false;
+                }
+                if (out.part_names.empty()) return false;
             } else if (dbl || pname == "first-line") {
                 if (!is_pseudo_element_name(pname)) return false;
                 out.pseudo_element = PseudoElement::Other;
@@ -682,6 +691,26 @@ Specificity max_specificity(const std::vector<ComplexSelector>& list) {
     return best;
 }
 
+bool one_of_kinds(ParsedPseudo::Kind kind, std::initializer_list<ParsedPseudo::Kind> kinds) {
+    return std::find(kinds.begin(), kinds.end(), kind) != kinds.end();
+}
+
+// What may stand behind ::part(): nothing that tells of the tree around the element
+bool fits_part(const SimpleSelector& ss) {
+    using K = ParsedPseudo::Kind;
+    if (!ss.tag.empty() || !ss.id.empty() || !ss.classes.empty() || !ss.attrs.empty() || ss.nest_refs) return false;
+    for (size_t i = 0; i < ss.parsed_pseudos.size(); ++i) {
+        const K kind = ss.parsed_pseudos[i].kind;
+        if (one_of_kinds(kind, {K::Root, K::FirstChild, K::LastChild, K::OnlyChild, K::Empty, K::FirstOfType, K::LastOfType, K::OnlyOfType, K::NthChild,
+                                K::NthLastChild, K::NthOfType, K::NthLastOfType, K::Has, K::Host, K::HostFn, K::Scope, K::SlottedFn})) return false;
+        if (kind != K::Not && kind != K::IsOrWhere) continue;
+        if (!ss.pseudo_selectors[i]) return false;
+        for (const ComplexSelector& inner : *ss.pseudo_selectors[i])
+            if (inner.parts.size() != 1 || !fits_part(inner.parts.front())) return false;
+    }
+    return true;
+}
+
 ComplexSelector parse_complex_selector(std::string_view raw, int depth, const SelectorListPtr* nest) {
     ComplexSelector cs;
     if (depth > 16) return cs;
@@ -689,10 +718,16 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
     size_t pos = 0, n = s.size();
     while (pos < n) {
         SimpleSelector ss;
+        const bool part = ascii_istarts_with(s.substr(pos), "::part(");
+        if (part && (cs.combinators.empty() || cs.combinators.back() != Combinator::Part)) { // of any host
+            cs.parts.emplace_back();
+            cs.combinators.push_back(Combinator::Part);
+        }
         if (!parse_simple_selector(s, pos, ss, nest != nullptr) || cs.parts.size() >= kMaxCompounds) return {};
         // Lists in a selector take no pseudo-elements, and nothing is below or beside one
         if (ss.pseudo_element != PseudoElement::None && depth > 0) return {};
-        if (!cs.parts.empty() && cs.parts.back().pseudo_element != PseudoElement::None) return {};
+        if (!cs.parts.empty() && (cs.parts.back().pseudo_element != PseudoElement::None || !cs.parts.back().part_names.empty())) return {};
+        if (part && depth > 0) return {};
         Specificity spec;
         if (!ss.id.empty()) spec.a = 1;
         if (!ss.tag.empty() && ss.tag != "*") spec.c = 1;
@@ -789,6 +824,8 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             }
             spec.add({0, 1, 0});
         }
+        if (part) spec.add({0, 0, 1});
+        if (part && !fits_part(ss)) return {};
         cs.specificity.add(spec);
         cs.parts.push_back(std::move(ss));
 
@@ -800,6 +837,7 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
         else if (s[pos] == '+') { comb = Combinator::Adjacent; ++pos; }
         else if (s[pos] == '~') { comb = Combinator::Sibling; ++pos; }
         else if (saw_ws) comb = Combinator::Descendant;
+        else if (ascii_istarts_with(s.substr(pos), "::part(")) comb = Combinator::Part;
         else return {};
         while (pos < n && is_ascii_space(s[pos])) ++pos;
         cs.combinators.push_back(comb);
@@ -1985,6 +2023,7 @@ struct MatchCtx {
     const Node* scope_root = nullptr;
     const Node* slotted_node = nullptr;
     const Node* has_anchor = nullptr; // set inside :has()
+    const Node* part_host = nullptr;  // for ::part()
 };
 
 struct MatchKey {
@@ -2605,6 +2644,8 @@ Match match_from(const Node* node, const ComplexSelector& sel, size_t idx, Pseud
     }
     case Combinator::Sibling:
         return scan_siblings(node->prev_element_sibling(), false, &sel.parts[idx], ctx, match_left);
+    case Combinator::Part:
+        return ctx.part_host ? match_left(ctx.part_host) : Match::FailsCompletely;
     case Combinator::None:
         break;
     }
@@ -3492,6 +3533,11 @@ bool matches_rule_scopes(const Node* node, const std::vector<ScopeCondition>& sc
     out_scope_root = inner_root;
     out_proximity = inner_prox;
     return true;
+}
+
+bool matches_part_selector(const Node* node, const Node* host, const ComplexSelector& sel, const Node* scope_root,
+                           const Node* shadow_host, PseudoElement pe, std::string_view doc_hash) {
+    return match_from(node, sel, sel.parts.size() - 1, pe, {shadow_host, doc_hash, scope_root, nullptr, nullptr, host}) == Match::Yes;
 }
 
 bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,

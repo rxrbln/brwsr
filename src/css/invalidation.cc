@@ -108,7 +108,7 @@ void AncestorFilter::add(const Node* n) {
 SelectorDeps::Reach SelectorDeps::step(Combinator c, Reach after) {
     Reach r;
     r.flags = after.flags & Reach::Everything;
-    if (c == Combinator::Descendant || c == Combinator::Child) {
+    if (c == Combinator::Descendant || c == Combinator::Child || c == Combinator::Part) {
         r.flags |= Reach::Subtree;
         return r;
     }
@@ -159,6 +159,10 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
     for (const auto& cls : ss.classes) add_dep(_classes[cls], dep);
     if (!ss.id.empty()) add_dep(_ids[ss.id], dep);
     for (const auto& am : ss.attrs) attr(ascii_lower(am.name));
+    if (!ss.part_names.empty()) {
+        attr("part");
+        add_dep(_attrs["exportparts"], {0, Reach{Reach::Subtree, 0}, false, false});
+    }
 
     using K = ParsedPseudo::Kind;
     for (size_t i = 0; i < ss.parsed_pseudos.size(); ++i) {

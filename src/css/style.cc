@@ -4627,6 +4627,9 @@ struct MatchedDecl {
     uint32_t sheet_idx;
     uint32_t order;
     uint32_t decl_idx;   // monotonic insertion index for allocation-free std::sort tiebreaking
+    uint32_t context = kOwnTree; // the tree of the rule: outer ones have larger numbers
+
+    static constexpr uint32_t kOwnTree = 1u << 16;
 
     bool is_attribute() const { return origin == 1 && layer_rank == 0; }
 };
@@ -4665,10 +4668,10 @@ std::string_view undo_reverted(std::vector<MatchedDecl>& decls) {
             const MatchedDecl& m = decls[i];
             if (all ? m.decl->prop_id == PropId::Custom || m.decl->prop_id == PropId::Direction || m.decl->prop_id == PropId::All
                     : m.decl->prop_id != by.decl->prop_id || m.decl->property != by.decl->property) continue;
-            const bool same_layer = m.origin == by.origin && m.layer_rank == by.layer_rank;
+            const bool same_layer = m.origin == by.origin && m.context == by.context && m.layer_rank == by.layer_rank;
             if (wide || (origin && (by.origin == 0 || m.origin >= from)) || (layer && same_layer)) {
                 undone_by[i] = &by;
-            } else if (const MatchedDecl* was = undone_by[i]; was && was->decl != m.decl && (origin || (was->origin == by.origin && was->layer_rank == by.layer_rank))) {
+            } else if (const MatchedDecl* was = undone_by[i]; was && was->decl != m.decl && (origin || (was->origin == by.origin && was->context == by.context && was->layer_rank == by.layer_rank))) {
                 undone_by[i] = nullptr; // what hid it is gone, too
             }
         }
@@ -4971,6 +4974,7 @@ struct RuleIndex {
     uint64_t by_attr_bloom = 0; // 64-bit fast-reject mask for attribute names present in by_attr
     std::vector<RuleEntry> universal_elem;   // pe == PseudoElement::None
     std::vector<RuleEntry> universal_pseudo; // pe != PseudoElement::None
+    std::vector<RuleEntry> parts;            // ::part()
     bool has_nth_of_type = false;
     bool has_counters = false;
 };
@@ -5113,7 +5117,9 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
                     back.has_scope_pseudo,
                 };
 
-                if (!back.id.empty()) {
+                if (!back.part_names.empty()) {
+                    idx.parts.push_back(entry);
+                } else if (!back.id.empty()) {
                     idx.by_id[back.id].push_back(entry);
                 } else if (!back.classes.empty()) {
                     const std::string* best_cls = &back.classes[0];
@@ -5169,6 +5175,24 @@ struct TreeRules {
     const RuleIndex* index = nullptr;
     const Node* shadow_host = nullptr;
 };
+
+// The rules of one tree for a part: of the element and of its pseudo-elements
+struct PartHits {
+    TreeRules tree;
+    uint32_t context;
+    std::vector<RuleHit> own, pseudo[kStyledPseudos];
+};
+
+// CSS Shadow Parts 1: the names under which `exportparts` shows the parts of an inner tree
+std::vector<std::string_view> exported_parts(std::string_view map, const std::vector<std::string_view>& names) {
+    std::vector<std::string_view> out;
+    for (const std::string_view entry : split_top_level(map, ',')) {
+        const size_t colon = entry.find(':');
+        const std::string_view inner = trim_view(entry.substr(0, colon)), outer = colon == std::string_view::npos ? inner : trim_view(entry.substr(colon + 1));
+        if (!outer.empty() && std::find(names.begin(), names.end(), inner) != names.end()) out.push_back(outer);
+    }
+    return out;
+}
 
 struct TagCounters {
     std::unordered_map<std::string_view, std::pair<int, int>> tags; // tag -> {total, seen}
@@ -5235,6 +5259,10 @@ struct StyleWalker {
     bool hidden_too = false;       // goes on below display: none
     bool boxless_too = false;      // ::before and ::after have a style also if they make no box
     std::deque<ComputedStyle> sprite_styles = {};
+    std::unordered_map<const Node*, TreeRules> tree_rules = {}; // by host, null is the document
+
+    const TreeRules& rules_of(const Node* host, const Stylesheet& ua);
+    void match_parts(const Node* node, const TreeRules& own, float root_font, std::vector<PartHits>& out);
 
     // Finds the rules for the parts of each <svg> with ids in a subtree that is not displayed.
     void style_sprites(const Node* root, float root_font, const TreeRules& rules);
@@ -5306,12 +5334,52 @@ void StyleWalker::unit_sizes(const Node* node, const ComputedStyle* own, float& 
     });
 }
 
+const TreeRules& StyleWalker::rules_of(const Node* host, const Stylesheet& ua) {
+    const auto known = tree_rules.find(host);
+    if (known != tree_rules.end()) return known->second;
+    std::vector<const Stylesheet*> scoped{&ua};
+    collect_shadow_styles(host, shadow_cache, env, scoped, &deps);
+    if (scoped.size() > 1) host_sheets[host] = {scoped.begin() + 1, scoped.end()};
+    const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, shadow_rule_cache);
+    return tree_rules[host] = {&sc.key_sheets, &sc.ranks, &sc.index, host};
+}
+
+// The tree of the element, where the host is :host, and those around it as far as the names are exported
+void StyleWalker::match_parts(const Node* node, const TreeRules& own, float root_font, std::vector<PartHits>& out) {
+    std::vector<std::string_view> names = split_ws(node->attr_lower("part"));
+    const Node* host = own.shadow_host;
+    TreeRules tree = own;
+    for (uint32_t context = MatchedDecl::kOwnTree; !names.empty(); ++context) {
+        PartHits found{tree, context, {}, {}};
+        bool any = false;
+        for (const RuleEntry& e : tree.index->parts) {
+            const StyleRule& rule = (*tree.sheets)[e.sheet_idx]->rules[e.rule_idx];
+            const ComplexSelector& sel = rule.selectors[e.sel_idx];
+            const std::vector<std::string>& wanted = sel.parts.back().part_names;
+            if (!std::all_of(wanted.begin(), wanted.end(), [&](const std::string& name) { return std::find(names.begin(), names.end(), name) != names.end(); })) continue;
+            const Node* scope_root = nullptr;
+            uint32_t scope_prox = UINT32_MAX;
+            if (!rule.scopes.empty() && !matches_rule_scopes(host, rule.scopes, scope_root, scope_prox, doc_hash)) continue;
+            if (!matches_part_selector(node, host, sel, scope_root, tree.shadow_host, e.pe, doc_hash)) continue;
+            if (e.pe == PseudoElement::None && !in_containers(node, nullptr, rule.containers, root_font)) continue;
+            (e.pe == PseudoElement::None ? found.own : found.pseudo[pseudo_index(e.pe)]).push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
+            any = true;
+        }
+        if (any) out.push_back(std::move(found));
+        if (context > MatchedDecl::kOwnTree) { // one tree further out
+            names = exported_parts(host->attr_lower("exportparts"), names);
+            host = tree.shadow_host;
+        }
+        if (!host) return;
+        tree = rules_of(host->tree_root()->shadow_host, *own.sheets->front());
+    }
+}
+
 void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
                              std::vector<CounterSave>& parent_saves, const AncestorFilterPtr& above,
                              const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info) {
     int quotes_after = counters.quotes;
     const auto& sheets = *rules.sheets;
-    const auto& sheet_ranks = *rules.ranks;
     const auto& rule_index = *rules.index;
     const Node* const shadow_host = rules.shadow_host;
     if (node->dirty_style_subtree) const_cast<Node*>(node)->dirty_style_subtree = false;
@@ -5356,19 +5424,21 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         // apply at author origin with lower cascade precedence than outer document author rules.
         for (const Stylesheet* ssheet : own_shadow_sheets) {
             for (const auto& rule : ssheet->rules) {
-                bool hit = false;
-                uint32_t best_spec = 0;
+                std::array<int64_t, kStyledPseudos + 1> best; // specificity for each pseudo-element, the last one is the host
+                best.fill(-1);
                 for (const auto& sel : rule.selectors) {
-                    if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::None) continue;
-                    if (!sel.parts.back().has_host_pseudo) continue;
-                    if (matches_selector_in_shadow(node, sel, node, PseudoElement::None, doc_hash) && in_containers(node, nullptr, rule.containers, root_font)) {
-                        hit = true;
-                        best_spec = std::max(best_spec, sel.specificity.packed());
-                    }
+                    if (sel.parts.empty() || !sel.parts.back().has_host_pseudo) continue;
+                    const PseudoElement pe = sel.parts.back().pseudo_element;
+                    if (pe != PseudoElement::None && !is_styled_pseudo(pe)) continue;
+                    if (!matches_selector_in_shadow(node, sel, node, pe, doc_hash) || !in_containers(node, nullptr, rule.containers, root_font)) continue;
+                    int64_t& spec = best[pe == PseudoElement::None ? kStyledPseudos : pseudo_index(pe)];
+                    spec = std::max<int64_t>(spec, sel.specificity.packed());
                 }
-                if (hit) {
+                for (size_t i = 0; i < best.size(); ++i) {
+                    if (best[i] < 0) continue;
+                    auto& to = i == kStyledPseudos ? matched : matched_pseudo[i];
                     for (const auto& d : rule.declarations)
-                        matched.push_back({&d, 1, UINT32_MAX, best_spec, UINT32_MAX, 0u, rule.order, static_cast<uint32_t>(matched.size())});
+                        to.push_back({&d, 1, UINT32_MAX, static_cast<uint32_t>(best[i]), UINT32_MAX, 0u, rule.order, static_cast<uint32_t>(to.size()), 0u});
                 }
             }
         }
@@ -5393,7 +5463,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                         }
                         if (hit) {
                             for (const auto& d : rule.declarations)
-                                matched.push_back({&d, 1, UINT32_MAX, best_spec, UINT32_MAX, 0u, rule.order, static_cast<uint32_t>(matched.size())});
+                                matched.push_back({&d, 1, UINT32_MAX, best_spec, UINT32_MAX, 0u, rule.order, static_cast<uint32_t>(matched.size()), MatchedDecl::kOwnTree - static_cast<uint32_t>(si)});
                         }
                     }
                 }
@@ -5481,7 +5551,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
         }
 
-        auto emit_hits = [&](std::vector<RuleHit>& hits, std::vector<MatchedDecl>& dst) {
+        auto emit_hits = [](std::vector<RuleHit>& hits, std::vector<MatchedDecl>& dst, const TreeRules& tree, uint32_t context) {
             if (hits.empty()) return;
             if (hits.size() > 1) {
                 std::sort(hits.begin(), hits.end(), [](const RuleHit& a, const RuleHit& b) {
@@ -5497,15 +5567,18 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 prev_s = h.sheet_idx;
                 prev_r = h.rule_idx;
                 const uint8_t origin = (h.sheet_idx == 0) ? 0 : 1;
-                const uint32_t rank = sheet_ranks[h.sheet_idx][h.rule_idx], lrank = rank == UINT32_MAX ? rank : rank + 1;
-                const auto& rule = sheets[h.sheet_idx]->rules[h.rule_idx];
+                const uint32_t rank = (*tree.ranks)[h.sheet_idx][h.rule_idx], lrank = rank == UINT32_MAX ? rank : rank + 1;
+                const auto& rule = (*tree.sheets)[h.sheet_idx]->rules[h.rule_idx];
                 const uint32_t eff_sheet = h.sheet_idx + 1u;
                 for (const auto& d : rule.declarations) {
-                    dst.push_back({&d, origin, lrank, h.specificity, h.scope_prox, eff_sheet, rule.order, static_cast<uint32_t>(dst.size())});
+                    dst.push_back({&d, origin, lrank, h.specificity, h.scope_prox, eff_sheet, rule.order, static_cast<uint32_t>(dst.size()), context});
                 }
             }
         };
-        emit_hits(scratch.hits_none, matched);
+        emit_hits(scratch.hits_none, matched, rules, MatchedDecl::kOwnTree);
+        std::vector<PartHits> parts;
+        if (shadow_host && node->has_attr_lower("part")) match_parts(node, rules, root_font, parts);
+        for (PartHits& part : parts) emit_hits(part.own, matched, part.tree, part.context);
 
         std::vector<Declaration> attribute_decls;
         if (st.in_svg) {
@@ -5533,6 +5606,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (v.size() <= 1) return;
             std::sort(v.begin(), v.end(), [](const MatchedDecl& a, const MatchedDecl& b) {
                 if (a.decl->important != b.decl->important) return !a.decl->important && b.decl->important;
+                if ((a.origin == 0) != (b.origin == 0)) return a.origin == 0;
+                if (a.context != b.context) return a.decl->important ? a.context > b.context : a.context < b.context;
                 if (a.origin != b.origin) return a.origin < b.origin;
                 if (a.layer_rank != b.layer_rank)
                     return a.decl->important ? (a.layer_rank > b.layer_rank) : (a.layer_rank < b.layer_rank);
@@ -5950,8 +6025,12 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             unit_scope.own = &st;
             for (size_t i = 0; i < kStyledPseudos; ++i) {
                 auto& hits = scratch.hits_pseudo[i];
-                hits.erase(std::remove_if(hits.begin(), hits.end(), [&](const auto& h) { return !in_containers(node, &st, sheets[h.sheet_idx]->rules[h.rule_idx].containers, root_font); }), hits.end());
-                emit_hits(hits, matched_pseudo[i]);
+                const auto show = [&](std::vector<RuleHit>& of, const TreeRules& tree, uint32_t context) {
+                    of.erase(std::remove_if(of.begin(), of.end(), [&](const auto& h) { return !in_containers(node, &st, (*tree.sheets)[h.sheet_idx]->rules[h.rule_idx].containers, root_font); }), of.end());
+                    emit_hits(of, matched_pseudo[i], tree, context);
+                };
+                show(hits, rules, MatchedDecl::kOwnTree);
+                for (PartHits& part : parts) show(part.pseudo[i], part.tree, part.context);
             }
 
             auto build_pseudo = [&](PseudoElement pe) -> std::shared_ptr<ComputedStyle> {
@@ -6071,8 +6150,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         for (const Stylesheet* ss : own_shadow_sheets) scoped.push_back(ss);
         const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, shadow_rule_cache);
         // Shadow tree ancestors start at the shadow host itself; it is styled before the light children.
-        push_children(node, self_st, node->shadow_root->children, {&sc.key_sheets, &sc.ranks, &sc.index, node},
-                      root_font, nullptr, false);
+        const TreeRules inside = tree_rules[node] = {&sc.key_sheets, &sc.ranks, &sc.index, node};
+        push_children(node, self_st, node->shadow_root->children, inside, root_font, nullptr, false);
     }
     if (stack.size() > outer_frames) stack[outer_frames].quotes_after = quotes_after;
     else counters.quotes = quotes_after;
@@ -6642,7 +6721,8 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
         const std::string target = target_id(doc);
         StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, target,
                            sync_selector_deps(doc, all, compiled, true), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}};
-        walker.run(doc.root.get(), nullptr, 16.0f, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, nullptr, nullptr);
+        const TreeRules of_doc = walker.tree_rules[nullptr] = {&all, &compiled->ranks, &compiled->rule_index, nullptr};
+        walker.run(doc.root.get(), nullptr, 16.0f, of_doc, nullptr, nullptr);
     }
     return out;
 }
@@ -6692,7 +6772,7 @@ std::vector<Node*> collect_restyle_roots(Document& doc) {
 }
 
 // The rules for a tree that begins at `root`, in the document or in a shadow tree
-TreeRules rules_at(StyleWalker& walker, const Document& doc, const Node* root, const MediaEnv& env, const TreeRules& of_doc, AncestorFilterPtr& above) {
+TreeRules rules_at(StyleWalker& walker, const Document& doc, const Node* root, const TreeRules& of_doc, AncestorFilterPtr& above) {
     const Node* const host = enclosing_shadow_host(root);
     const auto filter = std::make_shared<AncestorFilter>();
     for (const Node* p = style_parent(root); p; p = style_parent(p)) {
@@ -6701,12 +6781,8 @@ TreeRules rules_at(StyleWalker& walker, const Document& doc, const Node* root, c
     }
     above = filter;
     walker.counters = {};
-    if (!host) return of_doc;
-    std::vector<const Stylesheet*> scoped{&default_ua_stylesheet(doc.quirks)};
-    collect_shadow_styles(host, walker.shadow_cache, env, scoped, &walker.deps);
-    if (scoped.size() > 1) walker.host_sheets[host] = {scoped.begin() + 1, scoped.end()};
-    const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, walker.shadow_rule_cache);
-    return {&sc.key_sheets, &sc.ranks, &sc.index, host};
+    walker.tree_rules[nullptr] = of_doc;
+    return walker.rules_of(host, default_ua_stylesheet(doc.quirks));
 }
 
 // Restyles the given subtrees; false when that takes a restyle of the whole document.
@@ -6743,7 +6819,7 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
         const bool hidden = pit == styles.end() || pit->second.display == Display::None;
 
         AncestorFilterPtr above;
-        const TreeRules rules = rules_at(walker, doc, root, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
+        const TreeRules rules = rules_at(walker, doc, root, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
         if (hidden) {
             clear_dirty_subtree_flags(root);
             walker.style_sprites(root, root_font, rules);
@@ -6777,7 +6853,7 @@ StyleMap compute_hidden_styles(const Document& doc, const Node* n, const std::ve
                        sync_selector_deps(doc, all, compiled, false), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}};
     walker.hidden_too = true;
     AncestorFilterPtr above;
-    const TreeRules rules = rules_at(walker, doc, root, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
+    const TreeRules rules = rules_at(walker, doc, root, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
     walker.run(root, &known->second, root_font, rules, above, nullptr);
     return out;
 }
@@ -6793,7 +6869,7 @@ StyleMap compute_boxless_pseudos(const Document& doc, const Node* n, const std::
                        sync_selector_deps(doc, all, compiled, false), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}};
     walker.boxless_too = true;
     AncestorFilterPtr above;
-    const TreeRules rules = rules_at(walker, doc, n, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
+    const TreeRules rules = rules_at(walker, doc, n, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
     std::vector<CounterSave> saves;
     walker.style_node(n, parent, root_font, rules, saves, above, nullptr, nullptr); // without its children
     return out;

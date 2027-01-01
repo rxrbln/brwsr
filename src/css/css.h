@@ -411,6 +411,7 @@ enum class Combinator : uint8_t {
     Child,      // '>'
     Adjacent,   // '+'
     Sibling,    // '~'
+    Part,       // from the host to what ::part() names in its shadow tree
 };
 
 struct ComplexSelector;
@@ -514,6 +515,7 @@ struct SimpleSelector {
     // Pre-parsed :has(...) relative selector branches (empty unless `:has(...)` is present)
     std::vector<std::vector<HasBranch>> pseudo_has_branches;
     PseudoElement pseudo_element = PseudoElement::None;
+    std::vector<std::string> part_names; // of ::part(), which begins a compound of its own
     bool has_scope_pseudo = false;
     bool has_nth_of_type = false;
     bool has_host_pseudo = false; // may match the shadow host
@@ -690,6 +692,9 @@ bool matches_selector_ex(const Node* node, const ComplexSelector& sel,
                          PseudoElement pe = PseudoElement::None,
                          std::string_view doc_hash = {},
                          const SiblingInfo* sib = nullptr);
+// `host` is the one in the tree of the rule that shows all the named parts of `node`; the names are the caller's business
+bool matches_part_selector(const Node* node, const Node* host, const ComplexSelector& sel, const Node* scope_root,
+                           const Node* shadow_host, PseudoElement pe, std::string_view doc_hash);
 bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
                               const ComplexSelector& sel, const Node* shadow_host,
                               std::string_view doc_hash = {});

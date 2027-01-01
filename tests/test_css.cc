@@ -7225,6 +7225,77 @@ r.push(o.filter(x=>x!='+f'&&x!='-f').join(),f.contentWindow.seen.join());return 
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Shadow Parts 1: ::part(), exportparts, the order of the trees in the cascade, and what a change restyles
+void test_shadow_parts() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>x-a::part(label){color:red;width:0}x-a::part(one two){color:blue}x-a.on::part(label){color:lime}x-b::part(deep){color:green}x-a::part(label)::before{content:"z"}
+x-a::part(off):first-child{color:teal}x-a::part(off).x{color:teal}x-a::part(off) b{color:teal}x-a::part(off):not(:hover){top:1px}#a::part(imp){left:2px!important;top:3px;right:4px}
+.w x-a::part(label){bottom:5px}.v > x-a::part(label){bottom:6px}::part(any){top:7px}x-b{&::part(nest){top:8px}}x-b::part(deep)::part(in){top:9px}x-b::part(){top:10px}x-b::part(renamed){left:11px}x-b::part(twice){right:12px}
+x-h{color:red;left:20px}x-h::before{content:"out"}@media all{x-a::part(off){bottom:13px}}:is(x-a::part(off)){bottom:14px}</style>
+<div class=w><x-a id=a></x-a></div><x-b id=b></x-b><x-h id=h class="c d"></x-h><p id=q part=any>q</p>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const S=(h,t)=>{const r=h.attachShadow({mode:'open'});r.innerHTML=t;return r},o=[],G=e=>{const c=getComputedStyle(e),b=getComputedStyle(e,'::before').content;return [c.color,c.left,c.top,c.right,c.bottom,c.width,b].join(' ')};
+const s=S(a,'<style>.l{color:gray;width:50px;display:block}.i{left:30px!important;top:31px}:host::part(mine){left:32px}</style><span part=off>0</span><span class=l part="label">1</span><span part="one two">2</span><span part=one>3</span><span class=i part="imp" style="right:33px;top:34px">4</span><span part="any mine">5</span>');
+const t=S(b,'<style>x-c::part(in){color:purple}</style><x-c exportparts="in: deep, in:renamed,in : twice , out"></x-c><x-c></x-c><u part=nest>n</u>');for(const c of t.querySelectorAll('x-c'))S(c,'<i part=in>x</i><i part=out>y</i>');
+S(h,'<style>:host(.c.d.c){color:blue;left:21px;top:22px!important}:host::before{content:"in";color:teal}:host(.c)::after{content:"after"}</style>');
+const A=(w)=>{o.push('--'+w);for(const e of [...s.querySelectorAll('span'),...[...t.querySelectorAll('x-c')].map(c=>c.shadowRoot.firstChild),t.querySelector('u'),h,q])o.push((e.getAttribute('part')||e.id)+' '+G(e))};
+A('start');o.push(getComputedStyle(h,'::before').color+getComputedStyle(h,'::after').content);
+const l=s.querySelector('.l');const C=w=>o.push(w+' '+G(l)+' | '+G(t.querySelectorAll('x-c')[1].shadowRoot.firstChild));
+a.className='on';C('class of the host');a.parentNode.className='';C('class around');a.parentNode.className='v';C('child');l.setAttribute('part','one two');C('part');l.part.remove('one');C('part less');l.removeAttribute('part');C('none');
+t.querySelectorAll('x-c')[1].setAttribute('exportparts','in:deep');C('exportparts');
+o.push(['x::part(a)','x::part(a b)','::part(a)','x::part()','x::part(a):hover','x::part(a)::before','x::part(a):first-child','x::part(a):empty','x::part(a).c','x::part(a) b','x::part(a)>b','x::part(a)::part(b)','x::part(a):not(:hover)','x::part(a):is(:focus)','x::part(a):not(.b)',':not(x::part(a))','x::part(a,b)','x::part(1)','x::PART(a)','x ::part(a)','x:part(a)','x::part(a):has(b)','x::part(a)::placeholder','x::part(a)[b]'].map(v=>v+' '+CSS.supports('selector('+v+')')).join('\n'));
+o.push(s.querySelectorAll('x-a::part(label)').length,l.matches('::part(label)'));return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(--start
+off rgb(0, 0, 0) auto 1px auto 13px auto none
+label rgb(255, 0, 0) auto auto auto 5px 0px "z"
+one two rgb(0, 0, 255) auto auto auto auto auto none
+one rgb(0, 0, 0) auto auto auto auto auto none
+imp rgb(0, 0, 0) 30px 3px 4px auto auto none
+any mine rgb(0, 0, 0) 32px 7px auto auto auto none
+in rgb(0, 128, 0) 11px auto 12px auto auto none
+in rgb(128, 0, 128) auto auto auto auto auto none
+nest rgb(0, 0, 0) auto 8px auto auto auto none
+h rgb(255, 0, 0) 20px 22px auto auto auto "out"
+any rgb(0, 0, 0) auto auto auto auto 1264px none
+rgb(0, 128, 128)"after"
+class of the host rgb(0, 255, 0) auto auto auto 5px 0px "z" | rgb(128, 0, 128) auto auto auto auto auto none
+class around rgb(0, 255, 0) auto auto auto auto 0px "z" | rgb(128, 0, 128) auto auto auto auto auto none
+child rgb(0, 255, 0) auto auto auto 6px 0px "z" | rgb(128, 0, 128) auto auto auto auto auto none
+part rgb(0, 0, 255) auto auto auto auto 50px none | rgb(128, 0, 128) auto auto auto auto auto none
+part less rgb(128, 128, 128) auto auto auto auto 50px none | rgb(128, 0, 128) auto auto auto auto auto none
+none rgb(128, 128, 128) auto auto auto auto 50px none | rgb(128, 0, 128) auto auto auto auto auto none
+exportparts rgb(128, 128, 128) auto auto auto auto 50px none | rgb(0, 128, 0) auto auto auto auto auto none
+x::part(a) true
+x::part(a b) true
+::part(a) true
+x::part() false
+x::part(a):hover true
+x::part(a)::before true
+x::part(a):first-child false
+x::part(a):empty false
+x::part(a).c false
+x::part(a) b false
+x::part(a)>b false
+x::part(a)::part(b) false
+x::part(a):not(:hover) true
+x::part(a):is(:focus) true
+x::part(a):not(.b) false
+:not(x::part(a)) false
+x::part(a,b) false
+x::part(1) false
+x::PART(a) true
+x ::part(a) true
+x:part(a) false
+x::part(a):has(b) false
+x::part(a)::placeholder true
+x::part(a)[b] false
+0
+false)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // CSS Syntax 3, 5.4: the end of a sheet closes what is open; a semicolon in parentheses or an unquoted URL ends no rule
 void test_ends_of_sheets() {
     Browser b(1280, 744, true);
@@ -7555,6 +7626,7 @@ void run_css_tests() {
     test_widths_by_content();
     test_empty_button_baseline();
     test_ends_of_sheets();
+    test_shadow_parts();
     test_sheets_of_all_trees();
     test_import_layers();
     test_border_image_values();
