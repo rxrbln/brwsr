@@ -3149,7 +3149,7 @@ void test_wave12_standards() {
                     window.addEventListener('error', onErr);
                     reportError(new Error('w12-test'));
                     window.removeEventListener('error', onErr);
-                    repOk = (caughtMsg === 'w12-test');
+                    repOk = (caughtMsg === 'Uncaught Error: w12-test');
                   }
 
                   class C {

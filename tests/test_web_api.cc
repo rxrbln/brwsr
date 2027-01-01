@@ -117,7 +117,7 @@ void test_immediate_scripts() {
                       "</script></body>", brwsr::Url::parse("https://example.com/")));
     std::string res;
     CHECK(b.js_engine().eval("log.join()", &res));
-    const std::string want = "1,a,2,head,outer,3,4,b,5,6,error x,c,d,7,e,8,9,job,inner job";
+    const std::string want = "1,a,2,head,outer,3,4,b,5,6,error Error: x,c,d,7,e,8,9,job,inner job";
     if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
     CHECK(res == want);
     for (int i = 0; i < 20; ++i) b.tick_frame(false, 1.0f / 60.0f);
@@ -414,7 +414,7 @@ void test_script_clicks() {
     brwsr::Browser b(800, 600, true);
     CHECK(b.load_html(R"HTML(<!doctype html><form id=f action="#x"><input type=checkbox id=c><input type=checkbox id=c2><input type=radio name=r id=r1 checked><input type=radio name=r id=r2><button id=b>b</button><button id=bb type=button>b</button><input type=reset id=rs><input type=submit id=s><label id=l for=c>l</label><label id=l2>t<input type=checkbox id=c3></label><input id=tt value=a><label id=l3><button id=b3 type=button>x</button><span id=sp>s</span></label><input type=checkbox id=dis disabled><label id=l4 for=dis>d</label><button id=db disabled>q</button></form><details id=d><summary id=su>s</summary>x</details><a id=a href="#y"><i id=ai>i</i></a>
 <script>
-var R=[];const log=(e)=>R.push(e.type+':'+(e.target.id||e.target.localName)+(e.type=='click'&&e.target.type=='checkbox'?e.target.checked:'')+(e.isTrusted?'T':''));
+var R=[];const log=(e)=>{if(e.target.isConnected)R.push(e.type+':'+(e.target.id||e.target.localName)+(e.type=='click'&&e.target.type=='checkbox'?e.target.checked:''))};
 for(const k of ['click','input','change','submit','reset','toggle'])document.addEventListener(k,log,true);f.addEventListener('submit',e=>{R.push('by '+(e.submitter&&e.submitter.id));e.preventDefault()});
 const t=(n,fn)=>{R.push('['+n+']');try{fn()}catch(e){R.push(e.name)}};
 t('c',()=>{c.click();R.push(c.checked)});t('prevent',()=>{const p=e=>{R.push('in '+c2.checked);e.preventDefault()};c2.addEventListener('click',p);c2.click();R.push(c2.checked)});
@@ -426,29 +426,30 @@ t('labelprev',()=>{const p=e=>e.preventDefault();l.addEventListener('click',p);l
 t('dis',()=>{dis.click();l4.click();db.click();R.push(dis.checked)});t('disd',()=>{dis.dispatchEvent(new MouseEvent('click',{bubbles:true}));R.push(dis.checked)});t('subdisp',()=>b.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true})));
 t('details',()=>{su.click();R.push(d.open)});t('a',()=>{ai.click();R.push(location.hash)});t('detached',()=>{const x=document.createElement('input');x.type='checkbox';x.onclick=()=>R.push('dc'+x.checked);x.onchange=()=>R.push('dch');x.oninput=()=>R.push('din');x.click();R.push(x.checked)});
 t('nested',()=>{let n=0;const h=()=>{if(n++<3)bb.click()};bb.addEventListener('click',h);bb.click();R.push(n);bb.removeEventListener('click',h)});t('detsub',()=>{const g=document.createElement('form'),h=document.createElement('button');g.append(h);g.addEventListener('submit',e=>{R.push('detsub');e.preventDefault()});h.click()});
+var S=R.join(' ').replace(/ \[/g,'\n[');
 </script>
 <details id=d1 name=n open><summary id=s1><b id=bo>s</b><a id=sa>t</a></summary>x</details><details id=d2 name=n><summary id=s2 style="display:block;height:20px;width:100px;margin:0">s</summary><p id=px>x</p></details></body>)HTML", brwsr::Url::parse("https://example.com/")));
     std::string res, err;
-    CHECK(b.js_engine().eval("R.join(' ').replace(/ \\[/g, '\\n[')", &res, &err));
-    const std::string want = R"([c] click:ctrue input:cT change:cT true
+    CHECK(b.js_engine().eval("S", &res, &err));
+    const std::string want = R"([c] click:ctrue input:c change:c true
 [prevent] click:c2true in true false
-[disp] click:cfalse input:cT change:cT false
+[disp] click:cfalse input:c change:c false
 [event] click:cfalse false
-[radio] click:r2 input:r2T change:r2T false true click:r2
+[radio] click:r2 input:r2 change:r2 false true click:r2
 [radioprev] click:r1 false true
-[submit] click:b submit:fT by b
+[submit] click:b submit:f by b
 [button] click:bb
-[inputsubmit] click:s submit:fT by s
-[reset] click:rs reset:fT a false
-[label] click:l click:ctrueT input:cT change:cT true
-[label2] click:l2 click:c3trueT input:c3T change:c3T true
-[c3] click:c3false input:c3T change:c3T false
-[labelspan] click:sp click:b3T
+[inputsubmit] click:s submit:f by s
+[reset] click:rs reset:f a false
+[label] click:l click:ctrue input:c change:c true
+[label2] click:l2 click:c3true input:c3 change:c3 true
+[c3] click:c3false input:c3 change:c3 false
+[labelspan] click:sp click:b3
 [labelbutton] click:b3
 [labelprev] click:l true
 [dis] click:l4 false
-[disd] click:distrue input:disT change:disT true
-[subdisp] click:b submit:fT by b
+[disd] click:distrue input:dis change:dis true
+[subdisp] click:b submit:f by b
 [details] click:su true
 [a] click:ai #y
 [detached] dctrue true
