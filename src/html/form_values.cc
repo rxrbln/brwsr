@@ -11,13 +11,14 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 
 namespace brwsr {
 
 namespace {
 
-constexpr double kDay = 86400000.0, kMinute = 60000.0;
+constexpr double kDay = 86400000.0;
 constexpr double kLastDay = 8.64e15; // of the dates in JavaScript
 PatternMatcher g_pattern_matcher = nullptr;
 
@@ -102,8 +103,8 @@ std::optional<double> float_of(std::string_view s) {
         while (!r.empty() && digit(r[0])) r.remove_prefix(1);
     }
     if (!r.empty()) return {};
-    double v = 0.0;
-    if (std::from_chars(s.data(), s.data() + s.size(), v).ec != std::errc{} || !std::isfinite(v)) return {};
+    const double v = std::strtod(std::string(s).c_str(), nullptr);
+    if (!std::isfinite(v)) return {};
     return v;
 }
 

@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bitset>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -353,8 +352,10 @@ inline uint64_t selector_bloom_bits(char kind, std::string_view s) {
 // The tags, ids and classes of all ancestors of an element
 struct AncestorFilter {
     static constexpr size_t kSlots = 4096;
-    std::bitset<kSlots> slots;
+    std::array<uint64_t, kSlots / 64> bits{};
     static uint16_t key(uint64_t hash) { return static_cast<uint16_t>(1 + (hash >> 12) % kSlots); }
+    void set(uint16_t k) { bits[(k - 1u) / 64] |= 1ull << ((k - 1u) % 64); }
+    bool has(uint16_t k) const { return bits[(k - 1u) / 64] >> ((k - 1u) % 64) & 1; }
     void add(const Node* n);
 };
 
@@ -375,7 +376,7 @@ struct SelectorKeys {
     bool may_match(const AncestorFilter* f) const {
         for (const uint16_t k : keys) {
             if (!k) break;
-            if (!f || !f->slots[k - 1u]) return false;
+            if (!f || !f->has(k)) return false;
         }
         return true;
     }

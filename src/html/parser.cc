@@ -161,7 +161,7 @@ struct HtmlParser {
     // A character reference or a line end at the end of src may go on
     static std::string_view without_open_end(std::string_view text) {
         if (const size_t amp = text.rfind('&'); amp != std::string_view::npos && text.size() - amp < 40 && text.find(';', amp) == std::string_view::npos) text = text.substr(0, amp);
-        if (text.ends_with('\r')) text.remove_suffix(1);
+        if (text.ends_with("\r")) text.remove_suffix(1);
         return text;
     }
 
@@ -768,7 +768,7 @@ ParsedNodes DocumentParser::take_added() { return _state->parser.tree.take_added
 bool DocumentParser::next() { return !_done && read(_text.size()); }
 
 void DocumentParser::write(std::string_view text) {
-    if (takes_text()) _text.insert(_text.size() - _behind, text);
+    if (takes_text()) _text.insert(_text.size() - _behind, text.data(), text.size());
 }
 
 bool DocumentParser::next_written() { return takes_text() && !_done && read(_text.size() - _behind); }

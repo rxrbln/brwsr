@@ -98,7 +98,7 @@ uint64_t node_bloom_bits(const Node* n) {
 
 void AncestorFilter::add(const Node* n) {
     if (!n->is_element()) return;
-    const auto put = [&](char kind, std::string_view s) { slots.set(key(selector_hash(kind, s)) - 1u); };
+    const auto put = [&](char kind, std::string_view s) { set(key(selector_hash(kind, s))); };
     put('t', n->tag);
     if (const auto& id = n->id_attr(); !id.empty()) put('#', id);
     for_each_token(n->attr_lower("class"), [&](std::string_view cls) { put('.', cls); });
