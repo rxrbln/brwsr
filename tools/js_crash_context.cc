@@ -33,9 +33,13 @@ void add_context_hooks(VmSource& js) {
       if (auto* p = irOwner[i]; p && !job->M->funcs[i]->exported)
         job->addExport(S(job->M->funcs[i]->name), (u64)(uintptr_t)p, 3, p->jitProtoEpoch);
 )" + enqueue);
+    // Most private bodies are inlined and have no address: that does not make the code stale
+    js.replace_once("if (!ex.ptr || ex.protoEpoch != p->jitProtoEpoch) {", "if (ex.kind != 3 && (!ex.ptr || ex.protoEpoch != p->jitProtoEpoch)) {");
+    js.replace_once("if (!ex.target || ex.target == lastDec)", "if (!ex.target || ex.kind == 3 || ex.target == lastDec)");
     const std::string decrement = "        if (ex.target != lastDec) {";
     js.replace_once(decrement, R"(
-        recordJit(*res, p, ex.ptr, res->tier, (res->tag >> 32) & 255, res->tag >> 40);
+        if (ex.ptr)
+          recordJit(*res, p, ex.ptr, res->tier, (res->tag >> 32) & 255, res->tag >> 40);
         if (ex.kind == 3) continue;
 )" + decrement);
     const std::string tier = "  u8 installedTier = (opt.optLevel < 2) ? 1 : (opt.jitFast ? 2 : 3);";
