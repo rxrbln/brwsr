@@ -126,6 +126,12 @@ void test_dense_grid() {
                    "0,0 0,1 2,0 2,1 2,2 0,2 0,3 1,3"));
 }
 
+void test_first_match() {
+    Page p("<div id=r><p class=a><b class=x id=one></b></p><template><b class=x></b></template><p class=x id=two></p><i id=last class=y></i></div><b class=y id=outside></b>");
+    CHECK(p.expect("[r.querySelector('.x').id, r.querySelector('p.x').id, r.querySelector('.y').id, r.querySelector('.none'), document.querySelector('template + .x, .y').id,"
+                   "r.firstChild.querySelector('.y'), r.querySelector('i').id].join()", "one,two,last,,two,,last"));
+}
+
 // The same text in the document and in a shadow tree: it counts in both
 void test_shared_sheet_text() {
     Page p("<style>b { color: rgb(1, 2, 3) }</style><b id=l>l</b><div id=h></div><div id=k></div>");
@@ -142,5 +148,6 @@ void run_growth_tests() {
     test_mutation_observers();
     test_floats();
     test_dense_grid();
+    test_first_match();
     test_shared_sheet_text();
 }

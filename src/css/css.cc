@@ -2590,12 +2590,7 @@ std::string_view lower_into_buf(std::string_view s, char (&buf)[64], std::string
 // First element of an inclusive subtree, in document order, that satisfies `pred`.
 template <class F>
 Node* find_in_tree(Node* root, F&& pred) {
-    Node* hit = nullptr;
-    walk_nodes(root, false, [&](Node* n) {
-        if (!hit && n->is_element() && pred(n)) hit = n;
-        return !hit;
-    });
-    return hit;
+    return find_in_tree(root, false, [&](Node* n) { return n->is_element() && pred(n); });
 }
 
 template <class F>

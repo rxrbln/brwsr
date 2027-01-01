@@ -444,7 +444,8 @@ N* find_in_tree(N* start, bool deep, P&& pred) {
         N* n = work.back();
         work.pop_back();
         if (pred(n)) return n;
-        for (size_t i = n->children.size(); i-- > 0;) work.push_back(n->children[i].get());
+        if (n != start && n->next_sibling) work.push_back(n->next_sibling);
+        if (!n->children.empty()) work.push_back(n->children.front().get());
         if (deep && n->template_content) work.push_back(n->template_content.get());
         if (deep && n->shadow_root) work.push_back(n->shadow_root.get());
     }
