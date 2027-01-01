@@ -29,6 +29,12 @@ struct Property {
 
 // SVG 2, Filter Effects 1 and Masking 1, and CSS properties whose fields in the style say less than their text; sorted
 constexpr Property kProperties[] = {
+    {"-webkit-box-align", Kind::Keyword, false, "stretch", "baseline center end start "},
+    {"-webkit-box-direction", Kind::Keyword, false, "normal", "reverse "},
+    {"-webkit-box-flex", Kind::Number, false, "0"},
+    {"-webkit-box-ordinal-group", Kind::Number, false, "1"},
+    {"-webkit-box-orient", Kind::Keyword, false, "horizontal", "block-axis inline-axis vertical "},
+    {"-webkit-box-pack", Kind::Keyword, false, "start", "center end justify "},
     {"alignment-baseline", Kind::Keyword, false, "auto", "baseline before-edge text-before-edge middle central after-edge text-after-edge ideographic alphabetic hanging mathematical "},
     {"appearance", Kind::Keyword, false, "none", "auto base-select button checkbox listbox menulist menulist-button meter progress-bar push-button radio searchfield "
                                                 "slider-horizontal square-button textarea textfield "},
@@ -43,7 +49,7 @@ constexpr Property kProperties[] = {
     {"cursor", Kind::Cursor, true, "auto", "alias all-scroll cell col-resize context-menu copy crosshair default e-resize ew-resize grab grabbing help move n-resize ne-resize "
                                            "nesw-resize no-drop none not-allowed ns-resize nw-resize nwse-resize pointer progress row-resize s-resize se-resize sw-resize text "
                                            "vertical-text w-resize wait zoom-in zoom-out "},
-    {"display", Kind::Keyword, false, "", "flow-root inline-table table-column-group table-footer-group table-header-group "},
+    {"display", Kind::Keyword, false, "", "-webkit-box -webkit-inline-box flow-root inline-table table-column-group table-footer-group table-header-group "},
     {"dominant-baseline", Kind::Keyword, true, "auto", "use-script ideographic alphabetic hanging mathematical central middle text-after-edge text-before-edge "},
     {"fill-opacity", Kind::Alpha, true, "1"},
     {"fill-rule", Kind::Keyword, true, "nonzero", "evenodd "},

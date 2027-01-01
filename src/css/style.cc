@@ -2792,6 +2792,7 @@ std::string_view single_display(std::string_view val) {
         static constexpr std::string_view kWords[] = {"block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "inline-table", "table-row", "table-cell",
                                                       "table-row-group", "table-header-group", "table-footer-group", "table-column", "table-column-group", "table-caption", "list-item",
                                                       "flow-root", "contents", "none"};
+        if (ascii_ieq(val, "-webkit-box") || ascii_ieq(val, "-webkit-inline-box")) return val;
         if (ascii_ieq(val, "-webkit-flex") || ascii_ieq(val, "-webkit-inline-flex")) val.remove_prefix(8);
         return std::any_of(std::begin(kWords), std::end(kWords), [&](std::string_view w) { return ascii_ieq(w, val); }) ? val : std::string_view{};
     }
@@ -2930,8 +2931,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else if (ascii_ieq(val, "block") || ascii_ieq(val, "flow-root")) st.display = Display::Block;
         else if (ascii_ieq(val, "inline") || ascii_ieq(val, "initial")) st.display = Display::Inline;
         else if (ascii_ieq(val, "inline-block") || ascii_ieq(val, "inline-table")) st.display = Display::InlineBlock; // rows in it make a table
-        else if (ascii_ieq(val, "flex")) st.display = Display::Flex;
-        else if (ascii_ieq(val, "inline-flex")) st.display = Display::InlineFlex;
+        else if (ascii_ieq(val, "flex") || ascii_ieq(val, "-webkit-box")) st.display = Display::Flex;
+        else if (ascii_ieq(val, "inline-flex") || ascii_ieq(val, "-webkit-inline-box")) st.display = Display::InlineFlex;
         else if (ascii_ieq(val, "grid")) st.display = Display::Grid;
         else if (ascii_ieq(val, "inline-grid")) st.display = Display::InlineGrid;
         else if (ascii_ieq(val, "table")) st.display = Display::Table;
@@ -5761,6 +5762,42 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
             s.overflow = (s.overflow_x != Overflow::Visible) ? s.overflow_x : s.overflow_y;
         };
+        // The boxes of 2009 (css-flexbox of 23 July 2009): flex boxes that obey these old properties only.
+        // A vertical one with -webkit-line-clamp is a block, and only there lines are clamped (CSS Overflow 4, appendix A)
+        auto finalize_old_box = [&](ComputedStyle& s, const ComputedStyle* around) {
+            const auto is_old = [](const ComputedStyle& b) {
+                const std::string* shown = b.svg.find("display");
+                return shown && shown->starts_with("-webkit-");
+            };
+            const auto said = [&](std::string_view name) {
+                const std::string* v = s.svg.find(name);
+                return v ? std::string_view(*v) : svg_initial_value(name);
+            };
+            if (around && is_old(*around) && !around->clamps_lines) {
+                float flex = 0.0f;
+                if (const std::string_view v = said("-webkit-box-flex"); v != "0") parse_number(v, flex);
+                s.flex_grow = s.flex_shrink = flex;
+                s.order = 1;
+                parse_integer(said("-webkit-box-ordinal-group"), s.order);
+                s.align_self = AlignItems::Auto;
+                for (Length* l : {&s.min_width, &s.min_height}) if (l->is_auto()) *l = Length::px(0); // no automatic minimum
+            }
+            if (!is_old(s)) return;
+            const std::string_view orient = said("-webkit-box-orient"), align = said("-webkit-box-align"), pack = said("-webkit-box-pack");
+            const bool column = orient == "vertical" || orient == "block-axis", reverse = said("-webkit-box-direction") == "reverse";
+            if (column && s.line_clamp > 0) {
+                const bool in_line = *s.svg.find("display") == "-webkit-inline-box";
+                s.display = in_line ? Display::InlineBlock : Display::Block;
+                s.flow_root = s.clamps_lines = true;
+                const std::string root = "flow-root";
+                s.svg.set("display", in_line ? nullptr : &root);
+                return;
+            }
+            s.flex_dir = column ? (reverse ? FlexDir::ColumnReverse : FlexDir::Column) : reverse ? FlexDir::RowReverse : FlexDir::Row;
+            s.flex_wrap = FlexWrap::NoWrap;
+            s.justify_content = pack == "center" ? JustifyContent::Center : pack == "end" ? JustifyContent::FlexEnd : pack == "justify" ? JustifyContent::SpaceBetween : JustifyContent::FlexStart;
+            s.align_items = align == "center" ? AlignItems::Center : align == "start" ? AlignItems::FlexStart : align == "end" ? AlignItems::FlexEnd : align == "baseline" ? AlignItems::Baseline : AlignItems::Stretch;
+        };
         // CSS Sizing 4: a height and the ratio give the width; layout does it for heights that depend on something else
         auto finalize_ratio = [&](ComputedStyle& s) {
             const auto fixed = [](const Length& l) {
@@ -5781,6 +5818,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         if (node->top_layer && st.position != Position::Fixed) st.position = Position::Absolute;
         finalize_borders(st, env);
         finalize_overflow(st);
+        finalize_old_box(st, parent);
         finalize_line_height(st);
         finalize_clip(st);
         finalize_font_list(st, env);
@@ -5838,6 +5876,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 finalize_borders(*ps, env);
                 finalize_overflow(*ps);
+                finalize_old_box(*ps, &st);
                 finalize_line_height(*ps);
                 finalize_clip(*ps);
                 finalize_font_list(*ps, env);

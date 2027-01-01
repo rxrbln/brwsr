@@ -753,6 +753,9 @@ struct LayoutCtx {
     mutable std::unordered_map<FontKey, FontMetrics, FontKeyHash> font_metrics{};
     mutable const std::pair<const FontKey, FontMetrics>* last_metrics = nullptr;
     float oof_room = -1.0f; // width between the insets, for the next out-of-flow box
+    // The lines that a box with -webkit-line-clamp still shows, also those of blocks inside, and where the last one ends
+    struct LineClamp { int left = 0; const LayoutBox* in = nullptr; float bottom = 0.0f; };
+    LineClamp* cur_clamp = nullptr;
 
     const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic,
                                               const FontFamilyList* families = nullptr) const {
@@ -2250,7 +2253,7 @@ struct LayoutCtx {
         std::vector<size_t> balanced; // the tokens that begin a line
         size_t text_end = toks.size();
         while (text_end > 0 && (toks[text_end - 1].newline || toks[text_end - 1].space || toks[text_end - 1].piece->kind == Kind::Close)) --text_end;
-        if (ps.text_balance && visible && !end_of && !use_floats && ps.line_clamp <= 0 && std::none_of(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(text_end), [](const Tok& t) { return t.newline; })) {
+        if (ps.text_balance && visible && !end_of && !use_floats && ps.used_line_clamp() <= 0 && std::none_of(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(text_end), [](const Tok& t) { return t.newline; })) {
             std::vector<BreakUnit> units;
             for (size_t at = 0; at < text_end;) {
                 const Unit u = unit_at(at);
@@ -2360,7 +2363,12 @@ struct LayoutCtx {
             std::move(rest.begin(), rest.end(), std::back_inserter(prev));
             lines.pop_back();
         }
-        if (ps.line_clamp > 0 && lines.size() > static_cast<size_t>(ps.line_clamp)) {
+        LineClamp* const clamp = cur_clamp && cur_clamp->left > 0 && visible ? cur_clamp : nullptr;
+        const size_t clamp_line = clamp ? static_cast<size_t>(clamp->left) : 0;
+        if (clamp) {
+            if (lines.size() > clamp_line) ellipsize_line(lines[clamp_line - 1], true);
+            clamp->left = std::max(0, clamp->left - static_cast<int>(lines.size()));
+        } else if (ps.used_line_clamp() > 0 && lines.size() > static_cast<size_t>(ps.line_clamp)) {
             lines.resize(static_cast<size_t>(ps.line_clamp));
             ellipsize_line(lines.back(), true);
         }
@@ -2535,6 +2543,10 @@ struct LayoutCtx {
             for (size_t i = open.size(); i-- > 0;) close_box(open[i], false, x);
             y += line_h;
             if (any && (trim & kTrimEnd) && &bl == &lines.back()) y -= trimmed(ps, below, false);
+            if (clamp && clamp->left == 0 && &bl == &lines[clamp_line - 1]) {
+                clamp->in = &parent;
+                clamp->bottom = y - parent.content_box.y;
+            }
         }
         for (InlinePiece& p : pieces) {
             if (!p.box) continue;
@@ -6833,6 +6845,9 @@ struct LayoutCtx {
             std::vector<const Node*> raw_children;
             collect_flow_children(node, raw_children);
             BlockFlow flow(*this, *box, bfc ? nullptr : bfc_floats, child_ch);
+            LineClamp clamp{st.used_line_clamp()};
+            const bool clamps = clamp.left > 0 && std::any_of(raw_children.begin(), raw_children.end(), [&](const Node* ch) { return flow.is_block(ch); });
+            LineClamp* const outer_clamp = std::exchange(cur_clamp, clamps ? &clamp : bfc ? nullptr : cur_clamp);
             const Node* legend = node->tag == "fieldset" ? layout_legend(*box, raw_children, flow.cur_y) : nullptr;
             if (box->text_trim) flow.begin_trim(raw_children);
             flow.begin();
@@ -6846,6 +6861,8 @@ struct LayoutCtx {
                     flow.add_block(std::move(cbox), at);
             }
             flow.end(!bfc && box->pad_b == 0.0f && st.border_bottom == 0.0f && forced_border_h < 0.0f && !has_definite_h(st.height, containing_h));
+            cur_clamp = outer_clamp;
+            if (clamp.in) box->content_box.h = std::min(box->content_box.h, clamp.in->content_box.y + clamp.bottom - box->content_box.y);
             pseudos_placed = true;
         }
 

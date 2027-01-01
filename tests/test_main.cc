@@ -2336,7 +2336,7 @@ void test_cssom_grid_typography_clip_and_sticky() {
             <!doctype html><html><head><style>
               body { margin: 0; font-size: 16px; }
               #ell { width: 80px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-              #clamp { width: 120px; -webkit-line-clamp: 2; }
+              #clamp { width: 120px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
               #brk { width: 60px; word-break: break-all; }
               #ls { letter-spacing: 6px; }
               #rtl { width: 300px; direction: rtl; }

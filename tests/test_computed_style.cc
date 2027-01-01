@@ -305,10 +305,37 @@ void test_boxless_pseudo_elements() {
     CHECK(p.is("const b = getComputedStyle(e, '::after'), c = getComputedStyle(f, '::before'); [b.content, b.display, c.content, c.marginLeft].join('|')", "none|block|\"x\"|3px"));
 }
 
+// The boxes of display: -webkit-box, and the lines that -webkit-line-clamp leaves
+void test_webkit_box() {
+    const std::string clamp = "display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;-webkit-line-clamp:2", lines = "a<br>b<br>c<br>d";
+    Page p("<style>body { margin: 0; font: 16px/20px Arial; width: 300px } p { margin: 0 } i, b { display: block; width: 20px }</style>"
+           "<div><span id=s style='" + clamp + "'>" + lines + "</span></div><div><span id=n style='display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden'>" + lines + "</span></div>"
+           "<div id=h style='display:-webkit-box'><i></i><b style='-webkit-box-flex:1'>b</b><i></i></div><div id=j style='display:-webkit-box;-webkit-box-pack:justify;-webkit-box-align:center;height:40px'><i>a</i><b>b</b></div>"
+           "<div id=v style='display:-webkit-box;-webkit-box-orient:vertical'><i>a</i><b style='height:30px'>b</b></div><div id=c style='" + clamp + "'><p>" + lines + "</p><p>e</p></div><div id=m style='" + clamp + "'><p>a</p><p>b</p><p>c</p></div>"
+           "<div id=o style='-webkit-line-clamp:2;overflow:hidden'>" + lines + "</div>");
+    p.eval("const box = e => { const r = e.getBoundingClientRect(); return [r.x, r.width, r.height].map(Math.round).join() }, all = e => getComputedStyle(e).display + ' ' + box(e) + [...e.children].filter(c => c.localName !== 'br').map(c => ' ' + box(c)).join('')");
+    CHECK(p.is("all(s)", "flow-root 0,300,40") && p.is("all(n)", "-webkit-box 0,300,80") && p.is("all(o)", "block 0,300,80"));
+    CHECK(p.is("all(h)", "-webkit-box 0,300,20 0,20,20 20,260,20 280,20,20") && p.is("all(j)", "-webkit-box 0,300,40 0,20,20 280,20,20"));
+    CHECK(p.is("j.children[0].getBoundingClientRect().y - j.getBoundingClientRect().y", "10") && p.is("v.getBoundingClientRect().height", "50"));
+    // Of the items only the old properties count
+    Page q("<style>body { margin: 0; font: 16px/20px Arial; width: 300px } i, b { display: block; width: 20px } div { display: -webkit-box }</style>"
+           "<div id=a style='-webkit-box-pack:center;-webkit-box-direction:reverse'><i>1</i><b>2</b></div><div id=b style='-webkit-box-pack:end;-webkit-box-align:end;height:50px'><i style='-webkit-box-ordinal-group:2'>1</i><b>2</b></div>"
+           "<div id=c style='-webkit-box-orient:vertical;-webkit-box-pack:end;-webkit-box-align:center;height:90px'><i>1</i><b>2</b></div><div id=d><i style='width:200px'>1</i><b style='width:200px'>2</b></div>"
+           "<div id=e><i style='width:200px;-webkit-box-flex:1'>1</i><b style='width:200px;flex:1;order:-1'>2</b></div><div id=f style='justify-content:center;align-items:center;height:50px'><i>1</i><b style='align-self:flex-end'>2</b></div>"
+           "<div id=g style='-webkit-box-orient:vertical'><i style='margin:5px 0'>1</i><b style='margin:5px 0;width:auto'>2</b></div><div id=h style='-webkit-box-orient:vertical;height:100px;-webkit-box-pack:justify'><i>1</i><b style='-webkit-box-flex:1'>2</b><i>3</i></div>");
+    CHECK(q.is("[...'abcdefgh'].map(i => { const e = document.getElementById(i), r = e.getBoundingClientRect(); return [...e.children].map(c => { const q = c.getBoundingClientRect(); return [q.x - r.x, q.y - r.y, q.width, q.height].map(Math.round).join() }).join(' ') }).join('|')",
+               "150,0,20,20 130,0,20,20|280,30,20,20 260,30,20,20|140,50,20,20 140,70,20,20|0,0,200,20 200,0,200,20|0,0,300,20 300,0,0,20|0,0,20,50 20,0,20,50|0,5,20,20 0,35,300,20|0,0,20,20 0,20,20,60 0,80,20,20"));
+    Page r("<style>* { margin: 0; font: 16px/20px Arial } div { display: -webkit-box; width: 60px } i { display: block }</style><div id=a style='-webkit-box-orient:vertical;height:30px'><i style='flex-basis:0'>a</i><i style='-webkit-box-flex:1'>b b b b b b b b</i></div>"
+           "<div id=c style='-webkit-box-orient:vertical;height:30px'><i style='height:20px;-webkit-box-flex:1'>a</i><i style='height:20px;-webkit-box-flex:1'>b</i></div><div id=b><i style='-webkit-box-flex:1'>aaaaaaaaaa</i><i style='width:80px'>b</i></div>");
+    CHECK(r.is("[a, c, b].map(e => [...e.children].map(c => c.offsetWidth + 'x' + c.offsetHeight)).join('|')", "60x0,60x30|60x15,60x15|0x20,80x20"));
+    CHECK(p.is("c.getBoundingClientRect().height", "40") && p.is("m.getBoundingClientRect().height", "40"));
+}
+
 } // namespace
 
 void run_computed_style_tests() {
     test_values();
     test_plain_elements();
     test_boxless_pseudo_elements();
+    test_webkit_box();
 }

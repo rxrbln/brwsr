@@ -592,6 +592,8 @@ struct ComputedStyle {
     bool   backface_hidden = false;
     bool   flat_group = false; // isolation and containment, which end a 3D context
 
+    int used_line_clamp() const { return clamps_lines ? line_clamp : 0; }
+
     bool has_any_transform() const {
         return !transforms.empty() || !own_translate.empty() || !own_rotate.empty() || !own_scale.empty();
     }
@@ -662,6 +664,7 @@ struct ComputedStyle {
     bool          text_balance = false; // text-wrap-style
     bool          text_ellipsis = false;
     int           line_clamp = 0;
+    bool          clamps_lines = false; // in a vertical -webkit-box
     float         letter_spacing = 0.0f;
     uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
