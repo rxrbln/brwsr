@@ -1194,7 +1194,7 @@ bool vary_contains_wildcard(std::string_view vary_hdr) {
 }
 
 inline constexpr const char* kAcceptXhr = "application/json, text/plain, */*";
-inline constexpr const char* kAcceptDocument = "text/html,application/xhtml+xml,text/css,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8";
+inline constexpr const char* kAcceptDocument = "text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8";
 inline constexpr const char* kAcceptLanguage = "en-US,en;q=0.9";
 
 // Cookie jar budget: RFC 6265bis size limits, per-site and total counts as in Chromium.

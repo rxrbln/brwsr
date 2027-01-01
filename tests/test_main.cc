@@ -4042,7 +4042,7 @@ void test_agent4_net_security_quic() {
                     c1.set_cache_dir(cache_dir);
                     auto r1 = c1.fetch(base + "/cached");
                     CHECK(r1.ok() && r1.body_text() == "hello-disk-cache");
-                    CHECK(!saw_avif.load()); // not all of its coding tools come out right
+                    CHECK(saw_avif.load());
                     brwsr::AltSvcEndpoint ep;
                     CHECK(c1.get_alt_svc_h3(brwsr::Url::parse(base + "/cached"), ep) &&
                           ep.protocol == "h3" && ep.port == 443);
@@ -5818,6 +5818,30 @@ void test_agent1_woff2_avif_typo() {
             CHECK(gimg.valid() && gimg.width == 16 && gimg.height == 32);
         }
     }
+}
+
+// A grid of two tiles, each with alpha of its own, as heif-enc writes it: #c03020, opaque and 25 %
+void test_avif_tile_alpha() {
+    static constexpr char kFile[] =
+            "image/avif;base64,"
+            "AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAAlltZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAABBpZGF0AAAAAQAgABAAAAB0aWxvYwEAAABEQAAFAAEAAQAAAA"
+            "AAAAABAAAAAAAAAAgAAgAAAAAAAAJ9AAEAAAAAAAAAKQADAAAAAAAAAqYAAQAAAAAAAAAVAAQAAAAAAAACuwABAAAAAAAAACkABQAAAAAAAALkAAEAAAAAAAAAFQAAAHdpaW5mAAAAAAAFAAAAFWlu"
+            "ZmUCAAAAAAEAAGdyaWQAAAAAFWluZmUCAAABAAIAAGF2MDEAAAAAFWluZmUCAAAAAAMAAGF2MDEAAAAAFWluZmUCAAABAAQAAGF2MDEAAAAAFWluZmUCAAAAAAUAAGF2MDEAAAAADnBpdG0AAAAAAA"
+            "EAAADraXBycAAAALFpcGNvAAAAFGlzcGUAAAAAAAAAIAAAABAAAAAMYXYxQ4EADAAAAAATY29scm5jbHgAAQANAAaAAAAAFGlzcGUAAAAAAAAAEAAAABAAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOB"
+            "ABwAAAAADnBpeGkAAAAAAQgAAAA4YXV4QwAAAAB1cm46bXBlZzptcGVnQjpjaWNwOnN5c3RlbXM6YXV4aWxpYXJ5OmFscGhhAAAAADJpcG1hAAAAAAAAAAUAAQMBhQMAAgSCAwQFAAMEhgQHiAAEBI"
+            "IDBAUABQSGBAeIAAAAOGlyZWYAAAAAAAAAEGRpbWcAAQACAAIABAAAAA5hdXhsAAMAAQACAAAADmF1eGwABQABAAQAAACEbWRhdBIACgkYDP/aICGg0IAyGhlHh4Yhh5555oAAAHWGTdrmWlfdAlKD"
+            "XTDAEgAKBRgM/9hUMgoYACihAAH9ZePQEgAKCRgM/9ogIaDQgDIaGUeHhiGHnnnmgAAAdYZN2uZaV90CUoNdMMASAAoFGAz/2FQyChgAKKEAAf1q7sA=";
+    std::string type;
+    std::vector<uint8_t> f;
+    CHECK(brwsr::decode_data_url(kFile, type, f));
+    brwsr::Image img;
+    CHECK(brwsr::decode_image(f.data(), f.size(), img) && img.width == 32 && img.height == 16);
+    if (img.rgba.size() != 32u * 16u * 4u) return;
+    const auto is = [&](size_t x, int alpha) {
+        const uint8_t* p = img.rgba.data() + (8u * 32u + x) * 4u;
+        return std::abs(p[0] - 0xc0) < 6 && std::abs(p[1] - 0x30) < 6 && std::abs(p[2] - 0x20) < 6 && std::abs(p[3] - alpha) < 4;
+    };
+    CHECK(is(4, 255) && is(28, 64));
 }
 
 void test_agent2_modern_css_layout() {
@@ -11346,6 +11370,7 @@ int main(int argc, char** argv) {
     part(test_agent4_net_security_quic);
     part(test_agent3_web_platform_apis);
     part(test_agent1_woff2_avif_typo);
+    part(test_avif_tile_alpha);
     part(test_agent2_modern_css_layout);
     part(test_agent5_browser_ux_transitions);
     part(test_agent9_animated_images);

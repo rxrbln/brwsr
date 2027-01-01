@@ -475,8 +475,44 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
         return dec.decode(pkt, vf) && vf.valid();
     };
 
+    // The alpha item of an item: iref 'auxl' (from alpha to it) and the alpha URN in auxC; 0 without one
+    auto alpha_item_of = [&](uint32_t iid) -> uint32_t {
+        for (const auto& ir : item_refs) {
+            if (ir.type != fourcc('a','u','x','l') || std::find(ir.to_ids.begin(), ir.to_ids.end(), iid) == ir.to_ids.end()) continue;
+            auto apit = item_props.find(ir.from_id);
+            if (apit != item_props.end() && apit->second.is_alpha_aux) return ir.from_id;
+        }
+        return 0;
+    };
+
+    auto blend_alpha = [&](uint32_t iid, uint32_t alpha_id, const media::VideoFrame& alpha, uint8_t* rgba, uint32_t w, uint32_t h) {
+        if (alpha.rgba.size() < static_cast<uint64_t>(alpha.width) * alpha.height * 4u) return;
+        bool premul = false;
+        for (const auto& ir : item_refs)
+            if (ir.type == fourcc('p','r','e','m') && ir.from_id == iid && std::find(ir.to_ids.begin(), ir.to_ids.end(), alpha_id) != ir.to_ids.end()) premul = true;
+        for (uint32_t y = 0; y < std::min(h, alpha.height); ++y) {
+            uint8_t* dst = rgba + static_cast<size_t>(y) * w * 4u;
+            const uint8_t* src = alpha.rgba.data() + static_cast<size_t>(y) * alpha.width * 4u;
+            for (uint32_t x = 0; x < std::min(w, alpha.width); ++x, dst += 4) {
+                const uint32_t a = dst[3] = src[x * 4u];
+                if (premul && a > 0 && a < 255)
+                    for (int c = 0; c < 3; ++c) dst[c] = static_cast<uint8_t>(std::min(255u, (dst[c] * 255u + a / 2u) / a));
+            }
+        }
+    };
+    const uint32_t primary_alpha = alpha_item_of(primary_id);
+    // Without alpha of its own, a grid has that of its tiles; an alpha item never has another one
+    auto decode_tile = [&](uint32_t iid, media::VideoFrame& vf, const ItemProps* grid, bool is_alpha) -> bool {
+        if (!decode_av1_item(iid, vf, grid)) return false;
+        const uint32_t alpha_id = is_alpha || primary_alpha ? 0 : alpha_item_of(iid);
+        media::VideoFrame alpha;
+        if (alpha_id && vf.rgba.size() >= static_cast<uint64_t>(vf.width) * vf.height * 4u && decode_av1_item(alpha_id, alpha, nullptr))
+            blend_alpha(iid, alpha_id, alpha, vf.rgba.data(), vf.width, vf.height);
+        return true;
+    };
+
     // Decode either a single 'av01' item or an ISO/IEC 23008-12 'grid' derived image
-    auto decode_item_frame = [&](uint32_t iid, media::VideoFrame& vf) -> bool {
+    auto decode_item_frame = [&](uint32_t iid, media::VideoFrame& vf, bool is_alpha) -> bool {
         auto it = item_types.find(iid);
         const bool is_grid = (it != item_types.end() && it->second == fourcc('g','r','i','d'));
         if (!is_grid) return decode_av1_item(iid, vf, nullptr);
@@ -526,7 +562,7 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
             std::atomic<bool> any_fail{false};
             global_thread_pool().parallel_for(ntiles, [&](size_t idx) {
                 if (any_fail.load(std::memory_order_relaxed)) return;
-                if (!decode_av1_item(tile_ids[idx], decoded[idx], gprops)) {
+                if (!decode_tile(tile_ids[idx], decoded[idx], gprops, is_alpha)) {
                     any_fail.store(true, std::memory_order_relaxed);
                 }
             });
@@ -556,7 +592,7 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
             }
         } else {
             media::VideoFrame tvf;
-            if (!decode_av1_item(tile_ids[0], tvf, gprops)) return false;
+            if (!decode_tile(tile_ids[0], tvf, gprops, is_alpha)) return false;
             const uint64_t tvf_need = static_cast<uint64_t>(tvf.width) * static_cast<uint64_t>(tvf.height) * 4ULL;
             if (tvf.width == 0 || tvf.height == 0 || tvf.rgba.size() < tvf_need) return false;
             const uint64_t copy_w = std::min<uint64_t>(tvf.width, gw);
@@ -573,7 +609,7 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
     };
 
     media::VideoFrame color_vf;
-    if (!decode_item_frame(primary_id, color_vf)) return false;
+    if (!decode_item_frame(primary_id, color_vf, false)) return false;
     if (!check_decoded_image_dims(color_vf.width, color_vf.height)) return false;
     const uint64_t color_need = static_cast<uint64_t>(color_vf.width) * static_cast<uint64_t>(color_vf.height) * 4ULL;
     if (color_vf.rgba.size() < color_need) return false;
@@ -602,55 +638,8 @@ bool decode_avif_internal(const uint8_t* data, size_t len, Image& out) {
         }
     }
 
-    // Optional alpha auxiliary item: iref 'auxl' (from alpha -> to primary) + auxC alpha URN
-    uint32_t alpha_id = 0;
-    bool has_alpha = false;
-    for (const auto& ir : item_refs) {
-        if (ir.type != fourcc('a','u','x','l')) continue;
-        for (uint32_t tid : ir.to_ids) {
-            if (tid == primary_id) {
-                auto apit = item_props.find(ir.from_id);
-                if (apit != item_props.end() && apit->second.is_alpha_aux) {
-                    alpha_id = ir.from_id;
-                    has_alpha = true;
-                    break;
-                }
-            }
-        }
-        if (has_alpha) break;
-    }
-
-    if (has_alpha) {
-        media::VideoFrame alpha_vf;
-        if (decode_item_frame(alpha_id, alpha_vf)) {
-            const uint64_t alpha_need = static_cast<uint64_t>(alpha_vf.width) * static_cast<uint64_t>(alpha_vf.height) * 4ULL;
-            if (alpha_vf.width > 0 && alpha_vf.height > 0 && alpha_vf.rgba.size() >= alpha_need) {
-                bool premul = false;
-                for (const auto& ir : item_refs) {
-                    if (ir.type == fourcc('p','r','e','m') && ir.from_id == primary_id) {
-                        for (uint32_t tid : ir.to_ids) {
-                            if (tid == alpha_id) { premul = true; break; }
-                        }
-                    }
-                }
-                const uint32_t cw = std::min(out_w, alpha_vf.width);
-                const uint32_t ch = std::min(out_h, alpha_vf.height);
-                for (uint32_t y = 0; y < ch; ++y) {
-                    uint8_t* dst = out.rgba.data() + static_cast<size_t>(y) * out_w * 4u;
-                    const uint8_t* asrc = alpha_vf.rgba.data() + static_cast<size_t>(y) * alpha_vf.width * 4u;
-                    for (uint32_t x = 0; x < cw; ++x) {
-                        uint8_t a = asrc[x * 4u];
-                        dst[x * 4u + 3u] = a;
-                        if (premul && a > 0 && a < 255) {
-                            dst[x * 4u + 0u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 0u]) * 255u + a / 2u) / a));
-                            dst[x * 4u + 1u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 1u]) * 255u + a / 2u) / a));
-                            dst[x * 4u + 2u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(dst[x * 4u + 2u]) * 255u + a / 2u) / a));
-                        }
-                    }
-                }
-            }
-        }
-    }
+    if (media::VideoFrame alpha; primary_alpha && decode_item_frame(primary_alpha, alpha, true))
+        blend_alpha(primary_id, primary_alpha, alpha, out.rgba.data(), out_w, out_h);
 
     // Apply transformative properties (irot, imir) in ipma order
     if (ppit != item_props.end() && !ppit->second.transforms.empty()) {

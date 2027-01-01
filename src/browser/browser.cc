@@ -256,7 +256,6 @@ ReferrerPolicy element_referrer_policy(const Node& n, ReferrerPolicy of_document
     return n.tag == "form" ? of_document : referrer_policy_or(n.attr("referrerpolicy"), of_document);
 }
 
-// Without image/avif: palette and intra block copy of AV1 come out wrong
 bool is_supported_image_type(std::string_view type) {
     std::string_view trimmed = trim_view(type);
     if (trimmed.empty()) return true;
@@ -265,7 +264,7 @@ bool is_supported_image_type(std::string_view type) {
     if (essence.empty()) return true;
     return ascii_ieq(essence, "image/png") || ascii_ieq(essence, "image/jpeg") ||
            ascii_ieq(essence, "image/jpg") || ascii_ieq(essence, "image/webp") ||
-           ascii_ieq(essence, "image/jxl") ||
+           ascii_ieq(essence, "image/jxl") || ascii_ieq(essence, "image/avif") ||
            ascii_ieq(essence, "image/gif") || ascii_ieq(essence, "image/bmp") ||
            ascii_ieq(essence, "image/x-icon") || ascii_ieq(essence, "image/vnd.microsoft.icon") ||
            ascii_ieq(essence, "image/svg+xml");
