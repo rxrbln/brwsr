@@ -37,14 +37,15 @@ enum class AnimationFill : uint8_t { None, Forwards, Backwards, Both };
 // The names give the number of animations; shorter lists of the other properties start again.
 struct AnimationStyle {
     std::vector<std::string> names;
-    std::vector<float> durations, delays, iterations; // seconds, seconds, times
+    std::vector<double> durations, delays, iterations; // seconds, seconds, times
     std::vector<AnimationDirection> directions;
     std::vector<AnimationFill> fills;
+    std::vector<AnimationComposition> compositions;
     std::vector<bool> paused;
     std::vector<TimingFunction> timings;
 
     template <typename T>
-    static T at(const std::vector<T>& list, size_t i, T initial) { return list.empty() ? initial : T(list[i % list.size()]); }
+    static T at(const std::vector<T>& list, size_t i, std::type_identity_t<T> initial) { return list.empty() ? initial : T(list[i % list.size()]); }
     bool operator==(const AnimationStyle&) const = default;
 };
 bool parse_animation_property(AnimationStyle& a, PropId pid, std::string_view value);
@@ -53,7 +54,7 @@ void copy_animation_property(AnimationStyle& to, const AnimationStyle& from, Pro
 // Likewise for transitions; no name stands for `all`
 struct TransitionStyle {
     std::vector<std::string> properties;
-    std::vector<float> durations, delays;
+    std::vector<double> durations, delays;
     std::vector<TimingFunction> timings;
 
     bool operator==(const TransitionStyle&) const = default;
@@ -92,7 +93,8 @@ struct AnimationMoment {
     float iteration = 0.0f;
     double elapsed = 0.0;
 };
-AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards = false); // `backwards`: time goes to 0
+AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards = false, // `backwards`: time goes to 0
+                                 double first_iteration = 0.0);
 
 // A set of numbered parts of a style: its fields, and from kTextField on the properties of svg_values.h
 struct FieldSet {
@@ -113,13 +115,14 @@ struct KeyframeEffect {
         float offset = 0.0f;
         FieldSet fields; // what it sets
         TimingFunction timing;
+        AnimationComposition composition = AnimationComposition::Replace;
         std::shared_ptr<const ComputedStyle> style;
     };
     TimingFunction timing; // up to the first stop
     std::vector<Stop> stops;
     FieldSet fields;
 };
-KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunction& timing, const ComputedStyle& base, const ComputedStyle* parent,
+KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunction& timing, AnimationComposition composition, const ComputedStyle& base, const ComputedStyle* parent,
                                     float root_font, const MediaEnv& env);
 void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const ComputedStyle& base, float progress, float root_font, const MediaEnv& env);
 // Takes the values that were animated from `base`.

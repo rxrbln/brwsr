@@ -33,7 +33,7 @@ bool parse_number_or_percent(std::string_view s, float& out);
 bool parse_number(std::string_view s, float& out);
 // Degrees. A plain 0 has no unit; `unitless` allows it for all numbers, as in hsl()
 bool parse_degrees(std::string_view s, float& out, bool unitless = false);
-bool parse_seconds(std::string_view s, float& out);
+bool parse_seconds(std::string_view s, double& out);
 
 // A length with the part that is a percentage of a size; `ops` replaces both if it is not a sum of them
 struct CssLength {

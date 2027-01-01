@@ -359,10 +359,10 @@ bool parse_degrees(std::string_view s, float& out, bool unitless) {
     return true;
 }
 
-bool parse_seconds(std::string_view s, float& out) {
+bool parse_seconds(std::string_view s, double& out) {
     CssNumber n;
     if (!parse_css_number(s, n) || n.type != Type::Time) return false;
-    out = static_cast<float>(n.value);
+    out = n.value;
     return true;
 }
 

@@ -1806,6 +1806,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::AnimationIterationCount:
     case PropId::AnimationDirection:
     case PropId::AnimationFillMode:
+    case PropId::AnimationComposition:
     case PropId::AnimationPlayState:
     case PropId::AnimationTimingFunction:
     case PropId::Animation: {
@@ -3835,6 +3836,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::AnimationIterationCount:
     case PropId::AnimationDirection:
     case PropId::AnimationFillMode:
+    case PropId::AnimationComposition:
     case PropId::AnimationPlayState:
     case PropId::AnimationTimingFunction:
     case PropId::Animation: {

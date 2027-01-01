@@ -83,7 +83,7 @@ AnimationMoment Browser::moment_of(const AnimatedPart& part, const RunningAnimat
     const AnimationStyle& a = times_of(part, r);
     if (r.script) {
         const ScriptAnimation& s = _script_animations.find(r.script)->second;
-        AnimationMoment m = animation_moment(a, 0, s.current(_timeline_ms) * 0.001 - a.delays[0], s.rate < 0.0);
+        AnimationMoment m = animation_moment(a, 0, s.current(_timeline_ms) * 0.001 - a.delays[0], s.rate < 0.0, s.first_iteration);
         m.progress = a.timings[0].at(m.progress);
         return m;
     }
@@ -263,7 +263,7 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOf
                 }
                 r.paused = paused;
                 r.index = k;
-                r.effect = make_keyframe_effect(*rule, AnimationStyle::at(a.timings, k, TimingFunction{}), *base, above, root_font, media_env());
+                r.effect = make_keyframe_effect(*rule, AnimationStyle::at(a.timings, k, TimingFunction{}), AnimationStyle::at(a.compositions, k, AnimationComposition::Replace), *base, above, root_font, media_env());
                 part->running.push_back(std::move(r));
             }
             for (const uint64_t id : scripts) {
@@ -271,7 +271,7 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOf
                 r.script = id;
                 TimingFunction even;
                 even.kind = TimingFunction::Kind::Linear;
-                r.effect = make_keyframe_effect(*_script_animations.find(id)->second.keyframes, even, *base, above, root_font, media_env());
+                r.effect = make_keyframe_effect(*_script_animations.find(id)->second.keyframes, even, AnimationComposition::Replace, *base, above, root_font, media_env());
                 part->running.push_back(std::move(r));
             }
         } else {

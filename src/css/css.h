@@ -215,6 +215,7 @@ enum class PropId : uint16_t {
     AnimationIterationCount,
     AnimationDirection,
     AnimationFillMode,
+    AnimationComposition,
     AnimationPlayState,
     AnimationTimingFunction,
     Animation,
@@ -566,6 +567,9 @@ struct PropertyRule {
     bool        inherits = true;
     std::string initial_value; // empty if omitted (valid only for syntax: "*")
 };
+
+// How a value joins the one below it
+enum class AnimationComposition : uint8_t { Replace, Add, Accumulate };
 
 struct KeyframeStop {
     float offset = 0.0f; // 0.0 .. 1.0

@@ -3445,7 +3445,7 @@ void test_timing_functions() {
         TimingFunction f;
         return parse_timing_function(s, f) ? f.at(t) : -100.0f;
     };
-    auto near = [](float a, float b) { return std::fabs(a - b) < 0.002f; };
+    auto near = [](double a, double b) { return std::fabs(a - b) < 0.002; };
     CHECK(near(at("linear", 0.3f), 0.3f) && near(at("ease", 0.5f), 0.8024f) && near(at("ease-in", 0.5f), 0.3154f) && near(at("ease-out", 0.5f), 0.6846f));
     CHECK(near(at("cubic-bezier(0.1, -0.6, 0.2, 0)", 0.5f), 0.3065f) && at("cubic-bezier(0.1, -0.6, 0.2, 0)", 0.05f) < 0.0f);
     CHECK(near(at("ease-in-out", 0.0f), 0.0f) && near(at("ease-in-out", 0.5f), 0.5f) && near(at("ease-in-out", 1.0f), 1.0f));
@@ -3454,7 +3454,7 @@ void test_timing_functions() {
     CHECK(near(at("linear(0, 0.5 20%, 1)", 0.1f), 0.25f) && near(at("linear(0, 0.5 20%, 1)", 0.6f), 0.75f) && near(at("linear(0, 1, 0)", 0.25f), 0.5f));
     for (const char* bad : {"", "fast", "steps(0)", "steps(1, jump-none)", "cubic-bezier(2, 0, 0, 1)", "cubic-bezier(0, 0, 1)", "linear(1)", "steps(2"})
         CHECK(at(bad, 0.5f) == -100.0f);
-    float s = 0.0f;
+    double s = 0.0;
     CHECK(parse_seconds("250ms", s) && near(s, 0.25f) && parse_seconds("-1.5s", s) && near(s, -1.5f) && parse_seconds("calc(1s + 2 * 100ms)", s) && near(s, 1.2f));
     CHECK(!parse_seconds("3", s) && !parse_seconds("3px", s) && !parse_seconds("a1s", s) && !parse_seconds("", s));
 }

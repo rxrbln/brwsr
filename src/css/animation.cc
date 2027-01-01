@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <utility>
 
 namespace brwsr {
@@ -38,7 +39,7 @@ std::vector<std::string_view> split_items(std::string_view s, char sep) {
     return out;
 }
 
-bool parse_iterations(std::string_view s, float& out) {
+bool parse_iterations(std::string_view s, double& out) {
     if (ascii_ieq(s, "infinite")) { out = kInfinity; return true; }
     float v = 0.0f;
     if (!parse_number(s, v) || v < 0.0f) return false;
@@ -54,10 +55,12 @@ bool parse_keyword(std::string_view s, const std::string_view (&names)[N], E& ou
 
 constexpr std::string_view kDirections[] = {"normal", "reverse", "alternate", "alternate-reverse"};
 constexpr std::string_view kFills[] = {"none", "forwards", "backwards", "both"};
+constexpr std::string_view kCompositions[] = {"replace", "add", "accumulate"};
 
 bool parse_direction(std::string_view s, AnimationDirection& out) { return parse_keyword(s, kDirections, out); }
 
 bool parse_fill(std::string_view s, AnimationFill& out) { return parse_keyword(s, kFills, out); }
+bool parse_composition(std::string_view s, AnimationComposition& out) { return parse_keyword(s, kCompositions, out); }
 
 bool parse_animation_name(std::string_view s, std::string& out) {
     if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front()) out = s.substr(1, s.size() - 2);
@@ -215,7 +218,7 @@ bool parse_list(const std::vector<std::string_view>& items, std::vector<T>& to, 
     return true;
 }
 
-bool parse_duration(std::string_view s, float& out) { return parse_seconds(s, out) && out >= 0.0f; }
+bool parse_duration(std::string_view s, double& out) { return parse_seconds(s, out) && out >= 0.0; }
 
 } // namespace
 
@@ -231,7 +234,7 @@ bool parse_transition_property(TransitionStyle& t, PropId pid, std::string_view 
     default:
         n = {};
         for (const std::string_view item : items) {
-            float duration = 0.0f, delay = 0.0f, v = 0.0f;
+            double duration = 0.0, delay = 0.0, v = 0.0;
             int times = 0;
             bool has_timing = false;
             TimingFunction timing;
@@ -243,7 +246,7 @@ bool parse_transition_property(TransitionStyle& t, PropId pid, std::string_view 
                 else if (property.empty()) property = ascii_lower(part);
                 else return false;
             }
-            if (item.empty() || duration < 0.0f) return false;
+            if (item.empty() || duration < 0.0) return false;
             n.properties.push_back(property.empty() ? "all" : std::move(property));
             n.durations.push_back(duration);
             n.delays.push_back(delay);
@@ -278,6 +281,7 @@ bool parse_animation_property(AnimationStyle& a, PropId pid, std::string_view va
     case PropId::AnimationIterationCount: ok = parse_list(items, n.iterations, parse_iterations); break;
     case PropId::AnimationDirection: ok = parse_list(items, n.directions, parse_direction); break;
     case PropId::AnimationFillMode: ok = parse_list(items, n.fills, parse_fill); break;
+    case PropId::AnimationComposition: ok = parse_list(items, n.compositions, parse_composition); break;
     case PropId::AnimationTimingFunction: ok = parse_list(items, n.timings, parse_timing_function); break;
     case PropId::AnimationPlayState: {
         n.paused.clear();
@@ -290,7 +294,7 @@ bool parse_animation_property(AnimationStyle& a, PropId pid, std::string_view va
     default: {
         n = {};
         for (const std::string_view item : items) {
-            float duration = 0.0f, delay = 0.0f, iterations = 1.0f, v = 0.0f;
+            double duration = 0.0, delay = 0.0, iterations = 1.0, v = 0.0;
             AnimationDirection direction = AnimationDirection::Normal;
             AnimationFill fill = AnimationFill::None;
             TimingFunction timing;
@@ -315,7 +319,7 @@ bool parse_animation_property(AnimationStyle& a, PropId pid, std::string_view va
                 else if (!(seen & Name) && first(Name, parse_animation_name(part, name))) {}
                 else return false;
             }
-            if (!seen || duration < 0.0f) return false;
+            if (!seen || duration < 0.0) return false;
             n.names.push_back(std::move(name));
             n.durations.push_back(duration);
             n.delays.push_back(delay);
@@ -340,6 +344,7 @@ void copy_animation_property(AnimationStyle& to, const AnimationStyle& from, Pro
     case PropId::AnimationIterationCount: to.iterations = from.iterations; break;
     case PropId::AnimationDirection: to.directions = from.directions; break;
     case PropId::AnimationFillMode: to.fills = from.fills; break;
+    case PropId::AnimationComposition: to.compositions = from.compositions; break;
     case PropId::AnimationPlayState: to.paused = from.paused; break;
     case PropId::AnimationTimingFunction: to.timings = from.timings; break;
     default: to = from; break;
@@ -363,6 +368,7 @@ bool animation_property_text(const ComputedStyle& st, PropId pid, std::string& o
     case PropId::AnimationIterationCount: out = list_text(a.iterations, "1", count); break;
     case PropId::AnimationDirection: out = list_text(a.directions, "normal", word(kDirections)); break;
     case PropId::AnimationFillMode: out = list_text(a.fills, "none", word(kFills)); break;
+    case PropId::AnimationComposition: out = list_text(a.compositions, "replace", word(kCompositions)); break;
     case PropId::AnimationPlayState: out.clear(); for (const bool v : a.paused) out += (out.empty() ? "" : ", ") + std::string(state(v)); if (out.empty()) out = "running"; break;
     case PropId::AnimationTimingFunction: out = list_text(a.timings, "ease", easing); break;
     case PropId::TransitionProperty: out = list_text(t.properties, "all", [](const std::string& s) { return s; }); break;
@@ -392,10 +398,10 @@ bool animation_property_text(const ComputedStyle& st, PropId pid, std::string& o
     return true;
 }
 
-AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards) {
+AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards, double first_iteration) {
     AnimationMoment m;
     m.elapsed = std::max(0.0, local);
-    const double duration = AnimationStyle::at(a.durations, index, 0.0f), iterations = AnimationStyle::at(a.iterations, index, 1.0f);
+    const double duration = AnimationStyle::at(a.durations, index, 0.0), iterations = AnimationStyle::at(a.iterations, index, 1.0);
     const AnimationFill fill = AnimationStyle::at(a.fills, index, AnimationFill::None);
     const double end = duration > 0.0 && iterations > 0.0 ? duration * iterations : 0.0;
     double overall = 0.0;
@@ -411,11 +417,13 @@ AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double l
         m.in_effect = fill == AnimationFill::Forwards || fill == AnimationFill::Both;
         overall = iterations;
     }
+    const bool whole = overall == iterations && iterations > 0.0; // all of them are through
+    overall += first_iteration;
     double iteration = std::floor(overall), progress = overall - iteration;
     if (std::isinf(overall)) {
         iteration = 0.0;
         progress = 1.0;
-    } else if (overall == iterations && progress == 0.0 && iteration > 0.0) {
+    } else if (whole && progress == 0.0) {
         iteration -= 1.0;
         progress = 1.0;
     }
@@ -747,22 +755,27 @@ void mix_fill(S& out, const S& a, const S& b, float t, const MixContext& c) {
 
 std::string length_text(const Length& l, float font) { return computed_length_text(l, font, 16.0f, 0.0f, 0.0f); }
 
-// One value of a property that is kept as text: a color, a number or a length
-bool mix_item(std::string_view a, std::string_view b, float t, const MixContext& c, std::string& out) {
+// Joins two values of a property that is kept as text, if both are colors, numbers or lengths
+template <typename F>
+bool join_items(std::string_view a, std::string_view b, const MixContext& c, std::string& out, F&& join) {
     Color x, y;
     if (parse_css_color_with_current(a, Color::black(), x) && parse_css_color_with_current(b, Color::black(), y)) {
-        out = css_color_text(mix(x, y, t, c));
+        out = css_color_text(join(x, y));
         return true;
     }
     float v = 0.0f, w = 0.0f;
     if (parse_number(a, v) && parse_number(b, w)) {
-        out = number_text(mix(v, w, t, c));
+        out = number_text(join(v, w));
         return true;
     }
     Length l, m;
     if (!parse_css_length(a, l) || !parse_css_length(b, m) || l.is_auto() || m.is_auto()) return false;
-    out = length_text(mix(l, m, t, c), c.font);
+    out = length_text(join(l, m), c.font);
     return true;
+}
+
+bool mix_item(std::string_view a, std::string_view b, float t, const MixContext& c, std::string& out) {
+    return join_items(a, b, c, out, [&](const auto& x, const auto& y) { return mix(x, y, t, c); });
 }
 
 size_t common_multiple(size_t a, size_t b) {
@@ -849,19 +862,143 @@ std::string rotate_text(const std::vector<TransformOp>& ops) {
 
 std::string scale_text(const std::vector<TransformOp>& ops) { return ops.empty() ? "none" : numbers_text(ops[0].v, 3, " "); }
 
+// The sum of two values, where there is one; otherwise the new value (CSS Values 4, 3)
+template <typename T>
+T add(const T&, const T& b, bool, const MixContext&) { return b; }
+
+float add(const float& a, const float& b, bool, const MixContext&) { return a + b; }
+int add(const int& a, const int& b, bool, const MixContext&) { return a + b; }
+
+Color add(const Color& a, const Color& b, bool, const MixContext&) {
+    const float alpha = std::min(255.0f, static_cast<float>(a.a + b.a));
+    if (alpha <= 0.0f) return Color::clear();
+    const auto channel = [&](int x, int y) { return static_cast<uint8_t>(std::clamp(std::lround(static_cast<float>(x * a.a + y * b.a) / alpha), 0l, 255l)); };
+    return {channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), static_cast<uint8_t>(alpha)};
+}
+
+Length add(const Length& a, const Length& b, bool, const MixContext& c) {
+    bool none = false;
+    MixContext own = c;
+    own.discrete = &none;
+    const Length zero = Length::px(0.0f), twice = mix(zero, a, 2.0f, own), other = mix(zero, b, 2.0f, own);
+    const Length sum = mix(twice, other, 0.5f, own);
+    return none ? b : sum;
+}
+
+std::vector<BoxShadow> add(const std::vector<BoxShadow>& a, const std::vector<BoxShadow>& b, bool accumulate, const MixContext& c) {
+    const bool pairs = accumulate && std::equal(a.begin(), a.begin() + static_cast<ptrdiff_t>(std::min(a.size(), b.size())), b.begin(),
+                                                [](const BoxShadow& x, const BoxShadow& y) { return x.inset == y.inset; });
+    std::vector<BoxShadow> out = a;
+    if (!pairs) {
+        out.insert(out.end(), b.begin(), b.end());
+        return out;
+    }
+    for (size_t i = 0; i < b.size(); ++i) {
+        if (i >= out.size()) {
+            out.push_back(b[i]);
+            continue;
+        }
+        for (float BoxShadow::*m : {&BoxShadow::offset_x, &BoxShadow::offset_y, &BoxShadow::blur, &BoxShadow::spread}) out[i].*m += b[i].*m;
+        out[i].color = add(a[i].color, b[i].color, true, c);
+    }
+    return out;
+}
+
+std::shared_ptr<const FilterList> add(const std::shared_ptr<const FilterList>& a, const std::shared_ptr<const FilterList>& b, bool accumulate, const MixContext& c) {
+    if (!a || !b) return a ? a : b;
+    FilterList out = *a;
+    bool pairs = accumulate;
+    for (size_t i = 0; pairs && i < b->size(); ++i) {
+        const FilterOp& more = (*b)[i];
+        if (i >= out.size()) {
+            out.push_back(more);
+            continue;
+        }
+        using K = FilterOp::Kind;
+        FilterOp& op = out[i];
+        pairs = op.kind == more.kind && op.current_color == more.current_color;
+        op.amount += more.amount - (op.kind == K::Brightness || op.kind == K::Contrast || op.kind == K::Opacity || op.kind == K::Saturate ? 1.0f : 0.0f);
+        op.dx += more.dx;
+        op.dy += more.dy;
+        op.color = add(op.color, more.color, true, c);
+    }
+    if (pairs) return std::make_shared<const FilterList>(std::move(out));
+    out = *a;
+    out.insert(out.end(), b->begin(), b->end());
+    return std::make_shared<const FilterList>(std::move(out));
+}
+
+// One function of a transform more of the same kind; false where a matrix would be needed
+bool add_op(TransformOp& to, const TransformOp& b, const MixContext& c) {
+    using K = TransformOp::Kind;
+    if (to.kind != b.kind || to.kind == K::Matrix || to.kind == K::Matrix3d || to.kind == K::Perspective) return false;
+    if (to.kind == K::Rotate3d) {
+        if (!std::equal(to.v, to.v + 3, b.v)) return false;
+        to.v[3] += b.v[3];
+        return true;
+    }
+    to.tx = add(to.tx, b.tx, true, c);
+    to.ty = add(to.ty, b.ty, true, c);
+    for (int i = 0; i < 3; ++i) to.v[i] += b.v[i] - (to.kind == K::Scale ? 1.0f : 0.0f);
+    return true;
+}
+
+std::vector<TransformOp> add(const std::vector<TransformOp>& a, const std::vector<TransformOp>& b, bool accumulate, const MixContext& c) {
+    std::vector<TransformOp> out = a;
+    bool pairs = accumulate;
+    for (size_t i = 0; pairs && i < b.size(); ++i) {
+        if (i < out.size()) pairs = add_op(out[i], b[i], c);
+        else out.push_back(b[i]);
+    }
+    if (pairs) return out;
+    out = a;
+    out.insert(out.end(), b.begin(), b.end());
+    return out;
+}
+
+// translate, rotate and scale are one function each
+template <auto M>
+void add_own_op(S& out, const S& a, const S& b, bool accumulate, const MixContext& c) {
+    const std::vector<TransformOp> &x = a.*M, &y = b.*M;
+    if (x.empty() || y.empty()) {
+        out.*M = x.empty() ? y : x;
+        return;
+    }
+    TransformOp op = x[0];
+    if (!accumulate && op.kind == TransformOp::Kind::Scale && y[0].kind == op.kind) for (int i = 0; i < 3; ++i) op.v[i] *= y[0].v[i];
+    else if (!add_op(op, y[0], c)) op = y[0];
+    out.*M = {op};
+}
+
+// Lists of dashes and the like are not added
+void add_text(std::string_view name, S& out, const S& a, const S& b, const MixContext& c) {
+    const std::string *x = a.svg.find(name), *y = b.svg.find(name);
+    const auto value = [&](const S& s, const std::string* own) { return !own ? std::string(svg_initial_value(name)) : *own == "currentcolor" ? css_color_text(s.color) : *own; };
+    std::string sum = y ? *y : std::string();
+    if (name != "stroke-dasharray") join_items(value(a, x), value(b, y), c, sum, [&](const auto& v, const auto& w) { return add(v, w, true, c); });
+    out.svg.set(name, sum.empty() ? nullptr : &sum);
+}
+
+void add_opacity(S& out, const S& a, const S& b, bool, const MixContext&) { out.opacity = std::min(1.0f, a.opacity + b.opacity); }
+
+template <auto... M>
+void add_members(S& out, const S& a, const S& b, bool accumulate, const MixContext& c) { ((out.*M = add(a.*M, b.*M, accumulate, c)), ...); }
+
 struct FieldOps {
     const char* name; // the property, or one of several, as events tell it
     void (*mix)(S&, const S&, const S&, float, const MixContext&);
     bool (*same)(const S&, const S&);
+    void (*add)(S&, const S&, const S&, bool, const MixContext&) = nullptr; // the new value counts alone without it
 };
 
 template <auto... M>
-constexpr FieldOps field(const char* name) { return {name, mix_members<M...>, same_members<M...>}; }
+constexpr FieldOps field(const char* name) { return {name, mix_members<M...>, same_members<M...>, add_members<M...>}; }
 
 template <auto Box, auto Side>
 constexpr FieldOps edge(const char* name) {
     return {name, [](S& out, const S& a, const S& b, float t, const MixContext& c) { (out.*Box).*Side = t == 0.0f ? (a.*Box).*Side : t == 1.0f ? (b.*Box).*Side : mix((a.*Box).*Side, (b.*Box).*Side, t, c); },
-            [](const S& a, const S& b) { return (a.*Box).*Side == (b.*Box).*Side; }};
+            [](const S& a, const S& b) { return (a.*Box).*Side == (b.*Box).*Side; },
+            [](S& out, const S& a, const S& b, bool accumulate, const MixContext& c) { (out.*Box).*Side = add((a.*Box).*Side, (b.*Box).*Side, accumulate, c); }};
 }
 
 // Properties that only make sense together share a field
@@ -876,19 +1013,19 @@ enum Field : uint8_t {
 static_assert(kFields <= FieldSet::kTextField);
 
 constexpr FieldOps kOps[] = {
-    {"opacity", mix_opacity, same_members<&S::opacity>},
+    {"opacity", mix_opacity, same_members<&S::opacity>, add_opacity},
     field<&S::background>("background-color"),
     field<&S::bg>("background-image"),
     field<&S::color>("color"),
     field<&S::transforms>("transform"),
-    field<&S::own_translate>("translate"),
-    field<&S::own_rotate>("rotate"),
-    field<&S::own_scale>("scale"),
+    {"translate", mix_members<&S::own_translate>, same_members<&S::own_translate>, add_own_op<&S::own_translate>},
+    {"rotate", mix_members<&S::own_rotate>, same_members<&S::own_rotate>, add_own_op<&S::own_rotate>},
+    {"scale", mix_members<&S::own_scale>, same_members<&S::own_scale>, add_own_op<&S::own_scale>},
     field<&S::transform_origin_x, &S::transform_origin_y, &S::transform_origin_z>("transform-origin"),
     {"perspective", mix_perspective, same_members<&S::perspective>},
     field<&S::perspective_origin_x, &S::perspective_origin_y>("perspective-origin"),
     {"clip-path", mix_clip_path, same_members<&S::clip_path>},
-    {"filter", mix_members<&S::filters>, [](const S& a, const S& b) { return a.filters == b.filters || (a.filters && b.filters && *a.filters == *b.filters); }},
+    {"filter", mix_members<&S::filters>, [](const S& a, const S& b) { return a.filters == b.filters || (a.filters && b.filters && *a.filters == *b.filters); }, add_members<&S::filters>},
     field<&S::backdrop_blur>("backdrop-filter"),
     field<&S::mask>("mask"),
     field<&S::shadows>("box-shadow"),
@@ -943,6 +1080,12 @@ static_assert(std::size(kOps) == kFields);
 void mix_field(size_t f, S& out, const S& a, const S& b, float t, const MixContext& c) {
     if (f < kFields) kOps[f].mix(out, a, b, t, c);
     else mix_text(text_property_name(f - FieldSet::kTextField), out, a, b, t, c);
+}
+
+void add_field(size_t f, S& out, const S& a, const S& b, bool accumulate, const MixContext& c) {
+    if (f >= kFields) add_text(text_property_name(f - FieldSet::kTextField), out, a, b, c);
+    else if (kOps[f].add) kOps[f].add(out, a, b, accumulate, c);
+    else mix_field(f, out, b, b, 0.0f, c);
 }
 
 bool same_field(size_t f, const S& a, const S& b) {
@@ -1062,20 +1205,22 @@ FieldSet fields_of(PropId pid, std::string_view name) {
 
 } // namespace
 
-KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunction& timing, const ComputedStyle& base, const ComputedStyle* parent,
+KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunction& timing, AnimationComposition composition, const ComputedStyle& base, const ComputedStyle* parent,
                                     float root_font, const MediaEnv& env) {
     KeyframeEffect out;
     out.timing = timing;
     for (const KeyframeStop& s : rule.stops) {
         // Rules for the same place add up
         const bool more = !out.stops.empty() && out.stops.back().offset == s.offset;
-        KeyframeEffect::Stop stop = more ? out.stops.back() : KeyframeEffect::Stop{s.offset, {}, timing, nullptr};
+        KeyframeEffect::Stop stop = more ? out.stops.back() : KeyframeEffect::Stop{s.offset, {}, timing, composition, nullptr};
         ComputedStyle st = more ? *stop.style : base;
         std::vector<const Declaration*> decls;
         for (const Declaration& d : s.declarations) {
             if (d.important) continue;
             if (d.prop_id == PropId::AnimationTimingFunction) {
                 parse_timing_function(trim_view(d.value), stop.timing);
+            } else if (d.prop_id == PropId::AnimationComposition) {
+                parse_composition(trim_view(d.value), stop.composition);
             } else if (const FieldSet f = fields_of(d.prop_id, d.property)) {
                 stop.fields |= f;
                 decls.push_back(&d);
@@ -1105,7 +1250,21 @@ void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const Comp
         // The easing of a whole animation may leave its range
         const float way = (progress - x0) / (x1 - x0);
         const float t = progress < 0.0f || progress > 1.0f ? way : timing.at(std::clamp(way, 0.0f, 1.0f));
-        mix_field(f, st, from ? *from->style : base, to ? *to->style : base, t, c);
+        if (from && to && from->composition != AnimationComposition::Replace && from->composition == to->composition) { // in one, so that nothing in between is cut off
+            ComputedStyle between = base;
+            mix_field(f, between, *from->style, *to->style, t, c);
+            return add_field(f, st, base, between, from->composition == AnimationComposition::Accumulate, c);
+        }
+        // What is added to the value below
+        std::optional<ComputedStyle> sum[2];
+        const auto joined = [&](const KeyframeEffect::Stop* s, std::optional<ComputedStyle>& own) -> const ComputedStyle& {
+            if (!s) return base;
+            if (s->composition == AnimationComposition::Replace) return *s->style;
+            own = base;
+            add_field(f, *own, base, *s->style, s->composition == AnimationComposition::Accumulate, c);
+            return *own;
+        };
+        mix_field(f, st, joined(from, sum[0]), joined(to, sum[1]), t, c);
     });
 }
 

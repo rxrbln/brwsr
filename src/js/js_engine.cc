@@ -7249,6 +7249,12 @@ constexpr const char* kWebApiPrelude = R"JS(
   const _animTimeline = new DocumentTimeline();
   Object.defineProperty(Document.prototype, 'timeline', { get() { return _animTimeline; }, enumerable: true, configurable: true });
   const _animFills = ['none', 'forwards', 'backwards', 'both'], _animDirections = ['normal', 'reverse', 'alternate', 'alternate-reverse'];
+  const _animComposites = ['replace', 'add', 'accumulate'];
+  const _animComposite = (v, auto) => {
+    v = String(v);
+    if (!_animComposites.includes(v) && !(auto && v === 'auto')) throw new TypeError('Invalid composite operation: ' + v);
+    return v;
+  };
   const _animNumber = (v, name) => {
     v = +v;
     if (v !== v) throw new TypeError(name + ' is not a number');
@@ -7275,7 +7281,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         const f = { offset: null, easing: 'linear', composite: 'auto' };
         for (const name in k || {}) {
           if (name === 'offset') f.offset = k.offset === null || k.offset === undefined ? null : _animNumber(k.offset, 'offset');
-          else if (own.includes(name)) f[name] = String(k[name]);
+          else if (own.includes(name)) { if (k[name] !== undefined) f[name] = name === 'composite' ? _animComposite(k[name], true) : String(k[name]); }
           else if (k[name] !== undefined && k[name] !== null) f[name] = String(k[name]);
         }
         list.push(f);
@@ -7302,7 +7308,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       list.forEach((f, i) => {
         if (i < offsets.length && offsets[i] !== null) f.offset = _animNumber(offsets[i], 'offset');
         if (easings.length) f.easing = String(easings[i % easings.length]);
-        if (composites.length) f.composite = String(composites[i % composites.length]);
+        if (composites.length) f.composite = _animComposite(composites[i % composites.length], true);
       });
     }
     if (list.some(f => f.offset !== null && !(f.offset >= 0 && f.offset <= 1))) throw new TypeError('Offsets must be from 0 to 1');
@@ -7348,12 +7354,12 @@ constexpr const char* kWebApiPrelude = R"JS(
     constructor(target, keyframes, options) {
       super();
       if (target instanceof KeyframeEffect) {
-        keyframes = target._frames; options = target._timing; target = target._target;
+        keyframes = target._frames; options = Object.assign({ composite: target._composite, pseudoElement: target._pseudo }, target._timing); target = target._target;
       }
       const o = options !== null && typeof options === 'object' ? options : {};
       this._target = target || null;
       this._pseudo = o.pseudoElement || null;
-      this.composite = o.composite || 'replace';
+      this._composite = o.composite === undefined ? 'replace' : _animComposite(o.composite);
       this.iterationComposite = o.iterationComposite || 'replace';
       this._timing = _animTiming({ delay: 0, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1, duration: 'auto', direction: 'normal', easing: 'linear' }, options);
       this._frames = _animKeyframes(keyframes);
@@ -7364,6 +7370,12 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (a) a._leave();
       this._target = v || null;
       if (a) a._changed(false);
+    }
+    get composite() { return this._composite; }
+    set composite(v) {
+      if (!_animComposites.includes(String(v))) return;
+      this._composite = String(v);
+      if (this._animation) { this._animation._leave(); this._animation._changed(false); }
     }
     get pseudoElement() { return this._pseudo; }
     set pseudoElement(v) {
@@ -7555,13 +7567,13 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (state === 'idle' || !t || !kept || this.replaceState === 'removed' || typeof _H.__brwsr_animation_set !== 'function') return this._leave();
       const o = e._timing, first = !this._number;
       const frames = first ? e._frames.map(f => {
-        const out = [f.computedOffset, f.easing];
+        const out = [f.computedOffset, f.easing + ';animation-composition:' + (f.composite === 'auto' ? e._composite : f.composite)];
         for (const k in f) if (k !== 'offset' && k !== 'computedOffset' && k !== 'easing' && k !== 'composite') out.push(k, f[k]);
         return out;
       }) : null;
       const pseudo = e._pseudo ? String(e._pseudo).replace(/^:(?!:)/, '::') : '';
       const number = _H.__brwsr_animation_set(this._number, t, pseudo, frames,
-        [o.duration === 'auto' ? 0 : o.duration, o.delay, o.iterations, _animDirections.indexOf(o.direction), Math.max(0, _animFills.indexOf(o.fill))], String(o.easing),
+        [o.duration === 'auto' ? 0 : o.duration, o.delay, o.iterations, _animDirections.indexOf(o.direction), Math.max(0, _animFills.indexOf(o.fill)), o.iterationStart], String(o.easing),
         [this._hold === null ? this._start : NaN, this._hold === null ? NaN : this._hold, this._rate, e._end()]);
       if (!number) return;
       this._number = number;
@@ -21176,9 +21188,9 @@ JSVal js_set_animation(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
         out.keyframes = std::make_shared<const KeyframesRule>(std::move(rule));
     }
     AnimationStyle t;
-    t.durations = {static_cast<float>(number(a[4], 0) * 0.001)};
-    t.delays = {static_cast<float>(number(a[4], 1) * 0.001)};
-    t.iterations = {static_cast<float>(number(a[4], 2))};
+    t.durations = {number(a[4], 0) * 0.001};
+    t.delays = {number(a[4], 1) * 0.001};
+    t.iterations = {number(a[4], 2)};
     t.directions = {static_cast<AnimationDirection>(std::clamp(number(a[4], 3), 0.0, 3.0))};
     t.fills = {static_cast<AnimationFill>(std::clamp(number(a[4], 4), 0.0, 3.0))};
     t.timings.emplace_back().kind = TimingFunction::Kind::Linear;
@@ -21188,6 +21200,7 @@ JSVal js_set_animation(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     out.hold = number(a[6], 1);
     out.rate = number(a[6], 2);
     out.end = number(a[6], 3);
+    out.first_iteration = number(a[4], 5);
     return fromNum(static_cast<double>(br->animations->set(static_cast<uint64_t>(std::max(0.0, asNum(a[0]))), std::move(out))));
 }
 

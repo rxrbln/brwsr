@@ -2809,6 +2809,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "animation-iteration-count") return PropId::AnimationIterationCount;
         if (p == "animation-direction") return PropId::AnimationDirection;
         if (p == "animation-fill-mode") return PropId::AnimationFillMode;
+        if (p == "animation-composition") return PropId::AnimationComposition;
         if (p == "animation-play-state") return PropId::AnimationPlayState;
         if (p == "animation-timing-function") return PropId::AnimationTimingFunction;
         return PropId::Unknown;

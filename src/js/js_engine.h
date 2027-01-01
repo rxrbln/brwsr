@@ -184,7 +184,7 @@ public:
         std::string pseudo;
         std::shared_ptr<const KeyframesRule> keyframes; // null = as before
         std::shared_ptr<const AnimationStyle> timing;
-        double start = 0.0, hold = 0.0, rate = 1.0, end = 0.0; // one of start and hold is NaN
+        double start = 0.0, hold = 0.0, rate = 1.0, end = 0.0, first_iteration = 0.0; // one of start and hold is NaN
     };
     struct AnimationHandlers {
         std::function<double()> clock; // of document.timeline, on the page clock

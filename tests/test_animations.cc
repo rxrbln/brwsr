@@ -350,6 +350,43 @@ void test_svg_animation_out_of_view() {
     CHECK(line[10 * 4] == 255 && line[70 * 4] == 0 && line[70 * 4 + 2] == 255 && p.b.layout_root() == layout);
 }
 
+// Values that join those below, and iterations that start in the middle (Web Animations 1, 4.5 and 5.5)
+void test_animation_composition() {
+    Animated p("<style>body { font-size: 16px } div { width: 100px; height: 20px; transform: translateX(10px); opacity: .4; color: rgb(100, 0, 0); box-shadow: 1px 1px red; margin-left: 5px; rotate: 10deg; translate: 5px 6px; scale: 2; filter: blur(1px) }"
+               "@keyframes k { from { width: 10px; animation-composition: add } to { width: 30px; animation-composition: replace } } @keyframes m { to { transform: rotate(90deg); margin-left: 20px } }"
+               "#c1 { animation: k 10s -5s linear paused } #c2 { animation: m 10s -5s linear paused; animation-composition: add }</style><div id=c1></div><div id=c2></div><div id=d></div>"
+               "<script>const at = (frames, options, name, time = 500) => { const a = d.animate(frames, Object.assign({ duration: 1000, fill: 'both' }, options)); a.pause(); a.currentTime = time;"
+               "const v = getComputedStyle(d).getPropertyValue(name); a.cancel(); return v; }</script>");
+    const auto at = [&](const std::string& frames, const std::string& options, const std::string& name, const std::string& want, int time = 500) {
+        return p.expect(p.eval("at(" + frames + ", " + options + ", '" + name + "', " + std::to_string(time) + ")"), want);
+    };
+    const std::string add = "{ composite: 'add' }", more = "{ composite: 'accumulate' }";
+    for (const std::string& c : {add, more}) {
+        CHECK(at("{ opacity: [.2, .4] }", c, "opacity", "0.7") && at("{ width: ['10px', '20px'] }", c, "width", "115px"));
+        CHECK(at("{ transform: ['translateX(5px)', 'translateX(25px)'] }", c, "transform", "matrix(1, 0, 0, 1, 25, 0)"));
+        CHECK(at("{ transform: ['rotate(0deg)', 'rotate(90deg)'] }", c, "transform", "matrix(0.707107, 0.707107, -0.707107, 0.707107, 10, 0)"));
+        CHECK(at("{ transform: 'translateX(30px)' }", c, "transform", "matrix(1, 0, 0, 1, 25, 0)"));
+        CHECK(at("{ rotate: ['0deg', '90deg'] }", c, "rotate", "55deg") && at("{ translate: ['0px 1px', '10px 3px'] }", c, "translate", "10px 8px"));
+        CHECK(at("{ color: ['rgb(10, 10, 10)', 'rgb(200, 20, 20)'] }", c, "color", "rgb(205, 15, 15)") && at("{ marginLeft: ['0px', '10px'] }", c, "margin-left", "10px"));
+        CHECK(at("{ visibility: ['hidden', 'hidden'] }", c, "visibility", "hidden"));
+    }
+    CHECK(at("{ scale: ['1', '3'] }", add, "scale", "4") && at("{ scale: ['1', '3'] }", more, "scale", "3"));
+    CHECK(at("{ boxShadow: ['0 0 blue', '4px 4px blue'] }", add, "box-shadow", "rgb(255, 0, 0) 1px 1px 0px 0px, rgb(0, 0, 255) 2px 2px 0px 0px"));
+    CHECK(at("{ boxShadow: ['0 0 blue', '4px 4px blue'] }", more, "box-shadow", "rgb(255, 0, 255) 3px 3px 0px 0px"));
+    CHECK(at("{ filter: ['blur(2px)', 'blur(4px)'] }", add, "filter", "blur(1px) blur(3px)") && at("{ filter: ['blur(2px)', 'blur(4px)'] }", more, "filter", "blur(4px)"));
+    CHECK(at("{ width: ['10px', '20px'], composite: ['add', 'replace'] }", "{}", "width", "65px") && at("[{ width: '10px', composite: 'add' }, { width: '20px' }]", "{}", "width", "65px"));
+    CHECK(p.expect(p.css("c1", "width"), "70px") && p.expect(p.css("c2", "margin-left") + " " + p.css("c2", "transform"), "15px matrix(0.707107, 0.707107, -0.707107, 0.707107, 10, 0)"));
+
+    const std::string wide = "{ width: ['0px', '100px'] }";
+    CHECK(at(wide, "{ iterationStart: .5 }", "width", "0px") && at(wide, "{ iterationStart: .5 }", "width", "50px", 1000) && at(wide, "{ iterationStart: 1 }", "width", "100px", 1000));
+    CHECK(at(wide, "{ iterationStart: .25, iterations: 2 }", "width", "25px", 1000) && at(wide, "{ iterationStart: .5, delay: 100 }", "width", "50px", 0));
+    CHECK(at(wide, "{ iterationStart: 1.25, direction: 'alternate' }", "width", "50px", 250) && at(wide, "{ iterationStart: .3, iterations: 0 }", "width", "30px", 250));
+    CHECK(at(wide, "{ iterationStart: .3, iterations: Infinity }", "width", "80px", 12500));
+    CHECK(p.expect(p.eval("const r = []; for (const f of [() => d.animate({ width: ['1px', '2px'] }, { composite: 'x' }), () => d.animate({ width: ['1px', '2px'], composite: 'y' }, 1),"
+                          "() => { const e = new KeyframeEffect(d, null, { composite: 'add' }); e.composite = 'accumulate'; e.composite = 'zz'; return e.composite + ' ' + new KeyframeEffect(e).composite }]) try { r.push(f()) } catch (e) { r.push(e.name) } r.join()"),
+                   "TypeError,TypeError,accumulate accumulate"));
+}
+
 } // namespace
 
 void run_animation_tests() {
@@ -365,4 +402,5 @@ void run_animation_tests() {
     test_keyframes_in_shadow_trees();
     test_svg_animations();
     test_svg_animation_out_of_view();
+    test_animation_composition();
 }
