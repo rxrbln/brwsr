@@ -2047,7 +2047,8 @@ struct LayoutCtx {
     }
 
     // Width of a text item, broken at preserved newlines only
-    float text_item_width(const Node* n, const ComputedStyle& st) const {
+    float text_item_width(const Node* n) const {
+        const ComputedStyle& st = text_style(n); // not of the container when an element without a box is around it
         std::string t = !collapses_spaces(st) ? n->text : st.white_space == WhiteSpace::PreLine ? collapse_spaces_keep_newlines(n->text)
                                                                                                : trim(collapse_whitespace(n->text));
         t = apply_text_transform(std::move(t), st.text_transform);
@@ -3323,6 +3324,7 @@ struct LayoutCtx {
     }
 
     float compute_intrinsic_width_uncached(const Node* node, float max_w, int depth, bool unconstrained, bool& indep) {
+        if (node->is_text()) return text_item_width(node);
         const auto& st = style_of(node);
         if (st.display == Display::None) return 0.0f;
         if (is_pct_len(st.padding.left) || is_pct_len(st.padding.right) ||
@@ -3407,7 +3409,7 @@ struct LayoutCtx {
                 float kw = 0.0f;
                 if (k->is_text()) {
                     if (trim_view(k->text).empty()) continue;
-                    kw = text_item_width(k, st);
+                    kw = text_item_width(k);
                 } else {
                     const auto& kst = style_of(k);
                     if (kst.display == Display::None) continue;
@@ -4079,7 +4081,7 @@ struct LayoutCtx {
             fi.node = n;
             if (n->is_text()) {
                 fi.min_w = compute_min_content_width(n, content_w);
-                fi.basis = std::max(fi.min_w, std::min(content_w, text_item_width(n, st)));
+                fi.basis = std::max(fi.min_w, std::min(content_w, text_item_width(n)));
                 fi.hypo = fi.basis;
             } else {
                 const auto& cst = style_of(n);
@@ -5472,7 +5474,7 @@ struct LayoutCtx {
                 float line = 0.0f;
                 for (const Node* cn : cell.nodes) {
                     mn = std::max(mn, compute_min_content_width(cn, avail));
-                    const float w = cn->is_text() ? text_item_width(cn, st) : compute_intrinsic_width(cn, avail, 0, true);
+                    const float w = compute_intrinsic_width(cn, avail, 0, true);
                     if (cn->is_element() && is_block_level(style_of(cn).display)) { mx = std::max(mx, w); line = 0.0f; }
                     else mx = std::max(mx, line += w);
                 }

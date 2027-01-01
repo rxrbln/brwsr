@@ -2728,6 +2728,22 @@ void test_sticky() {
     CHECK(b.js_engine().eval("i.getBoundingClientRect().y", &out, &err) && out == "5");
 }
 
+// A text in a flex box or grid is as wide as in its own font, also inside of a slot or an element without a box
+void test_width_of_text_items() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:10px/1 monospace}section{width:700px}span{display:contents;font-size:40px}#w,#v{white-space:nowrap}</style>
+<i id=w style="display:inline-block;font:40px/1 monospace">abcd efgh</i><i id=v style="display:inline-block;font:30px/1 monospace">abcd efgh</i>
+<section><div class=w style="display:inline-flex"><span>abcd efgh</span></div></section>
+<section><div class=w style="display:inline-flex;flex-direction:column"><span>abcd efgh</span></div></section>
+<section><div class=w style="display:inline-grid"><span>abcd efgh</span></div></section>
+<section style="display:flex;flex-direction:column;align-items:center"><div class=v><b id=h>abcd efgh</b></div></section>
+<script>h.attachShadow({mode:'open'}).innerHTML='<style>:host{display:block}div{display:flex;flex-direction:column}slot{font-size:30px}</style><div><slot></slot></div>'</script>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval("[...document.querySelectorAll('div')].map(e => { const r = e.getBoundingClientRect(), o = window[e.className].getBoundingClientRect(); return Math.abs(r.width - o.width) < 1 && r.height == o.height }).join()", &out, &err);
+    CHECK(out == "true,true,true,true");
+}
+
 // A string ends with its line (CSS Syntax 3 4.3.5), and only its own rule or declaration is invalid. Values of Chromium
 void test_unclosed_strings() {
     Browser b(800, 600, true);
@@ -9164,6 +9180,7 @@ void run_css_tests() {
     test_replaced_gives_way();
     test_sticky();
     test_unclosed_strings();
+    test_width_of_text_items();
     test_line_break_clear();
     test_containing_block();
     test_flex_column_minimum();
