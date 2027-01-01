@@ -381,7 +381,7 @@ static void note_script(Node* n) {
     if (!is_module && !is_js_mime_type(n->attr("type"))) return; // may still get a type
     if (!has_src && n->text_content().empty()) return;
     n->script_started = true; // nor does a clone of it run
-    if (is_module || !n->has_attr("nomodule")) n->owner_doc->inserted_scripts.push_back({NodeRef(n), is_module, has_src, std::string(n->attr("src"))});
+    if (is_module || !n->has_attr("nomodule")) n->owner_doc->inserted_scripts.push_back({NodeRef(n), is_module, has_src, std::string(n->attr("src")), n->force_async || n->has_attr("async")});
 }
 
 static bool is_policy(const Node& n) {

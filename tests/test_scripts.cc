@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "file_server.h"
 
 #include <cstdio>
 #include <initializer_list>
@@ -329,9 +330,48 @@ void test_init_events() {
     }
 }
 
+// HTML 4.12.1.1: what no parser waits for loads at the same time, and runs when it is there, or in order with async = false.
+// The server answers for /late.js and /first.js once /done was asked for, which another script does when it has run.
+void test_scripts_on_arrival() {
+    const std::string js = "text/javascript", add = "var log = window.log || parent.log; function add(src, async) { const s = document.createElement('script'); s.src = src; if (async === false) s.async = false; s.onerror = () => log.push('error'); document.head.append(s); return s }";
+    const struct { const char *name, *markup, *log; } cases[] = {
+        {"one that inserts another", "<script>add('/late.js'); add('/outer.js')</script>", "outer,inner,late"},
+        {"in order", "<script>add('/first.js', false); add('/second.js', false); add('/any.js')</script>", "any,first,second"},
+        {"an error in order", "<script>add('/first.js', false); add('/none.js', false); add('/second.js', false); add('/any.js')</script>", "any,first,error,second"},
+        {"taken out again", "<script>add('/late.js').remove(); add('/any.js').remove()</script>", "any,late"},
+        {"of the markup", "<script async src=/late.js></script><script async src=/any.js></script>", "any,late"},
+        {"DOMContentLoaded", "<script>document.addEventListener('DOMContentLoaded', () => { log.push('content'); fetch('/done') }); add('/late.js')</script>", "content,late"},
+    };
+    const auto run = [&](const char* name, const std::string& page, const std::string& want, const std::string& frame) {
+        for (const bool headless : {true, false}) {
+            const FileServer server({{"/page", {"text/html", page}}, {"/frame", {"text/html", frame}}, {"/late.js", {js, "log.push('late')", "/done"}}, {"/any.js", {js, "log.push('any'); fetch('/done')"}},
+                                     {"/outer.js", {js, "log.push('outer'); add('/inner.js')"}}, {"/inner.js", {js, "log.push('inner'); fetch('/done')"}}, {"/first.js", {js, "log.push('first')", "/done"}},
+                                     {"/second.js", {js, "log.push('second')"}}, {"/done", {"text/plain", "x"}}});
+            Browser b(800, 600, headless);
+            b.navigate(server.origin + "/page");
+            std::string res, err;
+            for (int i = 0; i < 800; ++i) {
+                if (b.js_engine().eval("log.join()", &res, &err) && res.ends_with("load")) break;
+                b.tick_frame(false, 0.016f);
+                ::usleep(5000);
+            }
+            if (res != want) std::fprintf(stderr, "  %s, headless %d\n  got:  %s %s\n  want: %s\n", name, headless, res.c_str(), err.c_str(), want.c_str());
+            CHECK(res == want);
+        }
+    };
+    const std::string start = "<!doctype html><script>var log = []; addEventListener('load', () => log.push('load'));</script>", tell = "<script>" + add + "</script>";
+    for (const auto& c : cases) {
+        run(c.name, start + tell + c.markup, c.log + std::string(",load"), "");
+        run(c.name, start + "<iframe src=/frame onload=\"log.push('frame')\"></iframe>", c.log + std::string(",frame,load"), "<!doctype html>" + tell + c.markup);
+    }
+    const auto inner = [&](const char* src) { return "<iframe srcdoc=\"" + tell + "<script>add('" + src + "')</script>\"></iframe>"; };
+    run("two frames", start + inner("/late.js") + inner("/any.js"), "any,late,load", "");
+}
+
 } // namespace
 
 void run_script_tests() {
+    test_scripts_on_arrival();
     test_markup_stops_at_scripts();
     test_inserted_scripts();
     test_scripts_from_strings();
