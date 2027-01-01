@@ -1401,6 +1401,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
     };
     _js.set_module_fetcher([this, upgrade_if_csp](std::string_view url_str, std::string& out_code) -> bool {
+        if (ascii_istarts_with(url_str, "blob:"))
+            return (!_csp.active() || _csp.allows("script-src-elem", url_str, _current_url.origin(), {}, false)) && _js.resolve_blob_url(url_str, out_code);
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return false;
         Url u = Url::parse(url_str);
         upgrade_if_csp(u);

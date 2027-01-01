@@ -3641,22 +3641,6 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& code, bool fram
         frame_parser = std::make_unique<Parser>(wrapped, rt);
         prog = frame_parser->parseProgram();
     }
-    Parser& used = frame ? *frame_parser : parser;
-    for (size_t pi = 0, pn = used.pool.size(); pi < pn; ++pi) {
-        Ast& nd = used.pool[pi];
-        if (nd.kind == AstKind::DynImport) {
-            Ast* callee = used.mk(AstKind::Ident);
-            callee->str = "__rv_dyn_import";
-            Ast* spec = nd.a;
-            nd.kind = AstKind::Call;
-            nd.a = callee;
-            nd.b = nullptr;
-            nd.flag = false;
-            nd.flag2 = false;
-            nd.list.clear();
-            if (spec) nd.list.push_back(spec);
-        }
-    }
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(prog, true);
     b->inline_protos.emplace(key, p);
@@ -17950,30 +17934,12 @@ void install_global_proxy_traps(JSRuntime* rt) {
 
 // --- Standards-Conformant HTTP ES Module Loader + HTML5 Import Maps (§8.1.6.5) ---
 
-void rewrite_dyn_imports(Parser& parser) {
-    size_t n = parser.pool.size();
-    for (size_t i = 0; i < n; ++i) {
-        Ast& node = parser.pool[i];
-        if (node.kind == AstKind::DynImport) {
-            Ast* callee = parser.mk(AstKind::Ident);
-            callee->str = "__rv_dyn_import";
-            Ast* spec = node.a;
-            node.kind = AstKind::Call;
-            node.a = callee;
-            node.b = nullptr;
-            node.flag = false;
-            node.flag2 = false;
-            node.list.clear();
-            if (spec) node.list.push_back(spec);
-        }
-    }
-}
-
+// HTML 8.1.6.4: an absolute URL or a path from here; the import map knows all others
 bool is_valid_esm_specifier(std::string_view spec) {
-    if (spec.empty()) return false;
-    if (spec[0] == '.' || spec[0] == '/') return true;
-    return ascii_istarts_with(spec, "http://") || ascii_istarts_with(spec, "https://") ||
-           ascii_istarts_with(spec, "data:") || ascii_istarts_with(spec, "about:");
+    if (spec.starts_with("/") || spec.starts_with("./") || spec.starts_with("../")) return true;
+    const size_t colon = spec.find(':');
+    return colon != std::string_view::npos && colon > 0 && std::isalpha(static_cast<unsigned char>(spec[0])) &&
+           std::all_of(spec.begin(), spec.begin() + static_cast<ptrdiff_t>(colon), [](unsigned char c) { return std::isalnum(c) || c == '+' || c == '-' || c == '.'; });
 }
 
 std::string url_dir_part(std::string_view u) {
@@ -18265,11 +18231,18 @@ bool resolve_esm_specifier(DomBridge* b, std::string_view spec, std::string_view
         if (match_import_map_entry(b->import_map.imports, norm_spec, out_url)) return true;
     }
 
-    if (as_url.valid) {
-        out_url = as_url.str();
+    if (as_url.valid || ascii_istarts_with(spec, "blob:")) { // Url does not know blob:
+        out_url = std::move(norm_spec);
         return true;
     }
     return false;
+}
+
+Url document_base_url(const DomBridge& b) {
+    Url base = Url::parse(b.url);
+    const Node* el = b.doc && b.doc->root ? b.doc->base_element() : nullptr;
+    const Url own = el && !el->attr("href").empty() ? Url::resolve(base, el->attr("href")) : Url{};
+    return own.valid ? own : base;
 }
 
 JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
@@ -18297,7 +18270,6 @@ JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
 }
 
 JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override, std::string_view spec, JSVal* out_eval_ret);
-JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override, JSVal spec_val);
 
 [[gnu::noinline]] JSVal eval_wrapped_module(DomBridge* b, std::string_view src, const std::string& resolved_url,
                                             bool cache_in_map, JSVal* out_eval_ret) {
@@ -18326,9 +18298,7 @@ JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override
 
     roots[2] = make_import_meta_obj(rt, resolved_url);
 
-    // Per-module static & dynamic import closures capturing resolved_url so deferred
-    // dynamic import('./chunk.js') inside timers/callbacks/async functions always resolves
-    // relative to this module's exact URL (HTML5 §8.1.6.5).
+    // Static imports resolve relative to the URL of this module (HTML5 §8.1.6.5)
     JSClosure* mod_esm_cl = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (argc == 0) r->throwTypeError("import requires a module specifier");
         std::string cap_url = r->toString(r->curNativeCl->upvals[0]->val);
@@ -18337,13 +18307,6 @@ JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override
     }, 1);
     mod_esm_cl->upvals[0] = rt->newUpval(fromPtr(TAG_STR, rt->newString(resolved_url)));
     roots[4] = fromPtr(TAG_FUNC, mod_esm_cl);
-
-    JSClosure* mod_dyn_cl = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        std::string cap_url = r->toString(r->curNativeCl->upvals[0]->val);
-        return brwsr_dyn_import_with_base(r, cap_url, argc > 0 ? a[0] : JS_UNDEF);
-    }, 1);
-    mod_dyn_cl->upvals[0] = rt->newUpval(fromPtr(TAG_STR, rt->newString(resolved_url)));
-    roots[5] = fromPtr(TAG_FUNC, mod_dyn_cl);
 
     std::string prev_url = b->current_module_url;
     std::string prev_parse_file = rt->currentParseFile;
@@ -18360,9 +18323,9 @@ JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override
             is_tla = Compiler::hasTopLevelAwait(probe_prog);
         }
         static constexpr std::string_view kWrapAsync =
-            "(async function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import, __rv_dyn_import) {\n";
+            "(async function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import) {\n";
         static constexpr std::string_view kWrapSync =
-            "(function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import, __rv_dyn_import) {\n";
+            "(function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import) {\n";
         static constexpr const char* kIframeModParamNames[] = {
             "window", "self", "globalThis", "document", "location", "parent", "top",
             "frameElement", "history", "performance", "requestAnimationFrame", "cancelAnimationFrame",
@@ -18375,8 +18338,8 @@ JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override
             auto mod_decls = extract_top_level_decls(src, false, false);
             std::unordered_set<std::string> mod_decl_set(mod_decls.begin(), mod_decls.end());
             iframe_prefix = is_tla
-                ? "(async function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import, __rv_dyn_import"
-                : "(function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import, __rv_dyn_import";
+                ? "(async function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import"
+                : "(function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import";
             for (int pi = 0; pi < 23; ++pi) {
                 if (mod_decl_set.count(kIframeModParamNames[pi])) continue;
                 kept_iframe_params.push_back(pi);
@@ -18397,7 +18360,6 @@ JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override
         Parser parser(wrapped, rt);
         Ast* prog = parser.parseProgram();
         const bool has_import_kw = (src.find("import") != std::string_view::npos);
-        if (has_import_kw) rewrite_dyn_imports(parser);
 
         // Batch-prefetch static ESM dependency URLs in parallel before module evaluation
         if (b->module_batch_prefetcher && *b->module_batch_prefetcher &&
@@ -18480,7 +18442,6 @@ JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override
             args[nargs++] = fromPtr(TAG_STR, rt->newString(mod_dir));
             args[nargs++] = roots[2];
             args[nargs++] = roots[4];
-            args[nargs++] = roots[5];
             for (int pi : kept_iframe_params) {
                 args[nargs++] = kIframeModPropNames[pi]
                     ? rt->getProp(args[33], rt->internProp(kIframeModPropNames[pi]))
@@ -18491,7 +18452,7 @@ JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override
             set_hook_pid(b, rt, pid_active_own, args[32]);
             rt->gcTop = gf_args.prev;
         } else {
-            JSVal args[8] = {
+            JSVal args[7] = {
                 roots[0],
                 JS_UNDEF,
                 roots[1],
@@ -18499,13 +18460,12 @@ JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override
                 JS_UNDEF,
                 roots[2],
                 roots[4],
-                roots[5],
             };
-            GcFrame gf_args{rt->gcTop, args, 8};
+            GcFrame gf_args{rt->gcTop, args, 7};
             rt->gcTop = &gf_args;
             args[3] = fromPtr(TAG_STR, rt->newString(resolved_url));
             args[4] = fromPtr(TAG_STR, rt->newString(mod_dir));
-            eval_ret = rt->call(roots[3], roots[0], args, 8);
+            eval_ret = rt->call(roots[3], roots[0], args, 7);
             rt->gcTop = gf_args.prev;
         }
         rt->errTop = ef.prev;
@@ -18537,7 +18497,7 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
         : (!b ? std::string{} : (b->current_module_url.empty() ? b->url : b->current_module_url));
     std::string resolved_url;
     if (!b || !b->module_cache || !resolve_esm_specifier(b, spec, base_url, resolved_url)) {
-        rt->throwVal(rt->newErrorObj("Error", "Cannot find module '" + std::string(spec) + "'"));
+        rt->throwTypeError("Failed to resolve module specifier '" + std::string(spec) + "'");
     }
 
     std::string cache_key = (b->current_iframe_id != 0 && isTag(b->current_iframe_win, TAG_OBJ))
@@ -18558,7 +18518,7 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
     if (b->module_load_count >= kMaxLoadedModules ||
         !b->module_fetcher || !(*b->module_fetcher) ||
         !(*b->module_fetcher)(resolved_url, src)) {
-        rt->throwVal(rt->newErrorObj("Error", "Cannot find module '" + std::string(spec) + "'"));
+        rt->throwTypeError("Failed to fetch dynamically imported module: " + resolved_url);
     }
     ++b->module_load_count;
 
@@ -18632,8 +18592,11 @@ JSVal brwsr_esm_import(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
     return brwsr_esm_import_with_base(rt, std::string{}, spec, nullptr);
 }
 
-JSVal brwsr_dyn_import(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
-    return brwsr_dyn_import_with_base(rt, std::string{}, argc > 0 ? a[0] : JS_UNDEF);
+// import() in any script: relative to the file it is written in, in an inline script to the document
+JSVal brwsr_host_import(JSRuntime* rt, JSVal spec, const std::string& referrer) {
+    DomBridge* b = get_bridge(rt);
+    const bool file = ascii_istarts_with(referrer, "blob:") || (referrer.find(':') != std::string::npos && Url::parse(referrer).valid);
+    return brwsr_dyn_import_with_base(rt, file || !b ? referrer : document_base_url(*b).str(), spec);
 }
 
 static std::string collect_inner_text(const Node* root) {
@@ -18747,16 +18710,7 @@ static std::string resolve_doc_url(DomBridge* br, std::string_view raw) {
         }
     }
     if (!br) return std::string(raw);
-    Url base = Url::parse(br->url);
-    if (br->doc && br->doc->root) {
-        if (const Node* base_el = br->doc->base_element()) {
-            std::string_view bh = base_el->attr("href");
-            if (!bh.empty()) {
-                Url bu = Url::resolve(base, bh);
-                if (bu.valid) base = std::move(bu);
-            }
-        }
-    }
+    const Url base = document_base_url(*br);
     if (!base.valid) return std::string(raw);
     Url resolved = Url::resolve(base, raw);
     return resolved.valid ? resolved.str() : std::string(raw);
@@ -20496,7 +20450,6 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     if (setjmp(ef.env) == 0) {
         Parser parser(wrapped, r_vol);
         Ast* prog = parser.parseProgram();
-        if (wrapped.find("import") != std::string::npos) rewrite_dyn_imports(parser);
         Compiler comp(*r_vol);
         JSProto* p = comp.compileProgram(prog, true);
         JSClosure* outer = r_vol->newClosure(p);
@@ -21082,7 +21035,7 @@ void init_dom_bindings(DomBridge* b) {
     b->module_cache->flags |= GC_PIN;
     ObjSlabPool::markSlow(b->module_cache);
     rt->globals[rt->internGlobal("__rv_esm_import")] = make_native_fn(rt, brwsr_esm_import, "__rv_esm_import");
-    rt->globals[rt->internGlobal("__rv_dyn_import")] = make_native_fn(rt, brwsr_dyn_import, "__rv_dyn_import");
+    rt->hostImport = brwsr_host_import;
     // (context, markup): a fragment with what the markup is inside of the context; <body> without one and for <html>
     set_hook(b, rt, "__brwsr_parse_fragment", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -26763,7 +26716,6 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         std::string_view code_sv(code_data, code_size);
         Parser parser(code_sv, rt_ptr);
         Ast* prog = parser.parseProgram();
-        if (code_sv.find("import") != std::string_view::npos) rewrite_dyn_imports(parser);
         Compiler comp(*rt_ptr);
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
         JSClosure* cl = rt_ptr->newClosure(p);
@@ -27130,7 +27082,6 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
         if (isTag(frame_roots[3], TAG_OBJ)) set_hook_pid(b, &rt, pid_active_own, frame_roots[3]);
         Parser parser(wrapped, &rt);
         Ast* prog = parser.parseProgram();
-        if (code.find("import") != std::string_view::npos) rewrite_dyn_imports(parser);
         Compiler comp(rt);
         JSProto* p = comp.compileProgram(prog, true);
         JSClosure* outer = rt.newClosure(p);

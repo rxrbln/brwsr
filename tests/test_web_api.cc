@@ -383,6 +383,43 @@ ob.observe({ type: 'mark', buffered: true }); P.mark('c'); P.measure('no'); ob.o
                "true,true,true,true,true,true,true,true,true"));
 }
 
+// HTML 8.1.6.5: import() in any script, also in functions that are compiled when they are called first
+void test_dynamic_import() {
+    Page p("<html><head><base href='/base/'></head><body><b id=b onclick=\"got('click', import('./click.js'))\"></b></body></html>");
+    std::vector<std::string> urls;
+    p.js.set_module_fetcher([&](std::string_view url, std::string& code) {
+        urls.emplace_back(url);
+        code = "export default 'm'; export const where = import.meta.url; export const next = () => import('./next.js');";
+        return url.find("missing") == std::string_view::npos;
+    });
+    const auto run = [&](const std::string& code, const char* url) {
+        std::string err;
+        const bool ok = p.js.eval(code, nullptr, &err, url);
+        if (!ok) std::fprintf(stderr, "  %s\n", err.c_str());
+        for (int i = 0; i < 4; ++i) p.js.tick_timers(20.0);
+        return ok;
+    };
+    p.eval("var seen = {}, got = (k, v) => v.then(m => { seen[k] = m.default + ' ' + m.where; return m; }, e => { seen[k] = e.name; });");
+    std::string fill = "var fill = [";
+    for (int i = 0; i < 20000; ++i) fill += "function () { return " + std::to_string(i) + " + 1; },";
+    CHECK(run(fill + "0]; function late(s) { return import(s); } setTimeout(() => got('late', late('./late.js')).then(m => got('next', m.next())), 1);", "https://cdn.example.com/js/app.js"));
+    CHECK(p.expect("seen.late", "m https://cdn.example.com/js/late.js"));
+    CHECK(p.expect("seen.next", "m https://cdn.example.com/js/next.js"));
+    CHECK(run("got('inline', import('./in.js')); got('root', import('/r.js')); got('eval', eval(\"import('./ev.js')\")); got('fn', new Function(\"return import('./fn.js')\")()); b.click();", ""));
+    CHECK(p.expect("[seen.inline, seen.root, seen.eval, seen.fn, seen.click].join()",
+                   "m https://example.com/base/in.js,m https://example.com/r.js,m https://example.com/base/ev.js,m https://example.com/base/fn.js,m https://example.com/base/click.js"));
+    urls.clear();
+    CHECK(run("got('bare', import('fs')); got('dots', import('.x')); got('missing', import('./missing.js')); got('sym', import(Symbol())); got('throws', import({ toString() { throw new RangeError('x'); } }))", ""));
+    CHECK(p.expect("[seen.bare, seen.dots, seen.missing, seen.sym, seen.throws, typeof require, typeof __rv_dyn_import].join()", "TypeError,TypeError,TypeError,TypeError,RangeError,undefined,undefined"));
+    CHECK(urls == std::vector<std::string>{"https://example.com/base/missing.js"});
+
+    brwsr::Browser b(200, 100, true);
+    CHECK(b.load_html("<script>var got = ''; import(URL.createObjectURL(new Blob([\"export default 'blob'\"], { type: 'text/javascript' }))).then(m => got = m.default, e => got = e.message);</script>", brwsr::Url::parse("https://example.com/")));
+    for (int i = 0; i < 4; ++i) b.tick_frame(false, 0.02f);
+    std::string res;
+    CHECK(b.js_engine().eval("got", &res) && res == "blob");
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -405,4 +442,5 @@ void run_web_api_tests() {
     test_select();
     test_attribute_and_text_nodes();
     test_performance();
+    test_dynamic_import();
 }
