@@ -2,11 +2,14 @@
 """Top-100 real-world website loading, crash, JS error & visual-coverage harness for brwsr.
 
 Usage:
-  python3 tests/run_top100.py [brwsr_bin] [out_dir] [workers] [timeout_s] [filter ...]
+  python3 tests/run_top100.py [--compare old/report.json] [brwsr_bin] [out_dir] [workers] [timeout_s] [filter ...]
+
+The exit code is 1 after a crash or timeout, or if a site is worse than in the old report.
 """
 import concurrent.futures
 import json
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -99,6 +102,8 @@ def analyze_png_diversity(path):
 def run_one(args):
     name, url, brwsr_bin, out_dir, timeout_s = args
     png_path = os.path.join(out_dir, f"{name}.png")
+    if os.path.exists(png_path):
+        os.remove(png_path)  # an old picture must not count for this run
     t0 = time.perf_counter()
     cmd = [
         brwsr_bin, "--headless", "--size", "1280x800",
@@ -156,7 +161,37 @@ def run_one(args):
     return res
 
 
+def is_blank(r):
+    return r["rc"] == 0 and (r["non_bg"] < 0.02 or r["dom"].get("textLen", 0) < 20)
+
+
+def worse(old, new):
+    """What is worse than in an old result: new kinds of errors, or less than half of the content."""
+    out = []
+    if old["rc"] == 0 and new["rc"] != 0:
+        out.append("timeout" if new["timeout"] else f"ends with {new['signal'] or new['rc']}")
+    kind = re.compile(r"\b\w*Error: [^\n]{0,80}")
+    known = {k for ln in old["js_errors"] for k in kind.findall(ln)}
+    for k in dict.fromkeys(k for ln in new["js_errors"] for k in kind.findall(ln)):
+        if k not in known:
+            out.append("new " + k)
+    if new["rc"] == 0:
+        for key in ("els", "textLen"):
+            a, b = old["dom"].get(key, 0), new["dom"].get(key, 0)
+            if a >= 100 and b < a / 2:
+                out.append(f"{key} {a} -> {b}")
+        if is_blank(new) and not is_blank(old):
+            out.append("blank")
+    return out
+
+
 def main():
+    old = {}
+    if "--compare" in sys.argv:
+        i = sys.argv.index("--compare")
+        with open(sys.argv[i + 1], encoding="utf-8") as f:
+            old = {r["name"]: r for r in json.load(f)}
+        del sys.argv[i:i + 2]
     brwsr_bin = sys.argv[1] if len(sys.argv) > 1 else "./build/brwsr"
     out_dir = sys.argv[2] if len(sys.argv) > 2 else "/tmp/brwsr_top100"
     workers = int(sys.argv[3]) if len(sys.argv) > 3 else 6
@@ -179,7 +214,7 @@ def main():
             elif r["rc"] != 0:
                 tag = "CRASH:" + str(r["signal"] or r["rc"])
             else:
-                tag = "OK"
+                tag = "BLANK" if is_blank(r) else "OK"
             els = r["dom"].get("els", 0)
             txt = r["dom"].get("textLen", 0)
             print(
@@ -194,10 +229,16 @@ def main():
         json.dump(results, f, indent=2)
     crashes = [r for r in results if r["rc"] not in (0, -999)]
     timeouts = [r for r in results if r["timeout"]]
-    blank = [r for r in results if r["rc"] == 0 and (r["non_bg"] < 0.02 or r["dom"].get("textLen", 0) < 20)]
+    blank = [r for r in results if is_blank(r)]
+    errors = [r for r in results if r["js_error_count"]]
     print(f"\nDone {len(results)} sites in {total_s}s -> {report_path}")
-    print(f"Summary: OK={len(results)-len(crashes)-len(timeouts)}, CRASHES={len(crashes)}, TIMEOUTS={len(timeouts)}, LOW_CONTENT/BLANK={len(blank)}")
+    print(f"Summary: OK={len(results)-len(crashes)-len(timeouts)-len(blank)}, CRASHES={len(crashes)}, TIMEOUTS={len(timeouts)}, LOW_CONTENT/BLANK={len(blank)}, "
+          f"JS_ERRORS={sum(r['js_error_count'] for r in errors)} on {len(errors)} sites")
+    lost = [(r["name"], w) for r in sorted(results, key=lambda r: r["name"]) if r["name"] in old and (w := worse(old[r["name"]], r))]
+    for name, w in lost:
+        print(f"WORSE {name}: {'; '.join(w)}")
+    return 1 if crashes or timeouts or lost or not results else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
