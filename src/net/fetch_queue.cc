@@ -86,12 +86,14 @@ uint64_t FetchQueue::start(HttpRequest req, uint64_t owner, bool in_parts) {
 }
 
 void FetchQueue::want(uint64_t id, FetchWant what) {
-    std::lock_guard<std::mutex> lk(_mu);
+    std::unique_lock<std::mutex> lk(_mu);
     const auto it = _jobs.find(id);
     if (it == _jobs.end()) return;
-    it->second->want = what;
-    note_ready(*it->second);
+    Job& job = *it->second;
+    const bool known = job.ready != 0;
+    job.want = what;
     _taken_cv.notify_all();
+    if (note_ready(job) && !known) wake(lk); // what is here already: no thread will tell of it
 }
 
 void FetchQueue::cancel(uint64_t id, bool let_finish) {
@@ -112,7 +114,9 @@ size_t FetchQueue::poll(std::vector<FetchCompletion>& out, int wait_ms, uint64_t
     if (wait_ms > 0 && owns_job(owner))
         _ready_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return owns_job(owner, true); });
     const size_t n = take_ready(out, owner);
-    if (n > 0) _taken_cv.notify_all();
+    if (n == 0) return 0;
+    _taken_cv.notify_all();
+    if (owns_job(owner, true)) wake(lk); // more of an answer that broke off
     return n;
 }
 
