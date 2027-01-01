@@ -82,12 +82,7 @@ bool box_clip_rect(const LayoutBox& box, Rect& out_pb, CornerRadii& out_radii) {
     };
     if (clip_x && clip_y) {
         const CornerRadii outer = st.resolve_border_radii(bb.w, bb.h);
-        out_radii = {
-            std::max(0.0f, outer.tl - std::max(st.border_top, st.border_left)),
-            std::max(0.0f, outer.tr - std::max(st.border_top, st.border_right)),
-            std::max(0.0f, outer.br - std::max(st.border_bottom, st.border_right)),
-            std::max(0.0f, outer.bl - std::max(st.border_bottom, st.border_left)),
-        };
+        out_radii = outer.grown(-st.border_top, -st.border_right, -st.border_bottom, -st.border_left);
     } else {
         out_radii = CornerRadii::zero();
     }
@@ -438,8 +433,7 @@ struct FillArea {
     CornerRadii corners(FillBox which) const {
         const Rect& r = rect(which);
         const float l = r.x - border.x, t = r.y - border.y, right = border.w - r.w - l, bottom = border.h - r.h - t;
-        auto inner = [](float radius, float a, float b) { return radius > 0.0f ? std::max(0.0f, radius - std::max(a, b)) : 0.0f; };
-        return {inner(radii.tl, l, t), inner(radii.tr, right, t), inner(radii.br, right, bottom), inner(radii.bl, l, bottom)};
+        return radii.grown(-t, -right, -bottom, -l);
     }
 };
 
@@ -723,8 +717,7 @@ void add_border_layers(const DrawCmd& all, const std::array<BorderStyle, 4>& sty
         cmd.border_style = ring == Dashes ? BorderStyle::Dashed : ring == Dots ? BorderStyle::Dotted : BorderStyle::Solid;
         cmd.rect = {all.rect.x + from[3], all.rect.y + from[0], all.rect.w - from[1] - from[3], all.rect.h - from[0] - from[2]};
         if (cmd.rect.w <= 0.0f || cmd.rect.h <= 0.0f) continue;
-        const auto inner = [](float r, float a, float b) { return r > 0.0f ? std::max(0.0f, r - std::max(a, b)) : 0.0f; };
-        cmd.radii = {inner(all.radii.tl, from[0], from[3]), inner(all.radii.tr, from[0], from[1]), inner(all.radii.br, from[2], from[1]), inner(all.radii.bl, from[2], from[3])};
+        cmd.radii = all.radii.grown(-from[0], -from[1], -from[2], -from[3]);
         cmd.bt = w[0]; cmd.br = w[1]; cmd.bb = w[2]; cmd.bl = w[3];
         cmd.ct = c[0]; cmd.cr = c[1]; cmd.cb = c[2]; cmd.cl = c[3];
         out.push_back(std::move(cmd));
@@ -778,12 +771,11 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         for (auto sh = st.shadows.rbegin(); sh != st.shadows.rend(); ++sh) {
             const Rect sr{bb.x + sh->offset_x - sh->spread, bb.y + sh->offset_y - sh->spread, bb.w + sh->spread * 2.0f, bb.h + sh->spread * 2.0f};
             if (sh->inset || sh->color.transparent() || sr.empty() || (sh->blur <= 0.0f && sr == bb && sh->spread == 0.0f)) continue;
-            auto sh_r = [&](float r) { return (r > 0.0f) ? std::max(0.0f, r + sh->spread) : 0.0f; };
             DrawCmd cmd;
             cmd.op = DrawOp::ShadowRect;
             cmd.rect = sr;
             cmd.color = sh->color;
-            cmd.radii = {sh_r(radii.tl), sh_r(radii.tr), sh_r(radii.br), sh_r(radii.bl)};
+            cmd.radii = radii.grown(sh->spread);
             cmd.blur = sh->blur;
             cmd.opacity = op;
             if (!covered) {
@@ -817,13 +809,11 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             const Rect pb{bb.x + st.border_left, bb.y + st.border_top, std::max(0.0f, bb.w - st.border_left - st.border_right),
                           std::max(0.0f, bb.h - st.border_top - st.border_bottom)};
             if (!sh->inset || sh->color.transparent() || pb.empty()) continue;
-            auto inner = [](float r, float a, float b) { return r > 0.0f ? std::max(0.0f, r - std::max(a, b)) : 0.0f; };
             DrawCmd cmd;
             cmd.op = DrawOp::ShadowRect;
             cmd.rect = pb;
             cmd.color = sh->color;
-            cmd.radii = {inner(radii.tl, st.border_top, st.border_left), inner(radii.tr, st.border_top, st.border_right),
-                         inner(radii.br, st.border_bottom, st.border_right), inner(radii.bl, st.border_bottom, st.border_left)};
+            cmd.radii = radii.grown(-st.border_top, -st.border_right, -st.border_bottom, -st.border_left);
             cmd.blur = sh->blur;
             cmd.shadow_dx = sh->offset_x;
             cmd.shadow_dy = sh->offset_y;
@@ -900,12 +890,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         if (const Rect& o = cmd.object.empty() ? cb : cmd.object; cmd.image->svg_doc) cmd.image = svg_at_size(cmd.image, o.w, o.h);
         if (beyond) cmd.object = cmd.rect;
         cmd.opacity = op;
-        if (!(box.node && box.node->tag == "svg" && st.overflow_x == Overflow::Visible)) cmd.radii = {
-            std::max(0.0f, radii.tl - std::max(st.border_top, st.border_left)),
-            std::max(0.0f, radii.tr - std::max(st.border_top, st.border_right)),
-            std::max(0.0f, radii.br - std::max(st.border_bottom, st.border_right)),
-            std::max(0.0f, radii.bl - std::max(st.border_bottom, st.border_left)),
-        };
+        if (!(box.node && box.node->tag == "svg" && st.overflow_x == Overflow::Visible))
+            cmd.radii = radii.grown(-st.border_top, -st.border_right, -st.border_bottom, -st.border_left);
         // Round corners belong to the box, not to a smaller picture in it
         const Rect& o = cmd.object;
         const bool clip = cmd.radii.any() && !o.empty() && (o.x > cb.x + 0.01f || o.y > cb.y + 0.01f || o.x + o.w < cb.x + cb.w - 0.01f || o.y + o.h < cb.y + cb.h - 0.01f);
@@ -1209,9 +1195,7 @@ void paint_outline(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
     cmd.op = DrawOp::BorderRect;
     cmd.rect = {bb.x - grow, bb.y - grow, bb.w + 2.0f * grow, bb.h + 2.0f * grow};
     if (cmd.rect.w <= 0.0f || cmd.rect.h <= 0.0f) return;
-    const CornerRadii r = st.resolve_border_radii(bb.w, bb.h);
-    auto corner = [&](float v) { return v > 0.0f ? std::max(0.0f, v + grow) : 0.0f; };
-    cmd.radii = {corner(r.tl), corner(r.tr), corner(r.br), corner(r.bl)};
+    cmd.radii = st.resolve_border_radii(bb.w, bb.h).grown(grow);
     cmd.bt = cmd.br = cmd.bb = cmd.bl = st.outline_width;
     cmd.ct = cmd.cr = cmd.cb = cmd.cl = st.outline_color;
     cmd.opacity = op;

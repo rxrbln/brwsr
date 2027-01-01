@@ -218,51 +218,7 @@ struct GlBatch {
     void push_rounded_rect(Rect r, CornerRadii radii, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
         if (r.empty() || ca == 0) return;
         set_tex(0);
-
-        const CornerRadii rads = fit_radii(radii, r.w, r.h);
-        if (rads.max_radius() < 0.75f) {
-            push_quad(r.x, r.y, r.x + r.w, r.y + r.h, 0.0f, 0.0f, 0.0f, 0.0f, cr, cg, cb, ca);
-            return;
-        }
-
-        constexpr int kSegs = 6;
-        struct Corner { float cx, cy, rad, a0; };
-        Corner cs[4] = {
-            {r.x + r.w - rads.tr, r.y + rads.tr,       rads.tr, -kPi * 0.5f},
-            {r.x + r.w - rads.br, r.y + r.h - rads.br, rads.br,  0.0f},
-            {r.x + rads.bl,       r.y + r.h - rads.bl, rads.bl,  kPi * 0.5f},
-            {r.x + rads.tl,       r.y + rads.tl,       rads.tl,  kPi},
-        };
-
-        float mx = r.x + r.w * 0.5f;
-        float my = r.y + r.h * 0.5f;
-        float first_x = 0.0f, first_y = 0.0f;
-        float prev_x = 0.0f, prev_y = 0.0f;
-        bool has_prev = false;
-
-        auto emit_pt = [&](float px, float py) {
-            if (!has_prev) {
-                first_x = px;
-                first_y = py;
-                has_prev = true;
-            } else {
-                push_tri(mx, my, 0.0f, 0.0f, prev_x, prev_y, 0.0f, 0.0f, px, py, 0.0f, 0.0f, cr, cg, cb, ca);
-            }
-            prev_x = px;
-            prev_y = py;
-        };
-
-        for (int c = 0; c < 4; ++c) {
-            if (cs[c].rad < 0.5f) {
-                emit_pt(cs[c].cx, cs[c].cy);
-                continue;
-            }
-            for (int s = 0; s <= kSegs; ++s) {
-                float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
-                emit_pt(cs[c].cx + std::cos(a) * cs[c].rad, cs[c].cy + std::sin(a) * cs[c].rad);
-            }
-        }
-        push_tri(mx, my, 0.0f, 0.0f, prev_x, prev_y, 0.0f, 0.0f, first_x, first_y, 0.0f, 0.0f, cr, cg, cb, ca);
+        push_rounded_textured_rect(r, radii, 0.0f, 0.0f, 0.0f, 0.0f, cr, cg, cb, ca);
     }
 
     void push_rounded_rect(Rect r, float radius, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
@@ -272,217 +228,54 @@ struct GlBatch {
     void push_rounded_textured_rect(Rect r, CornerRadii radii, float u0, float v0, float u1, float v1,
                                     uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
         if (r.empty() || ca == 0) return;
-        const CornerRadii rads = fit_radii(radii, r.w, r.h);
+        const CornerRadii rads = radii.fitted(r.w, r.h);
         if (rads.max_radius() < 0.75f) {
             push_quad(r.x, r.y, r.x + r.w, r.y + r.h, u0, v0, u1, v1, cr, cg, cb, ca);
             return;
         }
-
-        constexpr int kSegs = 6;
-        struct Corner { float cx, cy, rad, a0; };
-        Corner cs[4] = {
-            {r.x + r.w - rads.tr, r.y + rads.tr,       rads.tr, -kPi * 0.5f},
-            {r.x + r.w - rads.br, r.y + r.h - rads.br, rads.br,  0.0f},
-            {r.x + rads.bl,       r.y + r.h - rads.bl, rads.bl,  kPi * 0.5f},
-            {r.x + rads.tl,       r.y + rads.tl,       rads.tl,  kPi},
-        };
-
         auto map_u = [&](float x) { return u0 + ((x - r.x) / r.w) * (u1 - u0); };
         auto map_v = [&](float y) { return v0 + ((y - r.y) / r.h) * (v1 - v0); };
-        float mx = r.x + r.w * 0.5f, my = r.y + r.h * 0.5f;
-        float mu = (u0 + u1) * 0.5f, mv = (v0 + v1) * 0.5f;
-        float fx = 0.0f, fy = 0.0f, fu = 0.0f, fv = 0.0f;
-        float px = 0.0f, py = 0.0f, pu = 0.0f, pv = 0.0f;
-        bool has_prev = false;
-
-        auto emit_pt = [&](float x, float y) {
-            float u = map_u(x), v = map_v(y);
-            if (!has_prev) {
-                fx = x; fy = y; fu = u; fv = v;
-                has_prev = true;
-            } else {
-                push_tri(mx, my, mu, mv, px, py, pu, pv, x, y, u, v, cr, cg, cb, ca);
-            }
-            px = x; py = y; pu = u; pv = v;
-        };
-
-        for (int c = 0; c < 4; ++c) {
-            if (cs[c].rad < 0.5f) {
-                emit_pt(cs[c].cx, cs[c].cy);
-                continue;
-            }
-            for (int s = 0; s <= kSegs; ++s) {
-                float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
-                emit_pt(cs[c].cx + std::cos(a) * cs[c].rad, cs[c].cy + std::sin(a) * cs[c].rad);
-            }
+        const float mx = r.x + r.w * 0.5f, my = r.y + r.h * 0.5f, mu = (u0 + u1) * 0.5f, mv = (v0 + v1) * 0.5f;
+        const std::vector<RingPoint> ring = rounded_ring(r, rads, r, rads);
+        for (size_t i = 0; i + 1 < ring.size(); ++i) {
+            const RingPoint &p = ring[i], &q = ring[i + 1];
+            push_tri(mx, my, mu, mv, p.ox, p.oy, map_u(p.ox), map_v(p.oy), q.ox, q.oy, map_u(q.ox), map_v(q.oy), cr, cg, cb, ca);
         }
-        push_tri(mx, my, mu, mv, px, py, pu, pv, fx, fy, fu, fv, cr, cg, cb, ca);
+    }
+
+    void push_ring(const std::vector<RingPoint>& ring, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
+        for (size_t i = 0; i + 1 < ring.size(); ++i) {
+            const RingPoint &p = ring[i], &q = ring[i + 1];
+            push_tri(p.ox, p.oy, 0.0f, 0.0f, p.ix, p.iy, 0.0f, 0.0f, q.ix, q.iy, 0.0f, 0.0f, cr, cg, cb, ca);
+            push_tri(p.ox, p.oy, 0.0f, 0.0f, q.ix, q.iy, 0.0f, 0.0f, q.ox, q.oy, 0.0f, 0.0f, cr, cg, cb, ca);
+        }
     }
 
     void push_rounded_border_dashed(Rect r, CornerRadii radii, float bw, bool dotted,
                                     uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
-        if (r.empty() || bw <= 0.0f || ca == 0) return;
+        if (ca == 0) return;
         set_tex(0);
-
-        const CornerRadii rads = fit_radii(radii, r.w, r.h);
-        Rect ir{r.x + bw, r.y + bw, std::max(0.0f, r.w - 2.0f * bw), std::max(0.0f, r.h - 2.0f * bw)};
-        const CornerRadii irads = fit_radii({std::max(0.0f, rads.tl - bw), std::max(0.0f, rads.tr - bw),
-                                             std::max(0.0f, rads.br - bw), std::max(0.0f, rads.bl - bw)},
-                                            ir.w, ir.h);
-
-        struct RingPt { float ox, oy, ix, iy; };
-        constexpr int kSegs = 6;
-        struct Corner { float ox, oy, ix, iy, rad, irad, a0; };
-        Corner cs[4] = {
-            {r.x + r.w - rads.tr, r.y + rads.tr,       ir.x + ir.w - irads.tr, ir.y + irads.tr,       rads.tr, irads.tr, -kPi * 0.5f},
-            {r.x + r.w - rads.br, r.y + r.h - rads.br, ir.x + ir.w - irads.br, ir.y + ir.h - irads.br, rads.br, irads.br, 0.0f},
-            {r.x + rads.bl,       r.y + r.h - rads.bl, ir.x + irads.bl,        ir.y + ir.h - irads.bl, rads.bl, irads.bl, kPi * 0.5f},
-            {r.x + rads.tl,       r.y + rads.tl,       ir.x + irads.tl,        ir.y + irads.tl,        rads.tl, irads.tl, kPi},
-        };
-
-        std::array<RingPt, 4 * (kSegs + 1) + 1> ring;
-        size_t ring_len = 0;
-        for (int c = 0; c < 4; ++c) {
-            if (cs[c].rad < 0.5f) {
-                ring[ring_len++] = {cs[c].ox, cs[c].oy, cs[c].ix, cs[c].iy};
-                continue;
-            }
-            for (int s = 0; s <= kSegs; ++s) {
-                float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
-                float ca_ = std::cos(a), sa_ = std::sin(a);
-                ring[ring_len++] = {cs[c].ox + ca_ * cs[c].rad, cs[c].oy + sa_ * cs[c].rad,
-                                    cs[c].ix + ca_ * cs[c].irad, cs[c].iy + sa_ * cs[c].irad};
-            }
-        }
-        ring[ring_len++] = ring[0];
-
-        const float seg_len = dotted ? std::max(1.5f, bw) : std::max(4.0f, bw * 3.0f);
-        const float period = dotted ? std::max(3.0f, bw * 2.5f) : std::max(7.0f, bw * 5.0f);
-        float dist = 0.0f;
-        for (size_t i = 0; i + 1 < ring_len; ++i) {
-            const auto& p0 = ring[i];
-            const auto& p1 = ring[i + 1];
-            float mx0 = (p0.ox + p0.ix) * 0.5f, my0 = (p0.oy + p0.iy) * 0.5f;
-            float mx1 = (p1.ox + p1.ix) * 0.5f, my1 = (p1.oy + p1.iy) * 0.5f;
-            float slen = std::hypot(mx1 - mx0, my1 - my0);
-            if (slen < 1e-4f) continue;
-
-            float pos = 0.0f;
-            while (pos < slen - 1e-4f) {
-                float phase = std::fmod(dist, period);
-                bool on = (phase < seg_len);
-                float rem = on ? (seg_len - phase) : (period - phase);
-                float take = std::min(rem, slen - pos);
-                if (on && take > 1e-4f) {
-                    float t0 = pos / slen;
-                    float t1 = (pos + take) / slen;
-                    auto lerp_pt = [](const RingPt& a, const RingPt& b, float t) -> RingPt {
-                        return {a.ox + (b.ox - a.ox) * t, a.oy + (b.oy - a.oy) * t,
-                                a.ix + (b.ix - a.ix) * t, a.iy + (b.iy - a.iy) * t};
-                    };
-                    RingPt a = lerp_pt(p0, p1, t0);
-                    RingPt b = lerp_pt(p0, p1, t1);
-                    push_tri(a.ox, a.oy, 0.0f, 0.0f, a.ix, a.iy, 0.0f, 0.0f, b.ix, b.iy, 0.0f, 0.0f, cr, cg, cb, ca);
-                    push_tri(a.ox, a.oy, 0.0f, 0.0f, b.ix, b.iy, 0.0f, 0.0f, b.ox, b.oy, 0.0f, 0.0f, cr, cg, cb, ca);
-                }
-                pos += take;
-                dist += take;
-            }
-        }
+        for (const auto& dash : rounded_border_dashes(r, radii, bw, dotted)) push_ring(dash, cr, cg, cb, ca);
     }
 
     void push_rounded_border(Rect r, CornerRadii radii, float bw, uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
         if (r.empty() || bw <= 0.0f || ca == 0) return;
         set_tex(0);
-
-        const CornerRadii rads = fit_radii(radii, r.w, r.h);
-        Rect ir{r.x + bw, r.y + bw, std::max(0.0f, r.w - 2.0f * bw), std::max(0.0f, r.h - 2.0f * bw)};
-        const CornerRadii irads = fit_radii({std::max(0.0f, rads.tl - bw), std::max(0.0f, rads.tr - bw),
-                                             std::max(0.0f, rads.br - bw), std::max(0.0f, rads.bl - bw)},
-                                            ir.w, ir.h);
-
-        constexpr int kSegs = 6;
-        struct Corner { float ox, oy, ix, iy, rad, irad, a0; };
-        Corner cs[4] = {
-            {r.x + r.w - rads.tr, r.y + rads.tr,       ir.x + ir.w - irads.tr, ir.y + irads.tr,       rads.tr, irads.tr, -kPi * 0.5f},
-            {r.x + r.w - rads.br, r.y + r.h - rads.br, ir.x + ir.w - irads.br, ir.y + ir.h - irads.br, rads.br, irads.br, 0.0f},
-            {r.x + rads.bl,       r.y + r.h - rads.bl, ir.x + irads.bl,        ir.y + ir.h - irads.bl, rads.bl, irads.bl, kPi * 0.5f},
-            {r.x + rads.tl,       r.y + rads.tl,       ir.x + irads.tl,        ir.y + irads.tl,        rads.tl, irads.tl, kPi},
-        };
-
-        float f_ox = 0.0f, f_oy = 0.0f, f_ix = 0.0f, f_iy = 0.0f;
-        float p_ox = 0.0f, p_oy = 0.0f, p_ix = 0.0f, p_iy = 0.0f;
-        bool has_prev = false;
-
-        auto emit_seg = [&](float ox, float oy, float ix, float iy) {
-            if (!has_prev) {
-                f_ox = ox; f_oy = oy; f_ix = ix; f_iy = iy;
-                has_prev = true;
-            } else {
-                push_tri(p_ox, p_oy, 0.0f, 0.0f, p_ix, p_iy, 0.0f, 0.0f, ix, iy, 0.0f, 0.0f, cr, cg, cb, ca);
-                push_tri(p_ox, p_oy, 0.0f, 0.0f, ix, iy, 0.0f, 0.0f, ox, oy, 0.0f, 0.0f, cr, cg, cb, ca);
-            }
-            p_ox = ox; p_oy = oy; p_ix = ix; p_iy = iy;
-        };
-
-        for (int c = 0; c < 4; ++c) {
-            if (cs[c].rad < 0.5f) {
-                emit_seg(cs[c].ox, cs[c].oy, cs[c].ix, cs[c].iy);
-                continue;
-            }
-            for (int s = 0; s <= kSegs; ++s) {
-                float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
-                float ca_ = std::cos(a);
-                float sa_ = std::sin(a);
-                emit_seg(cs[c].ox + ca_ * cs[c].rad, cs[c].oy + sa_ * cs[c].rad,
-                         cs[c].ix + ca_ * cs[c].irad, cs[c].iy + sa_ * cs[c].irad);
-            }
-        }
-        emit_seg(f_ox, f_oy, f_ix, f_iy);
+        const CornerRadii rads = radii.fitted(r.w, r.h);
+        const Rect in{r.x + bw, r.y + bw, std::max(0.0f, r.w - 2.0f * bw), std::max(0.0f, r.h - 2.0f * bw)};
+        push_ring(rounded_ring(r, rads, in, rads.grown(-bw).fitted(in.w, in.h)), cr, cg, cb, ca);
     }
 };
 
 void emit_rounded_rect_tris(std::vector<float>& out, Rect r, CornerRadii radii) {
     if (r.empty()) return;
-    const CornerRadii rads = fit_radii(radii, r.w, r.h);
-    if (rads.max_radius() < 0.75f) {
-        const float x0 = r.x, y0 = r.y, x1 = r.x + r.w, y1 = r.y + r.h;
-        const float q[12] = {x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1};
-        out.insert(out.end(), q, q + 12);
-        return;
-    }
-    constexpr int kSegs = 6;
-    struct Corner { float cx, cy, rad, a0; };
-    Corner cs[4] = {
-        {r.x + r.w - rads.tr, r.y + rads.tr,       rads.tr, -kPi * 0.5f},
-        {r.x + r.w - rads.br, r.y + r.h - rads.br, rads.br,  0.0f},
-        {r.x + rads.bl,       r.y + r.h - rads.bl, rads.bl,  kPi * 0.5f},
-        {r.x + rads.tl,       r.y + rads.tl,       rads.tl,  kPi},
-    };
+    const CornerRadii rads = radii.fitted(r.w, r.h);
     const float mx = r.x + r.w * 0.5f, my = r.y + r.h * 0.5f;
-    float fx = 0.0f, fy = 0.0f, px = 0.0f, py = 0.0f;
-    bool has_prev = false;
-    auto emit_pt = [&](float x, float y) {
-        if (!has_prev) {
-            fx = x; fy = y; has_prev = true;
-        } else {
-            const float tri[6] = {mx, my, px, py, x, y};
-            out.insert(out.end(), tri, tri + 6);
-        }
-        px = x; py = y;
-    };
-    for (int c = 0; c < 4; ++c) {
-        if (cs[c].rad < 0.5f) {
-            emit_pt(cs[c].cx, cs[c].cy);
-            continue;
-        }
-        for (int s = 0; s <= kSegs; ++s) {
-            float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
-            emit_pt(cs[c].cx + std::cos(a) * cs[c].rad, cs[c].cy + std::sin(a) * cs[c].rad);
-        }
+    const std::vector<RingPoint> ring = rounded_ring(r, rads, r, rads);
+    for (size_t i = 0; i + 1 < ring.size(); ++i) {
+        const float tri[6] = {mx, my, ring[i].ox, ring[i].oy, ring[i + 1].ox, ring[i + 1].oy};
+        out.insert(out.end(), tri, tri + 6);
     }
-    const float tri[6] = {mx, my, px, py, fx, fy};
-    out.insert(out.end(), tri, tri + 6);
 }
 
 void emit_clip_geo_tris(std::vector<float>& out, const ClipGeo& geo, float shift_y,
@@ -515,67 +308,11 @@ void emit_clip_geo_tris(std::vector<float>& out, const ClipGeo& geo, float shift
 }
 
 void emit_rounded_border_dashed_tris(std::vector<float>& out, Rect r, CornerRadii radii, float bw, bool dotted) {
-    if (r.empty() || bw <= 0.0f) return;
-    const CornerRadii rads = fit_radii(radii, r.w, r.h);
-    Rect ir{r.x + bw, r.y + bw, std::max(0.0f, r.w - 2.0f * bw), std::max(0.0f, r.h - 2.0f * bw)};
-    const CornerRadii irads = fit_radii({std::max(0.0f, rads.tl - bw), std::max(0.0f, rads.tr - bw),
-                                         std::max(0.0f, rads.br - bw), std::max(0.0f, rads.bl - bw)},
-                                        ir.w, ir.h);
-    struct RingPt { float ox, oy, ix, iy; };
-    constexpr int kSegs = 6;
-    struct Corner { float ox, oy, ix, iy, rad, irad, a0; };
-    Corner cs[4] = {
-        {r.x + r.w - rads.tr, r.y + rads.tr,       ir.x + ir.w - irads.tr, ir.y + irads.tr,       rads.tr, irads.tr, -kPi * 0.5f},
-        {r.x + r.w - rads.br, r.y + r.h - rads.br, ir.x + ir.w - irads.br, ir.y + ir.h - irads.br, rads.br, irads.br, 0.0f},
-        {r.x + rads.bl,       r.y + r.h - rads.bl, ir.x + irads.bl,        ir.y + ir.h - irads.bl, rads.bl, irads.bl, kPi * 0.5f},
-        {r.x + rads.tl,       r.y + rads.tl,       ir.x + irads.tl,        ir.y + irads.tl,        rads.tl, irads.tl, kPi},
-    };
-    std::array<RingPt, 4 * (kSegs + 1) + 1> ring;
-    size_t ring_len = 0;
-    for (int c = 0; c < 4; ++c) {
-        if (cs[c].rad < 0.5f) {
-            ring[ring_len++] = {cs[c].ox, cs[c].oy, cs[c].ix, cs[c].iy};
-            continue;
-        }
-        for (int s = 0; s <= kSegs; ++s) {
-            float a = cs[c].a0 + (kPi * 0.5f) * (static_cast<float>(s) / kSegs);
-            float ca_ = std::cos(a), sa_ = std::sin(a);
-            ring[ring_len++] = {cs[c].ox + ca_ * cs[c].rad, cs[c].oy + sa_ * cs[c].rad,
-                                cs[c].ix + ca_ * cs[c].irad, cs[c].iy + sa_ * cs[c].irad};
-        }
-    }
-    ring[ring_len++] = ring[0];
-    const float seg_len = dotted ? std::max(1.5f, bw) : std::max(4.0f, bw * 3.0f);
-    const float period = dotted ? std::max(3.0f, bw * 2.5f) : std::max(7.0f, bw * 5.0f);
-    float dist = 0.0f;
-    for (size_t i = 0; i + 1 < ring_len; ++i) {
-        const auto& p0 = ring[i];
-        const auto& p1 = ring[i + 1];
-        float mx0 = (p0.ox + p0.ix) * 0.5f, my0 = (p0.oy + p0.iy) * 0.5f;
-        float mx1 = (p1.ox + p1.ix) * 0.5f, my1 = (p1.oy + p1.iy) * 0.5f;
-        float slen = std::hypot(mx1 - mx0, my1 - my0);
-        if (slen < 1e-4f) continue;
-        float pos = 0.0f;
-        while (pos < slen - 1e-4f) {
-            float phase = std::fmod(dist, period);
-            bool on = (phase < seg_len);
-            float rem = on ? (seg_len - phase) : (period - phase);
-            float take = std::min(rem, slen - pos);
-            if (on && take > 1e-4f) {
-                float t0 = pos / slen;
-                float t1 = (pos + take) / slen;
-                auto lerp_pt = [](const RingPt& a, const RingPt& b, float t) -> RingPt {
-                    return {a.ox + (b.ox - a.ox) * t, a.oy + (b.oy - a.oy) * t,
-                            a.ix + (b.ix - a.ix) * t, a.iy + (b.iy - a.iy) * t};
-                };
-                RingPt a = lerp_pt(p0, p1, t0);
-                RingPt b = lerp_pt(p0, p1, t1);
-                const float q[12] = {a.ox, a.oy, a.ix, a.iy, b.ix, b.iy,
-                                     a.ox, a.oy, b.ix, b.iy, b.ox, b.oy};
-                out.insert(out.end(), q, q + 12);
-            }
-            pos += take;
-            dist += take;
+    for (const auto& dash : rounded_border_dashes(r, radii, bw, dotted)) {
+        for (size_t i = 0; i + 1 < dash.size(); ++i) {
+            const RingPoint &a = dash[i], &b = dash[i + 1];
+            const float q[12] = {a.ox, a.oy, a.ix, a.iy, b.ix, b.iy, a.ox, a.oy, b.ix, b.iy, b.ox, b.oy};
+            out.insert(out.end(), q, q + 12);
         }
     }
 }
@@ -1339,8 +1076,6 @@ struct GlRenderer::Impl {
         }
     }
 
-    static CornerRadii scaled(const CornerRadii& r, float s) { return {r.tl * s, r.tr * s, r.br * s, r.bl * s}; }
-
     // Maps command coordinates to the window. With a uniform scale, shapes are drawn in window pixels and
     // snapped to them like in the software renderer; other transforms are left to GL.
     struct View {
@@ -1579,7 +1314,7 @@ struct GlRenderer::Impl {
                 const Rect r = cmd.clip_geo ? view.map(cmd.rect) : view.snap(view.map(cmd.rect));
                 clips.push_back(rect_intersect(clips.back(), view.bounds(r)));
                 apply_scissor(clips.back(), vw, vh);
-                const CornerRadii cr = fit_radii(scaled(cmd.effective_radii(), view.scale), r.w, r.h);
+                const CornerRadii cr = cmd.effective_radii().scaled(view.scale).fitted(r.w, r.h);
                 const bool use_stencil = stencil_bits > 0 && !clips.back().empty() && stencil_depth < 250 &&
                                          (cmd.clip_geo || cr.max_radius() >= 0.5f);
                 if (use_stencil) push_stencil({r, cr, cmd.clip_geo});
@@ -1598,14 +1333,14 @@ struct GlRenderer::Impl {
                 const Rect r = view.snap(view.map(cmd.rect));
                 if (use_gpu && visible(r, clips.back())) {
                     const float s = view.scale * view.stretch;
-                    gpu_accel.draw_backdrop_blur(view.bounds(r), clips.back(), cmd.blur * s * 0.5f, scaled(cmd.effective_radii(), s), cmd.opacity);
+                    gpu_accel.draw_backdrop_blur(view.bounds(r), clips.back(), cmd.blur * s * 0.5f, cmd.effective_radii().scaled(s), cmd.opacity);
                 }
                 break;
             }
             case DrawOp::ShadowRect: {
                 const float blur = std::max(0.0f, cmd.blur) * view.scale;
                 const Rect box = view.map(cmd.rect), r = cmd.shadow_inset || blur < 1.0f ? view.snap(box) : box;
-                const CornerRadii cr = scaled(cmd.effective_radii(), view.scale);
+                const CornerRadii cr = cmd.effective_radii().scaled(view.scale);
                 if (cmd.shadow_inset) {
                     if (r.empty() || !visible(r, clips.back()) || static_cast<float>(cmd.color.a) * cmd.opacity < 0.5f) break;
                     if (use_gpu) {
@@ -1638,7 +1373,7 @@ struct GlRenderer::Impl {
                     !shadow_visible(r.w, r.h, blur, static_cast<float>(cmd.color.a) * cmd.opacity)) break;
                 const Rect cut = cmd.shadow_cut.empty() ? Rect{} : view.snap(view.map(cmd.shadow_cut));
                 if (use_gpu) {
-                    gpu_accel.draw_sdf_shadow(r, cmd.color, blur, 0.0f, cr, false, cmd.opacity, 0.0f, 0.0f, cut, scaled(cmd.shadow_cut_radii, view.scale));
+                    gpu_accel.draw_sdf_shadow(r, cmd.color, blur, 0.0f, cr, false, cmd.opacity, 0.0f, 0.0f, cut, cmd.shadow_cut_radii.scaled(view.scale));
                     break;
                 }
                 // Without shaders: what is above, below, left and right of the box
@@ -1657,22 +1392,21 @@ struct GlRenderer::Impl {
                 for (int step = 3; step >= 1; --step) {
                     float grow = blur * (static_cast<float>(step) / 3.0f);
                     Rect sr{r.x - grow, r.y - grow, r.w + grow * 2.0f, r.h + grow * 2.0f};
-                    CornerRadii gr{cr.tl + grow * 0.5f, cr.tr + grow * 0.5f,
-                                   cr.br + grow * 0.5f, cr.bl + grow * 0.5f};
-                    around(sr, gr, cmd.opacity * (0.28f / static_cast<float>(step)));
+                    around(sr, {cr.tl + grow * 0.5f, cr.tr + grow * 0.5f, cr.br + grow * 0.5f, cr.bl + grow * 0.5f,
+                                cr.tl_y + grow * 0.5f, cr.tr_y + grow * 0.5f, cr.br_y + grow * 0.5f, cr.bl_y + grow * 0.5f}, cmd.opacity * (0.28f / static_cast<float>(step)));
                 }
                 break;
             }
             case DrawOp::FillRect: {
                 const Rect r = view.snap(view.map(cmd.rect));
-                if (visible(r, clips.back())) fill(r, cmd.color, scaled(cmd.effective_radii(), view.scale), cmd.opacity);
+                if (visible(r, clips.back())) fill(r, cmd.color, cmd.effective_radii().scaled(view.scale), cmd.opacity);
                 break;
             }
             case DrawOp::Gradient: {
                 if (!cmd.gradient || cmd.gradient->stops.empty()) break;
                 const Rect r = view.snap(view.map(cmd.rect));
                 if (!visible(r, clips.back())) break;
-                const CornerRadii cr = scaled(cmd.effective_radii(), view.scale);
+                const CornerRadii cr = cmd.effective_radii().scaled(view.scale);
                 if (use_gpu) {
                     GpuGradientParams gp = *cmd.gradient;
                     gp.radii = cr;
@@ -1700,7 +1434,7 @@ struct GlRenderer::Impl {
                 if (cmd.border_style == BorderStyle::None || r.empty() || !visible(r, clip)) break;
                 const float bt = view.width(cmd.bt), br = view.width(cmd.br);
                 const float bb = view.width(cmd.bb), bl = view.width(cmd.bl);
-                const CornerRadii cr = fit_radii(scaled(cmd.effective_radii(), view.scale), r.w, r.h);
+                const CornerRadii cr = cmd.effective_radii().scaled(view.scale).fitted(r.w, r.h);
                 const bool uniform = bt > 0.0f && std::fabs(bt - br) < 0.25f && std::fabs(bt - bb) < 0.25f &&
                                      std::fabs(bt - bl) < 0.25f && cmd.ct == cmd.cr && cmd.ct == cmd.cb && cmd.ct == cmd.cl;
                 if (cmd.border_style == BorderStyle::Solid) {
@@ -1864,7 +1598,7 @@ struct GlRenderer::Impl {
                 const float* vm = view.m.v;
                 const float px_scale = view.direct ? 1.0f : !view.m.affine() ? std::max(1e-6f, view.stretch)
                                      : std::max(1e-6f, std::sqrt(std::fabs(vm[0] * vm[3] - vm[1] * vm[2])));
-                const CornerRadii cr = fit_radii(scaled(cmd.effective_radii(), view.scale), r.w, r.h);
+                const CornerRadii cr = cmd.effective_radii().scaled(view.scale).fitted(r.w, r.h);
                 const float src_per_dst = std::max(du * static_cast<float>(img_w),
                                                    dv * static_cast<float>(img_h)) / px_scale;
                 const bool mip = use_gpu && gpu_accel.has_mipmaps() && ImageSampler::level_for(src_per_dst) > 0;

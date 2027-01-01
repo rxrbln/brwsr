@@ -12,6 +12,7 @@
 #include "html/dom.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -60,25 +61,49 @@ enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap, PreLine };
 enum class Overflow : uint8_t { Visible, Hidden, Clip, Scroll, Auto };
 enum class FontFamily : uint8_t { Sans, Serif, Mono };
 
-// Independent 4-corner radii in CSS pixel order: top-left, top-right, bottom-right, bottom-left.
+// Radii of the elliptical corners of a box in pixels: top-left, top-right, bottom-right, bottom-left, first along x, then along y
 struct CornerRadii {
-    float tl = 0.0f;
-    float tr = 0.0f;
-    float br = 0.0f;
-    float bl = 0.0f;
+    float tl = 0.0f, tr = 0.0f, br = 0.0f, bl = 0.0f;
+    float tl_y = 0.0f, tr_y = 0.0f, br_y = 0.0f, bl_y = 0.0f;
 
-    static constexpr CornerRadii zero() { return {0.0f, 0.0f, 0.0f, 0.0f}; }
+    constexpr CornerRadii() = default;
+    constexpr CornerRadii(float a, float b, float c, float d) : CornerRadii(a, b, c, d, a, b, c, d) {}
+    constexpr CornerRadii(float a, float b, float c, float d, float ay, float by, float cy, float dy)
+        : tl(a), tr(b), br(c), bl(d), tl_y(ay), tr_y(by), br_y(cy), bl_y(dy) {}
+    constexpr bool operator==(const CornerRadii&) const = default;
+
+    static constexpr CornerRadii zero() { return {}; }
     static constexpr CornerRadii uniform(float r) { return {r, r, r, r}; }
-    constexpr bool any() const { return tl > 0.0f || tr > 0.0f || br > 0.0f || bl > 0.0f; }
-    constexpr float max_radius() const {
-        float m = tl > tr ? tl : tr;
-        if (br > m) m = br;
-        if (bl > m) m = bl;
-        return m;
+    constexpr bool any() const { return (tl > 0.0f && tl_y > 0.0f) || (tr > 0.0f && tr_y > 0.0f) || (br > 0.0f && br_y > 0.0f) || (bl > 0.0f && bl_y > 0.0f); }
+    constexpr float max_radius() const { return std::max({tl, tr, br, bl, tl_y, tr_y, br_y, bl_y}); }
+    constexpr CornerRadii scaled(float s) const { return {tl * s, tr * s, br * s, bl * s, tl_y * s, tr_y * s, br_y * s, bl_y * s}; }
+    // Those of a box whose sides lie further out; a square corner stays one
+    constexpr CornerRadii grown(float top, float right, float bottom, float left) const {
+        const auto corner = [](float& x, float& y, float dx, float dy) {
+            x = x > 0.0f ? x + dx : 0.0f;
+            y = y > 0.0f ? y + dy : 0.0f;
+            if (!(x > 0.0f && y > 0.0f)) x = y = 0.0f;
+        };
+        CornerRadii r = *this;
+        corner(r.tl, r.tl_y, left, top);
+        corner(r.tr, r.tr_y, right, top);
+        corner(r.br, r.br_y, right, bottom);
+        corner(r.bl, r.bl_y, left, bottom);
+        return r;
     }
-    constexpr bool is_uniform(float eps = 1e-3f) const {
-        auto eq = [eps](float a, float b) { return (a >= b ? a - b : b - a) <= eps; };
-        return eq(tl, tr) && eq(tl, br) && eq(tl, bl);
+    constexpr CornerRadii grown(float by) const { return grown(by, by, by, by); }
+    // Scaled down together until they fit into w x h (CSS Backgrounds 3, 4.5)
+    constexpr CornerRadii fitted(float w, float h) const {
+        const CornerRadii r = grown(0.0f);
+        float f = 1.0f;
+        const auto limit = [&](float sum, float len) {
+            if (sum > len) f = std::min(f, len > 0.0f ? len / sum : 0.0f);
+        };
+        limit(r.tl + r.tr, w);
+        limit(r.bl + r.br, w);
+        limit(r.tl_y + r.bl_y, h);
+        limit(r.tr_y + r.br_y, h);
+        return f < 1.0f ? r.scaled(f) : r;
     }
 };
 
@@ -253,6 +278,30 @@ struct Length {
         }
         return 0.0f;
     }
+};
+
+// border-radius, clockwise from the top left corner
+struct CornerStyle {
+    std::array<Length, 4> x, y;
+
+    CornerStyle() { x.fill(Length::px(0.0f)); y = x; }
+    bool operator==(const CornerStyle&) const = default;
+    static CornerStyle circle(float r) {
+        CornerStyle c;
+        c.x.fill(Length::px(r));
+        c.y = c.x;
+        return c;
+    }
+};
+
+// Shared by styles; empty for square corners
+struct CornerStyleRef {
+    std::shared_ptr<const CornerStyle> p;
+
+    explicit operator bool() const { return p != nullptr; }
+    CornerStyle get() const { return p ? *p : CornerStyle{}; }
+    void set(const CornerStyle& c) { p = c == CornerStyle{} ? nullptr : std::make_shared<const CornerStyle>(c); }
+    bool operator==(const CornerStyleRef& o) const { return p == o.p || (p && o.p && *p == *o.p); }
 };
 
 struct GridTrack {
@@ -523,59 +572,17 @@ struct ComputedStyle {
     BorderStyle border_bottom_style = BorderStyle::None, border_left_style = BorderStyle::None;
     uint8_t border_color_unset = 0; // in the cascade: a bit for each side, and 16 for the outline, that has the color of the text
     bool    native_frame = false;   // a control or line that the page gives no border or background: drawn in the way of the system
-    float border_radius = 0.0f;
-    bool  border_radius_pct = false;
-    float border_radius_tl = 0.0f;
-    float border_radius_tr = 0.0f;
-    float border_radius_br = 0.0f;
-    float border_radius_bl = 0.0f;
-    bool  border_radius_tl_pct = false;
-    bool  border_radius_tr_pct = false;
-    bool  border_radius_br_pct = false;
-    bool  border_radius_bl_pct = false;
+    CornerStyleRef corners; // border-radius
     float border_spacing = 0.0f, border_spacing_y = 0.0f;
     bool  border_collapse = false;
     bool  table_layout_fixed = false;
 
-    void set_border_radius_uniform(float v, bool pct = false) {
-        border_radius = border_radius_tl = border_radius_tr = border_radius_br = border_radius_bl = v;
-        border_radius_pct = border_radius_tl_pct = border_radius_tr_pct = border_radius_br_pct = border_radius_bl_pct = pct;
-    }
-
-    void sync_border_radius_scalar() {
-        border_radius = border_radius_tl;
-        border_radius_pct = border_radius_tl_pct;
-    }
-
-    // CSS Backgrounds & Borders L3 §5.1 / §5.5: resolve per-corner radii and clamp proportionally.
+    // Percentages are of the width along x and of the height along y
     CornerRadii resolve_border_radii(float w, float h) const {
-        const float ref = (w < h ? w : h) * 0.01f;
-        auto res = [&](float v, bool pct) -> float {
-            float r = pct ? (ref * v) : v;
-            return r > 0.0f ? r : 0.0f;
-        };
-        CornerRadii r{
-            res(border_radius_tl, border_radius_tl_pct),
-            res(border_radius_tr, border_radius_tr_pct),
-            res(border_radius_br, border_radius_br_pct),
-            res(border_radius_bl, border_radius_bl_pct),
-        };
-        if (!r.any()) return CornerRadii::zero();
-        float f = 1.0f;
-        auto limit = [&](float sum, float len) {
-            if (sum > len && sum > 0.0f) {
-                float s = len > 0.0f ? (len / sum) : 0.0f;
-                if (s < f) f = s;
-            }
-        };
-        limit(r.tl + r.tr, w);
-        limit(r.bl + r.br, w);
-        limit(r.tl + r.bl, h);
-        limit(r.tr + r.br, h);
-        if (f < 1.0f) {
-            r.tl *= f; r.tr *= f; r.br *= f; r.bl *= f;
-        }
-        return r;
+        if (!corners) return {};
+        const auto at = [&](const Length& l, float ref) { return l.resolve(ref, font_size, 16.0f, 0.0f, 0.0f); };
+        const CornerStyle& c = *corners.p;
+        return CornerRadii(at(c.x[0], w), at(c.x[1], w), at(c.x[2], w), at(c.x[3], w), at(c.y[0], h), at(c.y[1], h), at(c.y[2], h), at(c.y[3], h)).fitted(w, h);
     }
     float outline_width = 3.0f; // `medium`; 0 when computed without a style
     Color outline_color = Color::clear();

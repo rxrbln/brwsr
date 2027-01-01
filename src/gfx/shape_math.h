@@ -20,9 +20,27 @@ inline float sd_rounded_box(float px, float py, float hx, float hy, float r) {
     return std::min(std::max(qx, qy), 0.0f) + std::sqrt(mx * mx + my * my) - r;
 }
 
+// Distance to an ellipse with the radii rx and ry around the origin, exact for a circle.
+inline float ellipse_distance(float dx, float dy, float rx, float ry) {
+    const float ux = dx / rx, uy = dy / ry, k0 = std::sqrt(ux * ux + uy * uy);
+    if (rx == ry) return (k0 - 1.0f) * rx;
+    if (k0 < 1e-5f) return -std::min(rx, ry);
+    const float gx = ux / rx, gy = uy / ry;
+    return (k0 - 1.0f) * k0 / std::max(1e-5f, std::sqrt(gx * gx + gy * gy));
+}
+
+// A corner may reach over the middle of the box, so each is looked at.
 inline float sd_rounded_box(float px, float py, float hx, float hy, const CornerRadii& r) {
-    const float rad = px > 0.0f ? (py > 0.0f ? r.br : r.tr) : (py > 0.0f ? r.bl : r.tl);
-    return sd_rounded_box(px, py, hx, hy, std::min(rad, std::min(hx, hy)));
+    float d = std::max(std::fabs(px) - hx, std::fabs(py) - hy);
+    const auto corner = [&](float x, float y, float rx, float ry) {
+        const float qx = x - hx + rx, qy = y - hy + ry;
+        if (qx > 0.0f && qy > 0.0f && rx > 0.0f && ry > 0.0f) d = std::max(d, ellipse_distance(qx, qy, rx, ry));
+    };
+    corner(-px, -py, r.tl, r.tl_y);
+    corner(px, -py, r.tr, r.tr_y);
+    corner(px, py, r.br, r.br_y);
+    corner(-px, py, r.bl, r.bl_y);
+    return d;
 }
 
 // Moves the edges of `r` to whole pixels. Areas that are not empty keep at least one pixel.
@@ -42,9 +60,6 @@ struct ImagePlacement {
 };
 ImagePlacement place_image(const DrawCmd& cmd, const Rect& tile, const Rect& dst);
 
-// Radii that fit into w x h, scaled down together as CSS Backgrounds 3 asks for.
-CornerRadii fit_radii(const CornerRadii& r, float w, float h);
-
 // Padding box of a border: its offset from the outer centre, half size and corner radii.
 struct BorderInner {
     float ox = 0.0f, oy = 0.0f, hx = 0.0f, hy = 0.0f;
@@ -63,8 +78,11 @@ inline bool border_needs_ring(const DrawCmd& cmd, float radius) {
 Color border_color_at(const DrawCmd& cmd, float px, float py, float hx, float hy,
                       float bt, float br, float bb, float bl);
 
-// Outline of the dashes of a rounded border: outer and inner edge points of every dash.
+// Points on the outline of a rounded box and on that of the box within it.
 struct RingPoint { float ox, oy, ix, iy; };
+// The whole ring clockwise from the top right corner; the first point is also the last one.
+std::vector<RingPoint> rounded_ring(const Rect& r, const CornerRadii& radii, const Rect& in, const CornerRadii& inner);
+// The dashes of a rounded border of one width.
 std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, const CornerRadii& radii, float width, bool dotted);
 inline std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, float radius, float width, bool dotted) {
     return rounded_border_dashes(r, CornerRadii::uniform(radius), width, dotted);

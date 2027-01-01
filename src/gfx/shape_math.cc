@@ -37,19 +37,6 @@ ImagePlacement place_image(const DrawCmd& cmd, const Rect& tile, const Rect& dst
     return p;
 }
 
-CornerRadii fit_radii(const CornerRadii& r, float w, float h) {
-    CornerRadii o{std::max(0.0f, r.tl), std::max(0.0f, r.tr), std::max(0.0f, r.br), std::max(0.0f, r.bl)};
-    float f = 1.0f;
-    auto limit = [&](float sum, float len) {
-        if (sum > len) f = std::min(f, len > 0.0f ? len / sum : 0.0f);
-    };
-    limit(o.tl + o.tr, w);
-    limit(o.bl + o.br, w);
-    limit(o.tl + o.bl, h);
-    limit(o.tr + o.br, h);
-    return {o.tl * f, o.tr * f, o.br * f, o.bl * f};
-}
-
 BorderInner border_inner(const Rect& r, const CornerRadii& outer, float bt, float br, float bb, float bl) {
     BorderInner in;
     const float w = std::max(0.0f, r.w - bl - br), h = std::max(0.0f, r.h - bt - bb);
@@ -57,9 +44,7 @@ BorderInner border_inner(const Rect& r, const CornerRadii& outer, float bt, floa
     in.oy = (bt - bb) * 0.5f;
     in.hx = w * 0.5f;
     in.hy = h * 0.5f;
-    in.radii = fit_radii({std::max(0.0f, outer.tl - std::max(bt, bl)), std::max(0.0f, outer.tr - std::max(bt, br)),
-                          std::max(0.0f, outer.br - std::max(bb, br)), std::max(0.0f, outer.bl - std::max(bb, bl))},
-                         w, h);
+    in.radii = outer.grown(-bt, -br, -bb, -bl).fitted(w, h);
     return in;
 }
 
@@ -100,38 +85,37 @@ Color border_color_at(const DrawCmd& cmd, float px, float py, float hx, float hy
             clamp_u8((m.c->b * am + o.c->b * ao) / sum), clamp_u8(sum)};
 }
 
-std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, const CornerRadii& radii, float width, bool dotted) {
-    std::vector<std::vector<RingPoint>> dashes;
-    if (r.empty() || width <= 0.0f) return dashes;
+std::vector<RingPoint> rounded_ring(const Rect& r, const CornerRadii& radii, const Rect& in, const CornerRadii& inner) {
     constexpr float kHalfPi = 1.57079632679489661923f;
-    const CornerRadii cr = fit_radii(radii, r.w, r.h);
-    const Rect in{r.x + width, r.y + width, std::max(0.0f, r.w - 2.0f * width), std::max(0.0f, r.h - 2.0f * width)};
-    const CornerRadii icr = fit_radii({std::max(0.0f, cr.tl - width), std::max(0.0f, cr.tr - width),
-                                       std::max(0.0f, cr.br - width), std::max(0.0f, cr.bl - width)},
-                                      in.w, in.h);
-    const float rads[4] = {cr.tr, cr.br, cr.bl, cr.tl};
-    const float irads[4] = {icr.tr, icr.br, icr.bl, icr.tl};
-    const float corner[4][4] = {
-        {r.x + r.w - rads[0], r.y + rads[0],       in.x + in.w - irads[0], in.y + irads[0]},
-        {r.x + r.w - rads[1], r.y + r.h - rads[1], in.x + in.w - irads[1], in.y + in.h - irads[1]},
-        {r.x + rads[2],       r.y + r.h - rads[2], in.x + irads[2],        in.y + in.h - irads[2]},
-        {r.x + rads[3],       r.y + rads[3],       in.x + irads[3],        in.y + irads[3]},
+    const float x1 = r.x + r.w, y1 = r.y + r.h, ix1 = in.x + in.w, iy1 = in.y + in.h;
+    struct Corner { float rx, ry, irx, iry, x, y, ix, iy; }; // radii and centres
+    const Corner corners[4] = {
+        {radii.tr, radii.tr_y, inner.tr, inner.tr_y, x1 - radii.tr, r.y + radii.tr_y, ix1 - inner.tr, in.y + inner.tr_y},
+        {radii.br, radii.br_y, inner.br, inner.br_y, x1 - radii.br, y1 - radii.br_y, ix1 - inner.br, iy1 - inner.br_y},
+        {radii.bl, radii.bl_y, inner.bl, inner.bl_y, r.x + radii.bl, y1 - radii.bl_y, in.x + inner.bl, iy1 - inner.bl_y},
+        {radii.tl, radii.tl_y, inner.tl, inner.tl_y, r.x + radii.tl, r.y + radii.tl_y, in.x + inner.tl, in.y + inner.tl_y},
     };
     std::vector<RingPoint> ring;
-    for (int c = 0; c < 4; ++c) {
-        if (rads[c] < 0.5f) {
-            ring.push_back({corner[c][0], corner[c][1], corner[c][2], corner[c][3]});
-            continue;
-        }
-        const int segs = std::clamp(static_cast<int>(std::ceil(std::sqrt(rads[c]) * 2.0f)), 4, 64);
+    for (int i = 0; i < 4; ++i) {
+        const Corner& c = corners[i];
+        const float size = std::max(c.rx, c.ry);
+        const int segs = size < 0.5f ? 0 : std::clamp(static_cast<int>(std::ceil(std::sqrt(size) * 2.0f)), 4, 64);
         for (int s = 0; s <= segs; ++s) {
-            const float a = kHalfPi * (static_cast<float>(c - 1) + static_cast<float>(s) / static_cast<float>(segs));
+            const float a = kHalfPi * (static_cast<float>(i - 1) + (segs ? static_cast<float>(s) / static_cast<float>(segs) : 0.5f));
             const float ca = std::cos(a), sa = std::sin(a);
-            ring.push_back({corner[c][0] + ca * rads[c], corner[c][1] + sa * rads[c],
-                            corner[c][2] + ca * irads[c], corner[c][3] + sa * irads[c]});
+            ring.push_back({c.x + ca * c.rx, c.y + sa * c.ry, c.ix + ca * c.irx, c.iy + sa * c.iry});
         }
     }
     ring.push_back(ring.front());
+    return ring;
+}
+
+std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, const CornerRadii& radii, float width, bool dotted) {
+    std::vector<std::vector<RingPoint>> dashes;
+    if (r.empty() || width <= 0.0f) return dashes;
+    const CornerRadii cr = radii.fitted(r.w, r.h);
+    const Rect in{r.x + width, r.y + width, std::max(0.0f, r.w - 2.0f * width), std::max(0.0f, r.h - 2.0f * width)};
+    const std::vector<RingPoint> ring = rounded_ring(r, cr, in, cr.grown(-width).fitted(in.w, in.h));
 
     const float on = dotted ? std::max(1.5f, width) : std::max(4.0f, width * 3.0f);
     const float period = dotted ? std::max(3.0f, width * 2.5f) : std::max(7.0f, width * 5.0f);
@@ -193,22 +177,19 @@ float shadow_coverage(float px, float py, float hx, float hy, const CornerRadii&
     const float lo = std::clamp(py - 3.0f * sigma, -hy, hy), hi = std::clamp(py + 3.0f * sigma, -hy, hy);
     const float step = (hi - lo) / kRows;
     if (step <= 1e-4f) return 0.0f;
-    const float lim = std::min(hx, hy);
-    const float rtl = std::min(radii.tl, lim), rtr = std::min(radii.tr, lim);
-    const float rbr = std::min(radii.br, lim), rbl = std::min(radii.bl, lim);
     float acc = 0.0f;
     float below = erf_approx((lo - py) * inv);
     for (int k = 0; k < kRows; ++k) {
         const float y0 = lo + step * static_cast<float>(k);
         const float above = erf_approx((y0 + step - py) * inv);
         const float ym = y0 + step * 0.5f;
-        const float rl = (ym > 0.0f) ? rbl : rtl;
-        const float rr = (ym > 0.0f) ? rbr : rtr;
-        const float aym = std::fabs(ym);
-        const float cyl = std::max(0.0f, aym - (hy - rl));
-        const float cyr = std::max(0.0f, aym - (hy - rr));
-        const float ext_l = hx - rl + std::sqrt(std::max(0.0f, rl * rl - cyl * cyl));
-        const float ext_r = hx - rr + std::sqrt(std::max(0.0f, rr * rr - cyr * cyr));
+        // From the middle to the edge in this row; of the two corners of a side only one is there
+        const auto reach = [&](float rx, float ry, float y) {
+            const float c = ry > 0.0f ? std::max(0.0f, y - (hy - ry)) / ry : 0.0f;
+            return hx - rx * (1.0f - std::sqrt(std::max(0.0f, 1.0f - c * c)));
+        };
+        const float ext_l = std::min(reach(radii.tl, radii.tl_y, -ym), reach(radii.bl, radii.bl_y, ym));
+        const float ext_r = std::min(reach(radii.tr, radii.tr_y, -ym), reach(radii.br, radii.br_y, ym));
         acc += (above - below) * (erf_approx((ext_r - px) * inv) + erf_approx((ext_l + px) * inv));
         below = above;
     }

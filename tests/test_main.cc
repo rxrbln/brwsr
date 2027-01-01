@@ -279,7 +279,7 @@ void test_css_cascade() {
     auto* span = brwsr::query_selector(doc->root.get(), ".card > span");
     CHECK(box != nullptr && span != nullptr);
     CHECK(styles[box].color == brwsr::Color::rgb(0x38, 0xbd, 0xf8));
-    CHECK(styles[box].border_radius == 8.0f);
+    CHECK(styles[box].corners.get().x[0].value == 8.0f);
     CHECK(styles[box].width.value == 400.0f);
     CHECK(styles[span].font_weight == 700);
 }

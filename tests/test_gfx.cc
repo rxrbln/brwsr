@@ -1456,11 +1456,12 @@ void test_per_corner_border_radius_css() {
         const Node* n = doc->get_element_by_id(id);
         CHECK(n != nullptr);
         if (!n) return;
-        const auto& st = styles[n];
-        CHECK(std::fabs(st.border_radius_tl - tl) < 1e-3f);
-        CHECK(std::fabs(st.border_radius_tr - tr) < 1e-3f);
-        CHECK(std::fabs(st.border_radius_br - br) < 1e-3f);
-        CHECK(std::fabs(st.border_radius_bl - bl) < 1e-3f);
+        const CornerStyle corners = styles[n].corners.get();
+        CHECK((corners.x == corners.y) == (std::string_view(id) != "h"));
+        CHECK(std::fabs(corners.x[0].value - tl) < 1e-3f);
+        CHECK(std::fabs(corners.x[1].value - tr) < 1e-3f);
+        CHECK(std::fabs(corners.x[2].value - br) < 1e-3f);
+        CHECK(std::fabs(corners.x[3].value - bl) < 1e-3f);
     };
     check_r("a", 10, 10, 10, 10);
     check_r("b", 10, 4, 10, 4);
@@ -1499,6 +1500,25 @@ void test_per_corner_border_radius_pixels() {
     CHECK(p.is(99, 100, 255, 255, 255));
     CHECK(p.is(0, 139, 204, 0, 0));
     CHECK(p.is(99, 139, 204, 0, 0));
+}
+
+// CSS Backgrounds 4: corners with two different radii; (10,5) is inside of a circle but outside of the ellipse
+void test_elliptical_radius_pixels() {
+    Page p(R"HTML(<style>div{width:100px;height:40px;margin-bottom:10px;box-sizing:border-box}</style>
+        <div style="background:#006666;border-radius:50%"></div>
+        <div style="background:#006666;border:8px solid #cc0000;border-radius:50%"></div>
+        <div style="overflow:hidden;border-radius:50%"><p style="margin:0;height:40px;background:#cc0000"></p></div>
+        <div style="background:#006666;border-radius:40px 0 0 0/10px"></div>
+    )HTML", 200, 220);
+    for (const int y : {0, 50, 100}) {
+        CHECK(p.is(10, y + 5, 255, 255, 255));
+        CHECK(p.is(89, y + 34, 255, 255, 255));
+    }
+    CHECK(p.is(50, 1, 0, 102, 102) && p.is(2, 20, 0, 102, 102));
+    CHECK(p.is(4, 70, 204, 0, 0) && p.is(50, 54, 204, 0, 0));
+    CHECK(p.is(50, 60, 0, 102, 102) && p.is(12, 70, 0, 102, 102));
+    CHECK(p.is(50, 101, 204, 0, 0) && p.is(2, 120, 204, 0, 0));
+    CHECK(p.is(2, 153, 255, 255, 255) && p.is(2, 161, 0, 102, 102) && p.is(41, 150, 0, 102, 102));
 }
 
 // Shapes at fractional positions and scales look the same in both renderers.
@@ -1589,6 +1609,32 @@ void test_gl_backdrop(Both& t) {
         CHECK(t.same(0, 0, 260, 210, 8));
         CHECK(t.is(169, 90, 255, 255, 255, 40)); // nothing of the red beside the element
     }
+}
+
+void test_gl_elliptical_radii(Both& t) {
+    DisplayList dl;
+    const CornerRadii oval{50, 50, 50, 50, 20, 20, 20, 20}, mixed{40, 10, 0, 30, 10, 20, 0, 25};
+    DisplayList::fill_rect_into(dl.cmds, {10, 10, 100, 40}, Color::rgb(0, 102, 102), oval);
+    DisplayList::fill_rect_into(dl.cmds, {130, 10, 100, 50}, Color::rgb(0, 102, 102), mixed);
+    DrawCmd b;
+    b.op = DrawOp::BorderRect;
+    b.rect = {10, 70, 100, 40};
+    b.radii = oval;
+    b.bt = b.br = b.bb = b.bl = 6.0f;
+    b.ct = b.cr = b.cb = b.cl = Color::rgb(200, 40, 40);
+    dl.cmds.push_back(b);
+    b.rect = {130, 70, 100, 50};
+    b.radii = mixed;
+    b.cr = Color::rgb(0, 0, 200);
+    dl.cmds.push_back(b);
+    DisplayList::push_clip_into(dl.cmds, {10, 130, 100, 40}, oval);
+    DisplayList::fill_rect_into(dl.cmds, {10, 130, 100, 40}, Color::rgb(40, 80, 200), 0.0f);
+    DisplayList::pop_clip_into(dl.cmds);
+    t.draw(dl);
+    CHECK(t.is(20, 15, 255, 255, 255) && t.is(60, 11, 0, 102, 102));
+    CHECK(t.is(20, 75, 255, 255, 255) && t.is(60, 73, 200, 40, 40) && t.is(60, 90, 255, 255, 255));
+    CHECK(t.is(20, 135, 255, 255, 255) && t.is(60, 131, 40, 80, 200));
+    CHECK(t.same(0, 0, kGlW, 128, 8)); // the stencil of a clip has hard edges
 }
 
 void test_gl_per_corner_radii(Both& t) {
@@ -3104,6 +3150,7 @@ void run_gfx_tests() {
         test_gl_perspective(t);
         test_gl_masks(t);
         test_gl_per_corner_radii(t);
+        test_gl_elliptical_radii(t);
         test_gl_same_shapes(t);
         test_gl_backdrop(t);
         test_gl_partial_upload(t);
@@ -3113,6 +3160,7 @@ void run_gfx_tests() {
     test_rounded_clip();
     test_per_corner_border_radius_css();
     test_per_corner_border_radius_pixels();
+    test_elliptical_radius_pixels();
     test_css_svg_mask_icons();
     test_svg_viewports();
     test_svg_changes();

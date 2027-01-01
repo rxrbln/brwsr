@@ -683,6 +683,16 @@ FillStyleRef mix(const FillStyleRef& a, const FillStyleRef& b, float t, const Mi
     return {std::make_shared<const FillStyle>(std::move(out))};
 }
 
+CornerStyleRef mix(const CornerStyleRef& a, const CornerStyleRef& b, float t, const MixContext& c) {
+    const CornerStyle from = a.get(), to = b.get();
+    CornerStyle out;
+    for (std::array<Length, 4> CornerStyle::*m : {&CornerStyle::x, &CornerStyle::y})
+        for (size_t i = 0; i < 4; ++i) (out.*m)[i] = mix((from.*m)[i], (to.*m)[i], t, c);
+    CornerStyleRef ref;
+    ref.set(out);
+    return ref;
+}
+
 template <auto... M>
 void mix_members(S& out, const S& a, const S& b, float t, const MixContext& c) {
     if (t == 0.0f || t == 1.0f) ((out.*M = (t == 0.0f ? a : b).*M), ...);
@@ -1037,8 +1047,7 @@ constexpr FieldOps kOps[] = {
     field<&S::border_right>("border-right-width"),
     field<&S::border_bottom>("border-bottom-width"),
     field<&S::border_left>("border-left-width"),
-    field<&S::border_radius, &S::border_radius_pct, &S::border_radius_tl, &S::border_radius_tr, &S::border_radius_br, &S::border_radius_bl,
-          &S::border_radius_tl_pct, &S::border_radius_tr_pct, &S::border_radius_br_pct, &S::border_radius_bl_pct>("border-top-left-radius"),
+    field<&S::corners>("border-top-left-radius"),
     field<&S::outline_color>("outline-color"),
     field<&S::outline_width, &S::outline_style>("outline-width"),
     field<&S::outline_offset>("outline-offset"),

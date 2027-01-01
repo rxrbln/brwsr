@@ -1640,7 +1640,7 @@ std::string display_text(const LayoutBox& root) {
     };
     auto rect = [&](const Rect& r) { num(r.x, r.y, r.w, r.h); };
     auto color = [&](Color c) { num(c.r, c.g, c.b, c.a); };
-    auto radii = [&](const CornerRadii& r) { num(r.tl, r.tr, r.br, r.bl); };
+    auto radii = [&](const CornerRadii& r) { num(r.tl, r.tr, r.br, r.bl, r.tl_y, r.tr_y, r.br_y, r.bl_y); };
     auto dump = [&](const std::vector<DrawCmd>& cmds) {
         for (const DrawCmd& c : cmds) {
             num(static_cast<int>(c.op), c.radius, c.opacity, c.bt, c.br, c.bb, c.bl, static_cast<int>(c.border_style), c.blur, c.shadow_dx, c.shadow_dy,
@@ -1683,7 +1683,7 @@ std::string painted_text(const LayoutBox& root) {
         work.pop_back();
         const ComputedStyle& s = b.style;
         std::snprintf(buf, sizeof buf, "%u [%g %g %g %g] op%g r%g,%g o%g sh%d,%g g%zu pe%d u%d", b.node ? b.node->id : 0u, b.border_box.x, b.border_box.y,
-                      b.border_box.w, b.border_box.h, s.opacity, s.border_radius_tl, s.border_radius_br, s.outline_width, !s.shadows.empty(), s.shadows.empty() ? 0.0f : s.shadows[0].blur,
+                      b.border_box.w, b.border_box.h, s.opacity, s.corners.get().x[0].value, s.corners.get().y[2].value, s.outline_width, !s.shadows.empty(), s.shadows.empty() ? 0.0f : s.shadows[0].blur,
                       s.bg ? s.bg->images[0].gradient.stops.size() : 0u, s.pointer_events_none, s.underline);
         out += buf;
         if (s.mask) for (const FillImage& i : s.mask->images) out += " " + i.url;
@@ -7009,6 +7009,89 @@ return E.flatMap((e,i)=>R.map(r=>i+' '+r+': '+D.map(d=>{S.innerHTML=e;const n=S.
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS 2.2 17.6.1: one distance between columns, one between rows
+void test_two_border_spacings() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.b{width:100px;height:60px;background:red}table{border-collapse:separate}td{padding:0;width:10px;height:10px}</style>
+<div class=b id=r1 style="border-radius:50px/10px"></div><div class=b id=r2 style="border-radius:50%/20% 0"></div><div class=b id=r3 style="border-top-left-radius:40px 10px"></div>
+<div id=a1 style="aspect-ratio:auto 1/2;width:30px"></div><div id=a2 style="aspect-ratio:1/2 auto;width:30px"></div><img id=a3 style="aspect-ratio:auto 1/2;width:30px"><div id=a4 style="aspect-ratio:auto;width:30px"></div><div id=a5 style="aspect-ratio:0/1;width:30px"></div>
+<table id=t1 style="border-spacing:3px 7px"><tr><td><td><tr><td><td></table>
+<div id=c1 style="columns:2 100px;width:300px;column-gap:0">a b c d e f g h i</div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[];for(const e of document.querySelectorAll('[id]')){const r=e.getBoundingClientRect(),c=getComputedStyle(e);o.push(e.id+' '+[r.width,r.height]+' '+c.borderTopLeftRadius+' '+c.borderTopRightRadius+' '+c.borderSpacing)}
+o.push([[2,2],[10,2],[2,12],[45,1],[98,58]].map(([x,y])=>{const q=r1.getBoundingClientRect();return document.elementFromPoint(q.x+x,q.y+y)===r1}).join());return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(r1 100,60 50px 10px 50px 10px 0px
+r2 100,60 50% 20% 50% 0px 0px
+r3 100,60 40px 10px 0px 0px
+a1 30,60 0px 0px 0px
+a2 30,60 0px 0px 0px
+a3 30,60 0px 0px 0px
+a4 30,0 0px 0px 0px
+a5 30,0 0px 0px 0px
+t1 29,41 0px 0px 3px 7px
+c1 300,20 0px 0px 0px
+false,false,true,true,false)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// CSS Backgrounds 4.1: border-radius with two radii for each corner
+void test_elliptical_radius_values() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:10px;background:#fff}i{display:inline-block;width:120px;height:60px;margin:8px;background:#06c;vertical-align:top}
+.b{border:8px solid #c30}.w{border:solid #c30;border-width:2px 20px 14px 6px}.c{border-style:solid;border-width:10px;border-color:#c30 #090 #906 #c90}.o{overflow:hidden}.o b{display:block;width:200px;height:100px;background:#fc0}</style>
+<i style="border-radius:50%"></i><i style="border-radius:40px/20px"></i><i style="border-radius:100% 0 0 0"></i><i style="border-radius:100% 0"></i><i style="border-radius:10px 20px 30px 40px/20px 5px"></i><i style="border-radius:60px 10px/50%"></i><br>
+<i class=b style="border-radius:50%"></i><i class=b style="border-radius:40px/20px"></i><i class=w style="border-radius:30px"></i><i class=w style="border-radius:50%"></i><i class=c style="border-radius:50%/30px"></i><i class=c style="border-radius:100% 0 0 0"></i><br>
+<i class=o style="border-radius:50%"><b></b></i><i class="o w" style="border-radius:50%"><b></b></i><i style="border-radius:50%;background:linear-gradient(90deg,red,blue)"></i><i style="border-radius:50%;box-shadow:0 0 0 6px #0a0"></i><i style="border-radius:60px/20px;box-shadow:4px 6px 12px #000"></i><i style="border-radius:50%;box-shadow:inset 0 0 10px 6px #000"></i><br>
+<i style="border-radius:50%;outline:4px solid #c0c;outline-offset:3px"></i><i style="border-radius:50%;border:6px dashed #c30"></i><i style="border-radius:50%;border:12px double #c30"></i><i style="border-radius:calc(50% - 10px)"></i><i style="border-top-left-radius:80px 30px;border-bottom-right-radius:20% 100%"></i><i style="border-radius:2em/1em 3em"></i>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const r=[];for(const e of document.querySelectorAll('i')){const c=getComputedStyle(e);r.push(c.borderRadius+' | '+c.borderTopLeftRadius+' | '+c.borderBottomRightRadius)}
+const d=document.createElement('p');document.body.append(d);for(const v of ['1px / 2px','1px 2px 3px 4px/5px','1px /','/ 1px','1px / 2px / 3px','-1px','1px 2px 3px 4px 5px','calc(10px - 20px)','auto','5%/1em']){d.style.cssText='';d.style.borderRadius=v;r.push(v+' -> '+getComputedStyle(d).borderRadius+' '+CSS.supports('border-radius',v))}
+for(const v of ['1px 2px','1px / 2px','3px','1px 2px 3px']){d.style.cssText='';d.style.borderTopLeftRadius=v;r.push(v+' -> '+getComputedStyle(d).borderTopLeftRadius+' '+CSS.supports('border-top-left-radius',v))}d.remove();return r.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(50% | 50% | 50%
+40px / 20px | 40px 20px | 40px 20px
+100% 0px 0px | 100% | 0px
+100% 0px | 100% | 100%
+10px 20px 30px 40px / 20px 5px | 10px 20px | 30px 20px
+60px 10px / 50% | 60px 50% | 60px 50%
+50% | 50% | 50%
+40px / 20px | 40px 20px | 40px 20px
+30px | 30px | 30px
+50% | 50% | 50%
+50% / 30px | 50% 30px | 50% 30px
+100% 0px 0px | 100% | 0px
+50% | 50% | 50%
+50% | 50% | 50%
+50% | 50% | 50%
+50% | 50% | 50%
+60px / 20px | 60px 20px | 60px 20px
+50% | 50% | 50%
+50% | 50% | 50%
+50% | 50% | 50%
+50% | 50% | 50%
+calc(50% - 10px) | calc(50% - 10px) | calc(50% - 10px)
+80px 0px 20% / 30px 0px 100% | 80px 30px | 20% 100%
+32px / 16px 48px | 32px 16px | 32px 16px
+1px / 2px -> 1px / 2px true
+1px 2px 3px 4px/5px -> 1px 2px 3px 4px / 5px true
+1px / -> 0px false
+/ 1px -> 0px false
+1px / 2px / 3px -> 0px false
+-1px -> 0px false
+1px 2px 3px 4px 5px -> 0px false
+calc(10px - 20px) -> 0px true
+auto -> 0px false
+5%/1em -> 5% / 16px true
+1px 2px -> 1px 2px true
+1px / 2px -> 0px false
+3px -> 3px true
+1px 2px 3px -> 0px false)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7325,6 +7408,8 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_elliptical_radius_values();
+    test_two_border_spacings();
     test_ratio_of_replaced();
     test_growing_document();
     test_focus_in_shadow_trees();

@@ -51,6 +51,10 @@ inline void fnv_mix_color(uint64_t& h, Color c) {
     fnv_mix_u32(h, packed);
 }
 
+inline void fnv_mix_radii(uint64_t& h, const CornerRadii& r) {
+    for (float v : {r.tl, r.tr, r.br, r.bl, r.tl_y, r.tr_y, r.br_y, r.bl_y}) fnv_mix_float(h, v);
+}
+
 inline void fnv_mix_rect(uint64_t& h, const Rect& r) {
     fnv_mix_float(h, r.x);
     fnv_mix_float(h, r.y);
@@ -197,11 +201,7 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
     fnv_mix_u32(h, static_cast<uint32_t>(cmd.op) + 0x300u);
     fnv_mix_rect(h, cmd.rect);
     fnv_mix_color(h, cmd.color);
-    const CornerRadii cr = cmd.effective_radii();
-    fnv_mix_float(h, cr.tl);
-    fnv_mix_float(h, cr.tr);
-    fnv_mix_float(h, cr.br);
-    fnv_mix_float(h, cr.bl);
+    fnv_mix_radii(h, cmd.effective_radii());
     fnv_mix_float(h, cmd.opacity);
 
     switch (cmd.op) {
@@ -222,8 +222,8 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         fnv_mix_float(h, cmd.shadow_dy);
         fnv_mix_float(h, cmd.shadow_spread);
         fnv_mix_u32(h, cmd.shadow_inset ? 1u : 0u);
-        for (float v : {cmd.shadow_cut.x, cmd.shadow_cut.y, cmd.shadow_cut.w, cmd.shadow_cut.h, cmd.shadow_cut_radii.tl, cmd.shadow_cut_radii.tr,
-                        cmd.shadow_cut_radii.br, cmd.shadow_cut_radii.bl}) fnv_mix_float(h, v);
+        for (float v : {cmd.shadow_cut.x, cmd.shadow_cut.y, cmd.shadow_cut.w, cmd.shadow_cut.h}) fnv_mix_float(h, v);
+        fnv_mix_radii(h, cmd.shadow_cut_radii);
         break;
     case DrawOp::BackdropBlur:
         fnv_mix_float(h, cmd.blur);
@@ -237,10 +237,7 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
             fnv_mix_float(h, g.y0);
             fnv_mix_float(h, g.x1);
             fnv_mix_float(h, g.y1);
-            fnv_mix_float(h, g.radii.tl);
-            fnv_mix_float(h, g.radii.tr);
-            fnv_mix_float(h, g.radii.br);
-            fnv_mix_float(h, g.radii.bl);
+            fnv_mix_radii(h, g.radii);
             fnv_mix_float(h, g.opacity);
             for (const GpuGradientStop& s : g.stops) {
                 fnv_mix_color(h, s.color);

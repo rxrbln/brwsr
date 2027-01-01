@@ -5292,7 +5292,7 @@ struct LayoutCtx {
         s.filters.reset();
         s.backdrop_blur = 0.0f;
         s.clip_path = ClipPath{};
-        s.set_border_radius_uniform(0.0f, false);
+        s.corners = {};
         s.position = Position::Static;
         s.z_index_auto = true;
         s.z_index = 0;
@@ -6429,7 +6429,7 @@ struct LayoutCtx {
                     box->style.*side.color = Color::rgb(100, 116, 139);
                 }
                 box->style.native_frame = false; // drawn by these values
-                box->style.set_border_radius_uniform(ascii_ieq(type, "radio") ? 7.0f : 3.0f, false);
+                box->style.corners.set(CornerStyle::circle(ascii_ieq(type, "radio") ? 7.0f : 3.0f));
                 box->style.background = node->is_checked() ? Color::rgb(37, 99, 235) : Color::white();
             } else if (node->tag == "input" && ascii_ieq(type, "range")) {
                 // HTML5 §4.10.5.1.13 Range state: track + thumb painted in paint.cc; no text runs
@@ -7189,12 +7189,27 @@ struct HitClip {
     bool clip_x = false;
     bool clip_y = false;
     bool applies_to_abs = false;
+    const LayoutBox* round = nullptr;
 };
+
+// CSS Backgrounds 3, 4.3: a pointer does not hit what is outside of the curves
+bool outside_corners(const LayoutBox& b, float px, float py) {
+    if (!b.style.corners) return false;
+    const Rect& r = b.border_box;
+    const CornerRadii c = b.style.resolve_border_radii(r.w, r.h).fitted(r.w, r.h);
+    const auto outside = [](float dx, float dy, float rx, float ry) {
+        if (dx >= rx || dy >= ry) return false;
+        const float x = 1.0f - dx / rx, y = 1.0f - dy / ry;
+        return x * x + y * y > 1.0f;
+    };
+    const float left = px - r.x, top = py - r.y, right = r.x + r.w - px, bottom = r.y + r.h - py;
+    return outside(left, top, c.tl, c.tl_y) || outside(right, top, c.tr, c.tr_y) || outside(right, bottom, c.br, c.br_y) || outside(left, bottom, c.bl, c.bl_y);
+}
 
 bool hit_clipped_by(const HitClip& c, float px, float py) {
     if (c.clip_x && (px < c.rect.x || px > c.rect.x + c.rect.w)) return true;
     if (c.clip_y && (py < c.rect.y || py > c.rect.y + c.rect.h)) return true;
-    return false;
+    return c.round && outside_corners(*c.round, px, py);
 }
 
 bool hit_box_clip(const LayoutBox& b, HitClip& out, bool is_pos) {
@@ -7208,6 +7223,7 @@ bool hit_box_clip(const LayoutBox& b, HitClip& out, bool is_pos) {
     if (!out.clip_x && !out.clip_y) return false;
     out.rect = b.border_box;
     out.applies_to_abs = is_pos;
+    out.round = out.clip_x && out.clip_y && b.style.corners ? &b : nullptr;
     return true;
 }
 
@@ -7395,7 +7411,7 @@ const Node* hit_test_self_runs(const LayoutBox& box, float px, float py, HitList
 
 const Node* hit_test_self_box(const LayoutBox& box, float px, float py, HitList* all) {
     if (!box.style.visible || box.style.pointer_events_none) return nullptr;
-    if (box.border_box.contains(px, py)) return take_hit(box.node, all);
+    if (box.border_box.contains(px, py) && !outside_corners(box, px, py)) return take_hit(box.node, all);
     return nullptr;
 }
 
@@ -7567,7 +7583,7 @@ void undecorated(ComputedStyle& s) {
     s.shadows.clear();
     s.border_top = s.border_right = s.border_bottom = s.border_left = 0.0f;
     s.padding = s.margin = Edges{};
-    s.set_border_radius_uniform(0.0f, false);
+    s.corners = {};
     s.backdrop_blur = 0.0f;
     s.clip_path = ClipPath{};
     s.clear_transform();

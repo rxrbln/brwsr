@@ -602,21 +602,32 @@ const char* kw_fs_in(ShaderDialect d)  { return (d == ShaderDialect::Glsl120) ? 
 const char* kw_tex2d(ShaderDialect d)  { return (d == ShaderDialect::Glsl120) ? "texture2D" : "texture"; }
 const char* kw_fout(ShaderDialect d)   { return (d == ShaderDialect::Glsl120) ? "gl_FragColor" : "frag_color"; }
 
-// Shared rounded-rectangle 4-corner SDF function (radii = (tl, tr, br, bl), +Y down).
+// Shared by all shapes with round corners: radii = (tl, tr, br, bl) along x and along y, +Y down.
 constexpr const char* kGlslSdfHelper =
+    // `q` from the centre of a corner; its ellipse replaces the distance to the sides and their normal
+    "void box_corner(vec2 p, vec2 half_size, vec2 side, vec2 r, inout float d, inout vec2 n) {\n"
+    "    vec2 q = p * side - half_size + r;\n"
+    "    if (q.x <= 0.0 || q.y <= 0.0 || r.x <= 0.0 || r.y <= 0.0) return;\n"
+    "    vec2 u = q / r;\n"
+    "    vec2 g = u / r;\n"
+    "    float k = length(u);\n"
+    "    float gl = max(length(g), 1e-6);\n"
+    "    float e = (k - 1.0) * k / gl;\n"
+    "    if (e > d) {\n"
+    "        d = e;\n"
+    "        n = g * side / gl;\n"
+    "    }\n"
+    "}\n"
     // Pixel coverage of a rounded box at `p` from its centre, for any scale of the transform: the distance to the edge
     // over the size of a pixel along the edge normal, which unlike the derivative of the distance is exact at corners.
-    "float box_coverage(vec2 p, vec2 half_size, vec4 radii) {\n"
-    "    vec2 r_side = (p.x > 0.0) ? radii.yz : radii.xw;\n"
-    "    float r = (p.y > 0.0) ? r_side.y : r_side.x;\n"
-    "    r = min(r, min(half_size.x, half_size.y));\n"
-    "    vec2 q = abs(p) - half_size + vec2(r);\n"
-    "    vec2 o = max(q, vec2(0.0));\n"
-    "    float len = length(o);\n"
-    "    float d = min(max(q.x, q.y), 0.0) + len - r;\n"
-    "    vec2 n = len > 0.0 ? o / len : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));\n"
-    "    if (p.x < 0.0) n.x = -n.x;\n"
-    "    if (p.y < 0.0) n.y = -n.y;\n"
+    "float box_coverage(vec2 p, vec2 half_size, vec4 rx, vec4 ry) {\n"
+    "    vec2 q = abs(p) - half_size;\n"
+    "    float d = max(q.x, q.y);\n"
+    "    vec2 n = q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);\n"
+    "    box_corner(p, half_size, vec2(-1.0, -1.0), vec2(rx.x, ry.x), d, n);\n"
+    "    box_corner(p, half_size, vec2(1.0, -1.0), vec2(rx.y, ry.y), d, n);\n"
+    "    box_corner(p, half_size, vec2(1.0, 1.0), vec2(rx.z, ry.z), d, n);\n"
+    "    box_corner(p, half_size, vec2(-1.0, 1.0), vec2(rx.w, ry.w), d, n);\n"
     "    float px = length(vec2(dot(n, dFdx(p)), dot(n, dFdy(p))));\n"
     "    return clamp(0.5 - d / max(px, 1e-4), 0.0, 1.0);\n"
     "}\n";
@@ -686,7 +697,7 @@ std::string make_sdf_fs(ShaderDialect d) {
     s += kw_fs_in(d); s += " vec2 v_center;\n";
     s += "uniform int  u_kind;\n"        // 0=fill, 1=border, 2=shadow
          "uniform vec2 u_half_size;\n"
-         "uniform vec4 u_radii;\n"       // (tl, tr, br, bl)
+         "uniform vec4 u_radii[2];\n"       // (tl, tr, br, bl)
          "uniform vec4 u_color_t;\n"     // primary fill/shadow color OR top border color
          "uniform vec4 u_color_r;\n"
          "uniform vec4 u_color_b;\n"
@@ -694,7 +705,7 @@ std::string make_sdf_fs(ShaderDialect d) {
          "uniform vec4 u_border_w;\n"    // (bt, br, bb, bl)
          "uniform vec2 u_inner_off;\n"   // inner box center offset for border
          "uniform vec2 u_inner_half;\n"  // inner box half-size of a border
-         "uniform vec4 u_inner_radii;\n" // inner box radii of a border
+         "uniform vec4 u_inner_radii[2];\n" // inner box radii of a border
          "uniform float u_sigma;\n"      // Gaussian sigma for shadow
          "uniform int   u_inset;\n"      // 0=outset shadow, 1=inset shadow
          "uniform float u_opacity;\n";
@@ -706,11 +717,11 @@ std::string make_sdf_fs(ShaderDialect d) {
          "    float t2 = t * t;\n"
          "    return sg * (1.0 - 1.0 / (t2 * t2));\n"
          "}\n"
-         "float shadow_coverage(vec2 p, vec2 hs, vec4 r, float sigma) {\n" // as in shape_math.cc
+         "float shadow_coverage(vec2 p, vec2 hs, vec4 rx, vec4 ry, float sigma) {\n" // as in shape_math.cc
          "    if (hs.x <= 0.0 || hs.y <= 0.0) return 0.0;\n"
-         "    if (sigma < 0.5) return box_coverage(p, hs, r);\n"
+         "    if (sigma < 0.5) return box_coverage(p, hs, rx, ry);\n"
          "    float inv = 0.70710678 / sigma;\n"
-         "    if (max(max(r.x, r.y), max(r.z, r.w)) < 0.5) {\n"
+         "    if (max(max(rx.x, rx.y), max(rx.z, rx.w)) < 0.5 && max(max(ry.x, ry.y), max(ry.z, ry.w)) < 0.5) {\n"
          "        return 0.25 * (erf_approx((hs.x - p.x) * inv) + erf_approx((hs.x + p.x) * inv)) *\n"
          "                      (erf_approx((hs.y - p.y) * inv) + erf_approx((hs.y + p.y) * inv));\n"
          "    }\n"
@@ -718,16 +729,16 @@ std::string make_sdf_fs(ShaderDialect d) {
          "    float hi = clamp(p.y + 3.0 * sigma, -hs.y, hs.y);\n"
          "    float row = (hi - lo) / 8.0;\n"
          "    if (row <= 1e-4) return 0.0;\n"
-         "    r = min(r, vec4(min(hs.x, hs.y)));\n"
+         "    vec4 cry = max(ry, vec4(1e-4));\n"
          "    float acc = 0.0;\n"
          "    float below = erf_approx((lo - p.y) * inv);\n"
          "    for (int k = 0; k < 8; ++k) {\n"
          "        float y0 = lo + row * float(k);\n"
          "        float above = erf_approx((y0 + row - p.y) * inv);\n"
          "        float ym = y0 + row * 0.5;\n"
-         "        vec2 rad = (ym > 0.0) ? r.wz : r.xy;\n" // left, right
-         "        vec2 cy = max(vec2(0.0), vec2(abs(ym)) - (vec2(hs.y) - rad));\n"
-         "        vec2 ext = vec2(hs.x) - rad + sqrt(max(vec2(0.0), rad * rad - cy * cy));\n"
+         "        vec4 c = max(vec4(0.0), vec4(-ym, -ym, ym, ym) - (vec4(hs.y) - ry)) / cry;\n"
+         "        vec4 ends = vec4(hs.x) - rx * (vec4(1.0) - sqrt(max(vec4(0.0), vec4(1.0) - c * c)));\n"
+         "        vec2 ext = min(ends.xy, ends.wz);\n" // left, right
          "        acc += (above - below) * (erf_approx((ext.y - p.x) * inv) + erf_approx((ext.x + p.x) * inv));\n"
          "        below = above;\n"
          "    }\n"
@@ -736,13 +747,13 @@ std::string make_sdf_fs(ShaderDialect d) {
          "void main() {\n"
          "    vec4 out_col = vec4(0.0);\n"
          "    if (u_kind == 0) {\n"
-         "        float cov = box_coverage(v_center, u_half_size, u_radii);\n"
+         "        float cov = box_coverage(v_center, u_half_size, u_radii[0], u_radii[1]);\n"
          "        out_col = vec4(u_color_t.rgb, u_color_t.a * cov * u_opacity);\n"
          "    } else if (u_kind == 1) {\n"
-         "        float cov_o = box_coverage(v_center, u_half_size, u_radii);\n"
+         "        float cov_o = box_coverage(v_center, u_half_size, u_radii[0], u_radii[1]);\n"
          "        float cov_i = 0.0;\n"
          "        if (u_inner_half.x > 0.0 && u_inner_half.y > 0.0) {\n"
-         "            cov_i = box_coverage(v_center - u_inner_off, u_inner_half, u_inner_radii);\n"
+         "            cov_i = box_coverage(v_center - u_inner_off, u_inner_half, u_inner_radii[0], u_inner_radii[1]);\n"
          "        }\n"
          "        float cov = clamp(cov_o - cov_i, 0.0, 1.0);\n"
          "        // Miter like border_color_at(): the nearer horizontal and the nearer vertical side share a one pixel ramp\n"
@@ -762,11 +773,11 @@ std::string make_sdf_fs(ShaderDialect d) {
          "    } else {\n"
          "        float sh_alpha = 0.0;\n"
          "        if (u_inset == 0) {\n"
-         "            sh_alpha = shadow_coverage(v_center, u_inner_half, u_inner_radii, u_sigma);\n"
-         "            if (u_half_size.x > 0.0) sh_alpha *= 1.0 - box_coverage(v_center - u_inner_off, u_half_size, u_radii);\n"
+         "            sh_alpha = shadow_coverage(v_center, u_inner_half, u_inner_radii[0], u_inner_radii[1], u_sigma);\n"
+         "            if (u_half_size.x > 0.0) sh_alpha *= 1.0 - box_coverage(v_center - u_inner_off, u_half_size, u_radii[0], u_radii[1]);\n"
          "        } else {\n"
-         "            float box_cov = box_coverage(v_center, u_half_size, u_radii);\n"
-         "            float hole_cov = shadow_coverage(v_center - u_inner_off, u_inner_half, u_inner_radii, u_sigma);\n"
+         "            float box_cov = box_coverage(v_center, u_half_size, u_radii[0], u_radii[1]);\n"
+         "            float hole_cov = shadow_coverage(v_center - u_inner_off, u_inner_half, u_inner_radii[0], u_inner_radii[1], u_sigma);\n"
          "            sh_alpha = box_cov * (1.0 - hole_cov);\n"
          "        }\n"
          "        out_col = vec4(u_color_t.rgb, u_color_t.a * sh_alpha * u_opacity);\n"
@@ -789,7 +800,7 @@ std::string make_gradient_fs(ShaderDialect d) {
          "uniform vec4  u_stop_colors[16];\n"
          "uniform float u_stop_pos[16];\n"
          "uniform vec2  u_half_size;\n"
-         "uniform vec4  u_radii;\n"
+         "uniform vec4  u_radii[2];\n"
          "uniform int   u_has_radii;\n"
          "uniform float u_opacity;\n";
     s += kGlslSdfHelper;
@@ -826,7 +837,7 @@ std::string make_gradient_fs(ShaderDialect d) {
          "    }\n"
          "    float cov = 1.0;\n"
          "    if (u_has_radii != 0) {\n"
-         "        cov = box_coverage(v_center, u_half_size, u_radii);\n"
+         "        cov = box_coverage(v_center, u_half_size, u_radii[0], u_radii[1]);\n"
          "    }\n"
                   "    "; s += kw_fout(d); s += " = col * (cov * u_opacity);\n"
          "}\n";
@@ -846,7 +857,7 @@ std::string make_tex_composite_fs(ShaderDialect d) {
          "uniform int   u_use_filter;\n"
          "uniform int   u_premultiplied;\n"
          "uniform vec2  u_half_size;\n"
-         "uniform vec4  u_radii;\n"
+         "uniform vec4  u_radii[2];\n"
          "uniform int   u_has_radii;\n"
          "uniform float u_opacity;\n";
     s += kGlslSdfHelper;
@@ -860,7 +871,7 @@ std::string make_tex_composite_fs(ShaderDialect d) {
          "    }\n"
          "    float cov = 1.0;\n"
          "    if (u_has_radii != 0) {\n"
-         "        cov = box_coverage(v_center, u_half_size, u_radii);\n"
+         "        cov = box_coverage(v_center, u_half_size, u_radii[0], u_radii[1]);\n"
          "    }\n"
          "    col.a *= cov * u_opacity;\n"
          "    "; s += kw_fout(d); s += " = vec4(col.rgb * col.a, col.a);\n"
@@ -988,23 +999,6 @@ void mul_mat4(float dst[16], const float a[16], const float b[16]) {
         }
     }
     std::memcpy(dst, r, sizeof(r));
-}
-
-// CSS Backgrounds & Borders 3 §5.5 proportional corner-radius clamping.
-CornerRadii clamp_css_radii(CornerRadii r, float w, float h) {
-    r.tl = std::max(0.0f, r.tl);
-    r.tr = std::max(0.0f, r.tr);
-    r.br = std::max(0.0f, r.br);
-    r.bl = std::max(0.0f, r.bl);
-    float f = 1.0f;
-    if (r.tl + r.tr > w && r.tl + r.tr > 0.0f) f = std::min(f, w / (r.tl + r.tr));
-    if (r.bl + r.br > w && r.bl + r.br > 0.0f) f = std::min(f, w / (r.bl + r.br));
-    if (r.tl + r.bl > h && r.tl + r.bl > 0.0f) f = std::min(f, h / (r.tl + r.bl));
-    if (r.tr + r.br > h && r.tr + r.br > 0.0f) f = std::min(f, h / (r.tr + r.br));
-    if (f < 1.0f) {
-        r.tl *= f; r.tr *= f; r.br *= f; r.bl *= f;
-    }
-    return r;
 }
 
 // Compute bilinear-optimized separable Gaussian kernel taps (up to kMaxBlurTaps).
@@ -1996,7 +1990,7 @@ struct GlGpuAccel::Impl {
             std::memcpy(mvp, mvp_mat, sizeof(mvp));
         }
 
-        const CornerRadii cr = clamp_css_radii(params.radii, params.dst_rect.w, params.dst_rect.h);
+        const CornerRadii cr = params.radii.fitted(params.dst_rect.w, params.dst_rect.h);
         const bool has_r = cr.any();
         const bool has_flt = !params.filter.is_identity();
 
@@ -2029,7 +2023,7 @@ struct GlGpuAccel::Impl {
         gl.Uniform1i(p_comp.use_filter, has_flt ? 1 : 0);
         gl.Uniform1i(p_comp.premultiplied, params.premultiplied ? 1 : 0);
         gl.Uniform2f(p_comp.half_size, params.dst_rect.w * 0.5f, params.dst_rect.h * 0.5f);
-        gl.Uniform4f(p_comp.radii, cr.tl, cr.tr, cr.br, cr.bl);
+        gl.Uniform4fv(p_comp.radii, 2, &cr.tl);
         gl.Uniform1i(p_comp.has_radii, has_r ? 1 : 0);
         gl.Uniform1f(p_comp.opacity, std::clamp(params.opacity, 0.0f, 1.0f));
 
@@ -2299,7 +2293,7 @@ bool GlGpuAccel::draw_sdf_rect(Rect r, Color fill, CornerRadii radii, float opac
     Impl::AutoScope scope(_impl.get());
     _impl->flush_batch();
 
-    const CornerRadii cr = clamp_css_radii(radii, r.w, r.h);
+    const CornerRadii cr = radii.fitted(r.w, r.h);
     const float pad = 1.0f;
     const auto& p = _impl->p_sdf;
     const auto& gl = _impl->gl;
@@ -2312,7 +2306,7 @@ bool GlGpuAccel::draw_sdf_rect(Rect r, Color fill, CornerRadii radii, float opac
     gl.Uniform2f(p.box_center, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
     gl.Uniform1i(p.kind, 0);
     gl.Uniform2f(p.half_size, r.w * 0.5f, r.h * 0.5f);
-    gl.Uniform4f(p.radii, cr.tl, cr.tr, cr.br, cr.bl);
+    gl.Uniform4fv(p.radii, 2, &cr.tl);
     gl.Uniform4f(p.color_t, fill.r / 255.0f, fill.g / 255.0f, fill.b / 255.0f, fill.a / 255.0f);
     gl.Uniform1f(p.opacity, std::clamp(opacity, 0.0f, 1.0f));
     _impl->draw_unit_quad();
@@ -2339,15 +2333,10 @@ bool GlGpuAccel::draw_sdf_border(Rect r, float bt, float br, float bb, float bl,
     Impl::AutoScope scope(_impl.get());
     _impl->flush_batch();
 
-    const CornerRadii outer_r = clamp_css_radii(radii, r.w, r.h);
+    const CornerRadii outer_r = radii.fitted(r.w, r.h);
     const float inner_w = std::max(0.0f, r.w - bl - br);
     const float inner_h = std::max(0.0f, r.h - bt - bb);
-    const CornerRadii inner_r = clamp_css_radii({
-        std::max(0.0f, outer_r.tl - std::max(bt, bl)),
-        std::max(0.0f, outer_r.tr - std::max(bt, br)),
-        std::max(0.0f, outer_r.br - std::max(bb, br)),
-        std::max(0.0f, outer_r.bl - std::max(bb, bl)),
-    }, inner_w, inner_h);
+    const CornerRadii inner_r = outer_r.grown(-bt, -br, -bb, -bl).fitted(inner_w, inner_h);
 
     const float pad = 1.0f;
     const auto& p = _impl->p_sdf;
@@ -2361,7 +2350,7 @@ bool GlGpuAccel::draw_sdf_border(Rect r, float bt, float br, float bb, float bl,
     gl.Uniform2f(p.box_center, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
     gl.Uniform1i(p.kind, 1);
     gl.Uniform2f(p.half_size, r.w * 0.5f, r.h * 0.5f);
-    gl.Uniform4f(p.radii, outer_r.tl, outer_r.tr, outer_r.br, outer_r.bl);
+    gl.Uniform4fv(p.radii, 2, &outer_r.tl);
     gl.Uniform4f(p.color_t, ct.r / 255.0f, ct.g / 255.0f, ct.b / 255.0f, ct.a / 255.0f);
     gl.Uniform4f(p.color_r, cr.r / 255.0f, cr.g / 255.0f, cr.b / 255.0f, cr.a / 255.0f);
     gl.Uniform4f(p.color_b, cb.r / 255.0f, cb.g / 255.0f, cb.b / 255.0f, cb.a / 255.0f);
@@ -2369,7 +2358,7 @@ bool GlGpuAccel::draw_sdf_border(Rect r, float bt, float br, float bb, float bl,
     gl.Uniform4f(p.border_w, bt, br, bb, bl);
     gl.Uniform2f(p.inner_off, (bl - br) * 0.5f, (bt - bb) * 0.5f);
     gl.Uniform2f(p.inner_half, inner_w * 0.5f, inner_h * 0.5f);
-    gl.Uniform4f(p.inner_radii, inner_r.tl, inner_r.tr, inner_r.br, inner_r.bl);
+    gl.Uniform4fv(p.inner_radii, 2, &inner_r.tl);
     gl.Uniform1f(p.opacity, std::clamp(opacity, 0.0f, 1.0f));
     _impl->draw_unit_quad();
     return true;
@@ -2390,13 +2379,8 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
 
     const float blur = std::max(0.0f, blur_radius);
     const float sigma = blur * 0.5f;
-    CornerRadii box_r = clamp_css_radii(radii, box.w, box.h);
+    CornerRadii box_r = radii.fitted(box.w, box.h);
     Rect own = box; // what u_half_size and u_radii describe
-
-    auto adjust_radius = [](float r, float delta) -> float {
-        if (r <= 0.0f && delta > 0.0f) return 0.0f;
-        return std::max(0.0f, r + delta);
-    };
 
     float sh_w = 0.0f, sh_h = 0.0f;
     CornerRadii sh_r{};
@@ -2405,28 +2389,18 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
     if (!inset) {
         sh_w = std::max(0.0f, box.w + spread * 2.0f);
         sh_h = std::max(0.0f, box.h + spread * 2.0f);
-        sh_r = clamp_css_radii({
-            adjust_radius(box_r.tl, spread),
-            adjust_radius(box_r.tr, spread),
-            adjust_radius(box_r.br, spread),
-            adjust_radius(box_r.bl, spread),
-        }, sh_w, sh_h);
+        sh_r = box_r.grown(spread).fitted(sh_w, sh_h);
         const float margin = std::ceil(sigma * 3.0f) + 1.0f;
         const float grow = std::max(0.0f, spread) + margin;
         quad = {box.x - grow, box.y - grow, box.w + grow * 2.0f, box.h + grow * 2.0f};
         own = cut;
-        box_r = clamp_css_radii(cut_radii, cut.w, cut.h);
+        box_r = cut_radii.fitted(cut.w, cut.h);
         offset_x = cut.x + cut.w * 0.5f - (box.x + box.w * 0.5f);
         offset_y = cut.y + cut.h * 0.5f - (box.y + box.h * 0.5f);
     } else {
         sh_w = std::max(0.0f, box.w - spread * 2.0f);
         sh_h = std::max(0.0f, box.h - spread * 2.0f);
-        sh_r = clamp_css_radii({
-            adjust_radius(box_r.tl, -spread),
-            adjust_radius(box_r.tr, -spread),
-            adjust_radius(box_r.br, -spread),
-            adjust_radius(box_r.bl, -spread),
-        }, sh_w, sh_h);
+        sh_r = box_r.grown(-spread).fitted(sh_w, sh_h);
         const float pad = 1.0f;
         quad = {box.x - pad, box.y - pad, box.w + pad * 2.0f, box.h + pad * 2.0f};
     }
@@ -2442,11 +2416,11 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
     gl.Uniform2f(p.box_center, box.x + box.w * 0.5f, box.y + box.h * 0.5f);
     gl.Uniform1i(p.kind, 2);
     gl.Uniform2f(p.half_size, own.w * 0.5f, own.h * 0.5f);
-    gl.Uniform4f(p.radii, box_r.tl, box_r.tr, box_r.br, box_r.bl);
+    gl.Uniform4fv(p.radii, 2, &box_r.tl);
     gl.Uniform4f(p.color_t, color.r / 255.0f, color.g / 255.0f, color.b / 255.0f, color.a / 255.0f);
     gl.Uniform2f(p.inner_off, offset_x, offset_y);
     gl.Uniform2f(p.inner_half, sh_w * 0.5f, sh_h * 0.5f);
-    gl.Uniform4f(p.inner_radii, sh_r.tl, sh_r.tr, sh_r.br, sh_r.bl);
+    gl.Uniform4fv(p.inner_radii, 2, &sh_r.tl);
     gl.Uniform1f(p.sigma, sigma);
     gl.Uniform1i(p.inset, inset ? 1 : 0);
     gl.Uniform1f(p.opacity, std::clamp(opacity, 0.0f, 1.0f));
@@ -2483,7 +2457,7 @@ bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
         pos[i] = params.stops[i].position;
     }
 
-    const CornerRadii cr = clamp_css_radii(params.radii, r.w, r.h);
+    const CornerRadii cr = params.radii.fitted(r.w, r.h);
     const bool has_r = cr.any();
     const float pad = has_r ? 1.0f : 0.0f;
 
@@ -2503,7 +2477,7 @@ bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
     gl.Uniform4fv(p.stop_colors, n, colors);
     gl.Uniform1fv(p.stop_pos, n, pos);
     gl.Uniform2f(p.half_size, r.w * 0.5f, r.h * 0.5f);
-    gl.Uniform4f(p.radii, cr.tl, cr.tr, cr.br, cr.bl);
+    gl.Uniform4fv(p.radii, 2, &cr.tl);
     gl.Uniform1i(p.has_radii, has_r ? 1 : 0);
     gl.Uniform1f(p.opacity, std::clamp(params.opacity, 0.0f, 1.0f));
     _impl->draw_unit_quad();

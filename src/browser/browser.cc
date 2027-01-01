@@ -2291,31 +2291,22 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "border-right-color")  { out = fmt_color(st.border_right_color); return true; }
         if (prop == "border-bottom-color") { out = fmt_color(st.border_bottom_color); return true; }
         if (prop == "border-left-color")   { out = fmt_color(st.border_left_color); return true; }
-        auto fmt_corner_rad = [&](float v, bool pct) {
-            return pct ? (fmt_num(v) + "%") : fmt_px(v);
-        };
-        if (prop == "border-top-left-radius")     { out = fmt_corner_rad(st.border_radius_tl, st.border_radius_tl_pct); return true; }
-        if (prop == "border-top-right-radius")    { out = fmt_corner_rad(st.border_radius_tr, st.border_radius_tr_pct); return true; }
-        if (prop == "border-bottom-right-radius") { out = fmt_corner_rad(st.border_radius_br, st.border_radius_br_pct); return true; }
-        if (prop == "border-bottom-left-radius")  { out = fmt_corner_rad(st.border_radius_bl, st.border_radius_bl_pct); return true; }
+        if (const size_t at = prop == "border-top-left-radius" ? 0 : prop == "border-top-right-radius" ? 1 : prop == "border-bottom-right-radius" ? 2 : prop == "border-bottom-left-radius" ? 3 : 4; at < 4) {
+            const CornerStyle c = st.corners.get();
+            out = fmt_len(c.x[at]);
+            if (c.y[at] != c.x[at]) out += " " + fmt_len(c.y[at]);
+            return true;
+        }
         if (prop == "border-radius") {
-            auto eq_c = [](float a, bool ap, float b, bool bp) { return ap == bp && std::fabs(a - b) < 1e-3f; };
-            std::string tl = fmt_corner_rad(st.border_radius_tl, st.border_radius_tl_pct);
-            std::string tr = fmt_corner_rad(st.border_radius_tr, st.border_radius_tr_pct);
-            std::string br = fmt_corner_rad(st.border_radius_br, st.border_radius_br_pct);
-            std::string bl = fmt_corner_rad(st.border_radius_bl, st.border_radius_bl_pct);
-            if (eq_c(st.border_radius_tl, st.border_radius_tl_pct, st.border_radius_tr, st.border_radius_tr_pct) &&
-                eq_c(st.border_radius_tl, st.border_radius_tl_pct, st.border_radius_br, st.border_radius_br_pct) &&
-                eq_c(st.border_radius_tl, st.border_radius_tl_pct, st.border_radius_bl, st.border_radius_bl_pct)) {
-                out = tl;
-            } else if (eq_c(st.border_radius_tl, st.border_radius_tl_pct, st.border_radius_br, st.border_radius_br_pct) &&
-                       eq_c(st.border_radius_tr, st.border_radius_tr_pct, st.border_radius_bl, st.border_radius_bl_pct)) {
-                out = tl + " " + tr;
-            } else if (eq_c(st.border_radius_tr, st.border_radius_tr_pct, st.border_radius_bl, st.border_radius_bl_pct)) {
-                out = tl + " " + tr + " " + br;
-            } else {
-                out = tl + " " + tr + " " + br + " " + bl;
-            }
+            const CornerStyle c = st.corners.get();
+            auto sides = [&](const std::array<Length, 4>& r) {
+                const size_t n = r[3] != r[1] ? 4 : r[2] != r[0] ? 3 : r[1] != r[0] ? 2 : 1;
+                std::string text = fmt_len(r[0]);
+                for (size_t i = 1; i < n; ++i) text += " " + fmt_len(r[i]);
+                return text;
+            };
+            out = sides(c.x);
+            if (c.y != c.x) out += " / " + sides(c.y);
             return true;
         }
         if (prop == "row-gap" || prop == "column-gap" || prop == "gap") {
