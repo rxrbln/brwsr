@@ -6,8 +6,10 @@
 
 #include "css/filter_ops.h"
 #include "css/style.h"
+#include "gfx/gpu.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace brwsr {
 
@@ -23,6 +25,9 @@ int filter_reduction(const FilterList& filters, float scale);
 // Applies the filters in order to a w x h premultiplied buffer; `scale` converts px to pixels.
 // With `repeat_edge` blurs go on beyond the buffer with its edge pixels.
 void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale, bool repeat_edge = false);
+
+// Appends the same as effects for the GPU. False if there is none for one of the filters.
+bool filter_chain(const FilterList& filters, float scale, bool repeat_edge, std::vector<gfx::Effect>& out);
 
 // Standard deviation in px of all blurs together.
 float total_blur(const FilterList& filters);

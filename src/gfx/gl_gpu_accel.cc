@@ -3,13 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/gl_gpu_accel.h"
-#include "gfx/blur.h"
+#include "gfx/gl.h"
 #include "gfx/display_index.h"
 #include "gfx/layer_ops.h"
 #include "gfx/shape_math.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -34,9 +35,6 @@ namespace brwsr {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
-
-// [0..1]x[0..1] -> [-1..1]x[-1..1]
-[[maybe_unused]] constexpr float kUnitToNdc[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, -1, -1, 0, 1};
 
 void mul_color_affine(float m_dst[16], float b_dst[4],
                       const float m_a[16], const float b_a[4],
@@ -78,6 +76,9 @@ void set_mat4_rgb(float m[16],
     m[1] = g0; m[5] = g1; m[9]  = g2;
     m[2] = b0; m[6] = b1; m[10] = b2;
 }
+
+// Making and trying the programs takes about so long, more with OpenGL in software
+constexpr double kEffectsStartMs = 50.0;
 
 } // namespace
 
@@ -222,8 +223,6 @@ constexpr GLenum kGlVertexArrayBinding             = 0x85B5u;
 
 constexpr GLenum kGlFramebuffer                    = 0x8D40u;
 constexpr GLenum kGlFramebufferBinding             = 0x8CA6u;
-constexpr GLenum kGlColorAttachment0               = 0x8CE0u;
-constexpr GLenum kGlFramebufferComplete            = 0x8CD5u;
 
 constexpr GLenum kGlTexture0                       = 0x84C0u;
 constexpr GLenum kGlActiveTexture                  = 0x84E0u;
@@ -240,7 +239,6 @@ constexpr GLenum kGlBlendSrcAlpha                  = 0x80CBu;
 constexpr int   kMaxRingQuads   = 16384; // 65536 vertices, exact uint16_t index range
 constexpr int   kMaxRingVerts   = kMaxRingQuads * 4;
 constexpr int   kMaxRingIndices = kMaxRingQuads * 6;
-constexpr int   kMaxBlurTaps    = 9;     // 9 bilinear taps = 17-texel Gaussian kernel per pass
 
 enum class ShaderDialect : uint8_t {
     None    = 0,
@@ -255,6 +253,30 @@ struct BatchVert {
     uint8_t r, g, b, a;
 };
 static_assert(sizeof(BatchVert) == 20, "BatchVert must be tightly packed 20 bytes");
+
+// Parse "M.mm..." into M*100 + mm (e.g. "3.30" -> 330, "4.30" -> 430, "1.20" -> 120)
+int parse_version_hundreds(const char* s) {
+    if (!s) return 0;
+    while (*s && (*s < '0' || *s > '9')) ++s;
+    if (!*s) return 0;
+    int major = 0;
+    while (*s >= '0' && *s <= '9') {
+        major = major * 10 + (*s - '0');
+        ++s;
+    }
+    int minor = 0;
+    if (*s == '.') {
+        ++s;
+        int digits = 0;
+        while (*s >= '0' && *s <= '9' && digits < 2) {
+            minor = minor * 10 + (*s - '0');
+            ++s;
+            ++digits;
+        }
+        if (digits == 1) minor *= 10;
+    }
+    return major * 100 + minor;
+}
 
 // Unified GL 2.0/3.3 function table (direct ::gl* on krnl, dynamic loader on Linux)
 struct GlProcs {
@@ -545,36 +567,26 @@ struct GlProcs {
                ActiveTexture;
     }
 
+    gfx::GlTable effect_table() {
+        gfx::GlTable t;
+#if defined(BRWSR_KRNL)
+#define BRWSR_LINK(result, name, args) t.name = reinterpret_cast<result(GFX_GLAPI*) args>(::gl##name);
+#else
+#define BRWSR_LINK(result, name, args) load(t.name, "gl" #name);
+#endif
+        GFX_GL_FUNCTIONS(BRWSR_LINK)
+        GFX_GL_OPTIONAL(BRWSR_LINK)
+#undef BRWSR_LINK
+        if (parse_version_hundreds(reinterpret_cast<const char*>(glGetString(GL_VERSION))) < 450) t.GetGraphicsResetStatus = nullptr;
+        return t;
+    }
+
     bool has_vao() const { return GenVertexArrays && DeleteVertexArrays && BindVertexArray; }
     bool has_fbo() const {
         return GenFramebuffers && DeleteFramebuffers && BindFramebuffer &&
                FramebufferTexture2D && CheckFramebufferStatus;
     }
 };
-
-// Parse "M.mm..." into M*100 + mm (e.g. "3.30" -> 330, "4.30" -> 430, "1.20" -> 120)
-int parse_version_hundreds(const char* s) {
-    if (!s) return 0;
-    while (*s && (*s < '0' || *s > '9')) ++s;
-    if (!*s) return 0;
-    int major = 0;
-    while (*s >= '0' && *s <= '9') {
-        major = major * 10 + (*s - '0');
-        ++s;
-    }
-    int minor = 0;
-    if (*s == '.') {
-        ++s;
-        int digits = 0;
-        while (*s >= '0' && *s <= '9' && digits < 2) {
-            minor = minor * 10 + (*s - '0');
-            ++s;
-            ++digits;
-        }
-        if (digits == 1) minor *= 10;
-    }
-    return major * 100 + minor;
-}
 
 // ============================================================================
 // Portable GLSL Source Builders (330 core / 130 / 120)
@@ -948,33 +960,6 @@ std::string make_blend_fs(ShaderDialect d) {
     return s;
 }
 
-// 5a. Two-Pass Separable Gaussian Blur Fragment Shader (9 bilinear-merged taps)
-std::string make_blur_fs(ShaderDialect d) {
-    std::string s = fs_header(d);
-    s += kw_fs_in(d); s += " vec2 v_uv;\n";
-    s += kw_fs_in(d); s += " vec2 v_local;\n";
-    s += kw_fs_in(d); s += " vec2 v_center;\n";
-    s += "uniform sampler2D u_tex;\n"
-         "uniform vec2  u_step;\n"       // (1/tex_w, 0) for H-pass, (0, 1/tex_h) for V-pass
-         "uniform vec4  u_uv_bounds;\n"  // (u_min, v_min, u_max, v_max)
-         "uniform int   u_tap_count;\n"  // 1..9
-         "uniform float u_offsets[9];\n"
-         "uniform float u_weights[9];\n"
-         "void main() {\n"
-         "    vec2 uv0 = clamp(v_uv, u_uv_bounds.xy, u_uv_bounds.zw);\n"
-         "    vec4 acc = "; s += kw_tex2d(d); s += "(u_tex, uv0) * u_weights[0];\n"
-         "    for (int i = 1; i < 9; ++i) {\n"
-         "        if (i >= u_tap_count) break;\n"
-         "        vec2 d_uv = u_step * u_offsets[i];\n"
-         "        vec2 uvp = clamp(v_uv + d_uv, u_uv_bounds.xy, u_uv_bounds.zw);\n"
-         "        vec2 uvn = clamp(v_uv - d_uv, u_uv_bounds.xy, u_uv_bounds.zw);\n"
-         "        acc += ("; s += kw_tex2d(d); s += "(u_tex, uvp) + "; s += kw_tex2d(d); s += "(u_tex, uvn)) * u_weights[i];\n"
-         "    }\n"
-         "    "; s += kw_fout(d); s += " = acc;\n"
-         "}\n";
-    return s;
-}
-
 // ============================================================================
 // Math & Geometry Helpers
 // ============================================================================
@@ -1003,45 +988,6 @@ void mul_mat4(float dst[16], const float a[16], const float b[16]) {
         }
     }
     std::memcpy(dst, r, sizeof(r));
-}
-
-// Compute bilinear-optimized separable Gaussian kernel taps (up to kMaxBlurTaps).
-void compute_gaussian_taps(float sigma, int& out_count, float offsets[kMaxBlurTaps], float weights[kMaxBlurTaps]) {
-    if (sigma < 0.25f) {
-        out_count = 1;
-        offsets[0] = 0.0f;
-        weights[0] = 1.0f;
-        return;
-    }
-    // Discrete Gaussian over [-16 .. +16], then merge pairs (2k-1, 2k) into bilinear taps
-    constexpr int kMaxDiscrete = (kMaxBlurTaps - 1) * 2; // 16
-    int radius = std::clamp(static_cast<int>(std::ceil(sigma * 3.0f)), 1, kMaxDiscrete);
-    if ((radius & 1) != 0 && radius < kMaxDiscrete) ++radius;
-
-    float g[kMaxDiscrete + 1]{};
-    const float inv_2s2 = 0.5f / (sigma * sigma);
-    float sum = 1.0f;
-    g[0] = 1.0f;
-    for (int i = 1; i <= radius; ++i) {
-        g[i] = std::exp(-static_cast<float>(i * i) * inv_2s2);
-        sum += 2.0f * g[i];
-    }
-    const float inv_sum = 1.0f / sum;
-    for (int i = 0; i <= radius; ++i) g[i] *= inv_sum;
-
-    offsets[0] = 0.0f;
-    weights[0] = g[0];
-    int n = 1;
-    for (int i = 1; i <= radius && n < kMaxBlurTaps; i += 2) {
-        const float w1 = g[i];
-        const float w2 = (i + 1 <= radius) ? g[i + 1] : 0.0f;
-        const float w = w1 + w2;
-        if (w < 1e-5f) break;
-        offsets[n] = (w1 * static_cast<float>(i) + w2 * static_cast<float>(i + 1)) / w;
-        weights[n] = w;
-        ++n;
-    }
-    out_count = n;
 }
 
 // ============================================================================
@@ -1166,13 +1112,6 @@ struct BlendProgLocs {
     GLint  tex = -1, backdrop = -1, region = -1, mode = -1, opacity = -1;
 };
 
-struct BlurFragProgLocs {
-    GLuint prog = 0;
-    GLint  mvp = -1, quad_rect = -1, uv_rect = -1, box_origin = -1, box_center = -1;
-    GLint  tex = -1, step = -1, uv_bounds = -1;
-    GLint  tap_count = -1, offsets = -1, weights = -1;
-};
-
 } // namespace
 
 // ============================================================================
@@ -1193,11 +1132,9 @@ struct GlGpuAccel::Impl {
     GradProgLocs     p_grad;
     TexCompProgLocs  p_comp;
     BlendProgLocs    p_blend;
-    BlurFragProgLocs p_blur_f;
     bool             grad_attempted = false;
     bool             comp_attempted = false;
     bool             blend_attempted = false;
-    bool             blur_f_attempted = false;
 
     // Streaming VBO + EBO + VAO for batched quads & glyphs
     GLuint                 batch_vao = 0;
@@ -1208,14 +1145,14 @@ struct GlGpuAccel::Impl {
     GLuint                 batch_tex = 0;
     int                    batch_mode = 0; // 0=solid, 1=rgba, 2=r8 glyph
 
-    // Static unit-quad VBO + VAO for SDF, gradient, composite, blur
+    // Static unit-quad VBO + VAO for SDF, gradient and composite
     GLuint quad_vao = 0;
     GLuint quad_vbo = 0;
 
-    // Reusable FBO ping-pong pair + backdrop capture texture
-    GLuint fbo_a = 0, fbo_b = 0;
-    GLuint blur_tex_a = 0, blur_tex_b = 0;
-    int    blur_alloc_w = 0, blur_alloc_h = 0;
+    std::unique_ptr<gfx::Gpu> effects; // blurs and colour functions, made on first use
+    bool   effects_off = false, effects_forced = false, effects_asked = false;
+    double cpp_filter_ms = 0.0;
+    // What is in the framebuffer
     GLuint capture_tex = 0;
     int    capture_alloc_w = 0, capture_alloc_h = 0;
 
@@ -1488,27 +1425,6 @@ struct GlGpuAccel::Impl {
         return true;
     }
 
-    bool ensure_blur_programs() {
-        if (p_blur_f.prog) return true;
-        if (blur_f_attempted) return false;
-        blur_f_attempted = true;
-        const char* quad_attribs[1] = {"a_unit"};
-        p_blur_f.prog = link_graphics_program(cached_qvs, make_blur_fs(dialect), quad_attribs, 1);
-        if (!p_blur_f.prog) return false;
-        p_blur_f.mvp        = gl.GetUniformLocation(p_blur_f.prog, "u_mvp");
-        p_blur_f.quad_rect  = gl.GetUniformLocation(p_blur_f.prog, "u_quad_rect");
-        p_blur_f.uv_rect    = gl.GetUniformLocation(p_blur_f.prog, "u_uv_rect");
-        p_blur_f.box_origin = gl.GetUniformLocation(p_blur_f.prog, "u_box_origin");
-        p_blur_f.box_center = gl.GetUniformLocation(p_blur_f.prog, "u_box_center");
-        p_blur_f.tex        = gl.GetUniformLocation(p_blur_f.prog, "u_tex");
-        p_blur_f.step       = gl.GetUniformLocation(p_blur_f.prog, "u_step");
-        p_blur_f.uv_bounds  = gl.GetUniformLocation(p_blur_f.prog, "u_uv_bounds");
-        p_blur_f.tap_count  = gl.GetUniformLocation(p_blur_f.prog, "u_tap_count");
-        p_blur_f.offsets    = gl.GetUniformLocation(p_blur_f.prog, "u_offsets");
-        p_blur_f.weights    = gl.GetUniformLocation(p_blur_f.prog, "u_weights");
-        return true;
-    }
-
     void destroy_programs() {
         auto del = [&](GLuint& p) {
             if (p && gl.DeleteProgram) { gl.DeleteProgram(p); }
@@ -1519,11 +1435,9 @@ struct GlGpuAccel::Impl {
         del(p_grad.prog);
         del(p_comp.prog);
         del(p_blend.prog);
-        del(p_blur_f.prog);
         grad_attempted = false;
         comp_attempted = false;
         blend_attempted = false;
-        blur_f_attempted = false;
     }
 
     void bind_batch_attribs() {
@@ -1691,14 +1605,10 @@ struct GlGpuAccel::Impl {
             if (batch_ebo) { gl.DeleteBuffers(1, &batch_ebo); batch_ebo = 0; }
             if (quad_vbo)  { gl.DeleteBuffers(1, &quad_vbo);  quad_vbo = 0; }
         }
-        if (gl.DeleteFramebuffers) {
-            if (fbo_a) { gl.DeleteFramebuffers(1, &fbo_a); fbo_a = 0; }
-            if (fbo_b) { gl.DeleteFramebuffers(1, &fbo_b); fbo_b = 0; }
-        }
-        if (blur_tex_a)  { glDeleteTextures(1, &blur_tex_a);  blur_tex_a = 0; }
-        if (blur_tex_b)  { glDeleteTextures(1, &blur_tex_b);  blur_tex_b = 0; }
+        if (effects) effects->release_all();
+        effects.reset();
+        effects_asked = false;
         if (capture_tex) { glDeleteTextures(1, &capture_tex); capture_tex = 0; }
-        blur_alloc_w = blur_alloc_h = 0;
         capture_alloc_w = capture_alloc_h = 0;
 
         batch_verts.clear();
@@ -1826,57 +1736,6 @@ struct GlGpuAccel::Impl {
         return (dialect == ShaderDialect::Glsl120) ? static_cast<GLint>(GL_RGBA) : static_cast<GLint>(kGlRgba8);
     }
 
-    bool ensure_blur_targets(int w, int h) {
-        if (w <= 0 || h <= 0) return false;
-        if (!gl.has_fbo()) return false;
-
-        if (blur_tex_a != 0 && blur_tex_b != 0 && blur_alloc_w >= w && blur_alloc_h >= h) return true;
-        const int alloc_w = std::max(blur_alloc_w, (w + 63) & ~63);
-        const int alloc_h = std::max(blur_alloc_h, (h + 63) & ~63);
-
-        auto alloc_tex = [&](GLuint& t) {
-            if (!t) glGenTextures(1, &t);
-            cur_tex0_valid = false;
-            bind_tex0(t);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(kGlClampToEdge));
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(kGlClampToEdge));
-            glTexImage2D(GL_TEXTURE_2D, 0, rgba_internal_fmt(), alloc_w, alloc_h, 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        };
-
-        alloc_tex(blur_tex_a);
-        alloc_tex(blur_tex_b);
-
-        if (gl.has_fbo()) {
-            if (!fbo_a) gl.GenFramebuffers(1, &fbo_a);
-            if (!fbo_b) gl.GenFramebuffers(1, &fbo_b);
-
-            GLint prev_fbo = 0;
-            glGetIntegerv(kGlFramebufferBinding, &prev_fbo);
-
-            gl.BindFramebuffer(kGlFramebuffer, fbo_a);
-            gl.FramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, GL_TEXTURE_2D, blur_tex_a, 0);
-            const bool ok_a = (gl.CheckFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete);
-
-            gl.BindFramebuffer(kGlFramebuffer, fbo_b);
-            gl.FramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, GL_TEXTURE_2D, blur_tex_b, 0);
-            const bool ok_b = (gl.CheckFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete);
-
-            gl.BindFramebuffer(kGlFramebuffer, static_cast<GLuint>(prev_fbo));
-
-            if (!ok_a || !ok_b) {
-                error = "Blur ping-pong FBO incomplete";
-                return false;
-            }
-        }
-
-        blur_alloc_w = alloc_w;
-        blur_alloc_h = alloc_h;
-        return true;
-    }
-
     bool ensure_capture_tex(int w, int h) {
         if (w <= 0 || h <= 0) return false;
         if (capture_tex != 0 && capture_alloc_w >= w && capture_alloc_h >= h) return true;
@@ -1896,20 +1755,20 @@ struct GlGpuAccel::Impl {
         return true;
     }
 
-    // Blurs the w x h pixels at the origin of src_tex, repeating their edges. A large blur works on a copy halved
-    // until the kernel fits. The result is the dst_w x dst_h pixels at the origin of the returned texture.
-    // While it lives, drawing goes unclipped and unblended into the blur textures
+    // While it lives, drawing goes unclipped and unblended into textures
     struct OffscreenPass {
         explicit OffscreenPass(Impl& impl) : im(impl) {
             glGetIntegerv(kGlFramebufferBinding, &fbo);
             glGetIntegerv(GL_VIEWPORT, vp);
+            glGetBooleanv(GL_COLOR_WRITEMASK, mask);
             for (Toggle& t : toggles) if ((t.on = glIsEnabled(t.cap))) glDisable(t.cap);
         }
         ~OffscreenPass() {
             im.gl.BindFramebuffer(kGlFramebuffer, static_cast<GLuint>(fbo));
             glViewport(vp[0], vp[1], vp[2], vp[3]);
+            glColorMask(mask[0], mask[1], mask[2], mask[3]);
             for (const Toggle& t : toggles) if (t.on) glEnable(t.cap);
-            im.cur_scissor_valid = false;
+            im.invalidate_state_cache();
         }
         OffscreenPass(const OffscreenPass&) = delete;
         OffscreenPass& operator=(const OffscreenPass&) = delete;
@@ -1917,87 +1776,34 @@ struct GlGpuAccel::Impl {
         struct Toggle { GLenum cap; GLboolean on; };
         Impl& im;
         GLint fbo = 0, vp[4]{};
-        Toggle toggles[3] = {{GL_SCISSOR_TEST, GL_FALSE}, {GL_BLEND, GL_FALSE}, {GL_STENCIL_TEST, GL_FALSE}};
+        GLboolean mask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+        Toggle toggles[4] = {{GL_SCISSOR_TEST, GL_FALSE}, {GL_BLEND, GL_FALSE}, {GL_STENCIL_TEST, GL_FALSE}, {GL_DITHER, GL_FALSE}};
     };
 
-    // Writes the w x h pixels at the origin of `src` through a colour function into a blur texture
-    GLuint run_color_pass(GLuint src, int src_w, int src_h, int w, int h, const CssFilterParams& filter) {
-        if (!ensure_blur_targets(w, h)) return 0;
+    bool has_effects() {
+        if (effects_asked || effects_off) return !effects_off;
+        if (!effects_forced && cpp_filter_ms < kEffectsStartMs) return false;
+        effects_asked = true;
+        flush_batch();
         const OffscreenPass offscreen(*this);
-        const bool to_a = src != blur_tex_a;
-        gl.BindFramebuffer(kGlFramebuffer, to_a ? fbo_a : fbo_b);
-        glViewport(0, 0, w, h);
-        GpuTextureQuadParams qp;
-        qp.tex_id = static_cast<uint32_t>(src);
-        qp.dst_rect = {0.0f, 0.0f, 1.0f, 1.0f};
-        qp.u1 = static_cast<float>(w) / static_cast<float>(src_w);
-        qp.v1 = static_cast<float>(h) / static_cast<float>(src_h);
-        qp.premultiplied = true;
-        qp.filter = filter;
-        return draw_tex_composite_internal(qp, kUnitToNdc) ? (to_a ? blur_tex_a : blur_tex_b) : 0;
+        if (!effects && gl.has_fbo()) effects = gfx::make_gl(gl.effect_table());
+        effects_off = !effects || !effects->caps().blur;
+        return !effects_off;
     }
 
-    GLuint run_separable_blur(GLuint src_tex, int src_tex_w, int src_tex_h, int w, int h, float sigma,
-                              int& dst_w, int& dst_h, float& cell) {
-        if (!src_tex || w <= 0 || h <= 0 || src_tex_w < w || src_tex_h < h) return 0;
-        if (!ensure_blur_programs() || !ensure_blur_targets(w, h)) return 0;
-
+    // False if the context or the limits do not allow it; the caller filters in C++ then.
+    bool run_effects(const gfx::Surface& src, const gfx::Area& area, const std::vector<gfx::Effect>& chain, gfx::Image& out) {
+        if (!has_effects()) return false;
+        flush_batch();
         const OffscreenPass offscreen(*this);
-        use_program(p_blur_f.prog);
-        gl.UniformMatrix4fv(p_blur_f.mvp, 1, GL_FALSE, kUnitToNdc);
-        gl.Uniform4f(p_blur_f.quad_rect, 0.0f, 0.0f, 1.0f, 1.0f);
-        gl.Uniform2f(p_blur_f.box_origin, 0.0f, 0.0f);
-        gl.Uniform2f(p_blur_f.box_center, 0.5f, 0.5f);
-        gl.Uniform1i(p_blur_f.tex, 0);
-
-        GLuint cur = src_tex;
-        int cur_w = w, cur_h = h;
-        // Every target pixel takes `step` source pixels, beyond an odd size the last one is repeated.
-        auto pass = [&](int to_w, int to_h, float step, float dx, float dy, float s) {
-            const float tw = static_cast<float>(cur == src_tex ? src_tex_w : blur_alloc_w);
-            const float th = static_cast<float>(cur == src_tex ? src_tex_h : blur_alloc_h);
-            const float u = static_cast<float>(cur_w) / tw, v = static_cast<float>(cur_h) / th;
-            int tap_count = 1;
-            float offsets[kMaxBlurTaps]{};
-            float weights[kMaxBlurTaps]{};
-            compute_gaussian_taps(s, tap_count, offsets, weights);
-            const bool to_a = cur != blur_tex_a;
-            gl.BindFramebuffer(kGlFramebuffer, to_a ? fbo_a : fbo_b);
-            glViewport(0, 0, to_w, to_h);
-            bind_tex0(cur);
-            gl.Uniform1i(p_blur_f.tap_count, tap_count);
-            gl.Uniform1fv(p_blur_f.offsets, kMaxBlurTaps, offsets);
-            gl.Uniform1fv(p_blur_f.weights, kMaxBlurTaps, weights);
-            gl.Uniform4f(p_blur_f.uv_rect, 0.0f, 0.0f, static_cast<float>(to_w) * step / tw, static_cast<float>(to_h) * step / th);
-            gl.Uniform2f(p_blur_f.step, dx / tw, dy / th);
-            gl.Uniform4f(p_blur_f.uv_bounds, 0.5f / tw, 0.5f / th, u - 0.5f / tw, v - 0.5f / th);
-            draw_unit_quad();
-            cur = to_a ? blur_tex_a : blur_tex_b;
-            cur_w = to_w;
-            cur_h = to_h;
-        };
-
-        cell = 1.0f;
-        while (sigma / cell > 4.0f && (cur_w > 1 || cur_h > 1)) {
-            pass((cur_w + 1) / 2, (cur_h + 1) / 2, 2.0f, 0.0f, 0.0f, 0.0f);
-            cell *= 2.0f;
-        }
-        // Averaging into cells and interpolating between them has blurred the copy already.
-        const float own = cell > 1.0f ? (cell * cell - 1.0f) / 12.0f + cell * cell / 6.0f : 0.0f;
-        const float rest = std::sqrt(std::max(0.0f, sigma * sigma - own)) / cell;
-        pass(cur_w, cur_h, 1.0f, 1.0f, 0.0f, rest);
-        pass(cur_w, cur_h, 1.0f, 0.0f, 1.0f, rest);
-
-        dst_w = cur_w;
-        dst_h = cur_h;
-        return cur;
+        return effects->run(src, area, chain.data(), chain.size(), out) == gfx::Status::Ok;
     }
 
     // ------------------------------------------------------------------------
     // Draw Helpers
     // ------------------------------------------------------------------------
 
-    bool draw_tex_composite_internal(const GpuTextureQuadParams& params, const float* to_ndc = nullptr) {
+    bool draw_tex_composite_internal(const GpuTextureQuadParams& params) {
         if (!params.tex_id || params.dst_rect.empty() || params.opacity <= 0.0f) return false;
         if (!ensure_comp_program()) return false;
         flush_batch();
@@ -2006,7 +1812,7 @@ struct GlGpuAccel::Impl {
         if (params.has_transform) {
             mul_mat4(mvp, proj_ortho, params.transform);
         } else {
-            std::memcpy(mvp, to_ndc ? to_ndc : mvp_mat, sizeof(mvp));
+            std::memcpy(mvp, mvp_mat, sizeof(mvp));
         }
 
         const CornerRadii cr = params.radii.fitted(params.dst_rect.w, params.dst_rect.h);
@@ -2125,6 +1931,7 @@ void GlGpuAccel::begin_frame(int viewport_w, int viewport_h, bool save_restore_s
             _impl->frame_saved.capture(_impl->gl);
         }
         _impl->in_frame = true;
+        if (_impl->effects) _impl->effects->new_frame();
     }
     _impl->invalidate_state_cache();
     _impl->vp_w = viewport_w;
@@ -2511,92 +2318,70 @@ bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
 // 5. GPU CSS Filter & Two-Pass Separable Gaussian Blur / backdrop-filter
 // ----------------------------------------------------------------------------
 
-CssFilterParams CssFilterParams::of(const FilterOp& op) {
-    CssFilterParams p;
-    switch (op.kind) {
-    case FilterOp::Kind::Brightness: p.brightness = op.amount; break;
-    case FilterOp::Kind::Contrast:   p.contrast = op.amount; break;
-    case FilterOp::Kind::Grayscale:  p.grayscale = op.amount; break;
-    case FilterOp::Kind::HueRotate:  p.hue_rotate_deg = op.amount; break;
-    case FilterOp::Kind::Invert:     p.invert = op.amount; break;
-    case FilterOp::Kind::Saturate:   p.saturate = op.amount; break;
-    case FilterOp::Kind::Sepia:      p.sepia = op.amount; break;
-    case FilterOp::Kind::Blur:
-    case FilterOp::Kind::Opacity:
-    case FilterOp::Kind::DropShadow:
-        break;
-    }
-    return p;
-}
-
 bool GlGpuAccel::draw_backdrop(Rect r, const Rect& clip, const FilterList& filters, float scale, CornerRadii radii, float opacity) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    const float sigma = total_blur(filters) * scale;
-    const auto is_blur = [](const FilterOp& f) { return f.kind == FilterOp::Kind::Blur; };
-    if (!_impl->ready || r.empty() || opacity <= 0.0f || !_impl->gl.has_fbo()) return false;
-    if (!(sigma >= 0.25f) && std::all_of(filters.begin(), filters.end(), is_blur)) return false;
+    std::vector<gfx::Effect> chain;
+    if (!_impl->ready || r.empty() || opacity <= 0.0f || !filter_chain(filters, scale, true, chain) || chain.empty()) return false;
     Impl::AutoScope scope(_impl.get());
     _impl->flush_batch();
 
     // CSS samples only inside the element, repeating its edge pixels.
-    const float vw = static_cast<float>(_impl->vp_w), vh = static_cast<float>(_impl->vp_h);
-    const float m = static_cast<float>(blur_margin(sigma));
     const Rect area = rect_intersect(r, clip);
     if (area.empty()) return true;
-    const Rect src = rect_intersect(rect_intersect(r, {0.0f, 0.0f, vw, vh}),
-                                    {area.x - m, area.y - m, area.w + m * 2.0f, area.h + m * 2.0f});
-    const int x0 = std::clamp(static_cast<int>(std::floor(src.x)), 0, _impl->vp_w);
-    const int y0 = std::clamp(static_cast<int>(std::floor(src.y)), 0, _impl->vp_h);
-    const int x1 = std::clamp(static_cast<int>(std::ceil(src.x + src.w)), 0, _impl->vp_w);
-    const int y1 = std::clamp(static_cast<int>(std::ceil(src.y + src.h)), 0, _impl->vp_h);
+    float m = 0.0f;
+    for (const gfx::Effect& e : chain) m += static_cast<float>(e.reach_x());
+    const Rect src = rect_intersect(r, {area.x - m, area.y - m, area.w + m * 2.0f, area.h + m * 2.0f});
+    const auto in_x = [&](float v) { return std::clamp(static_cast<int>(v), 0, _impl->vp_w); };
+    const auto in_y = [&](float v) { return std::clamp(static_cast<int>(v), 0, _impl->vp_h); };
+    const int x0 = in_x(std::floor(src.x)), x1 = in_x(std::ceil(src.x + src.w));
+    const int y0 = in_y(std::floor(src.y)), y1 = in_y(std::ceil(src.y + src.h));
     const int w = x1 - x0, h = y1 - y0;
     if (w <= 0 || h <= 0) return true;
     if (!_impl->ensure_capture_tex(w, h)) return false;
 
     // The framebuffer's rows start at the bottom.
+    const int bottom = _impl->vp_h - y1;
+    const int tw = _impl->capture_alloc_w, th = _impl->capture_alloc_h;
+    gfx::Area want{in_x(std::floor(area.x)) - x0, y1 - in_y(std::ceil(area.y + area.h)), in_x(std::ceil(area.x + area.w)) - x0, y1 - in_y(std::floor(area.y))};
+    if (want.empty()) return true;
     _impl->bind_tex0(_impl->capture_tex);
-    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x0, _impl->vp_h - y1, w, h);
-    GLuint tex = _impl->capture_tex;
-    int dst_w = w, dst_h = h, tex_w = _impl->capture_alloc_w, tex_h = _impl->capture_alloc_h;
-    float cell = 1.0f; // pixels for each texel, blurs make the copy smaller
-    GpuTextureQuadParams qp;
-    for (size_t i = 0; i < filters.size(); ++i) {
-        if (is_blur(filters[i])) {
-            const float own = filters[i].amount * scale / cell;
-            if (!(own >= 0.25f)) continue;
-            float smaller = 1.0f;
-            tex = _impl->run_separable_blur(tex, tex_w, tex_h, dst_w, dst_h, own, dst_w, dst_h, smaller);
-            cell *= smaller;
-        } else if (i + 1 == filters.size()) { // in the last step
-            qp.filter = CssFilterParams::of(filters[i]);
-            break;
-        } else {
-            tex = _impl->run_color_pass(tex, tex_w, tex_h, dst_w, dst_h, CssFilterParams::of(filters[i]));
-        }
-        if (!tex) return false;
-        tex_w = _impl->blur_alloc_w;
-        tex_h = _impl->blur_alloc_h;
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x0, bottom, w, h);
+    gfx::Image image;
+    if (!_impl->run_effects(gfx::Surface::of_texture(_impl->capture_tex, w, h, tw, th), want, chain, image)) {
+        const auto start = std::chrono::steady_clock::now();
+        std::vector<uint8_t> px(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        glReadPixels(x0, bottom, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        apply_filters(px.data(), w, h, filters, scale, true);
+        _impl->bind_tex0(_impl->capture_tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        add_filter_time(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        want = {0, 0, w, h};
+        image.texture = _impl->capture_tex;
+        image.u1 = static_cast<float>(w) / static_cast<float>(tw);
+        image.v1 = static_cast<float>(h) / static_cast<float>(th);
+        image.uv_min[0] = 0.5f / static_cast<float>(tw), image.uv_max[0] = image.u1 - image.uv_min[0];
+        image.uv_min[1] = 0.5f / static_cast<float>(th), image.uv_max[1] = image.v1 - image.uv_min[1];
     }
 
-    const float us = 1.0f / (static_cast<float>(tex_w) * cell);
-    const float vs = 1.0f / (static_cast<float>(tex_h) * cell);
-    const float hu = 0.5f / static_cast<float>(tex_w), hv = 0.5f / static_cast<float>(tex_h);
-    qp.tex_id = static_cast<uint32_t>(tex);
+    GpuTextureQuadParams qp;
+    qp.tex_id = static_cast<uint32_t>(image.texture);
     qp.dst_rect = r;
-    qp.u0 = (r.x - static_cast<float>(x0)) * us;
-    qp.u1 = (r.x + r.w - static_cast<float>(x0)) * us;
-    qp.v0 = (static_cast<float>(y1) - r.y) * vs;
-    qp.v1 = (static_cast<float>(y1) - (r.y + r.h)) * vs;
-    qp.uv_min[0] = hu;
-    qp.uv_min[1] = hv;
-    qp.uv_max[0] = static_cast<float>(dst_w) * 2.0f * hu - hu;
-    qp.uv_max[1] = static_cast<float>(dst_h) * 2.0f * hv - hv;
+    const auto u = [&](float x) { return image.u0 + (x - static_cast<float>(x0 + want.x0)) * (image.u1 - image.u0) / static_cast<float>(want.x1 - want.x0); };
+    const auto v = [&](float y) { return image.v0 + (static_cast<float>(y1 - want.y0) - y) * (image.v1 - image.v0) / static_cast<float>(want.y1 - want.y0); };
+    qp.u0 = u(r.x);
+    qp.u1 = u(r.x + r.w);
+    qp.v0 = v(r.y);
+    qp.v1 = v(r.y + r.h);
+    std::copy(image.uv_min, image.uv_min + 2, qp.uv_min);
+    std::copy(image.uv_max, image.uv_max + 2, qp.uv_max);
     qp.premultiplied = true;
     qp.opacity = opacity;
     qp.radii = radii;
     qp.has_transform = true; // in window pixels, like the capture
     set_mat4_identity(qp.transform);
-    return _impl->draw_tex_composite_internal(qp);
+    const bool drawn = _impl->draw_tex_composite_internal(qp);
+    release_filtered(image);
+    return drawn;
 #else
     (void)r; (void)clip; (void)filters; (void)scale; (void)radii; (void)opacity;
     return false;
@@ -2607,7 +2392,69 @@ bool GlGpuAccel::draw_backdrop(Rect r, const Rect& clip, const FilterList& filte
 // 6. Zero-Readback GPU WebGL / Canvas / External Texture Layer Compositor
 // ----------------------------------------------------------------------------
 
-bool GlGpuAccel::draw_blended_quad(uint32_t tex_id, Rect r, float opacity, BlendMode mode) {
+void GlGpuAccel::set_effects(bool on) {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    _impl->effects_off = !on;
+    _impl->effects_forced = on;
+    _impl->effects_asked = false;
+#else
+    (void)on;
+#endif
+}
+
+bool GlGpuAccel::has_effects() {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (!_impl->ready) return false;
+    Impl::AutoScope scope(_impl.get());
+    return _impl->has_effects();
+#else
+    return false;
+#endif
+}
+
+void GlGpuAccel::add_filter_time(double ms) {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    _impl->cpp_filter_ms += ms;
+#else
+    (void)ms;
+#endif
+}
+
+bool GlGpuAccel::filter_texture(uint32_t tex_id, int w, int h, const FilterList& filters, float scale, const gfx::Area& area, gfx::Image& out) {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    std::vector<gfx::Effect> chain;
+    if (!_impl->ready || !tex_id || !filter_chain(filters, scale, false, chain)) return false;
+    if (chain.empty()) chain.push_back(gfx::Effect::of(gfx::Matrix{}));
+    Impl::AutoScope scope(_impl.get());
+    return _impl->run_effects(gfx::Surface::of_texture(tex_id, w, h, w, h), area, chain, out);
+#else
+    (void)tex_id; (void)w; (void)h; (void)filters; (void)scale; (void)area; (void)out;
+    return false;
+#endif
+}
+
+void GlGpuAccel::release_filtered(gfx::Image& image) {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (_impl->effects) _impl->effects->release(image);
+#endif
+    image = gfx::Image{};
+}
+
+bool GlGpuAccel::draw_filtered(const gfx::Image& image, Rect r, float opacity, BlendMode mode) {
+    const auto tex = static_cast<uint32_t>(image.texture);
+    if (mode != BlendMode::Normal && draw_blended_quad(tex, r, opacity, mode, image.u0, image.v0, image.u1, image.v1)) return true;
+    GpuTextureQuadParams qp;
+    qp.tex_id = tex;
+    qp.dst_rect = r;
+    qp.u0 = image.u0, qp.v0 = image.v0, qp.u1 = image.u1, qp.v1 = image.v1;
+    std::copy(image.uv_min, image.uv_min + 2, qp.uv_min);
+    std::copy(image.uv_max, image.uv_max + 2, qp.uv_max);
+    qp.premultiplied = true;
+    qp.opacity = opacity;
+    return draw_gpu_texture_quad(qp);
+}
+
+bool GlGpuAccel::draw_blended_quad(uint32_t tex_id, Rect r, float opacity, BlendMode mode, float u0, float v0, float u1, float v1) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (!_impl->ready || !tex_id || r.empty() || !_impl->gl.ActiveTexture) return false;
     Impl::AutoScope scope(_impl.get());
@@ -2628,7 +2475,7 @@ bool GlGpuAccel::draw_blended_quad(uint32_t tex_id, Rect r, float opacity, Blend
     _impl->use_program(p.prog);
     gl.UniformMatrix4fv(p.mvp, 1, GL_FALSE, _impl->mvp_mat);
     gl.Uniform4f(p.quad_rect, r.x, r.y, r.w, r.h);
-    gl.Uniform4f(p.uv_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+    gl.Uniform4f(p.uv_rect, u0, v0, u1, v1);
     gl.Uniform1i(p.tex, 0);
     gl.Uniform1i(p.backdrop, 1);
     gl.Uniform4f(p.region, 0.0f, 0.0f, 1.0f / static_cast<float>(_impl->capture_alloc_w),
@@ -2643,7 +2490,7 @@ bool GlGpuAccel::draw_blended_quad(uint32_t tex_id, Rect r, float opacity, Blend
     gl.ActiveTexture(kGlTexture0);
     return true;
 #else
-    (void)tex_id; (void)r; (void)opacity; (void)mode;
+    (void)tex_id; (void)r; (void)opacity; (void)mode; (void)u0; (void)v0; (void)u1; (void)v1;
     return false;
 #endif
 }

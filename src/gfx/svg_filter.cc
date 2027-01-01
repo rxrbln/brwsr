@@ -277,8 +277,8 @@ private:
         if (s.empty() || s[0] < 0.0f || (s.size() > 1 && s[1] < 0.0f)) return;
         if (s.size() == 1) s.push_back(s[0]);
         const Affine& m = _f.to_px;
-        gaussian_blur(px.data(), _w, _h, 4, s[0] * (_bbox_units ? _f.w : 1.0f) * std::hypot(m.a, m.b),
-                      s[1] * (_bbox_units ? _f.h : 1.0f) * std::hypot(m.c, m.d));
+        gfx::blur(gfx::Surface::memory(px.data(), _w, _h, gfx::Format::RgbaF),
+                  {s[0] * (_bbox_units ? _f.w : 1.0f) * std::hypot(m.a, m.b), s[1] * (_bbox_units ? _f.h : 1.0f) * std::hypot(m.c, m.d), gfx::Edge::Zero});
     }
 
     std::vector<float> offset(const std::vector<float>& in, const Node& n, float def) const {

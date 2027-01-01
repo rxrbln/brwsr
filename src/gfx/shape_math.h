@@ -88,8 +88,6 @@ inline std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, 
     return rounded_border_dashes(r, CornerRadii::uniform(radius), width, dotted);
 }
 
-float erf_approx(float x);
-
 // Blurred coverage of a rounded box (half size hx, hy) at (px, py) from its centre.
 float shadow_coverage(float px, float py, float hx, float hy, const CornerRadii& radii, float sigma);
 inline float shadow_coverage(float px, float py, float hx, float hy, float rad, float sigma) {

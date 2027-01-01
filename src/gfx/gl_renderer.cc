@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -432,16 +433,24 @@ struct GlRenderer::Impl {
         GLuint   tex = 0;
         int      x = 0, y = 0, w = 0, h = 0; // position in the scaled coordinates of the list
         uint64_t last_used = 0;
+        // What the GPU made of it with these filters, for `area` in the same coordinates
+        FilterList filters;
+        gfx::Area  area;
+        gfx::Image filtered;
     };
     std::unordered_map<uint64_t, LayerTex> layer_tex;
     size_t layer_tex_bytes = 0;
+    uint64_t layers_painted = 0;
 
-    // Returns the texture of the layer starting at command `push`, or null if nothing is visible.
+    // Returns the texture of the layer starting at command `push`, or null if nothing is visible. With `on_gpu` its filters
+    // are applied by the GPU, which sets `failed` if it can not.
     const LayerTex* ensure_layer_tex(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
-                                     FontEngine& fonts, float scale, Rect visible, int vw, int vh) {
+                                     FontEngine& fonts, float scale, Rect visible, int vw, int vh, bool on_gpu, bool& failed) {
         const GroupInfo& g = *index.group_at(push);
-        const float o = filter_outset(cmds[push].layer->filters) + 1.0f / scale;
-        const Rect whole{g.content.x - o, g.content.y - o, g.content.w + o * 2.0f, g.content.h + o * 2.0f};
+        const FilterList& filters = cmds[push].layer->filters;
+        const auto grown = [](const Rect& r, float by) { return Rect{r.x - by, r.y - by, r.w + by * 2.0f, r.h + by * 2.0f}; };
+        const float reach = filter_outset(filters);
+        const Rect content = grown(g.content, 1.0f / scale), whole = grown(g.content, reach + 1.0f / scale);
         // A layer that is not much larger than the window is drawn whole, so scrolling reuses it.
         const float budget = 4.0f * static_cast<float>(vw) * static_cast<float>(vh);
         GLint max_side = 0;
@@ -456,10 +465,13 @@ struct GlRenderer::Impl {
                                              std::ceil((visible.y + visible.h) / block) * block - y0});
             if (visible.empty()) return nullptr;
         }
+        const Rect shown = visible;
+        if (on_gpu) visible = rect_intersect(content, grown(shown, reach));
+        if (visible.empty()) return nullptr;
         uint64_t key = 14695981039346656037ULL;
         // Opacity and blending apply when the texture is drawn and are left out of the key.
         DrawCmd head = DisplayList::push_layer_cmd(std::make_shared<LayerParams>(
-            LayerParams{1.0f, BlendMode::Normal, cmds[push].layer->filters, LayerComposite::SrcOver, false}));
+            LayerParams{1.0f, BlendMode::Normal, on_gpu ? FilterList() : filters, LayerComposite::SrcOver, false}));
         head.rect = visible;
         head.blur = scale;
         head.radius = scale;
@@ -468,7 +480,9 @@ struct GlRenderer::Impl {
         auto it = layer_tex.find(key);
         if (it == layer_tex.end()) {
             LayerBitmap bm;
-            if (!SoftwareRenderer::render_layer(cmds, index, push, fonts, scale, visible, bm)) return nullptr;
+            const auto start = std::chrono::steady_clock::now();
+            if (!SoftwareRenderer::render_layer(cmds, index, push, fonts, scale, visible, bm, !on_gpu)) return nullptr;
+            if (!on_gpu && !filters.empty()) gpu_accel.add_filter_time(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
             const size_t bytes = bm.rgba.size();
             while (!layer_tex.empty() && layer_tex_bytes + bytes > kMaxLayerTexBytes) {
                 auto victim = layer_tex.begin();
@@ -487,15 +501,38 @@ struct GlRenderer::Impl {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e.w, e.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, bm.rgba.data());
             if (gpu_accel.available()) gpu_accel.invalidate_tex0();
             layer_tex_bytes += bytes;
+            ++layers_painted;
             it = layer_tex.emplace(key, e).first;
         }
         it->second.last_used = frame_tick;
+        if (on_gpu) failed = !filter_layer(it->second, filters, scale, shown);
         return &it->second;
+    }
+
+    bool filter_layer(LayerTex& e, const FilterList& filters, float scale, const Rect& shown) {
+        const gfx::Area want{static_cast<int>(std::floor(shown.x * scale)), static_cast<int>(std::floor(shown.y * scale)),
+                             static_cast<int>(std::ceil((shown.x + shown.w) * scale)), static_cast<int>(std::ceil((shown.y + shown.h) * scale))};
+        const bool same = e.filtered.texture && e.filters == filters && e.area.x0 == want.x0 && e.area.y0 == want.y0 &&
+                          e.area.x1 == want.x1 && e.area.y1 == want.y1;
+        if (same) return true;
+        gpu_accel.release_filtered(e.filtered);
+        const gfx::Area in_tex{want.x0 - e.x, want.y0 - e.y, want.x1 - e.x, want.y1 - e.y};
+        bool ok = gpu_accel.filter_texture(e.tex, e.w, e.h, filters, scale, in_tex, e.filtered);
+        if (!ok) { // the results of layers that are not in this frame take memory, too
+            bool freed = false;
+            for (auto& [key, other] : layer_tex)
+                if (other.last_used != frame_tick && other.filtered.texture) gpu_accel.release_filtered(other.filtered), freed = true;
+            ok = freed && gpu_accel.filter_texture(e.tex, e.w, e.h, filters, scale, in_tex, e.filtered);
+        }
+        e.filters = filters;
+        e.area = want;
+        return ok;
     }
 
     std::unordered_map<uint64_t, LayerTex>::iterator
     drop_layer_tex(std::unordered_map<uint64_t, LayerTex>::iterator it) {
         glDeleteTextures(1, &it->second.tex);
+        gpu_accel.release_filtered(it->second.filtered);
         if (gpu_accel.available()) gpu_accel.invalidate_tex0();
         layer_tex_bytes -= static_cast<size_t>(it->second.w) * static_cast<size_t>(it->second.h) * 4u;
         return layer_tex.erase(it);
@@ -1278,17 +1315,25 @@ struct GlRenderer::Impl {
                 if (!view.m.affine() && !shown.empty()) scale = std::min(scale, std::sqrt(4.0f * static_cast<float>(vw) * static_cast<float>(vh) / (shown.w * shown.h)));
                 if (!(scale > 1e-4f)) break;
                 visible.y -= shift_y;
-                const LayerTex* lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh);
+                bool on_gpu = use_gpu && !cmd.layer->filters.empty() && gpu_accel.has_effects(), failed = false;
+                const LayerTex* lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, on_gpu, failed);
+                if (failed) {
+                    on_gpu = false;
+                    lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, false, failed);
+                }
                 if (!lt) break;
                 const float is = 1.0f / scale;
-                Rect r{static_cast<float>(lt->x) * is, static_cast<float>(lt->y) * is + shift_y,
-                       static_cast<float>(lt->w) * is, static_cast<float>(lt->h) * is};
+                const gfx::Area a = on_gpu ? lt->area : gfx::Area{lt->x, lt->y, lt->x + lt->w, lt->y + lt->h};
+                const float aw = static_cast<float>(a.x1 - a.x0), ah = static_cast<float>(a.y1 - a.y0);
+                Rect r{static_cast<float>(a.x0) * is, static_cast<float>(a.y0) * is + shift_y, aw * is, ah * is};
                 const bool aligned = view.direct;
                 if (aligned) { // one texel per pixel
-                    r = {snap_px(r.x * scale + view.m.v[4]), snap_px(r.y * scale + view.m.v[5]),
-                         static_cast<float>(lt->w), static_cast<float>(lt->h)};
+                    r = {snap_px(r.x * scale + view.m.v[4]), snap_px(r.y * scale + view.m.v[5]), aw, ah};
                 }
-                if (use_gpu) {
+                if (on_gpu) {
+                    gpu_accel.draw_filtered(lt->filtered, r, cmd.layer->opacity, cmd.layer->blend);
+                    gpu_accel.flush();
+                } else if (use_gpu) {
                     if (cmd.layer->blend == BlendMode::Normal ||
                         !gpu_accel.draw_blended_quad(lt->tex, r, cmd.layer->opacity, cmd.layer->blend)) {
                         gpu_accel.draw_textured_quad(lt->tex, r, 0.0f, 0.0f, 1.0f, 1.0f, Color::white(), cmd.layer->opacity);
@@ -1711,6 +1756,22 @@ void GlRenderer::shutdown() {
     }
 #endif
     _impl->ready = false;
+}
+
+void GlRenderer::set_gpu_effects(bool on) {
+#ifdef BRWSR_HAS_GL
+    _impl->gpu_accel.set_effects(on);
+#else
+    (void)on;
+#endif
+}
+
+uint64_t GlRenderer::layers_painted() const {
+#ifdef BRWSR_HAS_GL
+    return _impl->layers_painted;
+#else
+    return 0;
+#endif
 }
 
 void GlRenderer::render(const DisplayList& dl, FontEngine& fonts, int vw, int vh) {

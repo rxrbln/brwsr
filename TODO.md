@@ -40,7 +40,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Some programs of the random test reach the time limit, 5 of 600; one cause is known (section 3).
 
 ### Drawing
-- [ ] **Drawing on the GPU.** SVG, its filters and the tiles of the page are drawn by the CPU and uploaded. Goal: each effect written once as a shader, run by OpenGL where the driver can do it, else by krnl's shader front end and rivr as machine code, else in plain C++. Generic code goes to `krnl/lib/gfx`. [checked] 1280x744 in software: a blurred SVG of which one circle moves takes 44 ms a frame, 28 ms in Chromium; 1,000 shapes 21 ms.
+- [ ] **Drawing on the GPU.** Done: `krnl/lib/gfx` with blur and colour matrix as shaders and in C++; `backdrop-filter` and the filters of moving layers stay textures up to the screen. Open: drop-shadow and SVG filters, blending and transfer functions in the library, spans by rivr where they are faster, then the paths of SVG and the tiles of the page, which the CPU draws and uploads. [checked] 1280x744 in software: a blurred SVG of which one circle moves takes 44 ms a frame, 28 ms in Chromium; 1,000 shapes 21 ms. Not measured on a real card: `sh tests/host/gfx-test/build.sh && objs/host/gfx-test/gfx_bench` in krnl does it.
+- [ ] A filter on an element that is not a moving layer is still drawn by the CPU into the tiles, also while a script or an animation changes only the filter.
 - [ ] [checked] A script that sets `style.transform` on an `<svg>` makes it draw all of its content again (20 ms a frame for 1,000 shapes); by `@keyframes` or on an element around it under 2 ms. `hash_svg_tree()` takes in the whole attribute.
 - [ ] Arabic text takes three times as long as Latin text to load: 0.23 s against 0.08 s for 40,000 words (new code, [fix written] for the joined letters themselves).
 - [ ] A backdrop blur that reaches more than 512 px can leave old pixels at the edges of tiles after a change.

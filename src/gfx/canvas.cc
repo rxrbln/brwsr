@@ -591,7 +591,7 @@ void Canvas2D::paint(const Shape& shape, const PixelRect& bounds, const PaintSou
     const auto whole = [](float v) { return static_cast<int>(std::ceil(std::clamp(v, -1e8f, 1e8f))); };
     int m = 0; // how far the filter moves or spreads colour
     for (const FilterOp& f : *_state.filter) {
-        if (f.kind == FilterOp::Kind::Blur || f.kind == FilterOp::Kind::DropShadow) m += std::min(blur_margin(f.amount), far);
+        if (f.kind == FilterOp::Kind::Blur || f.kind == FilterOp::Kind::DropShadow) m += std::min(gfx::blur_reach(f.amount), far);
         if (f.kind == FilterOp::Kind::DropShadow) m += whole(std::max(std::fabs(f.dx), std::fabs(f.dy)));
         m = std::min(m, int{1} << 28);
     }
@@ -602,7 +602,7 @@ void Canvas2D::paint(const Shape& shape, const PixelRect& bounds, const PaintSou
     };
     const auto too_big = [&](const PixelRect& r) { return !r.empty() && (static_cast<int64_t>(r.x1) - r.x0) * (static_cast<int64_t>(r.y1) - r.y0) > kMaxPixels; };
     if (_state.shadow_color.a) { // the shadow shows parts of the picture from beside the canvas
-        const int r = std::min(blur_margin(_state.shadow_blur * 0.5f), far), dx = whole(_state.shadow_x), dy = whole(_state.shadow_y);
+        const int r = std::min(gfx::blur_reach(_state.shadow_blur * 0.5f), far), dx = whole(_state.shadow_x), dy = whole(_state.shadow_y);
         const PixelRect both{std::min(seen.x0, seen.x0 - dx - r), std::min(seen.y0, seen.y0 - dy - r), std::max(seen.x1, seen.x1 - dx + r), std::max(seen.y1, seen.y1 - dy + r)};
         if (!too_big(area_of(both))) seen = both;
     }
@@ -646,7 +646,7 @@ void Canvas2D::paint_plain(const Shape& shape, const PixelRect& bounds, const Pa
             const int dx = whole(_state.shadow_x), dy = whole(_state.shadow_y);
             // Parts of the shape around the visible area reach into it, but not from arbitrarily far away.
             constexpr int64_t kMaxShadowPixels = int64_t{1} << 26;
-            int m = std::min(blur_margin(sigma), std::max(_img->width, _img->height));
+            int m = std::min(gfx::blur_reach(sigma), std::max(_img->width, _img->height));
             while (m > 0 && (static_cast<int64_t>(box.x1) - box.x0 + m * 2) * (static_cast<int64_t>(box.y1) - box.y0 + m * 2) > kMaxShadowPixels) m /= 2;
             const PixelRect need{box.x0 - dx - m, box.y0 - dy - m, box.x1 - dx + m, box.y1 - dy + m};
             const PixelRect r = need.intersect({bounds.x0 - m, bounds.y0 - m, bounds.x1 + m, bounds.y1 + m});
@@ -658,7 +658,7 @@ void Canvas2D::paint_plain(const Shape& shape, const PixelRect& bounds, const Pa
                     src.row(y, x0, x1 - x0, line.data());
                     for (int i = 0; i < x1 - x0; ++i) o[i] = div255_round(static_cast<uint32_t>(cov[i]) * line[static_cast<size_t>(i) * 4u + 3u]);
                 });
-                gaussian_blur(a.data(), rw, rh, 1, sigma, sigma);
+                gfx::blur(gfx::Surface::memory(a.data(), rw, rh, gfx::Format::A8), {sigma, sigma, gfx::Edge::Zero});
                 const Shape blurred = [&](const PixelRect& area, const CoverageRow& row) {
                     for (int y = area.y0; y < area.y1; ++y)
                         row(y, area.x0, area.x1, a.data() + static_cast<size_t>(y - dy - r.y0) * static_cast<size_t>(rw) + (area.x0 - dx - r.x0));

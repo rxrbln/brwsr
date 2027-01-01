@@ -44,7 +44,7 @@ public:
     // Draws the layer starting at command `push` with its filters, but without its opacity and blend
     // mode. The result covers `visible`, which is in command coordinates.
     static bool render_layer(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
-                             FontEngine& fonts, float scale, const Rect& visible, LayerBitmap& out);
+                             FontEngine& fonts, float scale, const Rect& visible, LayerBitmap& out, bool filters = true);
 
     int width() const { return _w; }
     int height() const { return _h; }
