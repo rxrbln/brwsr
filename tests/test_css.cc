@@ -6140,6 +6140,37 @@ void test_percent_in_ratio_flex() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Content 3: an element with content: url() is an image
+void test_element_as_image() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.u{content:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><rect width='40' height='20' fill='red'/></svg>")}</style>
+<div class=u>text</div><div class=u style="width:80px"></div><div class=u style="width:80px;height:10px">x<b>y</b></div><div>a<span class=u>zz</span>b</div><div style="display:flex"><div class=u></div><p style="margin:0">t</p></div><div class=u style="position:absolute;left:300px;top:0;width:100%;max-width:100px"></div><div class=u style="float:left"></div><div class=u style="float:right;height:50px"></div><div class=u style="padding:5px;border:1px solid #00f"></div><div style="width:max-content"><i class=u></i></div><div class=u style="content:url(data:image/png,x)">alt</div><div class=u style="content:normal">norm</div><div class=u style="content:'str'">str?</div><div class=u style="content:none">none</div><button class=u>btn</button><svg class=u width=30 height=30></svg>
+<div class=u style="display:grid"><i>c</i></div><div class=u style="display:none"></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.u')].map((e,i)=>{const r=e.getBoundingClientRect(),c=e.firstElementChild?.getBoundingClientRect();return [i,e.localName,r.x.toFixed(0),r.y.toFixed(0),r.width.toFixed(0),r.height.toFixed(0),c?c.width.toFixed(0):'-'].join(' ')}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 div 0 0 40 20 -
+1 div 0 20 80 40 -
+2 div 0 60 80 10 0
+3 span 9 70 40 20 -
+4 div 0 95 40 20 -
+5 div 300 0 100 50 -
+6 div 0 115 40 20 -
+7 div 1180 115 100 50 -
+8 div 40 115 52 32 -
+9 i 0 147 40 20 -
+10 div 0 172 0 0 -
+11 div 0 172 1280 20 -
+12 div 0 192 1280 20 -
+13 div 0 212 1280 20 -
+14 button 0 247 35 21 -
+15 svg 35 232 30 30 -
+16 div 0 268 40 20 0
+17 div 0 0 0 0 -)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -6456,6 +6487,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_element_as_image();
     test_percent_in_ratio_flex();
     test_svg_clip_shapes();
     test_absolute_sizes();

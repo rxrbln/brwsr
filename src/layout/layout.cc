@@ -524,6 +524,9 @@ std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
 
 } // namespace
 
+// CSS Content 3, 2: an element with content: url() is the picture
+static bool is_img(const Node* n) { return n->shows_image || n->tag == "img"; }
+
 std::string apply_text_transform(std::string s, TextTransform tt) {
     if (tt == TextTransform::None) return s;
     bool word_start = true;
@@ -850,7 +853,7 @@ struct LayoutCtx {
         if (has_scroll_overflow(s))
             return true;
         if (b.node && b.node->is_element() &&
-            (b.node->tag == "img" || b.node->tag == "svg" || b.node->tag == "video" ||
+            (is_img(b.node) || b.node->tag == "svg" || b.node->tag == "video" ||
              b.node->tag == "canvas" || b.node->tag == "iframe"))
             return true;
         for (const auto& ch : b.children) {
@@ -1269,8 +1272,9 @@ struct LayoutCtx {
             if (it != images.end() && it->second && it->second->has_content()) return it->second;
             return nullptr;
         };
-        if (const std::string* own = node->tag == "img" ? style_of(node).content_image() : nullptr)
+        if (const std::string* own = is_img(node) ? style_of(node).content_image() : nullptr)
             if (auto p = try_key(*own)) return p;
+        if (node->shows_image) return nullptr;
         // Prefer parent <a-img src="..."> over gray SVG data-URI placeholders
         if (node->tag == "img" && node->parent && node->parent->is_element() && node->parent->tag == "a-img") {
             std::string_view own = node->attr("src");
@@ -1391,21 +1395,22 @@ struct LayoutCtx {
         ratio_only = false;
         if (n->tag == "svg") return get_svg_intrinsic(n, w, h, &ratio_only);
         if (const auto img = find_img_for(n)) {
-            const float density = n->tag == "img" ? n->img_density : 1.0f;
+            const float density = is_img(n) ? n->img_density : 1.0f;
             w = static_cast<float>(img->width) / density;
             h = static_cast<float>(img->height) / density;
             ratio_only = img->natural.ratio_only();
             return img->natural.ratio;
         }
+        if (n->shows_image) return false;
         if (n->has_attr("width")) parse_float(n->attr("width"), w);
         if (n->has_attr("height")) parse_float(n->attr("height"), h);
-        if (n->tag != "img" && w <= 0.0f && h <= 0.0f) { w = 300.0f; h = 150.0f; }
+        if (!is_img(n) && w <= 0.0f && h <= 0.0f) { w = 300.0f; h = 150.0f; }
         return true;
     }
 
     // CSS 2.1 10.3.2: a picture that has only a ratio is as wide as there is room
     bool fills_room(const Node* n, const ComputedStyle& st) const {
-        if (!n->is_element() || (n->tag != "svg" && n->tag != "img") || !st.width.is_auto() || has_definite_h(st.height, -1.0f)) return false;
+        if (!n->is_element() || (n->tag != "svg" && !is_img(n)) || !st.width.is_auto() || has_definite_h(st.height, -1.0f)) return false;
         float w = 0.0f, h = 0.0f;
         bool ratio_only = false;
         natural_size(n, w, h, ratio_only);
@@ -1805,7 +1810,7 @@ struct LayoutCtx {
 
     // Replaced elements and controls are atomic even with display: inline
     static bool is_atomic_inline(const Node* n) {
-        return n->is_element() && (n->tag == "img" || n->tag == "svg" || n->tag == "video" || n->tag == "canvas" || n->tag == "iframe" ||
+        return n->is_element() && (is_img(n) || n->tag == "svg" || n->tag == "video" || n->tag == "canvas" || n->tag == "iframe" ||
                                    n->tag == "button" || n->tag == "input" || n->tag == "select" || n->tag == "textarea");
     }
 
@@ -2954,7 +2959,7 @@ struct LayoutCtx {
             if (n->tag == "br") { flush_word(); indent = 0.0f; return; }
             if (n != node && (is_block_level(nst.display) || nst.float_mode != FloatMode::None || nst.display == Display::InlineBlock || nst.display == Display::TableCell ||
                               nst.display == Display::InlineFlex || nst.display == Display::InlineGrid ||
-                              n->tag == "img" || n->tag == "svg" || n->tag == "video" || n->tag == "input" ||
+                              is_img(n) || n->tag == "svg" || n->tag == "video" || n->tag == "input" ||
                               n->tag == "select" || n->tag == "button")) {
                 return add_box(n, d);
             }
@@ -3032,7 +3037,7 @@ struct LayoutCtx {
         }
         // CSS Containment 3: the size of a container does not depend on what is in it
         if (st.container_type != ContainerType::Normal && !replaced(node) && !is_control(node)) return clamp_intrinsic_w(st, pad, pad, max_w, unconstrained, depth > 0);
-        if (node->is_element() && (node->tag == "img" || node->tag == "svg" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
+        if (node->is_element() && (is_img(node) || node->tag == "svg" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
             float sw = 0, sh = 0;
             bool ratio_only = false;
             const bool ratio = natural_size(node, sw, sh, ratio_only);
@@ -3259,7 +3264,7 @@ struct LayoutCtx {
             }
 
             if (nst.display == Display::InlineBlock || nst.display == Display::InlineFlex || nst.display == Display::TableCell ||
-                nst.display == Display::InlineGrid || n->tag == "img" || n->tag == "svg" ||
+                nst.display == Display::InlineGrid || is_img(n) || n->tag == "svg" ||
                 n->tag == "video" || n->tag == "canvas" || n->tag == "iframe" ||
                 n->tag == "input" || n->tag == "select" || n->tag == "textarea" || n->tag == "button") {
                 bool c_indep = true;
@@ -3534,7 +3539,7 @@ struct LayoutCtx {
                     // Automatic minimum size (CSS Flexbox L1 §4.5)
                     const bool definite = has_definite_h(cst.height, base_h);
                     const bool auto_min = cst.min_height.is_auto() && !has_scroll_overflow(cst) && !definite;
-                    if (definite && n->tag == "img" && cst.min_height.is_auto())
+                    if (definite && is_img(n) && cst.min_height.is_auto())
                         ci.min_h = std::min({picture_side(n, cst, true), len(cst.height, std::max(0.0f, base_h), cst.font_size), ci.max_h});
                     if (ci.has_def_basis) {
                         const Length& blen = has_explicit_basis ? cst.flex_basis : cst.height;
@@ -3778,7 +3783,7 @@ struct LayoutCtx {
                                   : st.flex_wrap == FlexWrap::NoWrap ? stretched_h(cst) - vpb : -1.0f;
                     if (h >= 0.0f) ratio_w = h * cst.aspect_ratio + (cst.box_sizing == BoxSizing::BorderBox ? 0.0f : hpb);
                 }
-                if ((n->tag == "img" || n->tag == "svg") && st.flex_wrap == FlexWrap::NoWrap) {
+                if ((is_img(n) || n->tag == "svg") && st.flex_wrap == FlexWrap::NoWrap) {
                     const float h = stretched_h(cst);
                     float w = 0.0f, own_h = 0.0f;
                     bool ratio_only = false;
@@ -3809,7 +3814,7 @@ struct LayoutCtx {
                         if (!cst.width.is_auto() && !cst.width.is_intrinsic()) {
                             float spec_w = len(cst.width, content_w, cst.font_size);
                             if (cst.box_sizing == BoxSizing::ContentBox) spec_w += hpb;
-                            auto_min = std::min(n->tag == "img" && by_ratio < 0.0f ? picture_side(n, cst, false) + hpb : auto_min, std::max(0.0f, spec_w));
+                            auto_min = std::min(is_img(n) && by_ratio < 0.0f ? picture_side(n, cst, false) + hpb : auto_min, std::max(0.0f, spec_w));
                         }
                         fi.min_w = std::min(std::max(0.0f, auto_min), fi.max_w);
                     }
@@ -4147,7 +4152,7 @@ struct LayoutCtx {
     }
 
     static bool replaced(const Node* n) {
-        return n->is_element() && (n->tag == "img" || n->tag == "video" || n->tag == "canvas" || n->tag == "iframe" || n->tag == "svg");
+        return n->is_element() && (is_img(n) || n->tag == "video" || n->tag == "canvas" || n->tag == "iframe" || n->tag == "svg");
     }
 
     // CSS Align 9: auto margins win over the baseline
@@ -6047,7 +6052,7 @@ struct LayoutCtx {
             const auto& ost = style_of(item.node);
             // A replaced element keeps its own size between the insets (CSS 2.1 10.3.8 and 10.6.5)
             const std::string& tag = item.node->tag;
-            const bool replaced = tag == "img" || tag == "video" || tag == "canvas" || tag == "iframe" || tag == "svg";
+            const bool replaced = is_img(item.node) || tag == "video" || tag == "canvas" || tag == "iframe" || tag == "svg";
             const bool in_x = !ost.left.is_auto() && !ost.right.is_auto(), in_y = !ost.top.is_auto() && !ost.bottom.is_auto();
             // CSS Align 3 4.1: unless it is aligned, a box without a size fills the space between the insets
             const auto fills = [](AlignItems al) { al = plain_align(al); return al == AlignItems::Auto || al == AlignItems::Stretch; };
@@ -6200,7 +6205,7 @@ struct LayoutCtx {
         const float vert_pb = box->pad_t + box->pad_b + st.border_top + st.border_bottom;
         const bool has_forced_w = (forced_border_w >= 0.0f);
 
-        const bool is_replaced = node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe" || node->tag == "svg");
+        const bool is_replaced = node->is_element() && (is_img(node) || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe" || node->tag == "svg");
         if (has_forced_w) {
             border_w = forced_width_clamp(forced_border_w, st, containing_w);
         } else if (st.width.is_intrinsic()) {
@@ -6230,7 +6235,7 @@ struct LayoutCtx {
             } else if (ratio_only) {
                 iw = std::max(0.0f, room_w - box->mar_l - box->mar_r - horiz_pb);
             }
-            border_w = (iw > 0.0f) ? (iw + horiz_pb)
+            border_w = (iw > 0.0f || node->shows_image) ? (iw + horiz_pb)
                                    : (shrink_to_fit ? 0.0f : std::max(0.0f, containing_w - box->mar_l - box->mar_r));
         } else if (shrink_to_fit || fits_content(node) || st.display == Display::Table) {
             border_w = fit_content_width(node, std::max(0.0f, room_w - box->mar_l - box->mar_r));
@@ -6325,12 +6330,12 @@ struct LayoutCtx {
             box->content_box.h = rh;
             // Inline <svg> rasterization is deferred until finalize_box() (or on-demand at paint/tile-raster
             // for below-the-fold SVGs) so intermediate flex/grid measurement passes never waste CPU rasterizing.
-        } else if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
+        } else if (node->is_element() && (is_img(node) || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
             [&]() NOINLINE_LAMBDA {
             bool def_h = has_definite_h(st.height, containing_h);
             if (auto img = find_img_for(node)) {
                 box->image = std::move(img);
-                const float density = (node->tag == "img") ? node->img_density : 1.0f;
+                const float density = is_img(node) ? node->img_density : 1.0f;
                 float ih = static_cast<float>(box->image->height) / density;
                 float iw = static_cast<float>(box->image->width) / density;
                 const bool ratio = box->image->natural.ratio;
