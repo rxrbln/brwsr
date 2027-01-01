@@ -1711,6 +1711,48 @@ void test_counter_scopes_and_quotes() {
     CHECK(out == "\"a\" \"b\"n 3");
 }
 
+// Scripted scrolling ends where a box meets the port; the positions are those of Chromium
+void test_scroll_snap() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}.r{width:300px;height:100px;overflow:auto;scrollbar-width:none;position:relative;white-space:nowrap;font-size:0;margin:5px}.r>b{display:inline-block;width:200px;height:80px;background:#ccc;margin-right:10px;vertical-align:top}.v>i{display:block;height:70px;background:#aaa;margin-bottom:10px}</style>
+<div id=a class=r style="scroll-snap-type:x mandatory"><b></b><b></b><b></b><b></b></div><div id=b class=r style="scroll-snap-type:x mandatory"><b></b><b></b><b></b><b></b></div>
+<div id=c class=r style="scroll-snap-type:x proximity;scroll-padding-left:20px"><b></b><b></b><b></b><b></b></div><div id=d class=r style="scroll-snap-type:x mandatory"><b></b><b></b><b></b><b></b></div>
+<div id=e class="r v" style="scroll-snap-type:y mandatory"><i></i><i></i><i></i><i></i><i></i></div><div id=f class=r style="scroll-snap-type:inline mandatory"><b style="width:900px"></b><b></b><b></b></div>
+<div id=g class=r style="scroll-snap-type:both mandatory"><div style="overflow:hidden;display:inline-block;width:500px;height:50px"><b style="scroll-snap-align:start;margin-left:33px"></b></div><b></b><b></b></div>
+<div id=h class=r style="scroll-snap-type:x mandatory;direction:rtl"><b></b><b></b><b></b><b></b></div>
+<style>#a b,#c b,#f b,#g>b,#h b{scroll-snap-align:start}#b b{scroll-snap-align:center}#d b{scroll-snap-align:end;scroll-margin:0 15px}#e i{scroll-snap-align:start none}#c b{scroll-margin-left:5px}</style>
+<div style="height:3000px"></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_((()=>{const o=[];for(const [i,l] of Object.entries({a:[30,104,106,200,9999,0],b:[10,80,150,300,9999],c:[20,90,150,160,180,330],d:[0,60,150,400],f:[100,500,650,700,900],g:[10,40,300,500],h:[-30,-110,-250,-9999]})){const e=document.getElementById(i),r=[e.scrollLeft];for(const x of l){e.scrollLeft=x;r.push(e.scrollLeft)}o.push(i+' '+r.map(v=>Math.round(v)).join())}
+const e=document.getElementById('e'),r=[];for(const y of [30,41,100,130,9999]){e.scrollTop=y;r.push(e.scrollTop)}o.push('e '+r.join());
+e.scrollTop=0;e.scrollBy(0,60);o.push('by '+e.scrollTop);
+const s=document.body.style;for(const v of ['x mandatory','both proximity','x mandatory','none','y']){s.scrollSnapType=v;o.push(getComputedStyle(document.body).scrollSnapType)}
+for(const v of ['contain','contain auto','none contain']){s.overscrollBehavior=v;const c=getComputedStyle(document.body);o.push([c.overscrollBehavior,c.overscrollBehaviorX,c.overscrollBehaviorY].join('|'))}
+s.scrollSnapAlign='start';o.push(getComputedStyle(document.body).scrollSnapAlign);s.scrollSnapAlign='start end';o.push(getComputedStyle(document.body).scrollSnapAlign);s.scrollSnapStop='always';o.push(getComputedStyle(document.body).scrollSnapStop);return o.join('\n')})())_", &out, &err));
+    CHECK(out == R"_(a 0,0,0,210,210,540,0
+b 0,0,0,160,370,540
+c 0,0,0,185,185,185,395
+d 0,0,0,125,335
+f 0,100,500,600,600,910
+g 500,500,500,500,500
+h -10,-10,-10,-220,-540
+e 0,80,80,160,300
+by 80
+x mandatory
+both
+x mandatory
+none
+y
+contain|contain|contain
+contain auto|contain|auto
+none contain|none|contain
+start
+start end
+always)_");
+    if (out.rfind("a 0,0,0,210,210,540,0\nb 0,0,0,160,370,540", 0) != 0) std::fprintf(stderr, "snap: %s %s\n", out.c_str(), err.c_str());
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9367,6 +9409,7 @@ void run_css_tests() {
     test_list_markers();
     test_skipped_contents();
     test_counter_scopes_and_quotes();
+    test_scroll_snap();
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();
     test_controls_and_stretching();

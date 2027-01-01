@@ -2246,6 +2246,19 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = v == TextLines::kAuto ? "auto" : fmt_px(v);
             return true;
         }
+        if (prop.starts_with("scroll-snap-") || prop.starts_with("overscroll-behavior")) {
+            static constexpr const char* kAlign[] = {"none", "start", "end", "center"};
+            static constexpr const char* kOver[] = {"auto", "contain", "none"};
+            const ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+            const std::string over_x = kOver[static_cast<size_t>(s.over_x)], over_y = kOver[static_cast<size_t>(s.over_y)];
+            const std::string block = kAlign[static_cast<size_t>(s.snap_block)], across = kAlign[static_cast<size_t>(s.snap_inline)];
+            if (prop == "scroll-snap-type") out = !s.snap_x && !s.snap_y ? "none" : std::string(s.snap_x && s.snap_y ? "both" : s.snap_x ? "x" : "y") + (s.snap_always ? " mandatory" : "");
+            else if (prop == "scroll-snap-align") out = block == across ? block : block + " " + across;
+            else if (prop == "scroll-snap-stop") out = s.snap_stop ? "always" : "normal";
+            else if (prop == "overscroll-behavior") out = over_x == over_y ? over_x : over_x + " " + over_y;
+            else out = prop.ends_with("-x") || prop.ends_with("-inline") ? over_x : over_y;
+            return true;
+        }
         if (prop == "content-visibility") {
             out = st.content_visibility == ContentVisibility::Auto ? "auto" : st.content_visibility == ContentVisibility::Hidden ? "hidden" : "visible";
             return true;
@@ -3236,6 +3249,7 @@ void Browser::layout_page() {
             _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
         }
     } while (show_near_content());
+    if (snap_after_layout()) _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
     _fresh_containers = false;
     _marked_svgs.clear();
     _svg_users = nullptr;
@@ -3416,7 +3430,9 @@ void Browser::rebuild_scrollable_regions() {
         if (!element || lb.node->is_root_or_body()) return;
         const auto add = [&](const Rect& box, const Rect& range, float x, float y) {
             const Rect r = on_page(box, around);
-            if ((range.w > 0.0f || range.h > 0.0f) && !r.empty()) regs->push_back({r, range.w > 0.0f, range.h > 0.0f, x - range.x, y - range.y, range.w, range.h});
+            const ScrollStyle* s = lb.style.scroll.get();
+            if ((range.w > 0.0f || range.h > 0.0f) && !r.empty())
+                regs->push_back({r, range.w > 0.0f, range.h > 0.0f, x - range.x, y - range.y, range.w, range.h, s && s->over_x != Overscroll::Auto, s && s->over_y != Overscroll::Auto});
         };
         if (lb.node->tag == "iframe") {
             const auto it = _iframes.find(lb.node->id);
@@ -3481,6 +3497,8 @@ bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
                     set_scroll_position(*cur, nullptr, left, top, _headless);
                     return true;
                 }
+                if (const ScrollStyle* s = lb->style.scroll.get(); s && (range.w > 0.0f || range.h > 0.0f) &&
+                    ((dx != 0.0f && s->over_x != Overscroll::Auto) || (dy != 0.0f && s->over_y != Overscroll::Auto))) return true;
             }
         }
         if (cur->parent || !element) {
@@ -3792,6 +3810,14 @@ void Browser::scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how)
     };
     x = place(x, now.x, range.x, range.w);
     y = place(y, now.y, range.y, range.h);
+    if (const ScrollStyle* s = st ? st->scroll.get() : nullptr; s && (s->snap_x || s->snap_y)) {
+        const LayoutBox* scroller = page ? layout : layout->find_box(&target);
+        const Rect port = page ? Rect{0.0f, 0.0f, range.w > 0.0f ? now.width - range.w : now.width, now.height - range.h} : scroller->padding_box();
+        if (snap(*scroller, *s, port, range, x, y)) {
+            x = place(x, now.x, range.x, range.w);
+            y = place(y, now.y, range.y, range.h);
+        }
+    }
     stop_smooth_scroll(&target);
     const bool smooth = !_headless && (how == How::Smooth || (how == How::Auto && st && st->scroll && st->scroll->smooth));
     if (!smooth) return set_scroll_position(target, fr, x, y, true);
@@ -3806,6 +3832,82 @@ void Browser::scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how)
     _scroll_request_smooth = true;
     ++_scroll_requests;
     _dirty_present = true;
+}
+
+// CSS Scroll Snap 1 6: the nearest position at which the edge or middle of a box meets that of the port
+bool Browser::snap(const LayoutBox& scroller, const ScrollStyle& how, Rect port, const Rect& range, float& x, float& y) const {
+    const auto edge = [&](const Length& l, const ComputedStyle& of, float size) { return l.is_auto() ? 0.0f : l.resolve(size, of.font_size, 16.0f, _layout_w, _layout_h); };
+    const float w = port.w, h = port.h, left = edge(how.padding.left, scroller.style, w), top = edge(how.padding.top, scroller.style, h);
+    port = {port.x + left, port.y + top, std::max(0.0f, w - left - edge(how.padding.right, scroller.style, w)), std::max(0.0f, h - top - edge(how.padding.bottom, scroller.style, h))};
+    struct Axis {
+        float from, size, wanted, low, high, best = 0.0f, distance = std::numeric_limits<float>::infinity();
+        void meet(float at, float length, SnapAlign align) {
+            if (align == SnapAlign::None) return;
+            // All of the port may stay inside of a larger box
+            const float to = length > size ? std::clamp(std::clamp(wanted, at - from, at + length - from - size), low, high) : std::clamp(at - from + (align == SnapAlign::Start ? 0.0f : align == SnapAlign::End ? length - size : (length - size) * 0.5f), low, high);
+            const float way = std::fabs(to - wanted);
+            if (way < distance || (way == distance && to < best)) best = to, distance = way;
+        }
+    };
+    Axis ax{port.x, port.w, x, range.x, range.x + range.w}, ay{port.y, port.h, y, range.y, range.y + range.h};
+    std::vector<const LayoutBox*> todo{&scroller};
+    while (!todo.empty()) {
+        const LayoutBox* const b = todo.back();
+        todo.pop_back();
+        if (b != &scroller) {
+            if (const ScrollStyle* s = b->style.scroll.get(); s && (s->snap_block != SnapAlign::None || s->snap_inline != SnapAlign::None)) {
+                const Edges& m = s->margin;
+                const float l = edge(m.left, b->style, 0.0f), t = edge(m.top, b->style, 0.0f);
+                const Rect r{b->border_box.x + scroller.scroll_left - l, b->border_box.y + scroller.scroll_top - t, b->border_box.w + l + edge(m.right, b->style, 0.0f), b->border_box.h + t + edge(m.bottom, b->style, 0.0f)};
+                SnapAlign across = s->snap_inline;
+                if (scroller.style.direction == Direction::Rtl && (across == SnapAlign::Start || across == SnapAlign::End)) across = across == SnapAlign::Start ? SnapAlign::End : SnapAlign::Start;
+                if (how.snap_x) ax.meet(r.x, r.w, across);
+                if (how.snap_y) ay.meet(r.y, r.h, s->snap_block);
+            }
+            const auto scrolls = [](Overflow o) { return o == Overflow::Auto || o == Overflow::Scroll || o == Overflow::Hidden; };
+            if (!b->node || (!b->node->is_root_or_body() && (scrolls(b->style.overflow_x) || scrolls(b->style.overflow_y)))) continue; // what is inside snaps there
+        }
+        for (const auto& ch : b->children) todo.push_back(ch.get());
+    }
+    bool found = false;
+    for (const auto& [axis, to, size] : {std::tuple<const Axis&, float&, float>(ax, x, port.w), std::tuple<const Axis&, float&, float>(ay, y, port.h)}) {
+        if (axis.distance > (how.snap_always ? std::numeric_limits<float>::max() : size / 3.0f)) continue;
+        to = axis.best;
+        found = true;
+    }
+    return found;
+}
+
+bool Browser::snap_after_layout() {
+    if (!_doc->has_snap || !_layout || !_layout->box_index) return false;
+    bool moved = false;
+    for (const auto& [n, box] : *_layout->box_index) {
+        const ScrollStyle* s = box->style.scroll.get();
+        if (!s || !(s->snap_x || s->snap_y) || box->inline_fragment || n->is_root_or_body()) continue;
+        const auto scrolls = [&](const auto& list, const auto& node) { return std::any_of(list.begin(), list.end(), [&](const auto& e) { return node(e) == n; }); };
+        if (scrolls(_scrolling, [](const NodeRef& e) { return e.get(); }) || scrolls(_smooth_scrolls, [](const SmoothScroll& e) { return e.target.get(); })) continue;
+        const Rect range = box->scroll_range();
+        float x = box->scroll_left, y = box->scroll_top;
+        if ((range.w <= 0.0f && range.h <= 0.0f) || !snap(*box, *s, box->padding_box(), range, x, y)) continue;
+        if (std::fabs(x - box->scroll_left) < 0.5f && std::fabs(y - box->scroll_top) < 0.5f) continue;
+        Node& node = const_cast<Node&>(*n);
+        node.scroll_left = x;
+        node.scroll_top = y;
+        moved = true;
+    }
+    return moved;
+}
+
+bool Browser::snap_to_rest(Node& n) {
+    JsEngine::ScrollMetrics was;
+    if (!n.connected && !(n.owner_doc && &n == n.owner_doc->root.get())) return false;
+    const Node* styled = n.owner_doc && &n == n.owner_doc->root.get() ? n.owner_doc->document_element() : &n;
+    const ComputedStyle* st = styled ? style_of(*styled) : nullptr;
+    if (!st || !st->scroll || !(st->scroll->snap_x || st->scroll->snap_y) || !scroll_metrics(n, was)) return false;
+    const int requests = static_cast<int>(_scroll_requests);
+    const size_t moving = _smooth_scrolls.size();
+    scroll_to(n, was.x, was.y, JsEngine::ScrollBehavior::Smooth);
+    return static_cast<int>(_scroll_requests) != requests || _smooth_scrolls.size() != moving;
 }
 
 void Browser::stop_smooth_scroll(const Node* target) {
@@ -6322,7 +6424,10 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     ease_axis(_scroll_y, _target_scroll_y);
     if (step_smooth_scrolls()) moved = true;
     if (!_scrolling.empty() && _touches.empty() && !moved && (_scroll_quiet_sec -= dt) <= 0.0f)
-        for (const NodeRef& n : std::exchange(_scrolling, {})) _js.scroll_ended(n);
+        for (const NodeRef& n : std::exchange(_scrolling, {})) {
+            if (n && snap_to_rest(*n)) note_scrolled(n, false);
+            else _js.scroll_ended(n);
+        }
 
     // 4b. Drain completed background subresource fetches & tick CSS animations/transitions/media
     if (drain_async_fetches()) {

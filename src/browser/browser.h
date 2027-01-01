@@ -140,6 +140,7 @@ struct ScrollableRegion {
     float scroll_y = 0.0f;
     float max_x = 0.0f;
     float max_y = 0.0f;
+    bool  keeps_x = false, keeps_y = false; // overscroll-behavior: nothing around it scrolls on
 };
 
 // Where a listener can stop scrolling, in page coordinates. The window waits for scripts only there.
@@ -757,6 +758,9 @@ private:
     bool show_near_content();               // content-visibility: auto; true if there is more to lay out now
     void show_content_of(const Node& n);    // a script asks for its place
     void view_moved();
+    bool snap(const LayoutBox& scroller, const ScrollStyle& how, Rect port, const Rect& range, float& x, float& y) const;
+    bool snap_after_layout();
+    bool snap_to_rest(Node& n); // after the user scrolled; true if it moves on
     float _last_near_check_y = 0.0f;
     void report_truncated_layout(const LayoutBox* root);
     bool layout_has_dead_nodes() const { return _layout_node_died && _doc && _doc->dirty_layout; }

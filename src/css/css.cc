@@ -3086,6 +3086,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "mask-type" || p == "marker" || p == "marker-start" || p == "marker-mid" || p == "marker-end") return PropId::SvgStyle;
         return PropId::Unknown;
     case 'o':
+        if (p == "overscroll-behavior") return PropId::OverscrollBehavior;
+        if (p == "overscroll-behavior-x" || p == "overscroll-behavior-inline") return PropId::OverscrollBehaviorX;
+        if (p == "overscroll-behavior-y" || p == "overscroll-behavior-block") return PropId::OverscrollBehaviorY;
         if (p == "opacity") return PropId::Opacity;
         if (p == "overflow") return PropId::Overflow;
         if (p == "overflow-x") return PropId::OverflowX;
@@ -3131,6 +3134,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "scale") return PropId::Scale;
         if (p == "scroll-behavior") return PropId::ScrollBehavior;
         if (p == "scrollbar-width") return PropId::ScrollbarWidth;
+        if (p == "scroll-snap-type") return PropId::ScrollSnapType;
+        if (p == "scroll-snap-align") return PropId::ScrollSnapAlign;
+        if (p == "scroll-snap-stop") return PropId::ScrollSnapStop;
         if (p.starts_with("scroll-padding") || p.starts_with("scroll-margin")) {
             static constexpr std::string_view kEdges[] = {"", "-top", "-right", "-bottom", "-left", "-block", "-inline",
                                                           "-block-start", "-inline-end", "-block-end", "-inline-start"};

@@ -323,7 +323,6 @@ bool parse_color_or_current(std::string_view tok, Color current_color, Color& ou
     return parse_css_color_with_current(tok, current_color, out);
 }
 
-// Sets those sides of scroll-padding or scroll-margin that the property is for
 void set_container_type(ComputedStyle& st, std::string_view val) {
     st.container_type = ContainerType::Normal;
     for (std::string_view tok : split_css_tokens(val)) {
@@ -338,6 +337,29 @@ void set_container_names(ComputedStyle& st, std::string_view val) {
     st.container_names = names.empty() ? nullptr : std::make_shared<const std::vector<std::string>>(std::move(names));
 }
 
+// scroll-snap-* and overscroll-behavior; an unknown value is the initial one
+void set_scroll_words(ComputedStyle& st, PropId pid, std::string_view val) {
+    ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+    const auto toks = split_css_tokens(val);
+    const auto is = [&](size_t i, std::string_view word) { return !toks.empty() && ascii_ieq(toks[std::min(i, toks.size() - 1)], word); };
+    const auto align = [&](size_t i) { return is(i, "start") ? SnapAlign::Start : is(i, "end") ? SnapAlign::End : is(i, "center") ? SnapAlign::Center : SnapAlign::None; };
+    const auto over = [&](size_t i) { return is(i, "contain") ? Overscroll::Contain : is(i, "none") ? Overscroll::None : Overscroll::Auto; };
+    switch (pid) {
+    case PropId::ScrollSnapType:
+        s.snap_x = is(0, "x") || is(0, "inline") || is(0, "both");
+        s.snap_y = is(0, "y") || is(0, "block") || is(0, "both");
+        s.snap_always = toks.size() > 1 && is(1, "mandatory");
+        break;
+    case PropId::ScrollSnapAlign: s.snap_block = align(0), s.snap_inline = align(1); break;
+    case PropId::ScrollSnapStop: s.snap_stop = is(0, "always"); break;
+    case PropId::OverscrollBehaviorX: s.over_x = over(0); break;
+    case PropId::OverscrollBehaviorY: s.over_y = over(0); break;
+    default: s.over_x = over(0), s.over_y = over(1); break;
+    }
+    st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
+}
+
+// Sets those sides of scroll-padding or scroll-margin that the property is for
 void set_scroll_edges(ComputedStyle& st, PropId pid, const Edges& to) {
     static constexpr uint8_t kSides[] = {15, 1, 2, 4, 8, 5, 10};
     ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
@@ -2129,6 +2151,18 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ScrollBehavior: {
         ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
         s.smooth = reset_src.scroll && reset_src.scroll->smooth;
+        st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
+        break;
+    }
+    case PropId::ScrollSnapType: case PropId::ScrollSnapAlign: case PropId::ScrollSnapStop:
+    case PropId::OverscrollBehavior: case PropId::OverscrollBehaviorX: case PropId::OverscrollBehaviorY: {
+        ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+        const ScrollStyle from = reset_src.scroll ? *reset_src.scroll : ScrollStyle{};
+        if (pid == PropId::ScrollSnapType) s.snap_x = from.snap_x, s.snap_y = from.snap_y, s.snap_always = from.snap_always;
+        else if (pid == PropId::ScrollSnapAlign) s.snap_block = from.snap_block, s.snap_inline = from.snap_inline;
+        else if (pid == PropId::ScrollSnapStop) s.snap_stop = from.snap_stop;
+        if (pid == PropId::OverscrollBehavior || pid == PropId::OverscrollBehaviorX) s.over_x = from.over_x;
+        if (pid == PropId::OverscrollBehavior || pid == PropId::OverscrollBehaviorY) s.over_y = from.over_y;
         st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
         break;
     }
@@ -4786,6 +4820,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
         break;
     }
+    case PropId::ScrollSnapType: case PropId::ScrollSnapAlign: case PropId::ScrollSnapStop:
+    case PropId::OverscrollBehavior: case PropId::OverscrollBehaviorX: case PropId::OverscrollBehaviorY: set_scroll_words(st, pid, val); break;
     case PropId::ScrollPadding: case PropId::ScrollPaddingTop: case PropId::ScrollPaddingRight: case PropId::ScrollPaddingBottom:
     case PropId::ScrollPaddingLeft: case PropId::ScrollPaddingBlock: case PropId::ScrollPaddingInline:
     case PropId::ScrollMargin: case PropId::ScrollMarginTop: case PropId::ScrollMarginRight: case PropId::ScrollMarginBottom:
@@ -6576,6 +6612,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
     if (st.container_type != ContainerType::Normal) node->owner_doc->has_containers = true;
     if (st.content_visibility == ContentVisibility::Auto) node->owner_doc->has_auto_content = true;
+    if (st.scroll && (st.scroll->snap_x || st.scroll->snap_y)) node->owner_doc->has_snap = true;
     const auto [it, fresh] = out.emplace(node, ComputedStyle{});
     if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &it->second, &st);
     if (rule_index.has_counters && !counters_touched) {

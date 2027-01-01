@@ -452,6 +452,7 @@ struct Document {
     struct ContainerSize { float w = 0.0f, h = 0.0f; };
     std::unordered_map<const Node*, ContainerSize> containers;
     bool has_containers = false; // some element was one
+    bool has_snap = false; // some element has scroll-snap-type
     bool has_auto_content = false, skips_far = false; // some element has content-visibility: auto; far ones are laid out without contents
     mutable bool page_dark = false; // what color-scheme: normal is, by the <meta> of the page
     // What animations make of custom properties: of an element, its ::before and its ::after

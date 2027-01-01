@@ -1361,7 +1361,7 @@ void AsyncBrowserHost::send_wheel(const InputEvent& ev, bool scrolled, std::shar
 bool AsyncBrowserHost::container_takes(float x, float y, float dx, float dy) const {
     if (!_active_snap || !_active_snap->scrollable_regions) return false;
     return std::any_of(_active_snap->scrollable_regions->begin(), _active_snap->scrollable_regions->end(), [&](const ScrollableRegion& r) {
-        return r.rect.contains(x, y) && ((r.can_y && ((dy > 0.0f && r.scroll_y < r.max_y - 0.5f) || (dy < 0.0f && r.scroll_y > 0.5f))) ||
+        return r.rect.contains(x, y) && ((r.keeps_y && dy != 0.0f) || (r.keeps_x && dx != 0.0f) || (r.can_y && ((dy > 0.0f && r.scroll_y < r.max_y - 0.5f) || (dy < 0.0f && r.scroll_y > 0.5f))) ||
                                          (r.can_x && ((dx > 0.0f && r.scroll_x < r.max_x - 0.5f) || (dx < 0.0f && r.scroll_x > 0.5f))));
     });
 }

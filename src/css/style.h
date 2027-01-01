@@ -399,9 +399,16 @@ enum class ContainerType : uint8_t { Normal, InlineSize, Size };
 
 enum class ScrollbarWidth : uint8_t { Auto, Thin, None };
 
-// scroll-behavior, scroll-padding, scroll-margin
+enum class SnapAlign : uint8_t { None, Start, End, Center };
+enum class Overscroll : uint8_t { Auto, Contain, None };
+
+// scroll-behavior, scroll-padding, scroll-margin, scroll-snap-*, overscroll-behavior
 struct ScrollStyle {
     bool  smooth = false;
+    bool  snap_x = false, snap_y = false, snap_always = false; // scroll-snap-type; `always`: mandatory
+    bool  snap_stop = false;
+    SnapAlign  snap_block = SnapAlign::None, snap_inline = SnapAlign::None;
+    Overscroll over_x = Overscroll::Auto, over_y = Overscroll::Auto;
     Edges padding{Length::auto_len(), Length::auto_len(), Length::auto_len(), Length::auto_len()};
     Edges margin;
 };
