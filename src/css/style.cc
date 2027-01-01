@@ -5596,18 +5596,25 @@ void StyleWalker::match_parts(const Node* node, const TreeRules& own, float root
 // Shown for missing pictures
 constexpr std::string_view kNoPicture = "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2716%27 height=%2716%27%3E%3Cpath fill=%27%23fff%27 stroke=%27%23999%27 d=%27M1.5 1.5h9l4 4v9h-13z%27/%3E%3Cpath fill=%27none%27 stroke=%27%23999%27 d=%27M10.5 1.5v4h4%27/%3E%3Cpath fill=%27%2374b566%27 d=%27M3 12l3-4 2 2 2-2 3 4z%27/%3E%3Ccircle cx=%275%27 cy=%275%27 r=%271.5%27 fill=%27%23e0c34c%27/%3E%3C/svg%3E";
 
-// HTML 15.4.2: whether a missing picture is a box with ordinary content, its text or the icon. Else it has a size of its own
+// HTML 15.4.2: whether a missing picture is a box with ordinary content, its text and the icon. Else it has a size of its own
 static bool show_missing_picture(const Node& node, ComputedStyle& st, const ComputedStyle* parent) {
     if (!node.lacks_picture() || st.content_image()) return false;
-    const bool alt = node.has_attr("alt");
-    if (alt ? node.attr("alt").empty() : !node.has_attr("src")) return false;
+    const std::string_view text = node.attr("alt");
+    const bool alt = !text.empty(), named = node.has_attr("alt");
+    if (!alt && !node.img_failed && (named || !node.has_attr("src"))) return false;
+    std::vector<ComputedStyle::ContentPart> shown;
+    if (alt || (!named && !node.attr("src").empty())) shown.push_back({{}, std::string(kNoPicture)});
+    if (alt) shown.push_back({std::string(text), {}});
+    const auto set_content = [&] { if (!shown.empty()) st.content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(std::move(shown)); };
     if (!alt && !st.width.is_auto() && !st.height.is_auto()) {
-        if (node.attr("src").empty()) return false;
-        st.content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(1, ComputedStyle::ContentPart{{}, std::string(kNoPicture)});
+        const auto small = [](const Length& l) { return l.unit == Length::Unit::Px && l.value < 20.0f; }; // no room for the icon and the frame
+        if (named || node.attr("src").empty() || small(st.width) || small(st.height)) return false;
+        set_content();
         st.object_fit = ObjectFit::None;
-        st.object_x = st.object_y = Length::px(0.0f);
+        st.object_x = st.object_y = Length::px(2.0f);
         return false;
     }
+    set_content();
     const bool block = st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed ||
                        (parent && (parent->display == Display::Flex || parent->display == Display::InlineFlex || parent->display == Display::Grid || parent->display == Display::InlineGrid));
     if (!alt && !block && st.display == Display::Inline) { // only as large as the icon
@@ -6582,6 +6589,8 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
 
 } // namespace
 
+bool shows_missing_icon(const ComputedStyle& st) { return st.content_parts && !st.content_parts->empty() && st.content_parts->front().url == kNoPicture; }
+
 // All inherited properties but the custom ones
 void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.color = from.color;
@@ -6901,9 +6910,7 @@ constexpr std::string_view kUaCss = R"CSS(
         img, video, canvas, iframe, embed, input { overflow: clip; }
         img, video, canvas, iframe, embed { overflow-clip-margin: content-box; }
         progress, meter { display: inline-block; }
-        img[src]:-brwsr-no-picture:not([alt=""]), img[alt]:-brwsr-no-picture:not([alt=""]) { display: inline; }
-        img[alt]:-brwsr-no-picture:not([alt=""])::before { content: url("-brwsr-no-picture") attr(alt); }
-        img[src]:-brwsr-no-picture:not([alt], [src=""])::before { content: url("-brwsr-no-picture"); display: block; line-height: 0; }
+        img:-brwsr-no-picture { display: inline; }
         svg, foreignobject { overflow: hidden; }
         progress, meter { box-sizing: border-box; width: 10em; height: 1em; vertical-align: -.2em; }
         meter { width: 5em; }
@@ -6950,14 +6957,8 @@ constexpr std::string_view kUaQuirksCss = R"CSS(
 )CSS";
 
 const Stylesheet& default_ua_stylesheet(bool quirks) {
-    static const std::string kText = [] {
-        const std::string name = "-brwsr-no-picture\"";
-        std::string text(kUaCss);
-        for (size_t at = 0; (at = text.find(name, at)) != std::string::npos; at += kNoPicture.size()) text = text.substr(0, at).append(kNoPicture) + text.substr(at + name.size() - 1);
-        return text;
-    }();
-    static const Stylesheet kStandard = parse_css(kText);
-    static const Stylesheet kQuirks = parse_css(kText + std::string(kUaQuirksCss));
+    static const Stylesheet kStandard = parse_css(kUaCss);
+    static const Stylesheet kQuirks = parse_css(std::string(kUaCss) + std::string(kUaQuirksCss));
     return quirks ? kQuirks : kStandard;
 }
 

@@ -903,11 +903,11 @@ struct LayoutCtx {
         std::unique_ptr<Node> node{}; // empty if it is inside of another one
         ComputedStyle style{};
         const Node* owner = nullptr;
-        enum Which : uint8_t { Before, After, Letter, Backdrop, Text } which = Before;
+        enum Which : uint8_t { Before, After, Letter, Backdrop, Text, Picture } which = Before;
         std::vector<const Node*> parts{}; // text nodes of the page that are one item
     };
     mutable std::unordered_map<const Node*, StandIn> stand_ins{};
-    mutable std::unordered_map<const Node*, const Node*> stand_in_of[5]{}; // [which]
+    mutable std::unordered_map<const Node*, const Node*> stand_in_of[6]{}; // [which]
 
     const StandIn* stand_in(const Node* n) const {
         if (stand_ins.empty() || !n) return nullptr;
@@ -922,7 +922,7 @@ struct LayoutCtx {
         StandIn s;
         s.node = std::make_unique<Node>();
         s.node->type = NodeType::Element;
-        s.node->tag = which == StandIn::After ? "::after" : which == StandIn::Before ? "::before" : which == StandIn::Letter ? "::first-letter" : "::backdrop";
+        s.node->tag = which == StandIn::After ? "::after" : which == StandIn::Before ? "::before" : which == StandIn::Letter ? "::first-letter" : which == StandIn::Picture ? "::picture" : "::backdrop";
         s.node->parent = const_cast<Node*>(owner);
         auto add = [&](NodeType type) -> Node& {
             auto n = std::make_unique<Node>();
@@ -963,6 +963,23 @@ struct LayoutCtx {
     }
 
     bool is_after(const Node* owner, const ComputedStyle& pst) const { return style_of(owner).after_style.get() == &pst; }
+
+    // What a missing picture shows is one inline element, the icon alone has no line
+    const Node* missing_picture(const Node* img) const {
+        if (const auto it = stand_in_of[StandIn::Picture].find(img); it != stand_in_of[StandIn::Picture].end()) return it->second;
+        const ComputedStyle& own = style_of(img);
+        ComputedStyle st;
+        inherit_style(st, own);
+        st.has_content = true;
+        st.content_parts = own.content_parts;
+        st.display = Display::Inline;
+        if (own.content_image() && !own.before_style && !own.after_style) {
+            st.display = Display::Block;
+            st.line_height = 0.0f;
+            st.line_height_px = -1.0f;
+        }
+        return stand_in_for(img, st, StandIn::Picture, false, {});
+    }
 
     void add_stand_in(const Node* owner, const ComputedStyle* pst, bool after, std::vector<const Node*>& out) const {
         if (pst && pst->has_content && !is_out_of_flow(*pst)) out.push_back(stand_in_for(owner, *pst, after, true));
@@ -1143,7 +1160,7 @@ struct LayoutCtx {
 
     // ::before and ::after are in the content, which these do not have; a picture that failed has (HTML 15.4.2)
     bool has_generated(const Node* n) const {
-        if (n->tag == "img" && !n->shows_image) return n->img_announced && !find_img_for(n);
+        if (n->tag == "img") return n->shows_alt || (n->img_failed && (!style_of(n).content_image() || shows_missing_icon(style_of(n))));
         if (n->tag == "textarea" || n->tag == "select" || replaced(n)) return false;
         if (n->tag != "input") return true;
         for (const char* type : {"checkbox", "radio", "range", "file", "color"}) if (ascii_ieq(n->attr("type"), type)) return true;
@@ -1296,6 +1313,7 @@ struct LayoutCtx {
         const ComputedStyle* pst = parent->is_element() ? &style_of(parent) : nullptr;
         if (pst && !is_flex_or_grid(pst->display)) pst = nullptr;
         if (pst) add_stand_in(parent, pst->before_style.get(), false, out);
+        if (parent->shows_alt && shows_missing_icon(style_of(parent))) out.push_back(missing_picture(parent));
         const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
         const bool closed = parent->is_element() && parent->tag == "details" && !parent->has_attr("open"); // shows the summary only
         bool summary = false;

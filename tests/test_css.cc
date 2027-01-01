@@ -8027,6 +8027,23 @@ void test_missing_pictures() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// The icon and the text of a missing picture are its content, beside ::before and ::after
+void test_missing_pictures_generated() {
+    Browser b(400, 200, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}p{margin:0;height:20px}.b::before{content:"";display:inline-block;width:10px}.a::after{content:"";display:inline-block;width:7px}img{vertical-align:top}</style>
+<p><img src="data:," alt="text"></p><p><img class=b src="data:," alt="text"></p><p><img class="a b" src="data:," alt="text"></p><p><img class="a b" src="data:,"></p><p><img class="a b" src="data:," alt=""></p><p><img class="a b"></p>
+<p><img style="width:50px;height:30px" src="data:,"></p>)_", Url::parse("https://css.test/"));
+    for (int i = 0; i < 3; ++i) b.update();
+    b.render_software();
+    std::string got, e;
+    b.js_engine().eval(R"_((() => { const w = [...document.images].map(i => i.getBoundingClientRect().width), text = w[0];
+        return [text > 30, w[1] - text, w[2] - text, ...w.slice(3)].map(v => +v > 1 ? Math.round(v) : v) + ' ' + getComputedStyle(document.images[0]).content })())_", &got, &e);
+    CHECK(got == "true,10,17,33,17,0,50 normal");
+    if (got != "true,10,17,33,17,0,50 normal") std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+    const auto red = [&](int x, int y) { return static_cast<int>(b.software_renderer().pixels()[(static_cast<size_t>(y) * 400u + static_cast<size_t>(x)) * 4u]); };
+    CHECK(red(25, 120) == 192 && red(49, 135) == 192 && red(25, 149) == 192 && red(25, 125) == 255 && red(51, 135) == 255); // its frame
+}
+
 // Generated content in a line has a box of its own
 void test_generated_inline_boxes() {
     Browser b(200, 60, true);
@@ -8652,6 +8669,7 @@ void run_css_tests() {
     test_extreme_columns();
     test_border_image_names();
     test_missing_pictures();
+    test_missing_pictures_generated();
     test_generated_inline_boxes();
     test_flex_rows_by_content();
     test_computed_boxes();

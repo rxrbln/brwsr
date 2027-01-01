@@ -1040,6 +1040,14 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         if (clip) DisplayList::pop_clip_into(out);
     }
 
+    // The place of a missing picture that has a size
+    if (st.visible && box.node && box.node->tag == "img" && !box.node->shows_alt && !st.width.is_auto() && !st.height.is_auto() && box.node->lacks_picture() &&
+        (!st.content_image() || shows_missing_icon(st)) && cb.w > 0.0f && cb.h > 0.0f) {
+        const float w = std::min(1.0f, cb.w), h = std::min(1.0f, cb.h);
+        for (const Rect& r : {Rect{cb.x, cb.y, cb.w, h}, Rect{cb.x, cb.y + cb.h - h, cb.w, h}, Rect{cb.x, cb.y + h, w, cb.h - 2.0f * h}, Rect{cb.x + cb.w - w, cb.y + h, w, cb.h - 2.0f * h}})
+            if (r.w > 0.0f && r.h > 0.0f) DisplayList::fill_rect_into(out, r, Color::rgba(192, 192, 192, 255), 0.0f, op);
+    }
+
     // 5b. What the system draws of a control
     if (st.visible) paint_form_control(box, out, op);
 

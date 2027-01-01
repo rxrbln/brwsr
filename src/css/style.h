@@ -876,6 +876,8 @@ struct SvgFont {
         : family(st.font_family), families(st.font_families), size(st.font_size), weight(st.font_weight), italic(st.font_italic), spacing(st.spacing()) {}
 };
 
+// The content is the icon that stands for a missing picture, and perhaps its text
+bool shows_missing_icon(const ComputedStyle& st);
 // All inherited properties but the custom ones
 void inherit_style(ComputedStyle& st, const ComputedStyle& from);
 // A computed length: percentages and functions of them stay as they are
