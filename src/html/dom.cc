@@ -278,7 +278,7 @@ Node::Ns namespace_of(const Node* n) {
 
 static bool has_form_owner(const Node& n) {
     return n.tag == "input" || n.tag == "button" || n.tag == "select" || n.tag == "textarea" || n.tag == "fieldset" ||
-           n.tag == "output" || n.tag == "object" || n.tag == "img";
+           n.tag == "output" || n.tag == "object" || n.tag == "img" || n.is_custom_control();
 }
 
 Node* form_owner(const Node* control) {
@@ -823,7 +823,7 @@ std::string Node::selected_option_label() const {
 }
 
 bool Node::can_be_disabled() const {
-    return tag == "input" || tag == "button" || tag == "select" || tag == "textarea" || tag == "fieldset" || tag == "option" || tag == "optgroup";
+    return tag == "input" || tag == "button" || tag == "select" || tag == "textarea" || tag == "fieldset" || tag == "option" || tag == "optgroup" || is_custom_control();
 }
 
 bool Node::is_disabled() const {
@@ -1140,6 +1140,12 @@ void Node::reset_control() {
         deps->state_changed(*this, StyleState::Checked);
         deps->state_changed(*this, StyleState::Value);
     }
+}
+
+void Node::set_custom_states(std::vector<std::string> states) {
+    if (!custom) custom = std::make_unique<CustomElementState>();
+    custom->states = std::move(states);
+    if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Custom);
 }
 
 Document::Document() : _table(std::make_shared<NodeTable>()) {

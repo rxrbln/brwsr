@@ -404,6 +404,7 @@ struct ParsedPseudo {
         Disabled,
         Enabled,
         Defined,
+        State,
         Scope,
         Host,
         HostFn,

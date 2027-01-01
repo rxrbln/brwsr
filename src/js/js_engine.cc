@@ -328,6 +328,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, MoKinds> mo_targets;
     size_t mo_subtree_targets = 0; // those with a subtree
     bool                        has_custom_elements = false;
+    bool                        has_custom_controls = false; // form-associated ones
     JSVal                       ce_upgrade_fn = JS_UNDEF;
     JSVal                       ce_disconnect_fn = JS_UNDEF;
     JSVal                       ce_attr_changed_fn = JS_UNDEF;
@@ -1206,11 +1207,17 @@ void notify_ce_disconnect(DomBridge* br, JSRuntime* r, JSVal node_val) {
     r->gcTop = gf.prev;
 }
 
+// <fieldset disabled> is for the custom controls inside, too
+bool disables_controls(const DomBridge* br, const Node* n, std::string_view attr) {
+    return br->has_custom_controls && n->tag == "fieldset" && ascii_ieq(attr, "disabled");
+}
+
 void notify_ce_attr_changed(DomBridge* br, JSRuntime* r, JSVal el_val, const Node* n,
                             std::string_view key, bool had, std::string_view old_v,
                             bool has_new, std::string_view new_v) {
     if (!br || !r || !br->has_custom_elements || !isTag(br->ce_attr_changed_fn, TAG_FUNC)) return;
-    if (!n || !is_real_element(n) || n->tag.find('-') == std::string::npos) return;
+    if (!n || !is_real_element(n)) return;
+    if (n->tag.find('-') == std::string::npos && !disables_controls(br, n, key)) return;
     if (had == has_new && (!had || old_v == new_v)) return;
     std::string key_low = ascii_lower(key);
     JSVal args[4] = { el_val, JS_NULL, JS_NULL, JS_NULL };
@@ -1864,7 +1871,7 @@ void queue_mutation_record(DomBridge* br, const char* type, Node* target, std::s
 
 // True if a script can see attribute changes of n (MutationObserver or attributeChangedCallback)
 bool attributes_observed(const DomBridge* br, const Node* n) {
-    return mo_matches_mutation(br, n, 1) || (br->has_custom_elements && n->tag.find('-') != std::string::npos);
+    return mo_matches_mutation(br, n, 1) || (br->has_custom_elements && (n->tag.find('-') != std::string::npos || disables_controls(br, n, "disabled")));
 }
 
 void notify_attribute_changed(DomBridge* br, Node* n, std::string_view name,
@@ -4934,12 +4941,14 @@ constexpr const char* kWebApiPrelude = R"JS(
             try { Object.setPrototypeOf(el, ctor.prototype); } catch (_) {}
           }
           el.__brwsr_ce_upgraded = true;
+          _faceMark(el);
           if (_markNodeDefinedNative) _markNodeDefinedNative(el);
           return el;
         }
       }
       throw new TypeError('Illegal constructor');
     }
+    attachInternals() { return _attachInternals(this); }
   }
   class HTMLScriptElement extends HTMLElement {
     get text() { return this.textContent || ''; }
@@ -4993,18 +5002,19 @@ constexpr const char* kWebApiPrelude = R"JS(
     set target(v) { _setAttribute(this, 'target', String(v || '')); }
   }
   class ValidityState {
-    constructor(el) { this._el = el || null; }
-    get badInput() { return false; }
-    get customError() { return !!(this._el && this._el._customValidity); }
-    get patternMismatch() { return false; }
-    get rangeOverflow() { return false; }
-    get rangeUnderflow() { return false; }
-    get stepMismatch() { return false; }
-    get tooLong() { return false; }
-    get tooShort() { return false; }
-    get typeMismatch() { return false; }
+    constructor(el, face) { this._el = el || null; if (face) _faces.set(this, face); }
+    _is(flag) { const f = _faces.get(this); return !!(f && f.flags[flag]); }
+    get badInput() { return this._is('badInput'); }
+    get customError() { return this._is('customError') || !!(this._el && this._el._customValidity); }
+    get patternMismatch() { return this._is('patternMismatch'); }
+    get rangeOverflow() { return this._is('rangeOverflow'); }
+    get rangeUnderflow() { return this._is('rangeUnderflow'); }
+    get stepMismatch() { return this._is('stepMismatch'); }
+    get tooLong() { return this._is('tooLong'); }
+    get tooShort() { return this._is('tooShort'); }
+    get typeMismatch() { return this._is('typeMismatch'); }
     get valueMissing() {
-      return !!(this._el && this._el.required && !String(this._el.value || ''));
+      return this._is('valueMissing') || !!(this._el && this._el.required && !String(this._el.value || ''));
     }
     get valid() {
       return !(this.badInput || this.customError || this.patternMismatch ||
@@ -5304,7 +5314,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
       if (typeof _H.__brwsr_submit === 'function') _H.__brwsr_submit(this, submitter || null, true);
     }
-    reset() { if (typeof _H.__brwsr_reset_form === 'function') _H.__brwsr_reset_form(this); }
+    reset() { if (_H.__brwsr_reset_form(this)) _H.__brwsr_form_was_reset(this); }
   }
   class HTMLTemplateElement extends HTMLElement {}
   class HTMLStyleElement extends HTMLElement {
@@ -6596,7 +6606,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     configurable: true
   });
   Element.prototype.attachShadow = function(init) {
-    const attached = _shadowOf(this), mode = init && init.mode === 'closed' ? 'closed' : 'open';
+    const attached = _shadowOf(this), mode = init && init.mode === 'closed' ? 'closed' : 'open', flags = _ceFlagsOf(this);
+    if (flags && flags.noShadow) throw new G.DOMException("Failed to execute 'attachShadow' on 'Element': attachShadow() is disabled by disabledFeatures static field.", 'NotSupportedError');
     if (attached && _H.__brwsr_shadow_flags(attached) & 1) {
       if (!_shadowHosts.has(attached)) _adoptShadow(this, attached);
       if (attached.mode !== mode) throw new G.DOMException("Failed to execute 'attachShadow' on 'Element': the declared shadow root has another mode.", 'NotSupportedError');
@@ -7883,17 +7894,15 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
 
     // Forms
-    const labels = function() {
-      const all = this.getRootNode().querySelectorAll('label');
-      return Array.prototype.filter.call(all, (l) => l.control === this);
-    };
+    const labels = function() { return _labelsOf(this); };
     const labelable = 'button,input:not([type=hidden]),meter,output,progress,select,textarea';
+    const takesLabel = (el) => _faces.has(el) || el.matches(labelable);
     for (const c of ['Input', 'Button', 'Select', 'TextArea', 'Output', 'Progress', 'Meter']) accessor(G['HTML' + c + 'Element'].prototype, 'labels', labels, undefined);
     accessor(G.HTMLLabelElement.prototype, 'control', function() {
       const id = _getAttribute(this, 'for');
-      if (id === null) return this.querySelector(labelable);
+      if (id === null) return Array.prototype.find.call(this.querySelectorAll('*'), takesLabel) || null;
       const root = this.getRootNode(), el = root.getElementById ? root.getElementById(id) : null;
-      return el && el.matches(labelable) ? el : null;
+      return el && takesLabel(el) ? el : null;
     }, undefined);
     accessor(G.HTMLLabelElement.prototype, 'form', function() { const c = this.control; return c ? c.form : null; }, undefined);
     for (const C of [HTMLInputElement, HTMLTextAreaElement]) {
@@ -7952,6 +7961,7 @@ constexpr const char* kWebApiPrelude = R"JS(
 
     const barred = (el) => el.disabled || el.readOnly || /^(hidden|reset|button)$/.test(el.type) || !!el.closest('datalist');
     const checked = (el) => {
+      if (_faces.has(el)) return _faceValid(el);
       if (!el.willValidate || !el.validity || el.validity.valid) return true;
       el.dispatchEvent(new G.Event('invalid', { cancelable: true }));
       return false;
@@ -8655,22 +8665,24 @@ constexpr const char* kWebApiPrelude = R"JS(
   function _upgradeCustomElement(el, ctor, reg) {
     if (!el || !ctor || el.__brwsr_ce_upgraded || el.__brwsr_ce_upgrading) return;
     el.__brwsr_ce_upgrading = true;
+    _faceMark(el);
     if (ctor.prototype && typeof ctor.prototype === 'object') {
       try { Object.setPrototypeOf(el, ctor.prototype); } catch (_) {}
     }
     const prevTarget = _ceUpgradeTarget;
     _ceUpgradeTarget = el;
     try {
-      new ctor();
-    } catch (_) {
-      if (ctor.prototype && typeof ctor.prototype === 'object') {
-        try { Object.setPrototypeOf(el, ctor.prototype); } catch (_2) {}
-      }
+      if (new ctor() !== el) throw new TypeError('The custom element constructor did not produce the element being upgraded.');
+    } catch (e) {
+      el.__brwsr_ce_failed = true;
+      if (_faces.delete(el)) _H.__brwsr_face(el, false);
+      _reportCeError(e);
     } finally {
       _ceUpgradeTarget = prevTarget;
       el.__brwsr_ce_upgrading = false;
       el.__brwsr_ce_upgraded = true;
     }
+    if (el.__brwsr_ce_failed) return;
     if (_markNodeDefinedNative) _markNodeDefinedNative(el);
     const tag = el.localName;
     const obsMap = (reg && reg._obsLists) ? reg._obsLists : _ceObservedLists;
@@ -8679,10 +8691,150 @@ constexpr const char* kWebApiPrelude = R"JS(
       for (let i = 0; i < obs.length; i++) {
         const an = String(obs[i]);
         if (el.hasAttribute(an)) {
-          try { el.attributeChangedCallback(an, null, el.getAttribute(an)); } catch (_) {}
+          _ceCall(el, 'attributeChangedCallback', an, null, el.getAttribute(an));
         }
       }
     }
+  }
+  // --- ElementInternals and custom elements in forms (HTML 4.13.5, 4.13.7) ---
+  const _faces = new WeakMap(); // form-associated ones
+  const _internalsOf = new WeakMap(), _targetOf = new WeakMap(); // ElementInternals by element, and back
+  const _statesOf = new WeakMap();
+  const _ceFlagsOf = (el) => { const reg = _ceRegForNode(el); return reg && reg._flags ? reg._flags.get(el.localName) : undefined; };
+  const _ceCall = (el, name, ...args) => {
+    const fn = el[name];
+    if (typeof fn === 'function') try { fn.apply(el, args); } catch (e) { _reportCeError(e); }
+  };
+  function _faceMark(el) {
+    const flags = _ceFlagsOf(el);
+    if (!flags || !flags.form || _faces.has(el)) return;
+    _faces.set(el, { form: null, disabled: false, value: null, flags: {}, invalid: false, message: '', validity: null });
+    _H.__brwsr_face(el, true);
+  }
+  // Tells it of another form, and if it was disabled or enabled
+  function _faceUpdate(el) {
+    const f = _faces.get(el);
+    if (!f) return;
+    const now = _H.__brwsr_face_state(el);
+    if (now[0] !== f.form) { f.form = now[0]; _ceCall(el, 'formAssociatedCallback', now[0]); }
+    if (now[1] !== f.disabled) { f.disabled = now[1]; _ceCall(el, 'formDisabledCallback', now[1]); }
+  }
+  const _faceValidates = (el) => !(_H.__brwsr_face_state(el)[1] || _hasAttribute(el, 'readonly') || el.closest('datalist'));
+  function _faceValid(el) {
+    if (!_faces.get(el).invalid || !_faceValidates(el)) return true;
+    el.dispatchEvent(new G.Event('invalid', { cancelable: true }));
+    return false;
+  }
+  _H.__brwsr_form_was_reset = (form) => { for (const el of _H.__brwsr_form_controls(form)) if (_faces.has(el)) _ceCall(el, 'formResetCallback'); };
+  const _illegal = (name) => new TypeError("Failed to construct '" + name + "': Illegal constructor");
+  const _validityFlags = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
+  class ElementInternals {
+    constructor(el) {
+      if (!_targetOf.making) throw _illegal('ElementInternals');
+      _targetOf.set(this, el);
+    }
+    get shadowRoot() { return _shadowOf(_targetOf.get(this)) || null; }
+    get form() { return _H.__brwsr_face_state(_face(this, 'form')[0])[0]; }
+    get willValidate() { return _faceValidates(_face(this, 'willValidate')[0]); }
+    get validity() { const f = _face(this, 'validity')[1]; return f.validity || (f.validity = new ValidityState(null, f)); }
+    get validationMessage() { return _face(this, 'validationMessage')[1].message; }
+    get labels() { return _labelsOf(_face(this, 'labels')[0]); }
+    get states() {
+      let s = _statesOf.get(this);
+      if (!s) {
+        _statesOf.making = true;
+        try { s = new CustomStateSet(_targetOf.get(this)); } finally { _statesOf.making = false; }
+        _statesOf.set(this, s);
+      }
+      return s;
+    }
+    setFormValue(value, state) {
+      const [el, f] = _face(this, 'setFormValue', true);
+      if (!arguments.length) throw new TypeError("Failed to execute 'setFormValue' on 'ElementInternals': 1 argument required, but only 0 present.");
+      f.value = value === null || value === undefined ? null : value instanceof FormData ? value._e.map((e) => e.slice()) : value instanceof File ? value : String(value);
+      _H.__brwsr_face_value(el, Array.isArray(f.value) ? f.value.filter((e) => typeof e[1] === 'string').flat() : typeof f.value === 'string' ? f.value : null);
+    }
+    setValidity(flags, message, anchor) {
+      const [el, f] = _face(this, 'setValidity', true), fail = "Failed to execute 'setValidity' on 'ElementInternals': ";
+      if (!arguments.length) throw new TypeError(fail + '1 argument required, but only 0 present.');
+      const set = {};
+      for (const k of _validityFlags) if (flags && flags[k]) set[k] = true;
+      const invalid = Object.keys(set).length > 0;
+      message = message === undefined ? '' : String(message);
+      if (invalid && !message) throw new TypeError(fail + 'The second argument should not be empty if one or more flags in the first argument are true.');
+      if (anchor !== undefined) {
+        let n = anchor;
+        do n = n && (n.parentNode || n.host); while (n && n !== el);
+        if (!n) throw new G.DOMException(fail + 'The Element argument should be a shadow-including descendant of the target element.', 'NotFoundError');
+      }
+      f.flags = set;
+      f.invalid = invalid;
+      f.message = invalid ? message : '';
+    }
+    checkValidity() { return _faceValid(_face(this, 'checkValidity', true)[0]); }
+    reportValidity() { return _faceValid(_face(this, 'reportValidity', true)[0]); }
+  }
+  function _face(internals, name, method) {
+    const el = _targetOf.get(internals), f = _faces.get(el);
+    if (!f) throw new G.DOMException((method ? "Failed to execute '" + name + "' on" : "Failed to read the '" + name + "' property from") + " 'ElementInternals': The target element is not a form-associated custom element.", 'NotSupportedError');
+    return [el, f];
+  }
+  // ARIA 1.3, 10: what the component says, the attributes of the page go before it
+  const _aria = new WeakMap();
+  for (const k of ['role', ...('ActiveDescendantElement Atomic AutoComplete BrailleLabel BrailleRoleDescription Busy Checked ColCount ColIndex ColIndexText ColSpan ' +
+      'ControlsElements Current DescribedByElements Description DetailsElements Disabled ErrorMessageElements Expanded FlowToElements HasPopup Hidden Invalid KeyShortcuts ' +
+      'Label LabelledByElements Level Live Modal MultiLine MultiSelectable Orientation OwnsElements Placeholder PosInSet Pressed ReadOnly Relevant Required RoleDescription ' +
+      'RowCount RowIndex RowIndexText RowSpan Selected SetSize Sort ValueMax ValueMin ValueNow ValueText').split(' ').map((n) => 'aria' + n)]) {
+    Object.defineProperty(ElementInternals.prototype, k, {
+      get() { const o = _aria.get(this); return o && o[k] !== undefined ? o[k] : null; },
+      set(v) {
+        let o = _aria.get(this);
+        if (!o) _aria.set(this, o = {});
+        o[k] = v === null || v === undefined ? null : /Elements?$/.test(k) ? v : String(v);
+      },
+      enumerable: true, configurable: true
+    });
+  }
+  class CustomStateSet {
+    constructor(el) {
+      if (!_statesOf.making) throw _illegal('CustomStateSet');
+      _statesOf.set(this, { el, set: new Set() });
+    }
+    get size() { return _statesOf.get(this).set.size; }
+    has(v) { return _statesOf.get(this).set.has(String(v)); }
+    add(v) { const s = _statesOf.get(this); v = String(v); if (!s.set.has(v)) { s.set.add(v); _H.__brwsr_custom_states(s.el, [...s.set]); } return this; }
+    delete(v) { const s = _statesOf.get(this), had = s.set.delete(String(v)); if (had) _H.__brwsr_custom_states(s.el, [...s.set]); return had; }
+    clear() { const s = _statesOf.get(this); if (s.set.size) { s.set.clear(); _H.__brwsr_custom_states(s.el, []); } }
+    keys() { return _statesOf.get(this).set.keys(); }
+    values() { return _statesOf.get(this).set.values(); }
+    entries() { return _statesOf.get(this).set.entries(); }
+    forEach(fn, self) { _statesOf.get(this).set.forEach((v) => fn.call(self, v, v, this)); }
+  }
+  Object.defineProperty(CustomStateSet.prototype, Symbol.iterator, { value: CustomStateSet.prototype.values, writable: true, enumerable: false, configurable: true });
+  for (const C of [ElementInternals, CustomStateSet]) {
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, writable: false, enumerable: false, configurable: true });
+    G[C.name] = C;
+  }
+  function _attachInternals(el) {
+    const fail = (why) => new G.DOMException("Failed to execute 'attachInternals' on 'HTMLElement': " + why, 'NotSupportedError');
+    const flags = _ceFlagsOf(el);
+    if (!flags) throw fail('Unable to attach ElementInternals to non-custom elements.');
+    if (flags.noInternals) throw fail('ElementInternals is disabled by disabledFeature static field.');
+    if (_internalsOf.has(el)) throw fail('ElementInternals for the specified element was already attached.');
+    if (el.__brwsr_ce_failed || !(el.__brwsr_ce_upgraded || el.__brwsr_ce_upgrading)) throw fail('The attachInternals() function cannot be called prior to the execution of the custom element constructor.');
+    _targetOf.making = true;
+    try { _internalsOf.set(el, new ElementInternals(el)); } finally { _targetOf.making = false; }
+    return _internalsOf.get(el);
+  }
+  const _labelsOf = (el) => Array.prototype.filter.call(el.getRootNode().querySelectorAll('label'), (l) => l.control === el);
+  function _ceReact(el, ctor, reg, callConnected) {
+    if (!el.__brwsr_ce_upgraded) _upgradeCustomElement(el, ctor, reg);
+    if (el.__brwsr_ce_failed) return;
+    if (callConnected && el.isConnected && !el.__brwsr_ce_connected) {
+      el.__brwsr_ce_connected = true;
+      _ceCall(el, 'connectedCallback');
+    }
+    _faceUpdate(el);
   }
   function _reportCeError(e) {
     try {
@@ -8727,15 +8879,7 @@ constexpr const char* kWebApiPrelude = R"JS(
             if (!el) continue;
             const ctor = fixedCtor || defs.get(el.localName);
             if (!ctor) continue;
-            if (!el.__brwsr_ce_upgraded) {
-              _upgradeCustomElement(el, ctor, reg);
-            }
-            if (callConnected && el.isConnected && !el.__brwsr_ce_connected) {
-              el.__brwsr_ce_connected = true;
-              if (typeof el.connectedCallback === 'function') {
-                try { el.connectedCallback(); } catch (e) { _reportCeError(e); }
-              }
-            }
+            _ceReact(el, ctor, reg, callConnected);
           }
           return;
         }
@@ -8744,17 +8888,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         const tag = node.localName;
         if (tag && tag.indexOf('-') >= 0 && (!onlyTag || tag === onlyTag)) {
           const ctor = defs.get(tag);
-          if (ctor) {
-            if (!node.__brwsr_ce_upgraded) {
-              _upgradeCustomElement(node, ctor, reg);
-            }
-            if (callConnected && node.isConnected && !node.__brwsr_ce_connected) {
-              node.__brwsr_ce_connected = true;
-              if (typeof node.connectedCallback === 'function') {
-                try { node.connectedCallback(); } catch (e) { _reportCeError(e); }
-              }
-            }
-          }
+          if (ctor) _ceReact(node, ctor, reg, callConnected);
         }
         const shadow = _shadowOf(node);
         if (shadow) _upgradeSubtree(shadow, callConnected, onlyTag, reg);
@@ -8785,9 +8919,8 @@ constexpr const char* kWebApiPrelude = R"JS(
           const el = nodes[i];
           if (el && el.__brwsr_ce_connected) {
             el.__brwsr_ce_connected = false;
-            if (typeof el.disconnectedCallback === 'function') {
-              try { el.disconnectedCallback(); } catch (_) {}
-            }
+            _ceCall(el, 'disconnectedCallback');
+            _faceUpdate(el);
           }
         }
         return;
@@ -8796,9 +8929,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     if (node.nodeType === 1) {
       if (node.__brwsr_ce_connected) {
         node.__brwsr_ce_connected = false;
-        if (typeof node.disconnectedCallback === 'function') {
-          try { node.disconnectedCallback(); } catch (_) {}
-        }
+        _ceCall(node, 'disconnectedCallback');
+        _faceUpdate(node);
       }
       const shadow = _shadowOf(node);
       if (shadow) _disconnectSubtree(shadow);
@@ -8814,7 +8946,13 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   function _notifyAttrChanged(el, name, oldVal, newVal) {
-    if (!el || !el.__brwsr_ce_upgraded || typeof el.attributeChangedCallback !== 'function') return;
+    if (!el) return;
+    if (el.localName === 'fieldset') { for (const inner of _collectCeNodesNative(el, '')) _faceUpdate(inner); return; }
+    if (!el.__brwsr_ce_upgraded || el.__brwsr_ce_failed) return;
+    if (typeof el.attributeChangedCallback === 'function') _tellAttrChanged(el, name, oldVal, newVal);
+    if (name === 'form' || name === 'disabled') _faceUpdate(el);
+  }
+  function _tellAttrChanged(el, name, oldVal, newVal) {
     const tag = el.localName;
     const reg = _ceRegForNode(el);
     const obsSets = (reg && reg._obsSets) ? reg._obsSets : _ceObservedSets;
@@ -8831,9 +8969,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         }
       }
     }
-    if (observed) {
-      try { el.attributeChangedCallback(name, oldVal, newVal); } catch (_) {}
-    }
+    if (observed) _ceCall(el, 'attributeChangedCallback', name, oldVal, newVal);
   }
   if (typeof _registerCeHooksNative === 'function') {
     _registerCeHooksNative(_upgradeSubtree, _disconnectSubtree, _notifyAttrChanged);
@@ -8846,6 +8982,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       this._obsLists = ownerDoc ? new Map() : _ceObservedLists;
       this._obsSets = ownerDoc ? new Map() : _ceObservedSets;
       this._waiters = ownerDoc ? new Map() : _ceWaiters;
+      this._flags = new Map();
     }
     define(name, ctor) {
       const k = String(name);
@@ -8871,6 +9008,8 @@ constexpr const char* kWebApiPrelude = R"JS(
         this._obsLists.delete(k);
         this._obsSets.delete(k);
       }
+      const off = new Set(Array.from(ctor.disabledFeatures || [], String));
+      this._flags.set(k, { form: !!ctor.formAssociated, noInternals: off.has('internals'), noShadow: off.has('shadow') });
       if (_markDefinedNative) _markDefinedNative(k);
       const targetDoc = this._doc || G.document;
       if (targetDoc) {
@@ -11655,11 +11794,14 @@ R"JS(
     constructor(form) {
       this._e = [];
       if (form && form.nodeType === 1 && form.querySelectorAll) {
-        const els = _H.__brwsr_form_controls(form).filter((el) => /^(?:input|textarea|select)$/.test(el.localName));
+        const els = _H.__brwsr_form_controls(form).filter((el) => _faces.has(el) || /^(?:input|textarea|select)$/.test(el.localName));
         for (let i = 0; i < els.length; i++) {
-          const el = els[i];
-          if (!el || el.disabled) continue;
+          const el = els[i], face = _faces.get(el);
+          if (!el || (face ? _H.__brwsr_face_state(el)[1] : el.disabled)) continue;
+          if (face && Array.isArray(face.value)) { for (const e of face.value) this._e.push(e.slice()); continue; }
           const nm = el.getAttribute('name');
+          if (nm && face && face.value !== null) this.append(nm, face.value);
+          if (face) continue;
           if (!nm) continue;
           if (el.localName === 'input') {
             const t = String(el.getAttribute('type') || 'text').toLowerCase();
@@ -13389,13 +13531,17 @@ R"JS(
       if (!Object.prototype.hasOwnProperty.call(G, prop)) G[prop] = null;
     }
 
+    const makeCustom = (el, ctor) => {
+      _upgradeCustomElement(el, ctor, G.customElements);
+      if (el.__brwsr_ce_failed) Object.setPrototypeOf(el, G.HTMLUnknownElement.prototype);
+    };
     if (typeof _rawCreateElement === 'function') {
       doc.createElement = function(tag) {
         const el = _rawCreateElement.call(this, tag);
         if (el) {
           const k = String(tag || '').toLowerCase();
           const ctor = _ceDefs.get(k);
-          if (ctor) _upgradeCustomElement(el, ctor, G.customElements);
+          if (ctor) makeCustom(el, ctor);
         }
         return el;
       };
@@ -13412,7 +13558,7 @@ R"JS(
             const ci = raw.indexOf(':');
             const k = (ci >= 0 ? raw.slice(ci + 1) : raw).toLowerCase();
             const ctor = _ceDefs.get(k);
-            if (ctor) _upgradeCustomElement(el, ctor, G.customElements);
+            if (ctor) makeCustom(el, ctor);
           }
         }
         return el;
@@ -21529,14 +21675,11 @@ void init_dom_bindings(DomBridge* b) {
         bool prevented = isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")));
         r->gcTop = gf.prev;
         form = form_ref.get();
-        if (prevented || br->detached || !br->doc || !form) return JS_UNDEF;
-        walk_nodes(form, false, [&](Node* n) {
-            if (n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select")) {
-                n->reset_control();
-            }
-        });
+        if (prevented || br->detached || !br->doc || !form) return JS_FALSE;
+        for (Node* n : form_controls(form))
+            if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") n->reset_control();
         mark_dom_mutated(br->doc, form, true, true);
-        return JS_UNDEF;
+        return JS_TRUE;
     }, "__brwsr_reset_form"));
 
     set_hook(b, rt, "__brwsr_canvas_op", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -23550,6 +23693,53 @@ void init_dom_bindings(DomBridge* b) {
         }
         return JS_UNDEF;
     }, "__brwsr_mark_node_defined"));
+    // (el, whether it is a control of forms)
+    set_hook(b, rt, "__brwsr_face", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n) return JS_UNDEF;
+        if (!n->custom) n->custom = std::make_unique<CustomElementState>();
+        n->custom->in_form = a[1] == JS_TRUE;
+        if (auto* br = get_bridge(r)) br->has_custom_controls = true;
+        return JS_UNDEF;
+    }, "__brwsr_face"));
+    // Returns [its form, whether it is disabled]
+    set_hook(b, rt, "__brwsr_face_state", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const Node* n = argc && br ? unwrap_node(r, a[0]) : nullptr;
+        JSArray* arr = r->newArray(0);
+        JSVal arr_v = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &arr_v, 1};
+        r->gcTop = &gf;
+        Node* form = n ? form_owner(n) : nullptr;
+        r->arrAppend(arr, form ? wrap_node(br, form) : JS_NULL);
+        r->arrAppend(arr, n && n->is_disabled() ? JS_TRUE : JS_FALSE);
+        r->gcTop = gf.prev;
+        return arr_v;
+    }, "__brwsr_face_state"));
+    // (el, null, the value under its name, or [name, value, name, value...])
+    set_hook(b, rt, "__brwsr_face_value", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !n->custom) return JS_UNDEF;
+        n->custom->value.reset();
+        n->custom->entries.clear();
+        if (isTag(a[1], TAG_STR)) n->custom->value = r->toString(a[1]);
+        else if (isTag(a[1], TAG_ARR)) {
+            JSArray* arr = asPtr<JSArray>(a[1]);
+            for (u32 i = 0; i + 1 < arr->len; i += 2)
+                n->custom->entries.emplace_back(r->toString(r->arrGetAt(arr, i)), r->toString(r->arrGetAt(arr, i + 1)));
+        }
+        return JS_UNDEF;
+    }, "__brwsr_face_value"));
+    set_hook(b, rt, "__brwsr_custom_states", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !isTag(a[1], TAG_ARR)) return JS_UNDEF;
+        std::vector<std::string> states;
+        JSArray* arr = asPtr<JSArray>(a[1]);
+        for (u32 i = 0; i < arr->len; ++i) states.push_back(r->toString(r->arrGetAt(arr, i)));
+        n->set_custom_states(std::move(states));
+        if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, true, true);
+        return JS_UNDEF;
+    }, "__brwsr_custom_states"));
     set_hook(b, rt, "__brwsr_register_ce_hooks", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (br && argc >= 3) {
@@ -28032,6 +28222,20 @@ bool JsEngine::dispatch_touch_event(std::string_view event_type, const DomTouchE
     });
 }
 
+void JsEngine::form_was_reset(Node* form) {
+    if (!form) return;
+    host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        if (!br.has_custom_controls) return true;
+        JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_form_was_reset"), JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 2};
+        rt.gcTop = &gf;
+        roots[1] = wrap_node(&br, form);
+        if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 1);
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
 void JsEngine::page_step(std::string_view step) {
     host_call(_impl->runtimes.page(), 1000.0, false, [&](DomBridge& br, JSRuntime& rt) {
         JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_page_step"), JS_UNDEF};
@@ -28901,6 +29105,7 @@ bool JsEngine::dispatch_drag_event(Node*, std::string_view, const DomPointerEven
 void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::page_step(std::string_view) {}
+void JsEngine::form_was_reset(Node*) {}
 void JsEngine::tick_timers(double, int64_t, bool) {}
 void JsEngine::set_virtual_time(bool) {}
 double JsEngine::page_time_ms() const { return 0.0; }

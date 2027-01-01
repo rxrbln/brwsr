@@ -386,6 +386,66 @@ ob.observe({ type: 'mark', buffered: true }); P.mark('c'); P.measure('no'); ob.o
                "true,true,true,true,true,true,true,true,true"));
 }
 
+// HTML 4.13.5 and 4.13.7; the values are those of Chromium
+void test_element_internals() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html(R"HTML(<body><style>b-b:state(on) { color: rgb(1, 2, 3); } b-b:disabled { top: 5px; } b-b:enabled { top: 6px; }</style>
+<form id=f><fieldset id=fs><b-b name=n id=b1></b-b></fieldset><label id=l>t <b-b id=b2 name=m></b-b></label><b-b id=b0></b-b></form><n-n id=n1></n-n><t-t id=t1></t-t><script>
+var R = [], t = (f) => { try { const v = f(); return v && v.nodeType ? v.localName + '#' + v.id : String(v); } catch (e) { return e.name; } }, take = () => R.splice(0).join();
+addEventListener('error', (e) => { R.push('ERR ' + e.message.replace(/^Uncaught /, '')); e.preventDefault(); });
+class B extends HTMLElement {
+  static formAssociated = true; static observedAttributes = ['disabled'];
+  constructor() { super(); this.i = this.attachInternals(); this.attachShadow({ mode: 'closed' }); }
+  log(x) { R.push((this.id || '?') + ' ' + x); }
+  connectedCallback() { this.log('con'); } disconnectedCallback() { this.log('dis'); } attributeChangedCallback(n, a, b) { this.log(n + ' ' + b); }
+  formAssociatedCallback(x) { this.log('in ' + (x && x.id)); } formDisabledCallback(x) { this.log('off ' + x); } formResetCallback() { this.log('reset'); }
+}
+customElements.define('b-b', B); customElements.define('n-n', class extends HTMLElement { constructor() { super(); this.i = this.attachInternals(); } });
+var i = b1.i, fd = () => JSON.stringify([...new FormData(f)].map(([k, v]) => [k, v instanceof File ? 'F:' + v.name : v]));
+</script></body>)HTML", brwsr::Url::parse("https://example.com/")));
+    const auto same = [&](const char* code, const char* want) {
+        std::string res, err;
+        if (!b.js_engine().eval(code, &res, &err)) res = err;
+        if (res != want) std::fprintf(stderr, "  %s\n  got:  %s\n  want: %s\n", code, res.c_str(), want);
+        CHECK(res == want);
+    };
+    same("take()", "b1 con,b1 in f,b2 con,b2 in f,b0 con,b0 in f");
+    same("fs.disabled = true; R.push(getComputedStyle(b1).top, getComputedStyle(b2).top, getComputedStyle(n1).top, i.willValidate); fs.disabled = false; b1.setAttribute('disabled', ''); b1.removeAttribute('disabled'); take()",
+         "b1 off true,5px,6px,auto,false,b1 off false,b1 disabled ,b1 off true,b1 disabled null,b1 off false");
+    same("var x = document.createElement('b-b'); x.id = 'x'; f.append(x); x.remove(); document.body.append(x); x.setAttribute('form', 'f'); x.remove(); take()", "x con,x in f,x dis,x in null,x con,x in f,x dis,x in null");
+    same("[t(() => i.form), i.labels.length, t(() => b2.i.labels[0]), t(() => l.control), i.shadowRoot instanceof ShadowRoot, i, n1.i.shadowRoot, f.elements.length].join()",
+         "form#f,0,label#l,b-b#b2,true,[object ElementInternals],,4");
+    same("['form', 'validity', 'validationMessage', 'willValidate', 'labels'].map((k) => t(() => n1.i[k])).join() + t(() => n1.i.setFormValue('a')) + t(() => n1.i.setValidity({})) + t(() => n1.i.checkValidity())",
+         "NotSupportedError,NotSupportedError,NotSupportedError,NotSupportedError,NotSupportedErrorNotSupportedErrorNotSupportedErrorNotSupportedError");
+    same("class D extends HTMLElement { static disabledFeatures = ['internals', 'shadow']; } customElements.define('d-d', D);"
+         "[() => b1.attachInternals(), () => document.createElement('div').attachInternals(), () => document.createElement('u-u').attachInternals(), () => new ElementInternals, () => new CustomStateSet,"
+         "() => new D().attachInternals(), () => new D().attachShadow({ mode: 'open' })].map(t).join()",
+         "NotSupportedError,NotSupportedError,NotSupportedError,TypeError,TypeError,NotSupportedError,NotSupportedError");
+    // What is sent
+    same("R.push(fd()); i.setFormValue('v1'); b2.i.setFormValue(''); b0.i.setFormValue('noname'); R.push(fd()); var e = new FormData(); e.append('p', '1'); e.append('q', new File(['x'], 'y')); b0.i.setFormValue(e); e.append('r', 2);"
+         "i.setFormValue(null); b2.i.setFormValue(new File([''], 'z')); R.push(fd()); b2.setAttribute('disabled', ''); R.push(fd()); b2.removeAttribute('disabled'); R.push(t(() => i.setFormValue())); take()",
+         "[],[[\"n\",\"v1\"],[\"m\",\"\"]],[[\"m\",\"F:z\"],[\"p\",\"1\"],[\"q\",\"F:y\"]],b2 disabled ,b2 off true,[[\"p\",\"1\"],[\"q\",\"F:y\"]],b2 disabled null,b2 off false,TypeError");
+    // Validity
+    same("b1.addEventListener('invalid', (ev) => R.push('invalid ' + ev.cancelable + ev.bubbles)); [i.validity, i.validity.valid, i.validity === i.validity, t(() => i.setValidity({ valueMissing: true })), i.setValidity({ valueMissing: true }, 'msg'),"
+         "i.validity.valueMissing, i.validity.valid, i.validity.customError, i.validationMessage, i.checkValidity(), i.reportValidity(), f.checkValidity(), take()].join()",
+         "[object ValidityState],true,true,TypeError,,true,false,false,msg,false,false,false,invalid truefalse,invalid truefalse,invalid truefalse");
+    same("[t(() => i.setValidity({ customError: true }, 'm2', document.body)), t(() => i.setValidity({ customError: true }, 'm3', b1)), i.validationMessage, i.setValidity({}), i.validity.valid, i.validationMessage, f.checkValidity(),"
+         "(b1.setAttribute('readonly', ''), i.willValidate), (b1.removeAttribute('readonly'), i.willValidate)].join()",
+         "NotFoundError,NotFoundError,msg,,true,,true,false,true");
+    // States
+    same("var s = i.states; [s, s.size, s === i.states, (s.add('on'), s.has('on')), getComputedStyle(b1).color, b1.matches(':state(on)'), b1.matches(':state(off)'), (s.add('--x'), s.size), [...s].join('/'), s.delete('on'), s.delete('on'),"
+         "getComputedStyle(b1).color, b1.matches(':state( --x )'), (s.clear(), s.size), t(() => b1.matches(':state()')), s instanceof Set].join()",
+         "[object CustomStateSet],0,true,true,rgb(1, 2, 3),true,false,2,on/--x,true,false,rgb(0, 0, 0),true,0,SyntaxError,false");
+    same("[i.role, (i.role = 'button', i.role), i.ariaLabel, (i.ariaLabel = 5, i.ariaLabel), b1.getAttribute('role'), b1.ariaLabel, (i.ariaLabel = null, i.ariaLabel)].join()", ",button,,5,,,");
+    same("f.reset(); take()", "b1 reset,b2 reset,b0 reset");
+    same("l.addEventListener('click', (ev) => R.push('label ' + ev.target.localName)); b2.addEventListener('click', () => R.push('b2')); l.click(); take()", "label label,b2,label b-b");
+    // Errors in the methods of the page are reported, and what failed is not defined
+    same("class T extends HTMLElement { constructor() { super(); throw new Error('boom'); } connectedCallback() { R.push('T con'); } } customElements.define('t-t', T); R.push(t1 instanceof T, t1.matches(':defined'));"
+         "var c = document.createElement('t-t'); R.push(c.localName, c instanceof T, c instanceof HTMLUnknownElement); take()", "ERR Error: boom,true,false,ERR Error: boom,t-t,false,true");
+    same("class A extends HTMLElement { static observedAttributes = ['a']; attributeChangedCallback() { throw new Error('ac'); } disconnectedCallback() { throw new Error('dc'); } } customElements.define('a-a', A);"
+         "var a = new A(); a.setAttribute('a', 1); document.body.append(a); a.remove(); take()", "ERR Error: ac,ERR Error: dc");
+}
+
 // HTML 8.1.6.5: import() in any script, also in functions that are compiled when they are called first
 void test_dynamic_import() {
     Page p("<html><head><base href='/base/'></head><body><b id=b onclick=\"got('click', import('./click.js'))\"></b></body></html>");
@@ -446,4 +506,5 @@ void run_web_api_tests() {
     test_attribute_and_text_nodes();
     test_performance();
     test_dynamic_import();
+    test_element_internals();
 }

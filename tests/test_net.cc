@@ -2734,6 +2734,23 @@ void test_text_documents() {
     CHECK(shows_text(b));
 }
 
+// The value of a custom element with ElementInternals
+void test_custom_control_is_sent() {
+    std::string sent;
+    TestServer srv([&](const std::string& req) {
+        if (req.rfind("POST ", 0) == 0) sent = req.substr(req.find("\r\n\r\n") + 4);
+        return html("<form id=f method=post><x-x name=c></x-x><x-x></x-x><x-x name=off disabled></x-x><input name=a value=1></form><script>customElements.define('x-x', class extends HTMLElement {"
+                    "static formAssociated = true; constructor() { super(); this.i = this.attachInternals(); this.i.setFormValue('v w'); } });"
+                    "const d = new FormData(); d.append('k', 'x'); d.append('k', 'y'); f.children[1].i.setFormValue(d);</script>");
+    });
+    Browser b(400, 300, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/")));
+    b.js_engine().eval("f.submit()");
+    b.flush_pending_navigation();
+    CHECK(sent == "c=v+w&k=x&k=y&a=1" || sent == "c=v%20w&k=x&k=y&a=1");
+}
+
 // One rule for the page and for frames: the Content-Type decides, a missing one is guessed, and with nosniff never as HTML
 void test_document_types() {
     static constexpr struct { const char* path; const char* headers; const char* body; const char* shown; } kCases[] = {
@@ -3849,6 +3866,7 @@ void run_net_tests() {
     test_frame_access_by_caller();
     test_nested_frames();
     test_text_documents();
+    test_custom_control_is_sent();
     test_document_types();
     test_frame_keeps_origin();
     test_no_internal_names();

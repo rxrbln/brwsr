@@ -129,7 +129,7 @@ bool is_unmatched_pseudo_class(std::string_view p) {
         "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range", "autofill", "-webkit-autofill",
         "fullscreen", "-webkit-full-screen", "open", "picture-in-picture", "playing", "paused",
         "seeking", "buffering", "stalled", "muted", "volume-locked", "current", "past", "future", "target-current",
-        "target-within", "local-link", "active-view-transition", "host-context(", "state(", "active-view-transition-type(",
+        "target-within", "local-link", "active-view-transition", "host-context(", "active-view-transition-type(",
         // Parts of ::-webkit-scrollbar
         "horizontal", "vertical", "increment", "decrement", "start", "end", "double-button", "single-button", "no-button", "corner-present",
         "window-inactive"};
@@ -147,6 +147,8 @@ bool is_pseudo_element_name(std::string_view p) {
     const size_t open = p.find('(');
     return p.rfind("-webkit-", 0) == 0 || one_of(p.substr(0, open == std::string_view::npos ? open : open + 1), kNames);
 }
+
+std::string read_css_ident(std::string_view s, size_t& pos);
 
 ParsedPseudo parse_pseudo_entry(std::string_view p) {
     ParsedPseudo pp;
@@ -262,6 +264,11 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
         if (ascii_ieq(d, "rtl")) pp.kind = ParsedPseudo::Kind::DirRtl;
         else if (ascii_ieq(d, "ltr")) pp.kind = ParsedPseudo::Kind::DirLtr;
         else if (!d.empty()) pp.kind = ParsedPseudo::Kind::Never;
+    } else if (p.rfind("state(", 0) == 0) {
+        const std::string_view name = trim_view(p.substr(6, p.size() - 7));
+        size_t end = 0;
+        pp.arg = read_css_ident(name, end);
+        if (!pp.arg.empty() && end == name.size()) pp.kind = ParsedPseudo::Kind::State;
     } else if (p.rfind("lang(", 0) == 0) {
         std::string_view raw_t = trim_view(p.substr(5, p.size() - 6));
         if (!raw_t.empty()) pp.kind = ParsedPseudo::Kind::Lang;
@@ -2365,6 +2372,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         case ParsedPseudo::Kind::Defined:
             if (node->tag.find('-') != std::string::npos && !node->custom_defined) return false;
+            break;
+        case ParsedPseudo::Kind::State:
+            if (!node->custom || std::find(node->custom->states.begin(), node->custom->states.end(), pp.arg) == node->custom->states.end()) return false;
             break;
         case ParsedPseudo::Kind::Scope:
             if (ctx.scope_root && node != ctx.scope_root) return false;

@@ -11,6 +11,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -146,7 +147,7 @@ struct StringViewEq {
 };
 
 // Element state other than attributes that pseudo-classes test
-enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Count };
+enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Count };
 
 struct SelectorDeps;
 
@@ -156,6 +157,14 @@ struct FormControlState {
     bool checked_dirty = false;
     bool checked = false; // of an <option>: its selectedness, value_dirty is its dirtiness
     size_t none_of = 0;   // of a <select>: the options that were there when a script selected none
+};
+
+// What a custom element says of itself by its ElementInternals (HTML 4.13.7)
+struct CustomElementState {
+    bool in_form = false; // form-associated: a control of its form
+    std::optional<std::string> value; // sent under the name of the element
+    std::vector<std::pair<std::string, std::string>> entries; // sent as they are
+    std::vector<std::string> states; // for :state()
 };
 
 // For Node::img_announced, never 0
@@ -203,6 +212,7 @@ struct Node {
 
     // Live HTML5 form control state (allocated on demand to keep non-form Nodes slim)
     std::unique_ptr<FormControlState> _form_state;
+    std::unique_ptr<CustomElementState> custom;
     size_t caret_pos = 0;
 
     // Shadow DOM v1 & HTML <template> content (DOM Living Standard)
@@ -285,6 +295,8 @@ struct Node {
     bool is_checked() const;
     void set_checked(bool c);
     void reset_control();
+    bool is_custom_control() const { return custom && custom->in_form; }
+    void set_custom_states(std::vector<std::string> states);
     Node* selected_option() const;
     bool option_selected() const;
     void set_option_selected(bool on);

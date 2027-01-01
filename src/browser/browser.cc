@@ -10679,6 +10679,8 @@ void Browser::reset_form(NodeRef form) {
     if (dp || !form) return;
     for (Node* n : form_controls(form))
         if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") n->reset_control();
+    _js.form_was_reset(form);
+    if (!_doc) return;
     if (_doc->focused_node && is_text_editable_input(_doc->focused_node)) {
         _focus_initial_value = _doc->focused_node->get_control_value();
     }
@@ -10698,7 +10700,10 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
     for (Node* n : form_controls(form)) {
         if (!n->is_disabled()) {
             std::string_view name = n->attr("name");
-            if (!name.empty()) {
+            if (n->is_custom_control()) {
+                pairs.insert(pairs.end(), n->custom->entries.begin(), n->custom->entries.end());
+                if (n->custom->value && !name.empty()) pairs.emplace_back(std::string(name), *n->custom->value);
+            } else if (!name.empty()) {
                 if (n->tag == "input") {
                     std::string_view t = n->attr("type");
                     if (ascii_ieq(t, "checkbox") || ascii_ieq(t, "radio")) {
