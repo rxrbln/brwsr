@@ -1444,6 +1444,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
             paint_normal_flow_children(*sc.box, out, iop);
             paint_box_scrollbars(*sc.box, out, iop);
             if (iclip) DisplayList::pop_clip_into(out);
+            paint_outline(*sc.box, out, iop);
         }
         for (size_t i = 0; i < sc.clips.size(); ++i) DisplayList::pop_clip_into(out);
         if (bypass_self_clip) DisplayList::push_clip_into(out, self_clip_pb, self_clip_radii);

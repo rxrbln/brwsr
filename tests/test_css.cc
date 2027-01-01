@@ -1928,7 +1928,7 @@ void test_outline_and_focus() {
     Browser b(800, 600, true);
     b.load_html(R"(<!doctype html><style>div { width: 50px; height: 20px } button:focus-visible { color: lime } button:focus { background: red }
         .none:focus { outline: none }</style><div id=o style="outline:3px dashed blue;outline-offset:2px"></div>
-        <div id=n style="outline-width:3px"></div><button id=b>b</button><input id=i><input id=x class=none>)", Url::parse("https://focus.test/"));
+        <div id=n style="outline-width:3px"></div><div id=p style="position:absolute;left:300px;top:300px;width:30px;outline:3px solid blue;outline-offset:2px"></div><button id=b>b</button><input id=i><input id=x class=none>)", Url::parse("https://focus.test/"));
     b.update();
     auto node = [&](const char* id) { return b.document()->get_element_by_id(id); };
     auto frames = [&](const char* id, float grow) {
@@ -1938,7 +1938,7 @@ void test_outline_and_focus() {
         return std::count_if(dl.cmds.begin(), dl.cmds.end(), [&](const DrawCmd& c) {
             return c.op == DrawOp::BorderRect && std::fabs(c.rect.x - (r.x - grow)) < 0.01f && std::fabs(c.rect.w - (r.w + 2 * grow)) < 0.01f; });
     };
-    CHECK(frames("o", 5.0f) == 1 && frames("n", 3.0f) == 0);
+    CHECK(frames("o", 5.0f) == 1 && frames("n", 3.0f) == 0 && frames("p", 5.0f) == 1);
     const Color lime = Color::rgb(0, 255, 0);
     auto color = [&](const char* id) { return b.layout_root()->find_box(node(id))->style.color; };
     auto focus = [&](const char* id) {
