@@ -688,6 +688,30 @@ void store_selectedness(Node& option, bool on) {
     if (auto* deps = style_deps(&option)) deps->state_changed(option, StyleState::Checked);
 }
 
+// The next option in the list of the select, or the one before
+const Node* option_beside(const Node* option, bool after) {
+    const auto beside = [&](const Node* n) { return after ? n->next_sibling : n->prev_sibling; };
+    const auto is = [](const Node* n, std::string_view tag) { return n->is_element() && n->tag == tag; };
+    const Node* group = option->parent->tag == "optgroup" ? option->parent : nullptr;
+    for (const Node* n = beside(option);;) {
+        if (!n && !group) return nullptr;
+        if (!n) {
+            n = beside(std::exchange(group, nullptr));
+        } else if (is(n, "option")) {
+            return n;
+        } else if (!group && is(n, "optgroup") && !n->children.empty()) {
+            group = n;
+            n = (after ? n->children.front() : n->children.back()).get();
+        } else {
+            n = beside(n);
+        }
+    }
+}
+
+bool can_be_default(const Node& option) {
+    return !option.has_attr_lower("disabled") && !(option.parent->tag == "optgroup" && option.parent->has_attr_lower("disabled"));
+}
+
 size_t options_key(const std::vector<Node*>& opts) {
     size_t key = 1469598103934665603ull;
     for (const Node* o : opts) key = (key ^ static_cast<size_t>(o->id)) * 1099511628211ull;
@@ -719,7 +743,7 @@ Node* Node::selected_option() const {
     if (parse_int(attr_lower("size"), lines) && lines > 1) return nullptr;
     if (_form_state && _form_state->none_of && _form_state->none_of == options_key(opts)) return nullptr;
     for (Node* o : opts)
-        if (!o->has_attr_lower("disabled") && !(o->parent->tag == "optgroup" && o->parent->has_attr_lower("disabled"))) return o;
+        if (can_be_default(*o)) return o;
     return nullptr;
 }
 
@@ -734,7 +758,15 @@ int Node::selected_option_index() const {
 bool Node::option_selected() const {
     if (!is_element() || tag != "option") return false;
     const Node* sel = select_of(*this);
-    return sel && !sel->has_attr_lower("multiple") ? sel->selected_option() == this : own_selectedness(*this);
+    const bool own = own_selectedness(*this);
+    if (!sel || sel->has_attr_lower("multiple")) return own;
+    // Most options are decided by those beside them: asking all of them stays linear
+    if (!own && !can_be_default(*this)) return false;
+    for (const Node* o = option_beside(this, own); o; o = option_beside(o, own)) {
+        if (own && own_selectedness(*o)) return false;
+        if (!own && (own_selectedness(*o) || can_be_default(*o))) return false;
+    }
+    return own || sel->selected_option() == this;
 }
 
 void Node::set_option_selected(bool on) {

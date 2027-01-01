@@ -324,6 +324,12 @@ void test_select() {
     CHECK(p.expect("s.options[2].removeAttribute('selected'); s.value", "a"));
     CHECK(p.expect("m.options[1].selected = true; m.options[0].selected = false; [...m.selectedOptions].map(o => o.text).join()", "2,3"));
     CHECK(p.expect("JSON.stringify([...new FormData(f)])", "[[\"s\",\"a\"],[\"m\",\"2\"],[\"m\",\"3\"]]"));
+    // Each option alone gives the same answer as the list, whatever is beside it
+    p.eval("var rows = 0, wrong = []; for (const size of ['', ' size=3', ' multiple']) for (let bits = 0; bits < 729; bits++) { let html = '<select' + size + '>', b = bits;"
+           "  for (let i = 0; i < 6; i++, b = b / 3 | 0) html += (i === 1 ? '<optgroup' + (bits % 2 ? ' disabled' : '') + '> ' : i === 4 ? '</optgroup><optgroup></optgroup>' : '') + '<option' + ['', ' disabled', ' selected'][b % 3] + '>' + i + '</option>';"
+           "  const d = document.createElement('div'); d.innerHTML = html; const q = d.firstChild, on = [...q.options].filter((o) => o.selected);"
+           "  if (on.length > 1 && !q.multiple || (on[0] ? on[0].index ?? [...q.options].indexOf(on[0]) : -1) !== q.selectedIndex) wrong.push(html); rows++; }");
+    CHECK(p.expect("rows + ':' + wrong.slice(0, 3).join()", "2187:"));
 }
 
 // DOM 4.9.2 and 4.11

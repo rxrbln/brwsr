@@ -5432,12 +5432,12 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLBodyElement extends HTMLElement {}
   class HTMLHtmlElement extends HTMLElement {}
   class HTMLSelectElement extends HTMLElement {
-    get options() { return this.querySelectorAll('option'); }
+    get options() { return this.getElementsByTagName('option'); }
     get length() { return this.options.length; }
     get type() { return _hasAttribute(this, 'multiple') ? 'select-multiple' : 'select-one'; }
     get selectedIndex() { return _H.__brwsr_selected_index(this); }
     set selectedIndex(v) { _H.__brwsr_selected_index(this, v | 0); }
-    get selectedOptions() { return this.options.filter(o => o.selected); }
+    get selectedOptions() { return Array.prototype.filter.call(this.options, (o) => o.selected); }
   }
   class HTMLOptionElement extends HTMLElement {
     get selected() { return _H.__brwsr_option_selected(this); }
