@@ -162,6 +162,19 @@ void test_busy_elements_stay() {
         p.ticks();
         CHECK(p.after("box.textContent = '';", "log.join() + ' ' + there()", "c,d,e link0,frame0"));
     }
+    // The same in a frame: a link that the one before it removes, and a handler or script that removes the frame itself
+    const std::pair<const char*, const char*> framed[] = {
+        {"<link rel=stylesheet href='data:text/css,p{color:red}' onload=\"parent.log.push('c'); document.querySelectorAll('link')[1].remove(); parent.churn()\"><link rel=stylesheet href='data:text/css,p{color:blue}' onload=\"parent.log.push('d')\">", "c,d,frame frame0"},
+        {"<link rel=stylesheet href='data:text/css,p{color:red}' onload=\"parent.log.push('c'); const churn = parent.churn; frameElement.remove(); churn()\"><script defer src='data:text/javascript,parent.log.push(1)'><\\/script>", "c frame0"},
+        {"<script defer src='data:text/javascript,parent.log.push(1);{const churn=parent.churn;frameElement.remove();churn()}'><\\/script><script defer src='data:text/javascript,parent.log.push(2)'><\\/script>", "1 frame0"},
+    };
+    for (const auto& [html, want] : framed) {
+        Removed p;
+        p.what = html;
+        CHECK(p.eval("window.churn = churn; (() => { const f = track('frame', make('iframe')); f.onload = () => log.push('frame'); f.srcdoc = `" + std::string(html) + "`; box.append(f); })(); 0") == "0");
+        p.ticks(10);
+        CHECK(p.after("box.textContent = '';", "log.join() + ' ' + there()", want));
+    }
     {
         // Half a second of silence
         Removed p;

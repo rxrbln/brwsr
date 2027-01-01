@@ -4139,7 +4139,7 @@ size_t Browser::fire_sheet_events(Document& doc, size_t& seen) {
     for (const Event& event : events) {
         if (!event.node) continue;
         _js.dispatch_event(event.node, event.sheet && failed(*event.node) ? "error" : "load");
-        if (has_pending_navigation() || !_doc) return events.size();
+        if (has_pending_navigation() || !_doc || (frame && !shown_frame(frame, &doc))) return events.size();
     }
     sync();
     return events.size();
@@ -5155,6 +5155,7 @@ void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
         if (_dnd.source.get() == n) { _dnd.source = nullptr; _dnd.active = false; }
         if (_dnd.current_target.get() == n) { _dnd.current_target = nullptr; _dnd.drop_accepted = false; }
         _transitions.erase(n);
+        _fired_sheets.erase(n->id);
         _svg_shown.erase(n);
         _marked_svgs.erase(n);
         _svg_users = nullptr;
@@ -7007,7 +7008,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             break;
         }
         Node* cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
-        if (!cur_n || !cur_n->iframe_doc || !cur_n->iframe_doc->root || !cur_n->iframe_doc->sandbox.allows("allow-scripts")) break;
+        if (!cur_n || !in_page(*cur_n) || !cur_n->iframe_doc || !cur_n->iframe_doc->root || !cur_n->iframe_doc->sandbox.allows("allow-scripts")) break;
         auto sit0 = _iframes.find(iframe_nid);
         if (sit0 == _iframes.end()) break;
         const Url iframe_base_url = sit0->second.base_url.valid ? sit0->second.base_url : sit0->second.url;
@@ -7018,7 +7019,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             size_t seen = sit0->second.sheet_events_seen;
             events = fire_sheet_events(*doc, seen);
             sit0 = _iframes.find(iframe_nid);
-            if (sit0 == _iframes.end() || sit0->second.doc_keepalive != doc) break; // a handler has taken it away
+            if (!shown_frame(iframe_nid, doc.get()) || sit0->second.doc_keepalive != doc) break; // a handler has taken it away
             sit0->second.sheet_events_seen = seen;
         }
         auto scripts = take_scripts(*doc, blocking_only);
@@ -7030,7 +7031,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
 
         // Batch-fetch all non-tracker external scripts in parallel
         std::vector<HttpRequest> sc_reqs;
-        const uint32_t client_id = _js.responsible_document_id(*cur_n->iframe_doc);
+        const uint32_t client_id = _js.responsible_document_id(*doc);
         const Url client = client_url(client_id);
         std::unordered_map<uint32_t, std::string> script_urls; // as requested
         const LoadingNodes loading(*this);
@@ -7066,12 +7067,12 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             }
             // Re-resolve iframe element, iframe state, and script node each iteration
             // because earlier scripts can mutate/remove DOM nodes or navigate the iframe.
-            Node* rn = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
-            if (!rn || !rn->iframe_doc || !rn->iframe_doc->root) break;
+            Node* rn = shown_frame(iframe_nid, doc.get());
+            if (!rn) break;
             auto sit = _iframes.find(iframe_nid);
             if (sit == _iframes.end()) break;
             Node* sc = s.node;
-            if (!sc || rn->iframe_doc != doc || sc->owner_doc != doc.get()) continue; // HTML: not in another document
+            if (!sc || sc->owner_doc != doc.get()) continue; // HTML: not in another document
             const uint32_t sc_id = sc->id;
             const bool is_module = s.is_module, has_src = s.has_src;
             std::string code;
@@ -7129,8 +7130,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
                 std::fprintf(stderr, "[js-iframe] %s: %s\n", sc_url.str().c_str(), err.c_str());
             }
             if (has_src) {
-                Node* rn2 = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
-                Node* sc2 = (rn2 && rn2->iframe_doc) ? rn2->iframe_doc->find_by_node_id(sc_id) : nullptr;
+                Node* sc2 = shown_frame(iframe_nid, doc.get()) ? doc->find_by_node_id(sc_id) : nullptr;
                 if (sc2) _js.dispatch_event(sc2, "load");
             }
         }
