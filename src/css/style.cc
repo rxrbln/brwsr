@@ -2450,9 +2450,8 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
             else if (!color && ascii_ieq(t, "no-clip")) boxes.push_back(FillBox::None);
             else if (!color && (parse_keyword(t, kMaskComposites, composite) || parse_keyword(t, kMaskModes, mode))) continue;
             else if (parse_fill_repeat({t}, r)) repeats.push_back(t);
-            else if (ascii_ieq(t, "none") || t.find('(') != std::string_view::npos) {
-                if (parse_fill_image(t, cx, image)) continue;
-                position.push_back(t); // calc()
+            else if (ascii_ieq(t, "none") || (t.find('(') != std::string_view::npos && !parse_length(t, l, cx.font, cx.root_font, cx.vw, cx.vh))) { // not calc()
+                if (!parse_fill_image(t, cx, image)) return false;
             } else position.push_back(t);
         }
     }

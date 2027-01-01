@@ -1702,6 +1702,11 @@ void test_css_masks() {
         CHECK(small.is(20, 20, 0, 0, 255) && small.is(17, 17, 0, 0, 255) && small.is(5, 5, 255, 255, 255) && small.is(20, 30, 255, 255, 255) && small.is(30, 20, 255, 255, 255));
     }
 
+    // calc() as the position, in masks and in backgrounds
+    Page shifted(boxes({"mask:linear-gradient(#000,#000) no-repeat calc(10px) center/calc(100% - 20px) 100%", "background:linear-gradient(#f00,#f00) no-repeat calc(20px / 2) calc(0px)/20px 100%"}), 100, 100);
+    CHECK(shifted.is(5, 20, 255, 255, 255) && shifted.is(15, 20, 0, 0, 255) && shifted.is(28, 20, 0, 0, 255) && shifted.is(35, 20, 255, 255, 255));
+    CHECK(shifted.is(5, 70, 255, 255, 255) && shifted.is(15, 70, 255, 0, 0) && shifted.is(28, 70, 255, 0, 0) && shifted.is(35, 70, 255, 255, 255));
+
     // Size, position, repetition, origin and clip; the image is given in quotes, so the style is a rule
     std::string rules = "<style>div{width:40px;height:40px;background:#00f;margin-bottom:10px}";
     const std::vector<std::string> css = {
