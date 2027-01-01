@@ -6485,6 +6485,8 @@ bool Browser::needs_redraw() const {
 
 bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
+    _effect_watch.tick(dt);
+    if (_effect_watch.rested() && _doc) _doc->dirty_paint = true;
     if (_address.tick_drag(dt)) _dirty_chrome = _dirty_present = true;
     if (_invalid_control && (_invalid_shown_s += dt) > 6.0f) show_validation_message(nullptr, {});
     bool moved = false;
@@ -7183,7 +7185,10 @@ void Browser::update_page(bool load_page_iframes) {
         // so page_display_list_snapshot() is truly zero-copy with no concurrent mutation!
         auto next_dl = std::make_shared<DisplayList>();
         next_dl->generation = _dl_gen;
-        build_display_list(_layout.get(), *next_dl, false, &_fonts, _on_gpu ? _filter_watch.start() : OwnLayer{});
+        // Three quarters of what the renderer keeps, and one texture as large as four windows
+        const double per_px = static_cast<double>(_tile_scale) * static_cast<double>(_tile_scale), window = static_cast<double>(_w) * static_cast<double>(_h);
+        const OwnLayer own = _on_gpu ? _effect_watch.start(static_cast<double>(GlRenderer::kMaxLayerBytes / 4u * 3u / 4u) / per_px, 4.0 * window / per_px) : OwnLayer{};
+        build_display_list(_layout.get(), *next_dl, false, &_fonts, own);
         _dl_gen = next_dl->generation;
 
         // Native modern form input rendering (<input type="color|date|time"> swatches & cues)
@@ -13977,7 +13982,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 }
 
 bool Browser::has_active_work() const {
-    if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
+    if (_effect_watch.waits() || needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
     if (_doc && (!_doc->image_changes.empty() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& kv) { return kv.second.doc_keepalive && !kv.second.doc_keepalive->image_changes.empty(); }))) return true;
     if ((_fonts.wants_fonts() || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;

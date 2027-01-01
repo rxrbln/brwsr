@@ -175,11 +175,15 @@ struct StickyRange {
 };
 
 // A part of the page above its first commands: a fixed or sticky box, or what scrolls and covers one
+// Something in the page that changes from frame to frame: by its opacity or filters, its place too, or also its size or angle
+enum class OwnKind : uint8_t { None, Plain, Moves, Scales };
+
 struct MovingLayer {
     StickyRange y;           // document space
     bool  has_clip = false;  // true if enclosed by an ancestor overflow clip
     Rect  clip_rect;         // enclosing overflow clip in document coordinates
     bool  fixed = false;
+    OwnKind own = OwnKind::None;
     std::vector<DrawCmd> cmds;
 
     float shift(float scroll) const { return fixed ? 0.0f : y.at(scroll) - y.orig - scroll; }

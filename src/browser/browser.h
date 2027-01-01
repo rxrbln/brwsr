@@ -10,7 +10,7 @@
 #include "core/url.h"
 #include "css/css.h"
 #include "css/style.h"
-#include "gfx/filter_watch.h"
+#include "gfx/effect_watch.h"
 #include "gfx/display_list.h"
 #include "gfx/font.h"
 #include "gfx/gl_renderer.h"
@@ -233,7 +233,7 @@ public:
 
     void render_software();
     void render_gl(GlRenderer& gl);
-    void set_on_gpu(bool on) { _on_gpu = on; } // filters that change get a layer of their own, which the GPU draws
+    void set_on_gpu(bool on) { _on_gpu = on; } // effects that change get a layer of their own, which the GPU draws
 
     using ProgressCallback = std::function<void(float progress, bool has_content)>;
     using BeginNavigationCallback = std::function<void(std::string_view url)>;
@@ -1061,7 +1061,7 @@ private:
     uint64_t _dl_gen = 0;
     std::vector<DrawCmd> _chrome_cmds;
     std::shared_ptr<const DisplayList> _page_dl_snap;
-    FilterWatch _filter_watch;
+    EffectWatch _effect_watch;
     bool _on_gpu = false;
     std::shared_ptr<const std::vector<ScrollableRegion>> _scrollable_regions_snap;
     std::vector<const Node*> _animated_nodes; // outer ones first

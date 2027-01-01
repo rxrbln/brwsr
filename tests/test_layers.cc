@@ -153,17 +153,70 @@ void test_changing_filters() {
     CHECK(p.is(100, 20, 0x000080) && p.is(70, 20, 0xFF0000) && p.is(100, 60, 0xFFFFFF));
     p.scroll(0);
     CHECK(set(p.b, "invert(1)") == 2 && p.b.display_list().cmds.size() == below && p.is(100, 40, 0xFFFF00) && p.is(70, 20, 0xFF0000));
-    size_t left = 2;
-    for (int i = 0; i < 40; ++i) {
-        p.b.js_engine().eval("document.body.style.color = 'rgb(0,0," + std::to_string(i + 1) + ")'; document.body.style.outlineColor = document.body.style.color; f.style.borderTopColor = document.body.style.color");
-        p.b.update();
-        left = p.b.display_list().layers.size();
-    }
-    CHECK(left == 0 && p.is(100, 40, 0xFFFF00)); // it does not change any more
+    CHECK(p.b.has_active_work());
+    for (int i = 0; i < 12; ++i) p.b.tick_frame(false, 0.05f);
+    p.b.update();
+    CHECK(p.b.display_list().layers.empty() && p.is(100, 40, 0xFFFF00)); // it rests
     Scrolled g(page("opacity: .5")); // a group stays whole
     g.b.set_on_gpu(true);
     for (const char* f : {"brightness(.8)", "brightness(.6)", "brightness(.5)"}) CHECK(set(g.b, f) == 0);
     CHECK(g.is(100, 40, 0x8080C0));
+}
+
+// The same for what moves, turns or fades; not after a single change, and with limits
+void test_changing_boxes() {
+    Scrolled p("<div id=a style='position: relative; width: 100px; height: 80px; background: #00f'></div>"
+               "<div style='position: absolute; left: 150px; top: 0; width: 20px; height: 300px; background: #f00'></div>"
+               "<div style='position: absolute; left: 200px; top: 100px; width: 50px; height: 50px; background: #0f0'></div>");
+    if (!p.b.js_engine().available()) return;
+    const auto run = [](Browser& b, const std::string& js) {
+        b.js_engine().eval(js);
+        b.update();
+        return b.display_list().layers.size();
+    };
+    const auto rest = [](Browser& b) {
+        for (int i = 0; i < 12; ++i) b.tick_frame(false, 0.05f);
+        b.update();
+        return b.display_list().layers.size();
+    };
+    p.b.set_on_gpu(true);
+    p.b.update();
+    CHECK(run(p.b, "a.style.transform = 'translateX(1px)'") == 0);
+    CHECK(rest(p.b) == 0 && run(p.b, "a.style.transform = 'translateX(50px)'") == 0); // once in a while
+    CHECK(run(p.b, "a.style.transform = 'translateX(100px)'") == 2);                 // it reaches the red one
+    const DisplayList& dl = p.b.display_list();
+    CHECK(dl.layers[0].own == OwnKind::Moves && dl.layers[1].own == OwnKind::None);
+    CHECK(p.is(110, 20, 0x0000FF) && p.is(155, 20, 0xFF0000) && p.is(180, 20, 0x0000FF) && p.is(20, 20, 0xFFFFFF) && p.is(220, 120, 0x00FF00));
+    CHECK(rest(p.b) == 0 && p.is(180, 20, 0x0000FF) && !p.b.has_active_work());
+    run(p.b, "a.style.transform = 'rotate(10deg)'");
+    CHECK(run(p.b, "a.style.transform = 'rotate(90deg)'") == 1 && p.b.display_list().layers[0].own == OwnKind::Scales);
+    CHECK(p.is(15, 20, 0x0000FF) && p.is(5, 20, 0xFFFFFF));
+    CHECK(rest(p.b) == 0);
+    run(p.b, "a.style.transform = ''; a.style.opacity = .9");
+    CHECK(run(p.b, "a.style.opacity = .5") == 1 && p.is(50, 50, 0x8080FF));
+    // What its picture would take is limited, moving alone needs none
+    Scrolled large("<style>div { position: absolute; width: 300px; height: 200px }</style><body><script>for (let i = 0; i < 2000; ++i) document.body.append(document.createElement('div'));"
+                   "function all(f) { for (const e of document.querySelectorAll('div')) { e.style.background = '#00f'; e.style.border = '1px solid red'; f(e.style); } }</script>");
+    large.b.set_on_gpu(true);
+    large.b.update();
+    for (const char* v : {".01", ".02"}) run(large.b, std::string("all(s => s.opacity = ") + v + ")");
+    size_t own = 0, page = 0;
+    for (const MovingLayer& l : large.b.display_list().layers)
+        for (const DrawCmd& c : l.cmds) (l.own != OwnKind::None ? own : page) += c.op == DrawOp::PushLayer;
+    CHECK(own == GlRenderer::kMaxLayerBytes * 3 / 16 / (300 * 200) && own + page == 2000);
+    for (const char* v : {"1", "2"}) run(large.b, std::string("all(s => { s.opacity = 1; s.transform = 'translateX(") + v + "px)'; })");
+    CHECK(large.b.display_list().layers.size() == 1 && large.b.display_list().cmds.empty());
+    // Many that lie between other boxes: the order stays when there are no more layers for them
+    std::string html = "<style>div, p { position: absolute; margin: 0; left: 0; top: 0; width: 200px; height: 100px }</style>";
+    for (int i = 0; i < 60; ++i)
+        html += "<div class=m style='left: " + std::to_string(i) + "px; background: rgb(0, 0, " + std::to_string(i) + ")'></div><p style='left: " + std::to_string(i) + "px; top: 50px; background: rgb(0, " + std::to_string(i) + ", 0)'></p>";
+    Scrolled many(html);
+    many.b.set_on_gpu(true);
+    many.b.update();
+    for (const char* v : {"1", "0"}) run(many.b, std::string("for (const e of document.querySelectorAll('.m')) e.style.transform = 'translateX(") + v + "px)'");
+    const size_t n = many.b.display_list().layers.size();
+    CHECK(n > 20 && n <= 34);
+    for (const int x : {5, 20, 40, 100}) CHECK(many.is(x, 20, std::min(x, 59)) && many.is(x, 70, std::min(x, 59) << 8));
 }
 
 } // namespace
@@ -176,4 +229,5 @@ void run_layer_tests() {
     test_effects_around_layers();
     test_sticky_in_contexts();
     test_changing_filters();
+    test_changing_boxes();
 }

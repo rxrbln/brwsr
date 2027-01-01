@@ -12,7 +12,8 @@ namespace {
 
 struct MoveParams : LayerParams {
     StickyRange y;
-    bool fixed = false, own = false;
+    bool fixed = false;
+    OwnKind own = OwnKind::None;
 };
 
 bool is_push(DrawOp op) { return op == DrawOp::PushClip || op == DrawOp::PushTransform || op == DrawOp::PushLayer || op == DrawOp::PushMove; }
@@ -26,7 +27,7 @@ DrawOp pop_of(DrawOp push) {
 struct Motion {
     StickyRange y;
     bool fixed = false;
-    bool own = false;      // like what is around it, in a layer of its own
+    OwnKind own = OwnKind::None; // like what is around it, in a layer of its own
     bool has_clip = false; // by what moves with the page around a sticky box
     Rect clip;
 
@@ -128,6 +129,7 @@ public:
             MovingLayer l;
             l.y = _parts[i].motion.y;
             l.fixed = _parts[i].motion.fixed;
+            l.own = _parts[i].motion.own;
             l.has_clip = _parts[i].motion.has_clip;
             l.clip_rect = _parts[i].motion.clip;
             l.cmds = std::move(_parts[i].cmds);
@@ -137,6 +139,7 @@ public:
 
 private:
     static constexpr size_t kNone = static_cast<size_t>(-1);
+    static constexpr size_t kMaxParts = 32; // with more, the boxes that only change stay in the page
 
     struct Outer {
         Motion motion;
@@ -148,11 +151,11 @@ private:
         Outer outer{_motion, _state, _scopes};
         _outer.push_back(std::move(outer));
         _piece = kNone;
-        if (m.own) { // the clips and transforms around it stay
-            _motion.own = true;
+        if (m.own != OwnKind::None) { // the clips and transforms around it stay
+            if (_parts.size() < kMaxParts) _motion.own = std::max(_motion.own, m.own);
             return;
         }
-        _motion = {m.y, m.fixed, false, !m.fixed && _state.has_clip, !m.fixed && _state.has_clip ? _state.clip : Rect{}};
+        _motion = {m.y, m.fixed, OwnKind::None, !m.fixed && _state.has_clip, !m.fixed && _state.has_clip ? _state.clip : Rect{}};
         // The effects of what is around apply; its clips stay where they are, and no transform is around a fixed box
         std::erase_if(_scopes, [&](const Scope& s) { return s.push.op == DrawOp::PushClip || (m.fixed && s.push.op == DrawOp::PushTransform); });
         _state.has_clip = false;
@@ -304,9 +307,9 @@ DrawCmd push_move_cmd(bool fixed, const StickyRange& y) {
     return cmd;
 }
 
-DrawCmd push_own_cmd() {
+DrawCmd push_own_cmd(OwnKind kind) {
     auto params = std::make_shared<MoveParams>();
-    params->own = true;
+    params->own = kind;
     DrawCmd cmd = DisplayList::push_layer_cmd(std::move(params));
     cmd.op = DrawOp::PushMove;
     return cmd;
