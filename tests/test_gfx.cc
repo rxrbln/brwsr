@@ -2669,6 +2669,46 @@ void test_media_sources() {
     }
 }
 
+// Changes of everything that an <svg> is drawn from, each after it was drawn
+void test_svg_changes() {
+    Page p("<style>svg { display: block } .dark .r { fill: blue } #v rect { fill: var(--c, lime) }</style><div id=box>"
+           "<svg id=s width=100 height=20><rect id=r class=r width=50 height=20 fill=red /><rect x=50 width=50 height=20 style='fill: url(#g)'/></svg></div>"
+           "<svg id=v width=100 height=20><rect width=100 height=20 /></svg>"
+           "<svg id=d width=100 height=20><linearGradient id=g><stop id=stop stop-color=red /></linearGradient><g id=in></g></svg><p id=far></p>");
+    if (!p.b.js_engine().available()) return;
+    const auto after = [&p](const char* code) {
+        p.b.js_engine().eval(code);
+        p.b.tick_frame(false);
+        p.b.render_software();
+    };
+    after("var S = s, R = r, B = box"); // the names end with the elements
+    const auto left = [&](int r, int g, int b) { return p.is(25, 10, r, g, b); };
+    const auto right = [&](int r, int g, int b) { return p.is(75, 10, r, g, b); };
+    CHECK(left(255, 0, 0) && right(255, 0, 0) && p.is(50, 30, 0, 255, 0) && p.is(50, 50, 255, 255, 255));
+    after("far.textContent = 'x'; far.style.height = '30px'");
+    CHECK(left(255, 0, 0) && right(255, 0, 0));
+    after("r.setAttribute('fill', 'lime')");
+    CHECK(left(0, 255, 0) && right(255, 0, 0));
+    after("box.className = 'dark'"); // a rule of the page, by an element outside
+    CHECK(left(0, 0, 255));
+    after("box.className = ''");
+    CHECK(left(0, 255, 0));
+    after("stop.setAttribute('stop-color', 'blue')"); // in another <svg>
+    CHECK(left(0, 255, 0) && right(0, 0, 255));
+    after("box.style.setProperty('--c', 'red'); v.style.setProperty('--c', 'red')");
+    CHECK(p.is(50, 30, 255, 0, 0));
+    after("document.getElementById('in').innerHTML = '<rect width=100 height=20 fill=\"red\"/>'");
+    CHECK(p.is(50, 50, 255, 0, 0));
+    after("document.getElementById('in').firstChild.remove()");
+    CHECK(p.is(50, 50, 255, 255, 255));
+    after("S.remove(); R.setAttribute('fill', 'red'); B.append(S)"); // changed while it was away
+    CHECK(left(255, 0, 0));
+    after("B.remove(); S.firstChild.remove(); document.body.prepend(B)");
+    CHECK(left(255, 255, 255) && right(0, 0, 255));
+    after("g.id = 'other'; d.insertAdjacentHTML('beforeend', '<linearGradient id=g><stop stop-color=lime /></linearGradient>')");
+    CHECK(right(0, 255, 0));
+}
+
 // Parts of an SVG without a size are as large as the viewport around; percentages are of it (SVG 2, 5.5, 8.2, 8.9)
 void test_svg_viewports() {
     Page p(R"HTML(<style>svg { position: absolute }</style>
@@ -2709,6 +2749,7 @@ void run_gfx_tests() {
     test_per_corner_border_radius_pixels();
     test_css_svg_mask_icons();
     test_svg_viewports();
+    test_svg_changes();
     test_css_masks();
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();

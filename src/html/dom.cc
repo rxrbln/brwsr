@@ -460,6 +460,12 @@ std::string Node::text_content() const {
     return out;
 }
 
+// Such content is drawn from the DOM when layout runs.
+bool in_svg(const Node* n) {
+    while (n && n->tag != "svg") n = n->parent;
+    return n;
+}
+
 static bool has_name(const Node& n) {
     return std::any_of(n.attrs.begin(), n.attrs.end(), [](const auto& a) { return a.first == "id" || a.first == "name"; });
 }
@@ -473,6 +479,7 @@ void Node::set_connected_recursive(bool val) {
             if (val) note_script(n);
             if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
             if (n->owner_doc && has_name(*n)) ++n->owner_doc->_names_gen;
+            if (n->owner_doc && n->tag == "svg") ++n->owner_doc->_svg_gen;
             if (val && n->owner_doc) {
                 if (is_stylesheet_node(n)) n->owner_doc->stylesheets_dirty = true;
                 if (is_resource_node(n)) n->owner_doc->resources_dirty = true;
@@ -1413,6 +1420,7 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
         doc->dirty_paint = true;
         return;
     }
+    if (const Node* e = target->is_element() ? target : target->parent; e && namespace_of(e) == Node::Ns::Svg) ++doc->_svg_gen; // known from the first time on
     if (is_stylesheet_node(target->is_element() ? target : target->parent)) {
         doc->mark_stylesheets_dirty();
         return;
@@ -1435,12 +1443,6 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
     }
 }
 
-// Such content is drawn from the DOM when layout runs.
-bool in_svg(const Node* n) {
-    while (n && n->tag != "svg") n = n->parent;
-    return n;
-}
-
 // Attributes that layout, painting and presentational hints never read
 bool only_selectors_read(const Node* n, std::string_view name) {
     if (ascii_istarts_with(name, "data-")) {
@@ -1457,6 +1459,7 @@ bool only_selectors_read(const Node* n, std::string_view name) {
 void mark_dom_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout) {
     if (!doc) return;
     if (target) return mark_mutated(doc, target, affects_style, affects_layout, true);
+    ++doc->_svg_gen;
     if (affects_style) {
         doc->dirty_style = true;
         doc->has_subtree_dirty_style = false;

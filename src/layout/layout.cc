@@ -147,8 +147,10 @@ void collect_svg_refs(std::string_view name, std::string_view value, std::vector
     }
 }
 
-void hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std::vector<std::string>& refs,
+// Returns whether it is the same for all variables
+bool hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std::vector<std::string>& refs,
                    std::unordered_set<const Node*>& seen) {
+    bool fixed = true;
     std::string value;
     walk_nodes(top, false, [&](const Node* n) {
         h ^= static_cast<uint64_t>(n->type);
@@ -160,6 +162,7 @@ void hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std:
                 hash_fnv1a_bytes(h, name);
                 hash_fnv1a_bytes(h, text);
                 if (text.find("var(") != std::string::npos) {
+                    fixed = false;
                     value.clear();
                     replace_vars(text, vars, value);
                     hash_fnv1a_bytes(h, value);
@@ -170,18 +173,26 @@ void hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std:
             hash_fnv1a_bytes(h, n->text);
         }
     });
+    return fixed;
 }
 
 // Everything that decides what an <svg> looks like, with what it refers to elsewhere in the document
 uint64_t hash_svg(const Node* svg, const CustomPropMap* vars) {
+    const Document* const doc = svg->connected ? svg->owner_doc : nullptr;
+    if (doc) {
+        auto& kept = doc->_svg_hashes;
+        if (kept.svg_gen != doc->_svg_gen || kept.names_gen != doc->_names_gen) kept = {doc->_svg_gen, doc->_names_gen, {}};
+        else if (const auto it = kept.of.find(svg->id); it != kept.of.end()) return it->second;
+    }
     uint64_t h = 14695981039346656037ull;
     std::vector<std::string> refs;
     std::unordered_set<const Node*> seen;
-    hash_svg_tree(svg, vars, h, refs, seen);
+    bool keep = hash_svg_tree(svg, vars, h, refs, seen);
     for (size_t i = 0; svg->owner_doc && i < refs.size(); ++i) {
         const Node* target = svg->owner_doc->get_element_by_id(refs[i]);
-        if (target && seen.insert(target).second) hash_svg_tree(target, vars, h, refs, seen);
+        if (target && seen.insert(target).second) keep = hash_svg_tree(target, vars, h, refs, seen) && in_svg(target) && keep;
     }
+    if (doc && keep) doc->_svg_hashes.of.emplace(svg->id, h);
     return h;
 }
 

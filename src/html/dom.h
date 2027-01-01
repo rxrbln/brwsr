@@ -328,6 +328,8 @@ struct Sandbox {
     bool allows(std::string_view token) const;
 };
 
+bool in_svg(const Node* n); // an <svg>, or inside of one
+
 // Namespace of an element, also where nobody has set it yet
 Node::Ns namespace_of(const Node* n);
 
@@ -341,6 +343,13 @@ bool is_js_mime_type(std::string_view type); // also true for the empty one
 struct Document {
     // Element-id index declared before `root` so `root` tears down first
     uint64_t _names_gen = 1; // raised when an element with an id or a name joins, leaves or changes
+    uint64_t _svg_gen = 1;   // raised when something in an <svg> or the rules for it change, or an <svg> joins or leaves
+    // Hashes of what each <svg> draws, by node id, as long as both counts stay
+    struct SvgHashes {
+        uint64_t svg_gen = 0, names_gen = 0;
+        std::unordered_map<uint32_t, uint64_t> of;
+    };
+    mutable SvgHashes _svg_hashes;
     mutable std::unordered_map<std::string, Node*, StringViewHash, StringViewEq> _id_map;
     mutable std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq> _id_counts;
     mutable bool _id_map_valid = false;

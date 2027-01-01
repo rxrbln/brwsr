@@ -1144,7 +1144,7 @@ bool substitute_vars(std::string_view val, const CustomPropMap* props, std::stri
 // Notes on an element of an <svg> what the page's rules say about its drawing. Returns their hash.
 template <class Matched>
 uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPropMap* props) {
-    node->svg_css.reset();
+    const auto before = std::move(node->svg_css);
     uint64_t h = 0;
     std::string value;
     for (const auto& m : matched) {
@@ -1159,6 +1159,8 @@ uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPr
         h = (h ^ std::hash<std::string_view>{}(m.decl->property)) * 1099511628211ull;
         h = (h ^ std::hash<std::string_view>{}(value)) * 1099511628211ull;
     }
+    const auto& now = node->svg_css;
+    if (node->owner_doc && (before && now ? *before != *now : before != now)) ++node->owner_doc->_svg_gen;
     return h;
 }
 
@@ -5404,7 +5406,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         float pfont = parent ? parent->font_size : 16.0f;
         resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget);
         if (st.in_svg) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get());
-        else if (node->svg_css) node->svg_css.reset();
+        else if (node->svg_css) {
+            node->svg_css.reset();
+            if (node->owner_doc) ++node->owner_doc->_svg_gen;
+        }
         auto is_pass1 = [](PropId pid) {
             return pid == PropId::FontSize || pid == PropId::Font || pid == PropId::WritingMode || pid == PropId::Direction || pid == PropId::Color;
         };
