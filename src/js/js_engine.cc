@@ -20584,7 +20584,7 @@ void init_dom_bindings(DomBridge* b) {
         if (argc > 2) {
             const auto at = [&](JSVal unit) { return byte_offset(value, static_cast<size_t>(std::clamp(toNumber(unit), 0.0, static_cast<double>(value.size())))); };
             n->select_text(at(a[1]), at(a[2]));
-            if (n->focused && br->doc) mark_dom_mutated(br->doc, n, false, false);
+            if (n->focused && br->doc) mark_dom_mutated(br->doc, n, false, true); // the cursor is laid out
             return JS_UNDEF;
         }
         const size_t from = std::min(n->selection_anchor, n->caret), to = std::max(n->selection_anchor, n->caret);
