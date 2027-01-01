@@ -56,7 +56,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
 - [ ] [checked] `onclick` and other handlers run before all listeners, whatever was set first.
 - [ ] [checked] A second `addRange()` adds a range, it has to be ignored. A selection made by a script is not shown.
-- [ ] [checked] `:root` never matches in XML documents: crates.io shows no posts.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute.
 - [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
 - [ ] [checked] `Image.prototype` is not `HTMLImageElement.prototype`.

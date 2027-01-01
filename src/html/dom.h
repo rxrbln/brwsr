@@ -228,6 +228,7 @@ struct Node {
     bool in_page_objects : 1; // see DomBridge::page_objects
     bool force_async : 1;     // of a <script>, see HTML 4.12.1; not if a parser made it
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
+    bool other_document : 1;  // stands for a document of a script, which has no window
     bool live_points : 1; // its document has some for this node
     enum class Ns : uint8_t { Unknown, Html, Svg, MathMl, Other };
     mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
@@ -296,7 +297,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), near_view(false), asked_view(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), live_points(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), near_view(false), asked_view(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -305,8 +306,9 @@ struct Node {
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
     bool is_document() const { return type == NodeType::Document; }
+    bool is_document_element() const { return is_element() && parent && (parent->is_document() || parent->other_document) && !parent->shadow_host; }
     // Not every <html> and <body> is that of its document: scripts put some into shadow trees
-    bool is_root_element() const { return is_element() && tag == "html" && parent && parent->is_document() && !parent->shadow_host; }
+    bool is_root_element() const { return tag == "html" && is_document_element(); }
     bool is_root_or_body() const { return is_root_element() || (is_element() && tag == "body" && parent && parent->is_root_element()); }
 
     ~Node();

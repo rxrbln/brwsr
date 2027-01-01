@@ -21329,6 +21329,7 @@ void init_dom_bindings(DomBridge* b) {
         Node* root = owned.get();
         br->detached_nodes[root->id] = std::move(owned);
         br->inert_documents[root->id] = xml;
+        root->other_document = true;
         if (xml) {
             parse_xml(*br->doc, root, markup);
             set_xml_namespaces(br, root);

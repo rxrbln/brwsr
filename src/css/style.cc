@@ -6111,6 +6111,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         if (!rule_index.by_tag.empty()) {
             if (auto tit = rule_index.by_tag.find(node->tag); tit != rule_index.by_tag.end())
                 eval_bucket(tit->second);
+            if (node->tag != "html" && node->is_document_element()) { // those of :root are there too
+                if (auto tit = rule_index.by_tag.find(std::string_view("html")); tit != rule_index.by_tag.end()) eval_bucket(tit->second);
+            }
         }
         bool seen_id = false, seen_class = false;
         const uint64_t attr_bloom = rule_index.by_attr_bloom;
@@ -6374,7 +6377,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (is_pass1(m.decl->prop_id))
                 apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, nullptr, &budget);
         }
-        if (node->is_root_element()) root_font = st.font_size;
+        if (node->is_document_element()) root_font = st.font_size;
         compute_registered(st, matched, reg_props, root_font, vw, vh);
 
         unit_scope.style = &st;

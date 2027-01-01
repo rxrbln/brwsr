@@ -250,6 +250,10 @@ void test_document_members() {
     CHECK(p.expect("[document.scrollingElement === document.documentElement, document.anchors.length, document.embeds.length, document.children[0].localName, document.contentType, document.prerendering].join()",
                    "true,1,1,html,text/html,false"));
     CHECK(p.expect("document.dir = 'rtl'; document.documentElement.getAttribute('dir') + document.dir", "rtlrtl"));
+    // :root is the element of any document, as in a feed
+    CHECK(p.expect("const x = new DOMParser().parseFromString('<feed><entry/><x><entry/></x><entry/></feed>', 'application/xml'), f = document.createDocumentFragment(), e = document.createElement('div'); f.append(e);"
+                   "[x.querySelectorAll(':root > entry').length, x.documentElement.matches(':root'), x.querySelector('x').matches(':root'), e.matches(':root'), document.documentElement.matches(':root'), document.body.matches(':root')].join()",
+                   "2,true,false,false,true,false"));
     CHECK(p.expect("const d = document.implementation.createHTMLDocument('x'), x = new DOMParser().parseFromString('<r/>', 'text/xml');"
                    " [d.scrollingElement === d.documentElement, d.children.length, d.charset, d.contentType, x.contentType].join()", "true,1,UTF-8,text/html,application/xml"));
     CHECK(p.expect("['createElement', 'createTextNode', 'createComment'].map(f => d[f]('i').ownerDocument === d).join() + (d.createDocumentFragment().ownerDocument === d)"
