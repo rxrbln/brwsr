@@ -2012,7 +2012,7 @@ struct LayoutCtx {
             const bool collapsible = first.space && collapses_spaces(*first.piece->style);
             const bool breaks_all = first.piece->kind == Kind::Text && !first.space && first.piece->style->word_break == WordBreak::BreakAll;
             const bool begins = std::binary_search(balanced.begin(), balanced.end(), ti);
-            if (content && !collapsible && !breaks_all && (begins || cur_x + unit.fit_w > lines.back().avail + kFitTolerance)) wrap_line();
+            if (content && !collapsible && !breaks_all && (begins || (unit.fit_w > 0.0f && cur_x + unit.fit_w > lines.back().avail + kFitTolerance))) wrap_line();
             // CSS 2.1 9.5: a line that is too short beside a float moves down
             while (use_floats && !content && !collapsible && unit.fit_w > lines.back().avail + kFitTolerance) {
                 const float next = floats->next_bottom(cur_y, true);
@@ -2234,7 +2234,11 @@ struct LayoutCtx {
                         x += margin;
                         open_box(open.back(), true);
                         x -= margin;
-                        if (!any && !needs_inline_box(*p.style)) open.back().box->border_box.h = open.back().box->content_box.h = 0.0f;
+                        if (!any && !needs_inline_box(*p.style)) {
+                            LayoutBox& b = *open.back().box;
+                            b.border_box.y = b.content_box.y = y;
+                            b.border_box.h = b.content_box.h = 0.0f;
+                        }
                     }
                 } else if (it.kind == Kind::Close) {
                     if (!open.empty()) {
