@@ -20595,6 +20595,19 @@ void enter_frame_document(DomBridge* b, Node* frame) {
 }
 
 // The document lives in the runtime of `b`, as far as anybody knows
+Node* window_element(const EngineState& e, uint32_t window);
+
+// The element of a document that has the focus, or the frame in it where that is
+Node* focused_in(const DomBridge* b, const Document* doc) {
+    const EngineState& e = *b->engine;
+    Node* n = e.page && e.page->doc ? e.page->doc->focused_node : nullptr;
+    while (n && n->owner_doc != doc) {
+        const auto window = n->owner_doc && n->owner_doc->root ? e.window_of.find(n->owner_doc->root->id) : e.window_of.end();
+        n = window != e.window_of.end() ? window_element(e, window->second) : nullptr;
+    }
+    return n;
+}
+
 bool in_runtime(const DomBridge* b, const Document* doc) {
     if (!doc || doc == b->doc || !doc->root) return true;
     const uint32_t realm = b->engine->runtimes.realm_of(static_cast<uint32_t>(doc->root->id));
@@ -20675,8 +20688,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         auto* b2 = get_bridge(rr);
         Node* rn = unwrap_node(rr, th);
         if (!b2 || !rn) return JS_NULL;
-        if (b2->doc && b2->doc->focused_node && is_ancestor(rn, b2->doc->focused_node))
-            return wrap_node(b2, b2->doc->focused_node->retarget(rn));
+        if (Node* focused = focused_in(b2, rn->owner_doc); focused && is_ancestor(rn, focused)) return wrap_node(b2, focused->retarget(rn));
         Node* html = rn->first_element_child();
         if (html) {
             for (const auto& ch : html->children) if (ch->is_element() && ch->tag == "body") return wrap_node(b2, ch.get());
@@ -22085,10 +22097,11 @@ void init_dom_bindings(DomBridge* b) {
 
     set_hook(b, rt, "__brwsr_active_element", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc || !br->doc->focused_node) return JS_NULL;
+        if (!br || !br->doc) return JS_NULL;
         const Node* const root = argc ? unwrap_node(r, a[0]) : nullptr; // of a shadow tree
-        Node* const seen = br->doc->focused_node->retarget(root);
-        return root && seen->tree_root() != root ? JS_NULL : wrap_node(br, seen);
+        Node* const focused = focused_in(br, root ? root->owner_doc : br->doc);
+        Node* const seen = focused ? focused->retarget(root) : nullptr;
+        return !seen || (root && seen->tree_root() != root) ? JS_NULL : wrap_node(br, seen);
     }, "__brwsr_active_element"));
 
     set_hook(b, rt, "__brwsr_focus", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {

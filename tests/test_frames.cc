@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <regex>
 #include <string>
 #ifndef _WIN32
 #include <sys/file.h>
@@ -1012,6 +1013,64 @@ void test_ancestor_origins() {
     CHECK(p.expect(p.in_frame("z", list), "1|null|true|true"));
 }
 
+// HTML 4.8.5 and 7.3: a frame in a frame loads like one of the page
+void test_nested_frames() {
+    // The load event of a document comes after those of its frames
+    const std::string note = "<script>top.steps.push('NAME'); addEventListener('load', () => top.steps.push('NAME loaded'))</script>";
+    const auto noted = [&](const char* name) { return std::regex_replace(note, std::regex("NAME"), name); };
+    const std::string inner = noted("inner") + "<style>body{margin:0}</style><button id=hit style='display:block;width:80px;height:40px'>x</button><script>var clicks = 0; hit.onclick = () => clicks++;"
+                              "addEventListener('message', e => { e.source.postMessage('inner got ' + e.data, '*'); parent.postMessage('from inner', '*'); })</script>";
+    const std::string outer = "<base href='http://127.0.0.1:1/dir/'><style>body{margin:0}</style>" + noted("outer") +
+                              Framed::box("i", "onload=\"top.steps.push('element')\" style='border:0;margin:20px;width:200px;height:100px'", inner) +
+                              "<script>addEventListener('message', e => top.postMessage('outer got ' + e.data, '*'))</script>";
+    Framed p("<style>body{margin:0}</style><script>var steps = [], got = []; onmessage = e => got.push(e.data); addEventListener('load', () => steps.push('page loaded'))</script>" +
+             Framed::box("o", "style='border:0;margin:10px;width:400px;height:300px'", outer));
+    CHECK(p.expect(p.eval("steps.join()"), "outer,inner,inner loaded,element,outer loaded,page loaded"));
+    CHECK(p.expect(p.eval("var w = o.contentWindow, i = w.frames[0]; [i.parent === w, i.top === window, i.frameElement === w.document.getElementById('i'), i.length, w.length, i.document.readyState, i.document.URL, i.document.baseURI].join()"),
+                   "true,true,true,0,1,complete,about:srcdoc,http://127.0.0.1:1/dir/"));
+    // Messages both ways
+    p.eval("i.postMessage('from page', '*')");
+    p.settle();
+    CHECK(p.expect(p.eval("got.sort().join()"), "inner got from page,outer got from inner"));
+    const auto click = [&](int x, int y) {
+        for (const auto type : {brwsr::EventType::MouseDown, brwsr::EventType::MouseUp}) {
+            brwsr::InputEvent ev{};
+            ev.type = type;
+            ev.x = x;
+            ev.y = y;
+            ev.buttons_mask = type == brwsr::EventType::MouseDown ? 1 : 0;
+            p.browser.handle_event(ev);
+        }
+    };
+    // The pointer and the focus reach the button; the offsets of both frames count
+    click(10 + 20 + 30, 10 + 20 + 20);
+    CHECK(p.expect(p.eval("[i.clicks, i.document.activeElement.id, w.document.activeElement.id, document.activeElement.id].join()"), "1,hit,i,o"));
+    click(500, 5);
+    CHECK(p.expect(p.eval("i.clicks"), "1"));
+    // A new address of the inner frame, and one that a script adds
+    p.eval("i.frameElement.srcdoc = '<p id=second>'; { const f = w.document.createElement('iframe'); f.srcdoc = '<p id=third>'; w.document.body.append(f); }");
+    p.settle();
+    CHECK(p.expect(p.eval("[!!w.frames[0].document.getElementById('second'), w.length, !!w.frames[1].document.getElementById('third')].join()"), "true,2,true"));
+
+    // What the frame around may not do, the inner one may not do either
+    Framed q("<script>var got = []; onmessage = e => got.push(e.origin + ' ' + e.data)</script>" +
+             Framed::box("a", "sandbox=allow-scripts", Framed::box("b", "", "<script>let r; try { r = parent.document.title; } catch (e) { r = e.name; } top.postMessage(r + ' ' + [...location.ancestorOrigins], '*')</script>")) +
+             Framed::box("c", "sandbox=allow-same-origin", Framed::box("d", "sandbox='allow-scripts allow-same-origin'", "<script>top.postMessage('runs', '*')</script>")));
+    CHECK(p.expect(q.eval("got.join()"), "null SecurityError null,http://127.0.0.1:1"));
+
+    // As deep as the page goes
+    std::string deep = "<script>top.depth = (() => { let n = 0; for (let w = window; w !== top; w = w.parent) n++; return n; })()</script>";
+    for (int n = 0; n < 6; ++n) deep = Framed::box("f", "", deep);
+    CHECK(p.expect(Framed(deep).eval("depth"), "6"));
+
+    // The inner frame takes away the one around it, while it loads and afterwards
+    for (const char* when : {"", "onload = () => "}) {
+        Framed r(Framed::box("o", "", Framed::box("i", "", std::string("<script>") + when + "{ top.document.getElementById('o').remove(); top.gone = true; }</script>") + "<p>after"));
+        r.settle();
+        CHECK(p.expect(r.eval("[gone, length, document.querySelector('iframe')].join()"), "true,0,"));
+    }
+}
+
 void test_frame_window_proxy() {
     Framed p("<iframe name=plain id=plain></iframe>" + Framed::box("x", "name=boxed sandbox=allow-scripts", "<iframe name=kid></iframe><script>var secret = 1</script>") +
              Framed::box("y", "name=other sandbox=allow-scripts", "<script>var second = 1</script>"));
@@ -1402,7 +1461,7 @@ void test_frame_removal_cases() {
     for (const char* own : {"w.addEventListener('message', () => { w.frameElement.remove(); top.postMessage('after ' + d.body.localName, '*'); }); w.postMessage(1, '*');",
                             "w.setTimeout(() => { w.frameElement.remove(); top.postMessage('after ' + d.body.localName, '*'); }, 1);"}) {
         Framed p(head + Framed::box("x", "", "<body><script>const w = window, d = document; " + std::string(own) + "</script>") +
-                 Framed::box("y", "sandbox=allow-scripts", "<body><script>(() => { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow, d = k.contentDocument; " + std::string(own) + " })();</script>"));
+                 Framed::data_box("y", "<body><script>(() => { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow, d = k.contentDocument; " + std::string(own) + " })();</script>"));
         p.settle(10);
         CHECK(p.expect(p.eval("[log.join(), document.getElementById('x'), document.getElementById('y').contentWindow.length].join()"), "after body,after body,,0"));
         p.eval("document.getElementById('y').remove(); 0");
@@ -1588,6 +1647,7 @@ void run_frame_tests() {
     test_frame_globals();
     test_frame_windows();
     test_ancestor_origins();
+    test_nested_frames();
     test_filled_blank_frames();
     test_frame_messages();
     test_frame_drag();

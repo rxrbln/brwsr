@@ -423,6 +423,15 @@ private:
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only = false);
     void flush_iframe_layout_if_dirty(Node* target_node);
     bool adopt_blank_frame(Node* frame);
+    struct PendingFrame;
+    struct FrameHost;
+    void collect_frames(FrameHost& host, int64_t deadline, bool allow_remote);
+    bool start_frame(PendingFrame& item, int64_t deadline, bool allow_remote);
+    void finish_frame(const FrameHost& host);
+    Node* shown_frame(uint32_t id, const Document* doc) const;
+    bool shown_around(uint32_t frame, Url url) const;
+    std::vector<std::string> frame_ancestors(const Node& frame) const;
+    bool new_frames_possible() const;
     // A document that shows images and has fonts: the page, or that of a frame
     struct ResourceScope {
         Document* doc = nullptr;
@@ -436,6 +445,7 @@ private:
     };
     ResourceScope resource_scope(uint32_t frame);
     ResourceScope resource_scope(const Node* node);
+    bool may_frame(const Node& frame, const Url& client, const Url& url);
     std::vector<ResourceScope> resource_scopes();
     bool scoped_request(const ResourceScope& scope, Url url, RequestDestination dest, RequestMode mode, HttpRequest& req);
     bool image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req);
@@ -788,6 +798,7 @@ private:
         uint32_t loaded_nav_gen = 0;
         Url url;
         Url base_url;
+        Url around_base; // without the <base> of the document
         int width = 300;
         int height = 150;
         std::vector<Stylesheet> sheets;
@@ -823,10 +834,12 @@ private:
     // The one check of a request; then it holds for redirects, too. False = refused, and the console knows
     bool csp_admits(const DocumentCsp& csp, HttpRequest& req, std::string_view nonce = {}, bool parser_inserted = true);
     bool csp_admits(HttpRequest& req, const Node& element);
-    bool frame_allowed(const Url& url); // in the page
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
     void frame_size(const Node& frame, int& w, int& h) const;
+    const LayoutBox* layout_around(const Node& n) const;
     bool fit_frame(Node& frame, IframeState& st); // true = has another size now
+    void lay_out_frame(Node& frame, IframeState& st);
+    void draw_frame(Node& frame, IframeState& st);
 
     // `client` is the URL of the document that causes the request
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
@@ -969,7 +982,6 @@ private:
     std::unordered_map<std::string, FontSource> _font_sources; // by what the font engine calls them
     uint64_t _page_number = 0; // of the one that is loaded
     std::unordered_set<std::string> _failed_image_urls;
-    std::unordered_set<std::string> _failed_iframe_keys;
     // URL of the document that causes a request: 0 = the page, else the root node id of a frame's document.
     // Invalid, which means an opaque origin, for sandboxed and unknown documents.
     const Url& client_url(uint32_t document_id) const;

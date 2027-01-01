@@ -1542,7 +1542,16 @@ bool Sandbox::allows(std::string_view token) const {
     return false;
 }
 
-Sandbox sandbox_of(const Node& frame) { return {frame.has_attr("sandbox"), std::string(frame.attr("sandbox"))}; }
+Sandbox sandbox_of(const Node& frame) {
+    Sandbox own{frame.has_attr("sandbox"), std::string(frame.attr("sandbox"))};
+    const Document* doc = frame.owner_doc;
+    if (!doc || !doc->sandbox.active) return own;
+    if (!own.active) return doc->sandbox;
+    std::string both;
+    for (std::string_view t : split_ws(own.tokens))
+        if (doc->sandbox.allows(t)) both.append(both.empty() ? "" : " ").append(t);
+    return {true, std::move(both)};
+}
 
 bool sandbox_allows(const Node& frame, std::string_view token) { return sandbox_of(frame).allows(token); }
 

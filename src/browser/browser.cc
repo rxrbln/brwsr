@@ -955,10 +955,15 @@ Browser::Navigable Browser::choose_navigable(const Node& from, std::string_view 
     if (!keyword("_blank")) {
         const std::string origin = document_origin(client_url(node_document_id(from)));
         Node* n = nullptr; // it may not have loaded anything yet
-        walk_nodes(_doc->root.get(), false, [&](Node* e) {
-            if (!n && (e->tag == "iframe" || e->tag == "frame") && e->attr("name") == target) n = e;
-            return !n;
-        });
+        const auto find_in = [&](const Document* d) {
+            if (d && d->root && d->_has_iframes && !n) walk_nodes(d->root.get(), false, [&](Node* e) {
+                if (!n && (e->tag == "iframe" || e->tag == "frame") && e->attr("name") == target) n = e;
+                return !n;
+            });
+        };
+        find_in(doc);
+        find_in(_doc.get());
+        for (const auto& kv : _iframes) find_in(kv.second.doc_keepalive.get());
         if (n) {
             const auto same = [&](const Url& u) { return origin != "null" && origin == document_origin(u); };
             const bool reachable = in_page || n == own ||
@@ -1005,7 +1010,7 @@ void Browser::show_in_frame(Node& frame, const std::string& fragment) {
 
 void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document) {
     const Url& client = client_url(client_document);
-    if (frame.owner_doc != _doc.get()) return log_console("[security] Blocked navigation of a nested frame to " + nav.url.str());
+    if (!in_page(frame)) return;
     if (auto it = _iframes.find(frame.id); it != _iframes.end() && frame.iframe_doc && nav.kind == PendingNavigation::Kind::Get && nav.fragment) {
         Url here = nav.url;
         here.fragment = it->second.url.fragment;
@@ -1016,11 +1021,10 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
             return;
         }
     }
-    if (!is_url_allowed_from(client, nav.url) || !is_pna_allowed(_current_url, nav.url) || is_tracker_host(nav.url.host)) return;
-    if (!frame_allowed(nav.url))
-        return log_console("[security] Blocked iframe by CSP frame-src: " + nav.url.str());
+    if (!may_frame(frame, client, nav.url)) return;
     FrameNavigation fn;
     fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client, nav.referrer_policy.value_or(client_referrer_policy(client_document)));
+    fn.req.policy.csp = redirect_csp(csp_of(frame), RequestDestination::Iframe);
     if (nav.kind == PendingNavigation::Kind::PostForm) {
         fn.req.method = "POST";
         fn.req.body = nav.body;
@@ -1074,11 +1078,6 @@ Browser::DocumentPolicies& Browser::policies_of(uint32_t document_id) {
         csp->all.append(policy);
     }
     return *csp;
-}
-
-// about:blank is not asked for anywhere: no policy refuses it
-bool Browser::frame_allowed(const Url& url) {
-    return url.scheme == "about" || csp_of(0u).allows("frame-src", url.str());
 }
 
 const DocumentCsp& Browser::csp_of(const Node& element) {
@@ -1319,7 +1318,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _prefetched_modulepreload_urls.clear();
     _attempted_image_keys.clear();
     _failed_image_urls.clear();
-    _failed_iframe_keys.clear();
     _pending_async_images.clear();
     _pending_async_fonts.clear();
     _pending_async_scripts.clear();
@@ -5034,7 +5032,7 @@ void Browser::note_markup(Document& doc, DocumentParser& parser) {
         else if (!frame) read_meta(*n);
         else if (ascii_ieq(n->attr("name"), "referrer")) parse_referrer_meta(*n, _frame_referrer_policies[doc.root->id]);
     }
-    if (base) frame ? take_base(doc, frame->url, frame->base_url) : take_base(doc, _current_url, _base_url);
+    if (base) frame ? take_base(doc, frame->around_base, frame->base_url) : take_base(doc, _current_url, _base_url);
     const Node* last = nullptr;
     for (const auto* ids : {&parsed.top, &parsed.longer}) {
         for (const uint32_t id : *ids) {
@@ -5861,7 +5859,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         if (_pending_interactive_iframes || _frames_left) {
             _pending_interactive_iframes = false;
             load_iframes(true);
-        } else if (_headless || _doc->resources_dirty || _doc->dirty_layout || _doc->dirty_style) {
+        } else if (_headless || _doc->dirty_layout || _doc->dirty_style || new_frames_possible()) {
             load_iframes(true);
         }
         if (_headless || _doc->dirty_layout || _doc->dirty_style || !_doc->inserted_scripts.empty()) {
@@ -6258,10 +6256,17 @@ bool Browser::wants_update() const {
     return dirty(*_doc) || std::any_of(_iframes.begin(), _iframes.end(), [&](const auto& f) { return f.second.doc_keepalive && dirty(*f.second.doc_keepalive); });
 }
 
+bool Browser::new_frames_possible() const {
+    return _doc->resources_dirty || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& f) {
+        const Document* d = f.second.doc_keepalive.get();
+        return d && d->_has_iframes && (d->resources_dirty || d->dirty_layout || d->dirty_style);
+    });
+}
+
 void Browser::update_page(bool load_page_iframes) {
     drain_async_fetches();
     if (!_doc) return;
-    if (load_page_iframes && (_doc->resources_dirty || _headless)) {
+    if (load_page_iframes && (_headless || new_frames_possible())) {
         load_iframes();
     }
     render_dirty_iframes();
@@ -6667,8 +6672,16 @@ namespace {
 constexpr float kFrameSideMax = 16384.0f; // a frame is drawn as one texture
 }
 
+// Of the document that the node is in
+const LayoutBox* Browser::layout_around(const Node& n) const {
+    if (!n.owner_doc || n.owner_doc == _doc.get()) return _layout.get();
+    for (const auto& kv : _iframes) if (kv.second.doc_keepalive.get() == n.owner_doc) return kv.second.layout.get();
+    return nullptr;
+}
+
 void Browser::frame_size(const Node& frame, int& w, int& h) const {
-    const LayoutBox* box = _layout ? _layout->find_box(&frame) : nullptr;
+    const LayoutBox* layout = layout_around(frame);
+    const LayoutBox* box = layout ? layout->find_box(&frame) : nullptr;
     if (!box) return;
     if (box->content_box.w >= 32.0f) w = static_cast<int>(std::min(box->content_box.w, kFrameSideMax));
     if (box->content_box.h >= 32.0f) h = static_cast<int>(std::min(box->content_box.h, kFrameSideMax));
@@ -6932,13 +6945,14 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
 bool Browser::adopt_blank_frame(Node* frame) {
     if (!frame->iframe_doc || !frame->iframe_doc->root || _iframes.count(frame->id) || _frame_navs.count(frame->id) || frame->has_attr("srcdoc")) return false;
     const std::string_view src = trim_view(frame->attr("src"));
-    const Url address = Url::resolve(base_url(), src);
+    const Url base = document_base(*frame), address = Url::resolve(base, src);
     if (!src.empty() && address.scheme != "about") return false;
+    const ResourceScope around = resource_scope(frame);
     IframeState st;
     if (!src.empty()) st.loaded_key = "src:" + address.str();
     st.loaded_nav_gen = frame->iframe_nav_gen;
     st.url = Url::parse("about:blank");
-    st.base_url = base_url();
+    st.base_url = st.around_base = base;
     csp_of(*frame->iframe_doc); // it starts with what its maker has now
     st.load_event = !src.empty();
     st.doc_keepalive = frame->iframe_doc;
@@ -6950,9 +6964,10 @@ bool Browser::adopt_blank_frame(Node* frame) {
 void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
     if (!target_node || !target_node->owner_doc || target_node->owner_doc == _doc.get() || !_doc) return;
     Document* target_doc = target_node->owner_doc;
+    if (Node* around = containing_frame(target_doc); around && around->owner_doc != _doc.get()) flush_iframe_layout_if_dirty(around); // its size comes from there
     if (std::none_of(_iframes.begin(), _iframes.end(), [&](const auto& kv) { return kv.second.doc_keepalive.get() == target_doc; })) {
         Node* frame = _js.frame_element(*target_doc);
-        if (!frame || frame->owner_doc != _doc.get() || !frame->connected || !adopt_blank_frame(frame)) return;
+        if (!frame || !in_page(*frame) || !adopt_blank_frame(frame)) return;
     }
     for (auto& kv : _iframes) {
         if (kv.second.doc_keepalive.get() != target_doc) continue;
@@ -6985,382 +7000,431 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
     }
 }
 
-void Browser::load_iframes(bool allow_remote) {
-    if (!_doc || !_doc->root || (!_doc->_has_iframes && _iframes.empty())) return;
-    const int64_t fn_start = mono_ms();
-    int64_t iframe_budget_ms = (_headless || _initial_load_done) ? 6000 : 1500;
-    if (!_initial_load_done) {
-        const int64_t rem_iframe = std::max<int64_t>(0, kInitialLoadIframeBudgetMs - _iframe_load_ms);
-        const int64_t rem_total = initial_load_remaining_ms();
-        iframe_budget_ms = std::min(rem_iframe, rem_total);
-    }
-    const int64_t iframe_deadline_ms = fn_start + iframe_budget_ms;
-    const bool allow_remote_iframes = allow_remote && (iframe_budget_ms > 0);
+// A frame that is to load
+struct Browser::PendingFrame {
+    NodeRef node;
+    std::string key;
+    uint32_t nav_gen = 0;
+    std::string html;
+    Url url;
+    bool need_fetch = false;
+    bool navigated = false; // by a link or form, with `req`
+    HttpRequest req;
+    uint32_t client_document = 0;
+    int priority = 0; // 0 = local/same-origin, 1 = visible cross-origin, 2 = hidden/zero-size cross-origin
+    int width = 300;
+    int height = 150;
+    Sandbox sandbox;
+    std::string csp; // of its header
+    ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
+    Encoding encoding = Encoding::Utf8;
+    std::shared_ptr<const HttpResponse> response;
+    void refuse(); // for an address that fails or is refused: an empty document of no origin, which has a load event
+};
 
-    struct PendingIframe {
-        NodeRef node;
-        std::string key;
-        uint32_t nav_gen = 0;
-        std::string sub_html;
-        Url sub_url;
-        bool need_fetch = false;
-        bool navigated = false; // by a link or form, with `req`
-        HttpRequest req;
-        uint32_t client_document = 0;
-        int priority = 0; // 0 = local/same-origin, 1 = visible cross-origin, 2 = hidden/zero-size cross-origin
-        int iw = 300;
-        int ih = 150;
-        Sandbox sandbox;
-        std::string csp{}; // of its header
-        ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
-        Encoding encoding = Encoding::Utf8;
-        std::shared_ptr<const HttpResponse> response{};
-    };
-    std::vector<PendingIframe> pending;
+void Browser::PendingFrame::refuse() {
+    html = "<!doctype html><html><head></head><body></body></html>";
+    sandbox = {true, {}};
+}
+
+// A document whose frames load now
+struct Browser::FrameHost {
+    uint32_t frame = 0; // the element around it, 0 = the page
+    std::shared_ptr<Document> doc; // not for the page
+    bool loads = false; // its load event follows those of its frames
+    std::vector<PendingFrame> pending;
+    std::vector<uint32_t> shown; // frames that are there already; new ones may be in them
+    size_t next = 0;
+};
+
+// HTML 4.8.5: no frame for the address of a document around it
+bool Browser::shown_around(uint32_t frame, Url url) const {
+    url.fragment.clear();
+    const auto same = [&](Url other) { other.fragment.clear(); return other.str() == url.str(); };
+    for (const Node* n = frame ? _doc->find_by_node_id(frame) : nullptr; n; n = containing_frame(n->owner_doc))
+        if (const auto it = _iframes.find(n->id); it != _iframes.end() && same(it->second.url)) return true;
+    return same(_current_url);
+}
+
+std::vector<std::string> Browser::frame_ancestors(const Node& frame) const {
+    std::vector<std::string> origins;
+    const Document* doc = frame.owner_doc;
+    for (const Node* n = containing_frame(doc); n; doc = n->owner_doc, n = containing_frame(doc))
+        origins.push_back(document_origin(client_url(_js.responsible_document_id(*doc))));
+    origins.push_back(document_origin(_current_url));
+    return origins;
+}
+
+// Finds the frames of a document that are to load, and asks for them
+void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remote) {
+    const ResourceScope scope = resource_scope(host.frame);
+    if (!scope.doc || !scope.doc->root || !scope.doc->_has_iframes) return;
+    const Url client = client_url(scope.client), address = host.frame ? _iframes.at(host.frame).url : _current_url;
+    const StyleMap& styles = *scope.styles;
     std::vector<NodeRef> blank_loaded;
-    _frames_left = false;
-    walk_nodes(_doc->root.get(), false, [&](Node* n) {
+    walk_nodes(scope.doc->root.get(), false, [&](Node* n) {
         // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
         if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return false;
-        if (n->is_element() && n->tag == "iframe") {
-            const bool adopted = adopt_blank_frame(n); // or a script that asked for its layout did it
-            if (auto it = _iframes.find(n->id); it != _iframes.end() && std::exchange(it->second.load_event, false)) blank_loaded.push_back(n);
-            if (adopted) return true;
-            std::string key;
-            std::string sub_html;
-            Url sub_url = _current_url;
-            bool should_load = false;
-            bool need_fetch = false;
-            auto nav = _frame_navs.find(n->id);
-            if (nav != _frame_navs.end() && nav->second.nav_gen != n->iframe_nav_gen) {
-                _frame_navs.erase(nav);
-                nav = _frame_navs.end();
-            }
-            if (nav != _frame_navs.end()) {
-                key = "nav:" + std::to_string(n->id) + ":" + std::to_string(n->iframe_nav_gen);
-                auto it = _iframes.find(n->id);
-                if ((it == _iframes.end() || it->second.loaded_key != key) && !_failed_iframe_keys.count(key)) {
-                    sub_url = nav->second.req.url;
-                    if (sub_url.scheme == "about") sub_html = "<!doctype html><html><head></head><body></body></html>";
-                    need_fetch = sub_html.empty() && allow_remote_iframes;
-                    _frames_left |= sub_html.empty() && !need_fetch;
-                    should_load = need_fetch || !sub_html.empty();
-                }
-            } else if (n->has_attr("srcdoc")) {
-                std::string sd(n->attr("srcdoc"));
-                key = "srcdoc:" + sd;
-                auto it = _iframes.find(n->id);
-                if (it == _iframes.end() || it->second.loaded_key != key || it->second.loaded_nav_gen != n->iframe_nav_gen) {
-                    sub_html = std::move(sd);
-                    should_load = true;
-                }
-            } else if (n->has_attr("src")) {
-                std::string raw_src(n->attr("src"));
-                if (!raw_src.empty()) {
-                    Url u = Url::resolve(base_url(), raw_src);
-                    const bool csp_ok = !u.valid || frame_allowed(u);
-                    if (!csp_ok) {
-                        log_console(std::string("[security] Blocked iframe by CSP frame-src: ") + u.str());
-                    }
-                    if (csp_ok && is_url_allowed_from(_current_url, u) && is_pna_allowed(_current_url, u) && !is_tracker_host(u.host)) {
-                        key = "src:" + u.str();
-                        auto it = _iframes.find(n->id);
-                        const bool explicit_reload = (it != _iframes.end() && it->second.loaded_nav_gen != n->iframe_nav_gen);
-                        if (explicit_reload) _failed_iframe_keys.erase(key);
-                        if ((it == _iframes.end() || it->second.loaded_key != key || explicit_reload) &&
-                            _failed_iframe_keys.find(key) == _failed_iframe_keys.end()) {
-                            sub_url = u;
-                            if (u.scheme == "about") {
-                                sub_html = "<!doctype html><html><head></head><body></body></html>";
-                                should_load = true;
-                            } else if (allow_remote_iframes) {
-                                need_fetch = true;
-                                should_load = true;
-                            } else {
-                                _frames_left = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if (should_load) {
-                int iw = 300, ih = 150;
-                float fw = -1.0f, fh = -1.0f;
-                bool zero_size = false;
-                if (n->has_attr("width") && parse_float(n->attr("width"), fw)) {
-                    if (fw <= 1.0f) zero_size = true;
-                    else iw = static_cast<int>(std::clamp(fw, 16.0f, kFrameSideMax));
-                }
-                if (n->has_attr("height") && parse_float(n->attr("height"), fh)) {
-                    if (fh <= 1.0f) zero_size = true;
-                    else ih = static_cast<int>(std::clamp(fh, 16.0f, kFrameSideMax));
-                }
-                bool hidden = zero_size || n->has_attr("hidden");
-                if (auto sit = _styles.find(n); sit != _styles.end()) {
-                    if (sit->second.display == Display::None || !sit->second.visible) hidden = true;
-                }
-                if (!hidden && n->has_attr("style")) {
-                    std::string st_lo = ascii_lower(n->attr("style"));
-                    if (st_lo.find("display:none") != std::string::npos ||
-                        st_lo.find("display: none") != std::string::npos ||
-                        st_lo.find("visibility:hidden") != std::string::npos ||
-                        st_lo.find("visibility: hidden") != std::string::npos) {
-                        hidden = true;
-                    }
-                }
-                const bool same_origin = !need_fetch || ascii_ieq(sub_url.host, _current_url.host);
-                const bool same_site = same_origin || urls_same_site(_current_url, sub_url);
-                // Defer hidden cross-site remote iframes during initial load (e.g. invisible
-                // third-party SSO/telemetry frames) while still loading hidden same-site
-                // first-party iframes (e.g. player/auth bridges on sibling subdomains).
-                if (!_initial_load_done && need_fetch && hidden && !same_site) {
-                    _frames_left = true;
-                    return false;
-                }
-                frame_size(*n, iw, ih);
-                int prio = same_origin ? 0 : (hidden ? (same_site ? 1 : 2) : (same_site ? 0 : 1));
-                const bool navigated = nav != _frame_navs.end();
-                pending.push_back(PendingIframe{n, std::move(key), n->iframe_nav_gen, std::move(sub_html), sub_url, need_fetch, navigated,
-                                                navigated ? nav->second.req : HttpRequest{}, navigated ? nav->second.client_document : 0u, prio, iw, ih, sandbox_of(*n)});
-            }
+        if (!n->is_element() || n->tag != "iframe") return true;
+        const bool adopted = adopt_blank_frame(n); // or a script that asked for its layout did it
+        const auto loaded = _iframes.find(n->id);
+        const bool there = loaded != _iframes.end();
+        if (there && std::exchange(loaded->second.load_event, false)) blank_loaded.push_back(n);
+        if (there) host.shown.push_back(n->id);
+        if (adopted) return true;
+        PendingFrame item;
+        item.node = n;
+        item.nav_gen = n->iframe_nav_gen;
+        item.url = address;
+        item.sandbox = sandbox_of(*n);
+        static constexpr const char* kBlank = "<!doctype html><html><head></head><body></body></html>";
+        auto nav = _frame_navs.find(n->id);
+        if (nav != _frame_navs.end() && nav->second.nav_gen != n->iframe_nav_gen) {
+            _frame_navs.erase(nav);
+            nav = _frame_navs.end();
         }
+        if (nav != _frame_navs.end()) {
+            item.key = "nav:" + std::to_string(n->id) + ":" + std::to_string(n->iframe_nav_gen);
+            if (there && loaded->second.loaded_key == item.key) return true;
+            item.navigated = true;
+            item.req = nav->second.req;
+            item.client_document = nav->second.client_document;
+            item.url = item.req.url;
+            if (item.url.scheme == "about") item.html = kBlank;
+        } else if (n->has_attr("srcdoc")) {
+            item.key = "srcdoc:" + std::string(n->attr("srcdoc"));
+            if (there && loaded->second.loaded_key == item.key && loaded->second.loaded_nav_gen == n->iframe_nav_gen) return true;
+            item.html = n->attr("srcdoc");
+            if (item.html.empty()) item.html = kBlank;
+        } else {
+            const std::string raw(n->attr("src"));
+            if (raw.empty()) return true;
+            item.url = Url::resolve(scope.base, raw);
+            item.key = "src:" + item.url.str();
+            if (there && loaded->second.loaded_key == item.key && loaded->second.loaded_nav_gen == n->iframe_nav_gen) return true;
+            if (item.url.scheme == "about") item.html = kBlank;
+            else if (item.url.valid && shown_around(host.frame, item.url)) return true;
+            else if (!may_frame(*n, client, item.url)) item.refuse();
+        }
+        item.need_fetch = item.html.empty();
+        if (item.need_fetch && !allow_remote) {
+            _frames_left = true;
+            return true;
+        }
+        float w = -1.0f, h = -1.0f;
+        bool hidden = n->has_attr("hidden");
+        if (n->has_attr("width") && parse_float(n->attr("width"), w)) {
+            hidden |= w <= 1.0f;
+            item.width = static_cast<int>(std::clamp(w, 16.0f, kFrameSideMax));
+        }
+        if (n->has_attr("height") && parse_float(n->attr("height"), h)) {
+            hidden |= h <= 1.0f;
+            item.height = static_cast<int>(std::clamp(h, 16.0f, kFrameSideMax));
+        }
+        if (const auto it = styles.find(n); it != styles.end()) hidden |= it->second.display == Display::None || !it->second.visible;
+        if (!hidden && n->has_attr("style")) {
+            const std::string style = ascii_lower(n->attr("style"));
+            for (const char* off : {"display:none", "display: none", "visibility:hidden", "visibility: hidden"}) hidden |= style.find(off) != style.npos;
+        }
+        const bool same_origin = !item.need_fetch || ascii_ieq(item.url.host, _current_url.host);
+        const bool same_site = same_origin || urls_same_site(_current_url, item.url);
+        // Hidden frames of other sites (sign-on, telemetry) wait until the page is there, those of the same site do not
+        if (!_initial_load_done && item.need_fetch && hidden && !same_site) {
+            _frames_left = true;
+            return false;
+        }
+        frame_size(*n, item.width, item.height);
+        item.priority = same_origin ? 0 : hidden ? (same_site ? 1 : 2) : (same_site ? 0 : 1);
+        host.pending.push_back(std::move(item));
         return true;
     });
-
     for (const NodeRef& n : blank_loaded) {
         if (n) _js.dispatch_iframe_window_event(n, "load");
         if (n) _js.dispatch_event(n, "load");
     }
 
-    if (pending.empty()) {
-        render_dirty_iframes();
-        return;
-    }
-
-    // Prioritize local/same-origin and visible iframes ahead of hidden/zero-size cross-origin iframes
-    std::stable_sort(pending.begin(), pending.end(), [](const PendingIframe& a, const PendingIframe& b) {
-        return a.priority < b.priority;
-    });
-
-    std::vector<HttpRequest> primary_reqs, low_prio_reqs;
-    std::vector<PendingIframe*> primary, low_prio;
-    for (auto& item : pending) {
-        if (!item.need_fetch || item.navigated) continue;
-        (item.priority < 2 ? primary : low_prio).push_back(&item);
-        (item.priority < 2 ? primary_reqs : low_prio_reqs)
-            .push_back(page_request(item.sub_url, RequestDestination::Iframe, RequestMode::Navigate, _current_url,
-                                    element_referrer_policy(*item.node, _referrer_policy)));
-    }
-
-    const auto fetch = [&](const std::vector<PendingIframe*>& frames, const std::vector<HttpRequest>& reqs, int at_once) {
+    std::stable_sort(host.pending.begin(), host.pending.end(), [](const PendingFrame& a, const PendingFrame& b) { return a.priority < b.priority; });
+    const auto fetch = [&](bool hidden, int at_once) {
+        std::vector<HttpRequest> reqs;
+        std::vector<PendingFrame*> frames;
+        for (PendingFrame& item : host.pending) {
+            if (!item.need_fetch || item.navigated || (item.priority >= 2) != hidden) continue;
+            reqs.push_back(page_request(item.url, RequestDestination::Iframe, RequestMode::Navigate, client,
+                                        element_referrer_policy(*item.node, client_referrer_policy(scope.client))));
+            reqs.back().policy.csp = redirect_csp(csp_of(*item.node), RequestDestination::Iframe);
+            frames.push_back(&item);
+        }
+        if (reqs.empty()) return;
         auto responses = _http.fetch_batch_shared(reqs, at_once);
         for (size_t i = 0; i < frames.size(); ++i) frames[i]->response = std::move(responses[i]);
     };
-    if (!primary.empty() && mono_ms() < iframe_deadline_ms) fetch(primary, primary_reqs, 6);
-    if (!low_prio.empty() && (iframe_deadline_ms - mono_ms()) >= 1500) fetch(low_prio, low_prio_reqs, 4);
+    if (mono_ms() < deadline) fetch(false, 6);
+    if (deadline - mono_ms() >= 1500) fetch(true, 4);
+}
 
-    for (auto& item : pending) {
-        if (item.need_fetch) {
-            if (!item.response && mono_ms() >= iframe_deadline_ms) {
-                _frames_left = true;
-                continue;
-            }
-            if (item.navigated) item.response = _http.fetch_shared(item.req, 8);
-            if (!item.response) continue;
-            const HttpResponse& res = *item.response;
-            if (!res.ok() || res.body.empty()) {
-                _failed_iframe_keys.insert(item.key);
-                continue;
-            }
-            if (res.final_url.valid) item.sub_url = res.final_url;
-            if (!is_framing_allowed(res.headers, item.sub_url, {document_origin(_current_url)})) {
-                log_console(std::string("[security] Blocked iframe by X-Frame-Options / CSP frame-ancestors: ") + item.sub_url.str());
-                _failed_iframe_keys.insert(item.key);
-                continue;
-            }
-            const bool same_origin = _current_url.valid && item.sandbox.allows("allow-same-origin") && item.sub_url.origin() == _current_url.origin();
-            item.sub_html = page_markup(res, item.sub_url, item.encoding, same_origin ? _doc->encoding : Encoding::None);
-            if (auto rit = res.headers.find("referrer-policy"); rit != res.headers.end())
-                item.referrer_policy = parse_referrer_policy(rit->second);
-            if (auto cit = res.headers.find("content-security-policy"); cit != res.headers.end()) item.csp = cit->second;
+// The document around it says which frames it holds, and about:blank is asked for nowhere
+bool Browser::may_frame(const Node& frame, const Url& client, const Url& url) {
+    if (!url.valid || !is_url_allowed_from(client, url) || !is_pna_allowed(_current_url, url) || is_tracker_host(url.host)) return false;
+    if (url.scheme == "about" || csp_of(frame).allows("frame-src", url.str())) return true;
+    log_console("[security] Blocked iframe by CSP frame-src: " + url.str());
+    return false;
+}
+
+// Shows the document of a frame and runs its scripts. False if there is none, or its scripts took the frame away
+bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remote) {
+    if (item.need_fetch) {
+        if (!item.response && mono_ms() >= deadline) {
+            _frames_left = true;
+            return false;
         }
-        if (item.sub_html.empty()) continue;
-        Node* n = item.node;
-        if (!n) continue;
-        auto sdoc = std::make_unique<Document>();
-        sdoc->url_hash = item.sub_url.fragment;
-        sdoc->encoding = item.encoding;
-        sdoc->referrer = item.need_fetch && (item.sub_url.scheme == "http" || item.sub_url.scheme == "https") ? item.response->referrer
-                       : local_document_referrer(_current_url.str(), element_referrer_policy(*n, _referrer_policy));
-        if (item.sub_url.scheme == "about" && !n->has_attr("srcdoc") && !sdoc->referrer.empty()) sdoc->referrer = _current_url.str();
-
-        sdoc->join_page(*_doc);
-
-        IframeState st;
-        st.loaded_key = std::move(item.key);
-        st.scroll_to_fragment = !sdoc->url_hash.empty();
-        st.loaded_nav_gen = item.nav_gen;
-        sdoc->sandbox = item.sandbox;
-        st.url = item.sub_url;
-        st.base_url = item.sub_url;
-        st.base_url.query_encoding = item.encoding;
-        st.parser = std::make_shared<DocumentParser>(*sdoc, item.sub_html, item.sandbox.allows("allow-scripts"));
-        st.width = item.iw;
-        st.height = item.ih;
-
-        // Safely tear down any previous iframe document BEFORE installing the new one
-        // so on_node_destroyed callbacks never observe a half-replaced _iframes slot.
-        const uint32_t iframe_nid = n->id;
-        {
-            std::shared_ptr<Document> old_doc = std::move(n->iframe_doc);
-            _iframes.erase(iframe_nid);
-            old_doc.reset();
+        if (item.navigated) item.response = _http.fetch_shared(item.req, 8);
+        const HttpResponse* res = item.response.get();
+        if (!item.node || (res && (res->status == 204 || res->status == 205))) return false;
+        if (res && res->final_url.valid) item.url = res->final_url;
+        if (!res || res->status == 0) {
+            item.refuse();
+        } else if (!is_framing_allowed(res->headers, item.url, frame_ancestors(*item.node))) {
+            log_console("[security] Blocked iframe by X-Frame-Options / CSP frame-ancestors: " + item.url.str());
+            item.refuse();
+        } else {
+            const Document& around = *item.node->owner_doc;
+            const Url& client = client_url(_js.responsible_document_id(around));
+            const bool same_origin = client.valid && item.sandbox.allows("allow-same-origin") && item.url.origin() == client.origin();
+            item.html = page_markup(*res, item.url, item.encoding, same_origin ? around.encoding : Encoding::None);
+            if (const auto rit = res->headers.find("referrer-policy"); rit != res->headers.end()) item.referrer_policy = parse_referrer_policy(rit->second);
+            if (const auto cit = res->headers.find("content-security-policy"); cit != res->headers.end()) item.csp = cit->second;
         }
-
-        const uint32_t blank_owner = item.navigated ? item.client_document : _js.blank_frame_owner(*n);
-        // Attach iframe_doc BEFORE executing scripts so contentDocument / contentWindow are live.
-        n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
-        st.doc_keepalive = n->iframe_doc;
-        // about:blank and about:srcdoc have the origin of another document, a sandboxed frame an opaque one
-        const bool inherits = (!item.navigated && n->has_attr("srcdoc")) || st.url.scheme == "about";
-        const Url frame_url = !item.sandbox.allows("allow-same-origin") ? Url{} : inherits ? client_url(blank_owner) : st.url;
-        _frame_urls[n->iframe_doc->root->id] = frame_url;
-        // HTML "policy container": a document without an address of its own has the policies of the one that made it
-        DocumentCsp csp{nullptr, st.url.origin()};
-        if (inherits || st.url.scheme == "data" || st.url.scheme == "blob") csp = csp_of(blank_owner);
-        else if (!item.csp.empty()) csp.append(item.csp);
-        _frame_csps[n->iframe_doc->root->id] = {std::move(csp), {}};
-        _frame_referrer_policies[n->iframe_doc->root->id] = inherits ? client_referrer_policy(blank_owner) : item.referrer_policy;
-        auto& saved = (_iframes[iframe_nid] = std::move(st));
-        if (item.sandbox.allows("allow-scripts") && (allow_remote_iframes || !item.need_fetch)) preload_html_subresources(item.sub_html, n->iframe_doc->root.get());
-        sync_iframe_stylesheets(n, saved, iframe_deadline_ms);
-        {
-            MediaEnv menv{static_cast<float>(saved.width), static_cast<float>(saved.height), _dpr, is_touch_device(), iframe_nid};
-            saved.styles = compute_styles(*n->iframe_doc, saved.sheets, menv, &saved.rule_cache);
-            layout_frame(*n->iframe_doc, saved, menv);
-            report_truncated_layout(saved.layout.get());
-            n->iframe_doc->dirty_style = false;
-            n->iframe_doc->has_subtree_dirty_style = false;
-            n->iframe_doc->dirty_layout = false;
-        }
-        const Url iframe_doc_url = saved.url;
-        _js.frame_loaded(n, iframe_doc_url.str(), saved.width, saved.height);
-
-        // Execute inline, external, and dynamically-inserted <script> tags inside this iframe's
-        // Window/Document realm (bounded rounds + per-iframe budget).
-        const int64_t script_deadline = item.need_fetch ? iframe_deadline_ms : (mono_ms() + kPerIframeScriptBudgetMs);
-        const std::shared_ptr<Document> loaded = n->iframe_doc;
-        run_frame_markup(iframe_nid, script_deadline, allow_remote_iframes || !item.need_fetch);
-        if (const IframeState* now = frame_state(*loaded)) _js.set_ready_state(_doc->find_by_node_id(iframe_nid), "interactive", now->url.str());
-        run_iframe_scripts(iframe_nid, script_deadline, allow_remote_iframes || !item.need_fetch);
-
-        // Fire iframe DOMContentLoaded, pump any scripts added by DCL, then contentWindow load & <iframe> load
-        Node* cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
-        if (!cur_n) continue;
-        if (cur_n->iframe_doc && cur_n->iframe_doc->root) {
-            _js.dispatch_event(cur_n->iframe_doc->root.get(), "DOMContentLoaded");
-        }
-        run_iframe_scripts(iframe_nid, script_deadline, allow_remote_iframes || !item.need_fetch);
-        cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
-        if (!cur_n) continue;
-        const auto shown = _iframes.find(iframe_nid); // scripts may have changed the address
-        _js.set_ready_state(cur_n, "complete", (shown == _iframes.end() ? iframe_doc_url : shown->second.url).str());
-        cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
-        if (!cur_n) continue;
-        _js.dispatch_iframe_window_event(cur_n, "load");
-        cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
-        if (!cur_n) continue;
-        _js.dispatch_event(cur_n, "load");
-
-        // Mark dirty so render_dirty_iframes() rasterizes the post-script DOM snapshot
-        cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
-        if (cur_n && cur_n->iframe_doc) cur_n->iframe_doc->mark_dirty();
-        _doc->dirty_layout = true;
-        _doc->dirty_paint = true;
     }
-    if (!_initial_load_done) {
-        _iframe_load_ms += (mono_ms() - fn_start);
+    Node* n = item.node;
+    if (!n) return false;
+    auto sdoc = std::make_unique<Document>();
+    sdoc->url_hash = item.url.fragment;
+    sdoc->encoding = item.encoding;
+    sdoc->join_page(*_doc);
+    sdoc->sandbox = item.sandbox;
+    if (item.need_fetch && item.response && (item.url.scheme == "http" || item.url.scheme == "https")) {
+        sdoc->referrer = item.response->referrer;
+    } else {
+        const uint32_t around = _js.responsible_document_id(*n->owner_doc);
+        sdoc->referrer = local_document_referrer(client_url(around).str(), element_referrer_policy(*n, client_referrer_policy(around)));
+        if (item.url.scheme == "about" && !n->has_attr("srcdoc") && !sdoc->referrer.empty()) sdoc->referrer = client_url(around).str();
     }
+
+    const bool srcdoc = !item.navigated && n->has_attr("srcdoc");
+    IframeState st;
+    st.loaded_key = std::move(item.key);
+    st.scroll_to_fragment = !sdoc->url_hash.empty();
+    st.loaded_nav_gen = item.nav_gen;
+    st.url = item.url;
+    st.base_url = srcdoc ? document_base(*n) : item.url;
+    st.base_url.query_encoding = item.encoding;
+    st.around_base = st.base_url;
+    st.parser = std::make_shared<DocumentParser>(*sdoc, item.html, item.sandbox.allows("allow-scripts"));
+    st.width = item.width;
+    st.height = item.height;
+
+    // The old document goes before the new one is there, so nobody who hears of its nodes sees half a frame
+    const uint32_t id = n->id;
+    {
+        std::shared_ptr<Document> old_doc = std::move(n->iframe_doc);
+        _iframes.erase(id);
+        old_doc.reset();
+    }
+
+    const uint32_t blank_owner = item.navigated ? item.client_document : _js.blank_frame_owner(*n);
+    n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
+    const std::shared_ptr<Document> doc = st.doc_keepalive = n->iframe_doc;
+    // about:blank and about:srcdoc have the origin of another document, a sandboxed frame an opaque one
+    const bool inherits = srcdoc || st.url.scheme == "about";
+    const Url frame_url = !item.sandbox.allows("allow-same-origin") ? Url{} : inherits ? client_url(blank_owner) : st.url;
+    _frame_urls[doc->root->id] = frame_url;
+    // HTML "policy container": a document without an address of its own has the policies of the one that made it
+    DocumentCsp csp{nullptr, st.url.origin()};
+    if (inherits || st.url.scheme == "data" || st.url.scheme == "blob") csp = csp_of(blank_owner);
+    else if (!item.csp.empty()) csp.append(item.csp);
+    _frame_csps[doc->root->id] = {std::move(csp), {}};
+    _frame_referrer_policies[doc->root->id] = inherits ? client_referrer_policy(blank_owner) : item.referrer_policy;
+    auto& saved = (_iframes[id] = std::move(st));
+    if (item.sandbox.allows("allow-scripts") && (allow_remote || !item.need_fetch)) preload_html_subresources(item.html, doc->root.get());
+    sync_iframe_stylesheets(n, saved, deadline);
+    {
+        MediaEnv menv{static_cast<float>(saved.width), static_cast<float>(saved.height), _dpr, is_touch_device(), id};
+        saved.styles = compute_styles(*doc, saved.sheets, menv, &saved.rule_cache);
+        layout_frame(*doc, saved, menv);
+        report_truncated_layout(saved.layout.get());
+        doc->dirty_style = false;
+        doc->has_subtree_dirty_style = false;
+        doc->dirty_layout = false;
+    }
+    const std::string address = saved.url.str();
+    _js.frame_loaded(n, address, saved.width, saved.height);
+
+    const int64_t script_deadline = item.need_fetch ? deadline : mono_ms() + kPerIframeScriptBudgetMs;
+    run_frame_markup(id, script_deadline, allow_remote || !item.need_fetch);
+    if (Node* shown = shown_frame(id, doc.get())) _js.set_ready_state(shown, "interactive", _iframes.at(id).url.str());
+    run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
+    if (shown_frame(id, doc.get())) _js.dispatch_event(doc->root.get(), "DOMContentLoaded");
+    run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
+    return shown_frame(id, doc.get());
+}
+
+// The element of a frame, if that still shows this document
+Node* Browser::shown_frame(uint32_t id, const Document* doc) const {
+    Node* n = _doc ? _doc->find_by_node_id(id) : nullptr;
+    return n && n->iframe_doc.get() == doc && doc->root && _iframes.count(id) ? n : nullptr;
+}
+
+void Browser::finish_frame(const FrameHost& host) {
+    const auto state = _iframes.find(host.frame); // scripts may have changed the address
+    if (Node* n = shown_frame(host.frame, host.doc.get())) _js.set_ready_state(n, "complete", state->second.url.str());
+    if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_iframe_window_event(n, "load");
+    if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_event(n, "load");
+    // Drawn again with what the scripts did
+    if (Node* n = shown_frame(host.frame, host.doc.get())) {
+        n->iframe_doc->mark_dirty();
+        n->owner_doc->dirty_layout = n->owner_doc->dirty_paint = true;
+    }
+    _doc->dirty_layout = _doc->dirty_paint = true;
+}
+
+// Loads the frames of the page, and of its frames: depth is a list here, not stack
+void Browser::load_iframes(bool allow_remote) {
+    if (!_doc || !_doc->root || (!_doc->_has_iframes && _iframes.empty())) return;
+    const int64_t start = mono_ms();
+    int64_t budget = (_headless || _initial_load_done) ? 6000 : 1500;
+    if (!_initial_load_done) budget = std::min(std::max<int64_t>(0, kInitialLoadIframeBudgetMs - _iframe_load_ms), initial_load_remaining_ms());
+    const int64_t deadline = start + budget;
+    allow_remote = allow_remote && budget > 0;
+    _frames_left = false;
+    std::vector<FrameHost> hosts(1);
+    collect_frames(hosts.back(), deadline, allow_remote);
+    const auto enter = [&](uint32_t frame, bool loads) {
+        FrameHost inner;
+        inner.frame = frame;
+        inner.loads = loads;
+        if (const auto it = _iframes.find(frame); it != _iframes.end()) inner.doc = it->second.doc_keepalive;
+        if (inner.doc && shown_frame(frame, inner.doc.get())) collect_frames(inner, deadline, allow_remote);
+        if (inner.loads || !inner.pending.empty() || !inner.shown.empty()) hosts.push_back(std::move(inner));
+    };
+    bool loaded = false;
+    while (!hosts.empty() && _doc) {
+        FrameHost& host = hosts.back();
+        if (host.frame && !shown_frame(host.frame, host.doc.get())) {
+            hosts.pop_back(); // taken away, and its frames with it
+        } else if (host.next < host.pending.size()) {
+            PendingFrame& item = host.pending[host.next++];
+            const uint32_t id = item.node ? static_cast<uint32_t>(item.node->id) : 0u;
+            loaded = true;
+            if (id && start_frame(item, deadline, allow_remote)) enter(id, true);
+        } else if (!host.shown.empty()) {
+            const uint32_t id = host.shown.back();
+            host.shown.pop_back();
+            const bool again = std::any_of(host.pending.begin(), host.pending.end(), [&](const PendingFrame& p) { return p.node && p.node->id == id; });
+            if (!again) enter(id, false);
+        } else {
+            const FrameHost done = std::move(host);
+            hosts.pop_back();
+            if (done.loads) finish_frame(done);
+        }
+    }
+    if (loaded && !_initial_load_done) _iframe_load_ms += mono_ms() - start;
     render_dirty_iframes();
 }
 
+// Lays out from the page inwards, for the sizes, and draws from the inside outwards: a frame is a picture in what is around it
 void Browser::render_dirty_iframes() {
     if (!_doc || !_doc->root || _iframes.empty()) return;
+    std::vector<std::pair<size_t, uint32_t>> order;
     for (auto it = _iframes.begin(); it != _iframes.end();) {
-        Node* n = _doc->find_by_node_id(it->first);
-        if (!n || !n->is_element() || n->tag != "iframe" || !n->connected || !n->iframe_doc || !n->iframe_doc->root) {
+        const Node* n = _doc->find_by_node_id(it->first);
+        if (!n || !n->is_element() || n->tag != "iframe" || !in_page(*n) || !n->iframe_doc || !n->iframe_doc->root) {
             _fonts_synced = false; // without its fonts
             it = _iframes.erase(it); // one that was removed loads again when it is inserted
             continue;
         }
         it->second.doc_keepalive = n->iframe_doc;
-        Document* sdoc = n->iframe_doc.get();
-        const bool size_changed = fit_frame(*n, it->second);
-        const int iw = it->second.width, ih = it->second.height;
-        if (sdoc->stylesheets_dirty || !it->second.sheets_synced) {
-            sync_iframe_stylesheets(n, it->second, mono_ms() + 2000);
-        }
-        if (it->second.retry_truncated_layout) sdoc->dirty_layout = true;
-        it->second.retry_truncated_layout = false;
-        if (!n->media_image || !it->second.layout || size_changed || sdoc->needs_style_recompute() || sdoc->dirty_layout || sdoc->dirty_paint || sdoc->resources_dirty) {
-            MediaEnv menv{static_cast<float>(iw), static_cast<float>(ih), _dpr, is_touch_device(), it->first};
-            if (it->second.styles.empty() || size_changed || sdoc->needs_style_recompute()) {
-                if (!it->second.styles.empty() && !size_changed && !sdoc->dirty_style && sdoc->has_subtree_dirty_style) {
-                    update_styles(*sdoc, it->second.sheets, menv, it->second.styles, &it->second.rule_cache);
-                } else {
-                    it->second.styles = compute_styles(*sdoc, it->second.sheets, menv, &it->second.rule_cache);
-                    sdoc->dirty_style = false;
-                    sdoc->has_subtree_dirty_style = false;
-                }
-                sdoc->dirty_layout = sdoc->resources_dirty = true;
-            }
-            if (std::exchange(sdoc->resources_dirty, false)) collect_images(resource_scope(it->first));
-            if (!it->second.layout || size_changed || sdoc->dirty_layout) {
-                do {
-                    layout_frame(*sdoc, it->second, menv);
-                } while (load_wanted_fonts());
-                sdoc->dirty_layout = false;
-                report_truncated_layout(it->second.layout.get());
-            }
-            IframeState& st = it->second;
-            if (const Node* target = nullptr; st.scroll_to_fragment && st.layout && find_fragment(*sdoc, *st.layout, target)) {
-                Rect r;
-                st.scroll_y = target && st.layout->node_rect(target, r) ? r.y : 0.0f;
-                st.scroll_to_fragment = false;
-            }
-            st.scroll_y = std::clamp(st.scroll_y, 0.0f, st.max_scroll_y());
-            if (st.scroll_y != st.window_scroll_y) {
-                st.window_scroll_y = st.scroll_y;
-                _js.set_frame_scroll(n, st.scroll_y);
-                note_scrolled(sdoc->root.get(), _headless);
-            }
-            _regions_dirty = true;
-            DisplayList sdl;
-            build_display_list(it->second.layout.get(), sdl, /*transparent_canvas=*/true, &_fonts);
-            it->second.sw.resize(iw, ih);
-            it->second.sw.render(sdl, _fonts, st.scroll_y);
-            auto img = std::make_shared<Image>();
-            img->width = iw;
-            img->height = ih;
-            const size_t nbytes = static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4u;
-            img->rgba.assign(it->second.sw.pixels(), it->second.sw.pixels() + nbytes);
-            // SoftwareRenderer produces premultiplied RGBA on transparent canvases; un-premultiply
-            // translucent pixels so ImageSampler / GL texture upload see straight RGBA.
-            uint8_t* px = img->rgba.data();
-            for (size_t i = 0; i < nbytes; i += 4u) {
-                const uint32_t a = px[i + 3u];
-                if (a > 0u && a < 255u) {
-                    px[i + 0u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 0u]) * 255u + (a >> 1)) / a));
-                    px[i + 1u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 1u]) * 255u + (a >> 1)) / a));
-                    px[i + 2u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 2u]) * 255u + (a >> 1)) / a));
-                }
-            }
-            n->media_image = std::move(img);
-            sdoc->dirty_paint = false;
-            _doc->dirty_paint = true;
-        }
+        size_t depth = 0;
+        for (const Node* up = containing_frame(n->owner_doc); up; up = containing_frame(up->owner_doc)) ++depth;
+        order.emplace_back(depth, it->first);
         ++it;
     }
+    std::sort(order.begin(), order.end());
+    const auto each = [&](const auto& entry, auto&& work) {
+        const auto it = _iframes.find(entry.second);
+        Node* n = it != _iframes.end() ? _doc->find_by_node_id(entry.second) : nullptr;
+        if (n && n->iframe_doc && n->iframe_doc->root) work(*n, it->second);
+    };
+    for (auto it = order.begin(); it != order.end(); ++it) each(*it, [&](Node& n, IframeState& st) { lay_out_frame(n, st); });
+    for (auto it = order.rbegin(); it != order.rend(); ++it) each(*it, [&](Node& n, IframeState& st) { draw_frame(n, st); });
+}
+
+void Browser::lay_out_frame(Node& n, IframeState& st) {
+    Document* sdoc = n.iframe_doc.get();
+    const bool size_changed = fit_frame(n, st);
+    if (sdoc->stylesheets_dirty || !st.sheets_synced) sync_iframe_stylesheets(&n, st, mono_ms() + 2000);
+    if (st.retry_truncated_layout) sdoc->dirty_layout = true;
+    st.retry_truncated_layout = false;
+    if (n.media_image && st.layout && !size_changed && !sdoc->needs_style_recompute() && !sdoc->dirty_layout && !sdoc->dirty_paint && !sdoc->resources_dirty) return;
+    const MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), n.id};
+    if (st.styles.empty() || size_changed || sdoc->needs_style_recompute()) {
+        if (!st.styles.empty() && !size_changed && !sdoc->dirty_style && sdoc->has_subtree_dirty_style) {
+            update_styles(*sdoc, st.sheets, menv, st.styles, &st.rule_cache);
+        } else {
+            st.styles = compute_styles(*sdoc, st.sheets, menv, &st.rule_cache);
+            sdoc->dirty_style = false;
+            sdoc->has_subtree_dirty_style = false;
+        }
+        sdoc->dirty_layout = sdoc->resources_dirty = true;
+    }
+    if (std::exchange(sdoc->resources_dirty, false)) collect_images(resource_scope(n.id));
+    if (!st.layout || size_changed || sdoc->dirty_layout) {
+        do {
+            layout_frame(*sdoc, st, menv);
+        } while (load_wanted_fonts());
+        sdoc->dirty_layout = false;
+        report_truncated_layout(st.layout.get());
+    }
+    if (const Node* target = nullptr; st.scroll_to_fragment && st.layout && find_fragment(*sdoc, *st.layout, target)) {
+        Rect r;
+        st.scroll_y = target && st.layout->node_rect(target, r) ? r.y : 0.0f;
+        st.scroll_to_fragment = false;
+    }
+    st.scroll_y = std::clamp(st.scroll_y, 0.0f, st.max_scroll_y());
+    if (st.scroll_y != st.window_scroll_y) {
+        st.window_scroll_y = st.scroll_y;
+        _js.set_frame_scroll(&n, st.scroll_y);
+        note_scrolled(sdoc->root.get(), _headless);
+    }
+    _regions_dirty = true;
+    sdoc->dirty_paint = true;
+}
+
+void Browser::draw_frame(Node& n, IframeState& st) {
+    Document* sdoc = n.iframe_doc.get();
+    if (!st.layout || (n.media_image && !sdoc->dirty_paint)) return;
+    DisplayList sdl;
+    build_display_list(st.layout.get(), sdl, /*transparent_canvas=*/true);
+    st.sw.resize(st.width, st.height);
+    st.sw.render(sdl, _fonts, st.scroll_y);
+    auto img = std::make_shared<Image>();
+    img->width = st.width;
+    img->height = st.height;
+    const size_t nbytes = static_cast<size_t>(st.width) * static_cast<size_t>(st.height) * 4u;
+    img->rgba.assign(st.sw.pixels(), st.sw.pixels() + nbytes);
+    // SoftwareRenderer produces premultiplied RGBA on transparent canvases; un-premultiply
+    // translucent pixels so ImageSampler / GL texture upload see straight RGBA.
+    uint8_t* px = img->rgba.data();
+    for (size_t i = 0; i < nbytes; i += 4u) {
+        const uint32_t a = px[i + 3u];
+        if (a > 0u && a < 255u) {
+            px[i + 0u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 0u]) * 255u + (a >> 1)) / a));
+            px[i + 1u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 1u]) * 255u + (a >> 1)) / a));
+            px[i + 2u] = static_cast<uint8_t>(std::min<uint32_t>(255u, (static_cast<uint32_t>(px[i + 2u]) * 255u + (a >> 1)) / a));
+        }
+    }
+    n.media_image = std::move(img);
+    sdoc->dirty_paint = false;
+    n.owner_doc->dirty_paint = _doc->dirty_paint = true;
 }
 
 MediaElementPlayer* Browser::ensure_media_player(Node* node) {
@@ -10864,13 +10928,16 @@ const Browser::IframeState* Browser::frame_of(const Node* n, Node** element, flo
         Node* el = _doc->find_by_node_id(id);
         if (!el || el->iframe_doc.get() != d) return nullptr;
         if (element) *element = el;
-        if (x && y) {
-            const LayoutBox* fb = _layout ? _layout->find_box(el) : nullptr;
-            if (!fb) return nullptr;
+        const IframeState* inner = &st;
+        for (const Node* at = el; x && y && at; at = containing_frame(at->owner_doc)) {
+            const LayoutBox* layout = layout_around(*at);
+            const LayoutBox* fb = layout ? layout->find_box(at) : nullptr;
+            const auto around = _iframes.find(at->id);
+            if (!fb || around == _iframes.end()) return nullptr;
             *x -= fb->content_box.x;
-            *y -= fb->content_box.y - st.scroll_y;
+            *y -= fb->content_box.y - around->second.scroll_y;
         }
-        return &st;
+        return inner;
     }
     return nullptr;
 }
@@ -10883,9 +10950,8 @@ const LayoutBox* Browser::box_of(const Node* n, float& x, float& y) const {
 }
 
 Node* Browser::related_for(const Node* target, Node* related) const {
-    if (!target || !related || target->owner_doc == related->owner_doc) return related;
-    Node* element = nullptr;
-    return _doc && target->owner_doc == _doc.get() && frame_of(related, &element) ? element : nullptr;
+    while (target && related && target->owner_doc != related->owner_doc) related = containing_frame(related->owner_doc);
+    return related;
 }
 
 std::vector<NodeRef> Browser::hover_path(Node* n) const {
@@ -10901,16 +10967,21 @@ std::vector<NodeRef> Browser::hover_path(Node* n) const {
 
 Node* Browser::hit_test_page(float dx, float dy) {
     Node* hit = hit_node(dx, dy);
-    if (!hit || !hit->iframe_doc || !hit->iframe_doc->root || hit->tag != "iframe") return hit;
-    // The frame's layout holds raw node pointers, too: bring it up to date first
-    Node* root = hit->iframe_doc->root.get();
-    flush_iframe_layout_if_dirty(root);
-    const LayoutBox* box = _layout->find_box(hit);
-    if (!box || !box->content_box.contains(dx, dy)) return hit;
-    const IframeState* fr = frame_of(root, nullptr, &dx, &dy);
-    if (!fr || !fr->layout || root->owner_doc->dirty_layout) return hit;
-    const Node* inner = fr->layout->hit_test(dx, dy);
-    return inner && inner->connected ? const_cast<Node*>(inner) : hit;
+    while (hit && hit->iframe_doc && hit->iframe_doc->root && hit->tag == "iframe") {
+        // The frame's layout holds raw node pointers, too: bring it up to date first
+        Node* root = hit->iframe_doc->root.get();
+        flush_iframe_layout_if_dirty(root);
+        const LayoutBox* layout = layout_around(*hit);
+        const LayoutBox* box = layout ? layout->find_box(hit) : nullptr;
+        const auto fr = _iframes.find(hit->id);
+        if (!box || !box->content_box.contains(dx, dy) || fr == _iframes.end() || !fr->second.layout || root->owner_doc->dirty_layout) return hit;
+        dx -= box->content_box.x;
+        dy -= box->content_box.y - fr->second.scroll_y;
+        const Node* inner = fr->second.layout->hit_test(dx, dy);
+        if (!inner || !inner->connected) return hit;
+        hit = const_cast<Node*>(inner);
+    }
+    return hit;
 }
 
 void Browser::follow_link(NodeRef link, bool by_script) {

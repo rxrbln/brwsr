@@ -1863,7 +1863,14 @@ setTimeout(() => fetch("PAGE/NAME-late").catch(() => {}).then(() => console.log(
     for (const char* path : {"/cross-page", "/cross-late"}) CHECK(about(path) == frame_url + " cross-site (none)");
     CHECK(about("/cross-frame") == "(none) same-origin (none)");
     // Frames in the markup of a frame are not loaded yet; once they are, their requests belong in this test
-    CHECK(srv.requests("GET /deep ").empty());
+    // Frames in the markup of these frames
+    for (int i = 0; i < 2000 && srv.requests("GET /deep ").size() < 4; ++i) {
+        b.tick_frame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::multiset<std::string> deep;
+    for (const std::string& q : srv.requests("GET /deep ")) deep.insert(header_of(q, "Sec-Fetch-Site") + " " + header_of(q, "Cookie"));
+    CHECK((deep == std::multiset<std::string>{"same-origin st=1; lx=1", "same-origin (none)", "cross-site (none)", "cross-site (none)"}));
 }
 
 // Channels of one name meet only within an origin; a sandboxed frame has an origin of its own
@@ -2847,6 +2854,70 @@ void test_document_types() {
     CHECK(b.navigate(srv.url("/all")));
     for (int i = 0; i < 20; ++i) b.tick_frame(true, 0.016f);
     for (size_t i = 0; i < std::size(kCases); ++i) check(kCases[i].path, "frames[" + std::to_string(i) + "].document", kCases[i].shown);
+}
+
+// A frame that a script of a frame of another site inserts loads, gets a runtime, and its messages arrive
+void test_inserted_frames() {
+    std::string own, other;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        const std::string both = " sandbox='allow-scripts allow-same-origin'";
+        if (is("/page ")) return html("<script>onmessage = e => { console.log(e.data); console.log('ended'); }; </script><iframe src='/middle'></iframe>");
+        if (is("/middle ")) return html("<iframe" + both + " src='" + other + "/core'></iframe><script>addEventListener('message', e => parent.postMessage(e.data + ' middle', '*'));</script>");
+        if (is("/core ")) return html("<body><script src='/core.js' defer></script>");
+        if (is("/core.js ")) return http_ok("onmessage = e => parent.postMessage(e.data + ' core', '*'); setTimeout(() => { const f = document.createElement('iframe'); f.setAttribute('sandbox', 'allow-scripts allow-same-origin');"
+                                            "f.style.display = 'none'; f.src = '" + own + "/asked'; document.body.appendChild(f); }, 20);", "Content-Type: text/javascript\r\n");
+        if (is("/asked ")) return html("<script>parent.postMessage('asked ' + [location.pathname, parent === top, location.ancestorOrigins.length], '*')</script>");
+        return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    });
+    own = srv.url("");
+    other = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    CHECK(line_in(console_until(b, "\nended\n"), "asked /asked,false,3 core middle"));
+}
+
+// Every frame has a load event, whatever becomes of its address; what is around it counts on all levels
+void test_frame_addresses() {
+    std::string own, other;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        const std::string tell = "<script>top.postMessage(location.pathname + ' ' + [...location.ancestorOrigins].length, '*')</script>";
+        if (is("/gone ")) {
+            const std::string body = "not here" + tell;
+            return "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        }
+        if (is("/nothing ")) return std::string("HTTP/1.1 204 No Content\r\n\r\n");
+        if (is("/deny ")) return html("denied" + tell, "X-Frame-Options: DENY\r\n");
+        if (is("/same ")) return html("same" + tell, "X-Frame-Options: SAMEORIGIN\r\n");
+        if (is("/mid ")) return html(tell + "<iframe src='" + own + "/same'></iframe><iframe src='/inner' name=deep></iframe>");
+        if (is("/near ")) return html(tell + "<iframe src='/same'></iframe><iframe src='/near#x'></iframe><iframe src='/page'></iframe>");
+        if (is("/inner ")) return html(tell);
+        if (is("/go ")) return html(tell);
+        if (!is("/page ")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        std::string frames;
+        for (const std::string& src : {own + "/gone", std::string("http://127.0.0.1:1/dead"), own + "/deny", other + "/mid", own + "/near", own + "/nothing"})
+            frames += "<iframe src='" + src + "' onload=\"note('load ' + new window.URL(src).pathname + ' ' + !!contentDocument)\"></iframe>";
+        return html("<script>const note = t => console.log(t); onmessage = e => note(e.data);</script>" + frames +
+                    "<a id=a href='/go' target=deep>x</a><script>onload = () => { note('page'); a.click(); setTimeout(() => note('ended'), 200); }</script>");
+    });
+    own = srv.url("");
+    other = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(b.navigate(srv.url("/page")));
+    std::string state;
+    CHECK(b.js_engine().eval("document.readyState", &state) && state == "complete" && std::chrono::steady_clock::now() - start < std::chrono::seconds(4));
+    const std::string got = console_until(b, "\nended\n");
+    for (const std::string& line : {std::string("load /gone true"), std::string("/gone 1"), std::string("load /dead false"), std::string("load /deny false"), std::string("/mid 1"), std::string("load /mid false"),
+                                    std::string("/near 1"), std::string("/same 2"), std::string("load /near true"), std::string("/inner 2"), std::string("page"), std::string("/go 2")})
+        CHECK(line_in(got, line));
+    CHECK(got.find("\n/deny") == std::string::npos && got.find("\nload /nothing") == std::string::npos && got.find("\n/near 2") == std::string::npos);
+    size_t same = 0; // the one in /near; that in /mid has another site around it
+    for (size_t at = got.find("\n/same 2"); at != std::string::npos; at = got.find("\n/same 2", at + 1)) ++same;
+    CHECK(same == 1);
 }
 
 // The document that is still loaded counts, not the attributes that the page changes around it
@@ -4038,6 +4109,8 @@ void run_net_tests() {
     test_text_documents();
     test_custom_control_is_sent();
     test_document_types();
+    test_inserted_frames();
+    test_frame_addresses();
     test_frame_keeps_origin();
     test_no_internal_names();
     test_broadcast_channel_origins();
