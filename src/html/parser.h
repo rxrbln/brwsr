@@ -51,14 +51,21 @@ public:
         DocumentParser& _p;
         size_t _behind;
     };
-    bool takes_text() const { return _behind != kNowhere; }
+    bool takes_text() const { return _behind != kNowhere || _open; }
     void write(std::string_view text);
     // Reads what was written so far, without what is not complete yet. True if it stopped, as next()
     bool next_written();
+    // document.open(): all of the text comes from document.write(), until close()
+    void open() { _open = _opened = true; }
+    void close() { _open = false; }
+    bool opened() const { return _opened; }
+    bool in_script() const { return _behind != kNowhere; }
+    bool done() const { return _done; }
 
 private:
     static constexpr size_t kNowhere = static_cast<size_t>(-1);
     bool read(size_t end);
+    size_t place() const { return _text.size() - (in_script() ? _behind : 0); }
 
     struct State;
     std::unique_ptr<State> _state;
@@ -66,6 +73,7 @@ private:
     size_t _pos = 0;
     size_t _behind = kNowhere; // how much of the text comes after the place for document.write()
     bool _done = false;
+    bool _open = false, _opened = false;
 };
 
 // Replaces the content of `container` by what `html` is inside of `context`, by default the container itself

@@ -583,7 +583,7 @@ void test_frame_event_handlers() {
             HandlerPage p(attrs + HandlerPage::srcdoc("<body>x"));
             p.eval("d.open(); d.write(`<html><body><script id=a>$M;document.getElementById('b').remove()</scr` + `ipt><script id=b>$M</scr` + `ipt>`); d.close(); 0");
             p.ticks();
-            CHECK(p.frame() == once && p.page() == 0);
+            CHECK(p.frame() == 2 * once && p.page() == 0); // the first script runs before there is a second one to remove
         }
     }
     {   // names of the frame's scripts, and variables of the handler

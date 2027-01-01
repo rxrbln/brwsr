@@ -426,6 +426,7 @@ private:
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only = false);
     void flush_iframe_layout_if_dirty(Node* target_node);
     bool adopt_blank_frame(Node* frame);
+    void show_blank_frame(Node& frame);
     struct PendingFrame;
     struct FrameHost;
     void collect_frames(FrameHost& host, int64_t deadline, bool allow_remote);
@@ -471,11 +472,16 @@ private:
     void open_document(std::unique_ptr<Document> doc, Encoding encoding);
     void show_preview(std::string_view html, Encoding encoding);
     void read_meta(const Node& meta);
-    DocumentParser* parser_of(const Document& doc);
+    std::shared_ptr<DocumentParser> parser_of(const Document& doc);
     void note_markup(Document& doc, DocumentParser& parser);
     void run_markup(bool more);
     void run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allow_remote);
+    void read_written(Document& doc, const std::shared_ptr<DocumentParser>& parser);
     bool write_markup(Document& doc, std::string_view text);
+    bool open_markup(Document& doc);
+    void close_markup(Document& doc);
+    bool run_opened_document(uint32_t frame_id, int64_t deadline_ms);
+    void run_page_scripts(int64_t budget_ms);
     bool script_allowed(const Node& script, std::string_view url, std::string_view text); // by the policies of its document
     bool run_inline_script(Node* script);
     bool script_error_readable(const Node* script, const std::string& url, const Url& client) const;
@@ -1188,7 +1194,7 @@ private:
     bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
     bool _frames_left = false; // load_iframes() had no time for all of them, or put them off until the page is there
-    std::unique_ptr<DocumentParser> _parser; // while the page's markup is read
+    std::shared_ptr<DocumentParser> _parser; // while the page's markup is read
     Url _meta_refresh;
     bool _parsing = false;            // scripts of the markup without defer are still due
     bool _load_event_pending = false; // the document is parsed, its load event is still due

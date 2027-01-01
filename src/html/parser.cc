@@ -768,10 +768,10 @@ ParsedNodes DocumentParser::take_added() { return _state->parser.tree.take_added
 bool DocumentParser::next() { return !_done && read(_text.size()); }
 
 void DocumentParser::write(std::string_view text) {
-    if (takes_text()) _text.insert(_text.size() - _behind, text.data(), text.size());
+    if (takes_text()) _text.insert(place(), text.data(), text.size());
 }
 
-bool DocumentParser::next_written() { return takes_text() && !_done && read(_text.size() - _behind); }
+bool DocumentParser::next_written() { return !_done && read(place()); }
 
 void parse_html_fragment(Document& doc, Node* container, std::string_view html, const Node* context, bool scripting) {
     if (!container) return;

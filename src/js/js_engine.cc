@@ -577,7 +577,8 @@ struct EngineState {
     std::deque<std::string> console;
     uint32_t console_groups = 0; // the open console.group()s
     std::function<bool(Node*)> inline_script_runner;
-    std::function<bool(Document&, std::string_view)> markup_writer;
+    JsEngine::MarkupHandlers markup;
+    std::vector<uint32_t> external_scripts; // the documents whose scripts with an address, or modules, run now
     std::function<bool(const Node&, std::string_view, std::string_view)> script_policy;
     NodeRef current_script;
     DomBridge* running = nullptr; // whose scripts run now
@@ -2038,6 +2039,17 @@ JSVal set_document_body(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
     r->call(v[3], v[2], v, old ? 2 : 1);
     r->gcTop = gf.prev;
     return JS_UNDEF;
+}
+
+// The document with this root, if it has one of its own: others live in the tree of the page
+Document* shown_document(const Node* root) {
+    return root && root->owner_doc && root->owner_doc->root.get() == root ? static_cast<Document*>(root->owner_doc) : nullptr;
+}
+
+// Null before the parser has come to it
+Node* body_element(const Document& doc) {
+    Node* body = doc.body();
+    return body && body != doc.document_element() ? body : nullptr;
 }
 
 JSVal make_native_fn(JSRuntime* rt, JSNativeFn fn, const char* name, bool pin = false) {
@@ -9694,6 +9706,7 @@ R"JS(
   }
   const _iframeState = new WeakMap();
   // Handlers on <body> that belong to the window
+  const _frameListeners = new WeakMap(); // document -> what removes the listeners of its window
   const _bodyWindowEvents = new Set(['blur','error','focus','load','resize','scroll','afterprint','beforeprint',
     'beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow',
     'popstate','rejectionhandled','storage','unhandledrejection','unload']);
@@ -9771,6 +9784,7 @@ R"JS(
       function replaceState(st, _u, url) { iHistState = st === undefined ? null : st; if (url) iloc = parseUrlParts(String(url), iloc.href); }
     );
     const iListeners = new Map();
+    _frameListeners.set(d, () => { for (const [type, list] of iListeners) for (const entry of list.slice()) own.removeEventListener(type, entry.fn); });
     const _iPassive = (k) => k === 'wheel' || k === 'mousewheel' || k === 'touchstart' || k === 'touchmove'; // by default
     const _iPerfNowBase = () => (G.performance && G.performance.now) ? G.performance.now() : 0;
     const _iOrigin = _iPerfNowBase();
@@ -12678,13 +12692,15 @@ R"JS(
     const _isFrameDocument = (d) => d !== doc && !!d._defaultView;
     Document.prototype.hasFocus = function() { return true; };
     const _written = new WeakMap(); // script -> the last node that it wrote
+    const _takesMarkup = (d) => { if (d.contentType !== 'text/html') throw new G.DOMException('The document is not an HTML document.', 'InvalidStateError'); };
     Document.prototype.write = function() {
       let html = '';
       for (let i = 0; i < arguments.length; i++) html += String(arguments[i]);
-      if (!html || _H.__brwsr_write_markup(this, html)) return;
+      _takesMarkup(this);
+      if (_H.__brwsr_write_markup(this, html)) return;
       const cur = _H.__brwsr_current_script(this, true);
       if (cur === false) return;
-      if (cur === null && this !== doc) return _H.__brwsr_iframe_write(this, html);
+      if (_H.__brwsr_open_markup(this)) { _H.__brwsr_write_markup(this, html); return; }
       const frag = _H.__brwsr_parse_fragment(cur && cur.parentNode, html), lastNode = frag.lastChild;
       if (!lastNode) return;
       _H.__brwsr_scripts_run(frag, true);
@@ -12706,8 +12722,23 @@ R"JS(
       args.push('\n');
       return Document.prototype.write.apply(this, args);
     };
-    Document.prototype.open = function() { if (_isFrameDocument(this) && this.body) _setRawInnerHtml(this.body, ''); return this; };
-    Document.prototype.close = function() {};
+    Document.prototype.open = function(url, name, features) {
+      if (arguments.length > 2) return (this.defaultView || G).open(url, name, features);
+      _takesMarkup(this);
+      _H.__brwsr_open_markup(this);
+      return this;
+    };
+    Document.prototype.close = function() { _takesMarkup(this); _H.__brwsr_close_markup(this); };
+    // The handlers and, in a frame, the listeners of a document that is opened again, and of its window
+    _H.__brwsr_forget_handlers = (d) => {
+      const win = d === doc ? G : d._defaultView;
+      const clear = (of, name) => { if (of[name]) of[name] = null; };
+      for (const name in G.HTMLElement.prototype)
+        if (name.startsWith('on')) { clear(d, name); if (win) clear(win, name); }
+      if (win) for (const type of _bodyWindowEvents) clear(win, 'on' + type);
+      const forget = _frameListeners.get(d);
+      if (forget) forget();
+    };
 
     // --- Fullscreen API on Document ---
     _docAccessor('fullscreenEnabled', function() { return this === doc; });
@@ -20016,23 +20047,6 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     return root_val;
 }
 
-// A script that document.write() of another document has put into a frame
-[[gnu::noinline]] void run_written_script(JSRuntime* r, JSVal own, const std::string& code, const std::string& url) {
-    JSRuntime* volatile rt = r;
-    const std::string outer = std::exchange(r->currentParseFile, url);
-    ErrFrame ef;
-    rt->pushErrFrame(ef);
-    if (setjmp(ef.env) == 0) {
-        rt->evalSource(code, false, url, own);
-        if (rt->callDepth == 0) rt->drainMicrotasks();
-        rt->errTop = ef.prev;
-    } else {
-        rt->errTop = ef.prev;
-        report_uncaught_error(*rt, rt->thrownVal);
-    }
-    rt->currentParseFile = outer;
-}
-
 // A name that neither the scripts of a frame nor its global object have: a frame in it, or a named element
 bool frame_missing_global(JSRuntime* rt, JSVal own, JSVal name, JSVal& out) {
     DomBridge* b = get_bridge(rt);
@@ -20789,9 +20803,10 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         const Node* root = argc ? unwrap_node(r, a[0]) : nullptr;
         if (root && root->owner_doc && root != root->owner_doc->root.get()) return argc > 1 ? JS_UNDEF : JS_NULL; // lives in the tree of the page
-        const JSVal running = br ? script_running_in(br, root) : JS_NULL;
-        const Node* n = argc > 1 && running != JS_NULL ? br->engine->current_script.get() : nullptr;
-        return n && n->has_attr("src") && (!n->parser_inserted || n->has_attr("async") || n->has_attr("defer")) ? JS_FALSE : running;
+        if (!br || !root) return JS_NULL;
+        const auto& external = br->engine->external_scripts;
+        if (argc > 1 && std::find(external.begin(), external.end(), root->id) != external.end()) return JS_FALSE;
+        return script_running_in(br, root);
     }, "__brwsr_current_script"));
     set_hook(b, rt, "__brwsr_referrer", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const Node* root = argc ? unwrap_node(r, a[0]) : nullptr;
@@ -20802,10 +20817,23 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_write_markup", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         const Node* root = br && argc > 1 ? unwrap_node(r, a[0]) : nullptr;
-        if (!root || !root->owner_doc || !br->engine->markup_writer) return JS_FALSE;
+        if (!root || !root->owner_doc || !br->engine->markup.write) return JS_FALSE;
         const std::string text = r->toString(a[1]);
-        return br->engine->markup_writer(*static_cast<Document*>(root->owner_doc), text) ? JS_TRUE : JS_FALSE;
+        return br->engine->markup.write(*static_cast<Document*>(root->owner_doc), text) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_write_markup"));
+    // Open or close a document that is shown
+    for (const auto& [hook, opens] : {std::pair{"__brwsr_open_markup", true}, {"__brwsr_close_markup", false}}) {
+        const JSNativeFn fn = opens ? JSNativeFn([](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+            auto* br = get_bridge(r);
+            Document* doc = br && argc ? shown_document(unwrap_node(r, a[0])) : nullptr;
+            return doc && br->engine->markup.open && br->engine->markup.open(*doc) ? JS_TRUE : JS_FALSE;
+        }) : JSNativeFn([](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+            auto* br = get_bridge(r);
+            if (Document* doc = br && argc ? shown_document(unwrap_node(r, a[0])) : nullptr; doc && br->engine->markup.close) br->engine->markup.close(*doc);
+            return JS_UNDEF;
+        });
+        set_hook(b, rt, hook, make_native_fn(rt, fn, hook));
+    }
     set_hook(b, rt, "__brwsr_scripts_run", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (Node* top = argc > 0 ? unwrap_node(r, a[0]) : nullptr) {
             const bool by_parser = argc > 1 && a[1] == JS_TRUE;
@@ -24216,131 +24244,6 @@ void init_dom_bindings(DomBridge* b) {
         return get_or_create_iframe_doc_obj(br, r, n);
     }, "__brwsr_iframe_doc"));
 
-    set_hook(b, rt, "__brwsr_iframe_write", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || !br->doc || argc < 2) return JS_UNDEF;
-        Node* root = unwrap_node(r, a[0]);
-        if (!root) return JS_UNDEF;
-        const uint32_t root_id = root->id;
-        auto it = br->iframe_root_to_el.find(root_id);
-        if (it == br->iframe_root_to_el.end() || !it->second || !it->second->iframe_doc) return JS_UNDEF;
-        if (!caller_can_access_frame(r, br, it->second)) return JS_UNDEF;
-        std::string html = r->toString(a[1]);
-        if (br->detached || !br->doc) return JS_UNDEF;
-        it = br->iframe_root_to_el.find(root_id);
-        if (it == br->iframe_root_to_el.end() || !it->second || !it->second->iframe_doc) return JS_UNDEF;
-        NodeRef iframe_ref(it->second);
-        std::shared_ptr<Document> written = it->second->iframe_doc;
-        if (written->root.get() == root && br->engine->markup_writer && br->engine->markup_writer(*written, html)) return JS_UNDEF;
-        if (!caller_can_access_frame(r, br, it->second)) return JS_UNDEF;
-        Document* sdoc = written.get();
-        auto parsed = parse_html(html, sdoc->sandbox.allows("allow-scripts"));
-        if (!parsed || !parsed->root) return JS_UNDEF;
-
-        live_lists_removed(br, sdoc->root.get(), child_ptrs(sdoc->root.get()));
-        sdoc->root->clear_children();
-        if (const uint32_t before = std::exchange(sdoc->policy_count, sdoc->policy_count + parsed->policy_count)) // of earlier calls
-            walk_nodes(parsed->root.get(), true, [&](Node* n) { if (n->meta_policies != UINT32_MAX) n->meta_policies += before; });
-        std::move(parsed->inserted_policies.begin(), parsed->inserted_policies.end(), std::back_inserter(sdoc->inserted_policies));
-        auto scripts = std::exchange(parsed->inserted_scripts, {});
-        std::vector<Node*> script_nodes;
-        for (const auto& s : scripts) script_nodes.push_back(s.node);
-        sdoc->root->insert_children_before(0, parsed->root->children.take_all());
-        std::vector<NodeRef> script_refs;
-        script_refs.reserve(scripts.size());
-        for (size_t i = 0; i < scripts.size(); ++i) {
-            scripts[i].node = script_nodes[i]; // they have other numbers here
-            script_refs.emplace_back(script_nodes[i]);
-        }
-        live_lists_inserted(br, sdoc->root.get(), child_ptrs(sdoc->root.get()));
-        sdoc->mark_dirty();
-        br->doc->mark_dirty();
-
-        if (!sdoc->sandbox.allows("allow-scripts")) return JS_UNDEF;
-
-        // Collect & execute <script> tags written via document.write() inside the iframe realm
-        // Resolve iframe URL for script evaluation
-        std::string base_url = br->url;
-        if (Node* live_el = iframe_ref.get(); live_el && live_el->has_attr("src")) {
-            Url u = Url::resolve(Url::parse(br->url), live_el->attr("src"));
-            if (u.valid) base_url = u.str();
-        }
-        JSVal roots[7] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF}; // blob_map, blob_get, iframe_val, url_val, doc_val, iwin, iown
-        GcFrame gf{r->gcTop, roots, 7};
-        r->gcTop = &gf;
-        roots[0] = get_hook(br, r, "__brwsr_blob_urls");
-        roots[1] = isTag(roots[0], TAG_OBJ) ? r->getProp(roots[0], r->internProp("get")) : JS_UNDEF;
-        Node* live_el = iframe_ref.get();
-        if (!live_el || live_el->iframe_doc != written) { r->gcTop = gf.prev; return JS_UNDEF; }
-        roots[2] = wrap_node(br, live_el);
-        roots[3] = fromPtr(TAG_STR, r->newString(base_url));
-        live_el = iframe_ref.get();
-        if (!live_el || live_el->iframe_doc != written) { r->gcTop = gf.prev; return JS_UNDEF; }
-        roots[4] = get_or_create_iframe_doc_obj(br, r, live_el);
-        if (isTag(br->iframe_win_factory, TAG_FUNC)) {
-            JSVal gargs[3] = { roots[2], roots[3], roots[4] };
-            roots[5] = r->call(br->iframe_win_factory, r->globalThisVal, gargs, 3);
-        } else {
-            JSVal get_win = get_hook(br, r, "__brwsr_iframe_window");
-            if (!isTag(get_win, TAG_FUNC)) { r->gcTop = gf.prev; return JS_UNDEF; }
-            JSVal gargs[2] = { roots[2], roots[3] };
-            roots[5] = r->call(get_win, r->globalThisVal, gargs, 2);
-        }
-        if (!isTag(roots[5], TAG_OBJ)) { r->gcTop = gf.prev; return JS_UNDEF; }
-        roots[6] = r->getProp(roots[5], hidden_prop(*r, "brwsr_own"));
-
-        for (size_t si = 0; si < scripts.size(); ++si) {
-            const auto& script = scripts[si];
-            // The scripts before may have removed this one or the frame
-            Node* fr = iframe_ref.get();
-            Node* sc = (fr && fr->iframe_doc == written) ? script_refs[si].get() : nullptr;
-            if (!sc || !sc->connected) continue;
-            std::string code;
-            if (script.has_src) {
-                const std::string& raw_src = script.src;
-                if (ascii_istarts_with(raw_src, "blob:") && isTag(roots[1], TAG_FUNC)) {
-                    if (br->engine->script_policy && !br->engine->script_policy(*sc, raw_src, {})) continue;
-                    JSVal kv = fromPtr(TAG_STR, r->newString(raw_src));
-                    GcFrame gf_kv{r->gcTop, &kv, 1};
-                    r->gcTop = &gf_kv;
-                    JSVal bv = r->call(roots[1], roots[0], &kv, 1);
-                    r->gcTop = gf_kv.prev;
-                    if (isTag(bv, TAG_STR)) code = r->toString(bv);
-                } else if (br->http_fetcher && *br->http_fetcher) {
-                    Url su = Url::resolve(Url::parse(base_url), raw_src);
-                    if (su.valid) {
-                        JsHttpRequest hreq;
-                        hreq.url = su.str();
-                        hreq.mode = "no-cors";
-                        hreq.destination = "script";
-                        hreq.nonce = nonce_of(*br, *sc);
-                        hreq.client_document = responsible_document_id(br, written->root->id);
-                        hreq.document = written->root->id;
-                        hreq.meta_policies = sc->meta_policies;
-                        JsHttpResponse hres;
-                        const double t_io0 = vmNowMs();
-                        const bool hok = (*br->http_fetcher)(hreq, hres);
-                        const double io_ms = vmNowMs() - t_io0;
-                        if (r->execDeadlineMs > 0.0 && io_ms > 0.0) r->execDeadlineMs += io_ms;
-                        if (hok && hres.status >= 200 && hres.status < 300) {
-                            code = script_text(hres.body, content_type_of(hres), sc->attr("charset"), sdoc->encoding);
-                        }
-                    }
-                }
-            } else {
-                code = sc->text_content();
-                if (br->engine->script_policy && !br->engine->script_policy(*sc, {}, code)) continue;
-            }
-            if (code.empty()) continue;
-
-            // Execute inside the iframe's Window/Document realm
-            ContextScope context(*r, document_context(br, written.get()));
-            run_written_script(r, roots[6], code, script.has_src ? script.src : base_url);
-        }
-        r->gcTop = gf.prev;
-        return JS_UNDEF;
-    }, "__brwsr_iframe_write"));
-
     set_hook(b, rt, "__brwsr_ws_open", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 1) return JS_NULL;
@@ -27108,7 +27011,31 @@ std::string JsEngine::element_nonce(const Node& element) const {
     return r ? nonce_of(r->bridge, element) : std::string(element.attr("nonce"));
 }
 
-void JsEngine::set_markup_writer(std::function<bool(Document&, std::string_view)> write) { _impl->state.markup_writer = std::move(write); }
+void JsEngine::set_markup_handlers(MarkupHandlers handlers) { _impl->state.markup = std::move(handlers); }
+
+void JsEngine::note_external_script(const Document* doc, bool runs) {
+    auto& external = _impl->state.external_scripts;
+    if (runs) external.push_back(doc && doc->root ? static_cast<uint32_t>(doc->root->id) : 0u);
+    else external.pop_back();
+}
+
+void JsEngine::empty_document(Document& doc) {
+    Node* const root = doc.root.get();
+    const auto state = _impl->of(root);
+    if (!state || !state->rt || state->bridge.detached) return root->clear_children();
+    DomBridge& br = state->bridge;
+    JSRuntime& rt = *state->rt;
+    if (br.doc == &doc) forget_listeners(br, kWinNodeId);
+    walk_nodes(root, true, [&](const Node* n) { forget_listeners(br, listener_id(br, *n)); });
+    JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_forget_handlers"), wrap_node(&br, root)};
+    GcFrame gf{rt.gcTop, roots, 2};
+    rt.gcTop = &gf;
+    if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 1);
+    rt.gcTop = gf.prev;
+    replace_children_with_text(&br, root, {});
+    doc.mark_dirty();
+    if (br.doc) br.doc->mark_dirty();
+}
 
 void JsEngine::markup_added(Document& doc, const ParsedNodes& parsed) {
     host_call(_impl->of(doc.root.get()), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
@@ -28315,7 +28242,9 @@ void JsEngine::set_current_script(Node*) {}
 void JsEngine::report_script_error(bool, const Node*) {}
 Node* JsEngine::current_script() const { return nullptr; }
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
-void JsEngine::set_markup_writer(std::function<bool(Document&, std::string_view)>) {}
+void JsEngine::set_markup_handlers(MarkupHandlers) {}
+void JsEngine::note_external_script(const Document*, bool) {}
+void JsEngine::empty_document(Document& doc) { doc.root->clear_children(); }
 void JsEngine::markup_added(Document&, const ParsedNodes&) {}
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)>) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }

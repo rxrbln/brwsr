@@ -379,12 +379,38 @@ public:
     bool resolve_blob_url(std::string_view url, std::string& out_data);
     void set_current_script(Node* script_node);
     Node* current_script() const;
+    void note_external_script(const Document* doc, bool runs);
+    // While it lives this script runs: one with an address, or a module, does not open its document with write()
+    class RunningScript {
+    public:
+        RunningScript(JsEngine& js, Node* script, bool module) : _js(js), _around(js.current_script()), _external(script && (module || script->has_attr("src"))) {
+            _js.set_current_script(module ? nullptr : script);
+            if (_external) _js.note_external_script(script->owner_doc, true);
+        }
+        ~RunningScript() {
+            _js.set_current_script(_around);
+            if (_external) _js.note_external_script(nullptr, false);
+        }
+        RunningScript(const RunningScript&) = delete;
+        RunningScript& operator=(const RunningScript&) = delete;
+    private:
+        JsEngine& _js;
+        NodeRef _around;
+        bool _external;
+    };
     // The error that the last evaluation of a <script> ended with, as an event of the window; muted: without its content
     void report_script_error(bool muted, const Node* iframe = nullptr);
     // Runs an inline script that another script inserted, at once; false if its document is not shown
     void set_inline_script_runner(std::function<bool(Node*)> run);
-    // document.write(): false if the parser of the document takes no text now
-    void set_markup_writer(std::function<bool(Document&, std::string_view)> write);
+    // document.open(), write() and close(). open: false if the document is not shown or its own markup is still read;
+    // write: false if the parser of the document takes no text now
+    struct MarkupHandlers {
+        std::function<bool(Document&)> open;
+        std::function<bool(Document&, std::string_view)> write;
+        std::function<void(Document&)> close;
+    };
+    void set_markup_handlers(MarkupHandlers handlers);
+    void empty_document(Document& doc); // without its nodes and all listeners, for document.open()
     void markup_added(Document& doc, const ParsedNodes& parsed); // tells observers, lists and custom elements
     // Whether the policies of its document let a script run: one with an address, or one with this text
     void set_script_policy(std::function<bool(const Node& script, std::string_view url, std::string_view text)> allows);

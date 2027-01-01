@@ -1473,6 +1473,74 @@ void test_errors_of_frames() {
 }
 
 // Timers and animation frames belong to the window that they were set on, whoever set them, and end with it
+// document.open(), write() and close() of documents that are complete (HTML 8.4)
+void test_document_open() {
+    const std::string log = "<body><iframe id=f></iframe><script>var log = [], f = document.getElementById('f'), d = f.contentDocument, w = f.contentWindow; const own = d;</script>";
+    {
+        Framed p(log);
+        p.eval("f.onload = () => log.push('frame ' + d.readyState); d.addEventListener('x', () => log.push('old')); w.addEventListener('x', () => log.push('old')); w.onmessage = d.onclick = () => log.push('old');"
+               "log.push(d.open() === d, d.readyState, d.documentElement); w.addEventListener('load', () => log.push('load')); d.addEventListener('DOMContentLoaded', () => log.push('dcl ' + d.readyState));"
+               "d.write('<title>n</title><script>parent.log.push(document.body, document.scripts.length, document.currentScript !== null)</scr'); d.write('ipt><p id=a>1<b i'); log.push(d.querySelector('b'));"
+               "d.write('d=b>2</b><script>parent.log.push(b.previousSibling.data, document.readyState); document.write(\"<i>3</i>\")</script>4'); d.close();"
+               "log.push(d.title); 0");
+        p.eval("for (const t of [d, w]) { t.dispatchEvent(new Event('x')); t.dispatchEvent(new Event('click')); t.dispatchEvent(new Event('message')); } 0");
+        p.settle();
+        CHECK(p.expect(p.eval("d.querySelectorAll('script').forEach(s => s.remove()); [log.join(), d.body.textContent, d.readyState, f.contentDocument === own].join(' ')"),
+                       "true,loading,,,1,true,,1,loading,n,dcl interactive,load,frame complete 1234 complete true"));
+    }
+    {
+        // Without open() the first write() opens, those after it go on, and after close() it opens again
+        Framed p(log);
+        p.eval("d.write('<p>a'); d.write('<p>b'); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("[d.querySelectorAll('p').length, d.readyState].join()"), "2,loading"));
+        p.eval("d.write('<p>c'); d.close(); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("[d.body.textContent, d.readyState].join()"), "abc,complete"));
+        p.eval("d.writeln('<pre>e'); d.write('f'); d.close(); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("JSON.stringify([d.body.textContent, d.readyState])"), "[\"e\\nf\",\"complete\"]"));
+    }
+    {
+        // A script with an address holds the text behind it up, and the inner frame comes before the load event
+        Framed p(log);
+        p.eval("f.onload = () => log.push('load'); d.open(); d.write('<script src=\"data:text/javascript,parent.log.push(1);document.write(%22<i id=w></i>%22)\"></script><script>parent.log.push(w.id)</script>"
+               "<iframe srcdoc=\"<script>parent.parent.log.push(2)</script>\" onload=\"parent.log.push(3)\"></iframe>'); d.close(); log.push('closed', d.getElementById('w')); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("log.join()"), "closed,,1,w,2,3,load"));
+    }
+    {
+        // The page itself
+        Framed p("<title>old</title><p id=q>x</p><script>var loads = []; addEventListener('load', () => loads.push('old'));</script>");
+        p.eval("var n = 0; setInterval(() => ++n, 1); document.open(); window.onload = () => loads.push('new ' + document.readyState);"
+               "document.write('<title>new</title><p id=k>x</p><script>loads.push(document.readyState, document.body.lastChild.localName)</script><p>y'); loads.push(document.getElementsByTagName('p').length); document.close(); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("[loads.join(), document.title, document.body.children.length, typeof q, k.textContent, n > 0].join()"), "old,loading,script,2,new complete,new,3,undefined,x,true"));
+        CHECK(p.expect(p.browser.document()->title(), "new"));
+    }
+    {
+        // By a timer in a frame with a runtime of its own; not by a script that is loaded later
+        Framed p("<script>var log = []; onmessage = e => log.push(e.data);</script>" +
+                 Framed::data_box("x", "<p id=a>1</p><script>setTimeout(() => { document.write('<p id=b>2</p>'); document.close(); parent.postMessage([!!document.getElementById('a'), b.textContent].join(), '*'); }, 1)</script>") +
+                 Framed::data_box("y", "<p id=a>1</p><script async src='data:text/javascript,document.write(3);parent.postMessage(a.textContent+document.body.children.length,%22*%22)'></script>"));
+        p.settle(12);
+        CHECK(p.expect(p.eval("log.sort().join()"), "12,false,2"));
+    }
+    {
+        // A frame that its written script removes, and one that goes while it is open
+        Framed p(log);
+        p.eval("d.open(); d.write('<p>1</p><script>parent.f.remove(); parent.log.push(1); document.write(2)</script><p>3</p>'); d.write('4'); d.close();"
+               "const g = document.createElement('iframe'); document.body.append(g); g.contentDocument.write('<p>'); g.remove(); log.push(f.contentDocument, document.readyState); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("log.join()"), "1,,complete"));
+    }
+    {
+        Framed p("");
+        CHECK(p.expect(p.eval("const x = new DOMParser().parseFromString('<a/>', 'text/xml'); ['open', 'write', 'close'].map(m => { try { x[m]('b'); } catch (e) { return e.name; } }).join()"),
+                       "InvalidStateError,InvalidStateError,InvalidStateError"));
+    }
+}
+
 void test_frame_jobs_end() {
     const std::string head = "<div id=box></div><script>var log = [], n = {}; var count = k => { n[k] = (n[k] || 0) + 1; }; const ran = () => { const s = Object.keys(n).sort().join(); n = {}; return s; };</script>";
     const std::string jobs = "w.setInterval(() => count('NAMEinterval'), 1); (function chain() { count('NAMEchain'); w.setTimeout(chain, 1); })(); (function draw() { count('NAMEdraw'); w.requestAnimationFrame(draw); })();";
@@ -1785,6 +1853,7 @@ void run_frame_tests() {
     test_frame_after_scripts();
     test_kept_parts_of_frames();
     test_errors_of_frames();
+    test_document_open();
     test_frame_jobs_end();
     test_frame_removal_cases();
     test_frame_lifetime();

@@ -1386,7 +1386,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     bool more = false;
     if (!_doc) {
         open_document(std::make_unique<Document>(), encoding);
-        _parser = std::make_unique<DocumentParser>(*_doc, std::string(html), true);
+        _parser = std::make_shared<DocumentParser>(*_doc, std::string(html), true);
         more = _parser->next();
         note_markup(*_doc, *_parser);
     }
@@ -1594,7 +1594,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             _http.set_cookie_from_js(u, cookie);
         });
     _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
-    _js.set_markup_writer([this](Document& doc, std::string_view text) { return write_markup(doc, text); });
+    _js.set_markup_handlers({[this](Document& doc) { return open_markup(doc); },
+                             [this](Document& doc, std::string_view text) { return write_markup(doc, text); },
+                             [this](Document& doc) { close_markup(doc); }});
     _js.set_script_policy([this](const Node& script, std::string_view url, std::string_view text) { return script_allowed(script, url, text); });
     _js.set_focus_handler([this](Node* target, bool dialog) {
         if (!target) return focus_node(nullptr);
@@ -2622,7 +2624,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     if (try_flush_initial_nav()) return true;
     for (const int64_t end = mono_ms() + kLoadEventWaitMs;;) {
         drain_async_fetches();
-        run_scripts(_doc->root.get());
+        run_page_scripts(end - mono_ms());
         if (try_flush_initial_nav()) return true;
         if (std::exchange(_pending_interactive_iframes, false)) load_iframes(true); // a script has sent a frame elsewhere
         if (try_flush_initial_nav()) return true;
@@ -2728,13 +2730,15 @@ int64_t Browser::load_tick_budget_ms() const {
 }
 
 bool Browser::load_event_delayed() const {
-    return !_pending_async_scripts.empty() || _pending_interactive_iframes ||
+    const auto open = [](const auto& parser) { return parser && parser->opened(); }; // until document.close()
+    return !_pending_async_scripts.empty() || _pending_interactive_iframes || open(_parser) ||
+           std::any_of(_iframes.begin(), _iframes.end(), [&](const auto& kv) { return open(kv.second.parser); }) ||
            std::any_of(_pending_async_images.begin(), _pending_async_images.end(), [](const auto& kv) { return kv.second.delays_load; });
 }
 
 // HTML 13.2.7: the document is interactive before the scripts with defer run
 void Browser::end_parsing() {
-    if (!std::exchange(_parsing, false)) return;
+    if (_parser || !std::exchange(_parsing, false)) return;
     _js.set_ready_state(nullptr, "interactive");
     _js.page_step("domInteractive");
     _js.dispatch_event(_doc->root.get(), "readystatechange");
@@ -5045,11 +5049,11 @@ bool Browser::drain_async_fetches() {
             any_script_ran = true;
             const std::string came_from = eff.final_url.valid ? eff.final_url.str() : rs.meta.url;
             std::string err;
-            _js.set_current_script(rs.meta.is_module ? nullptr : cur_node);
+            std::optional<JsEngine::RunningScript> running(std::in_place, _js, cur_node, rs.meta.is_module);
             bool ok = rs.meta.is_module
                 ? _js.eval_module(code, rs.meta.url, nullptr, &err)
                 : _js.eval(code, nullptr, &err, std::string_view(rs.meta.url));
-            _js.set_current_script(nullptr);
+            running.reset();
             if (!ok && !err.empty()) script_failed(rs.meta.url, err, !rs.meta.is_module && !script_error_readable(cur_node, came_from, _current_url));
             if (cur_node) _js.dispatch_event(cur_node, "load");
         }
@@ -5101,9 +5105,9 @@ bool Browser::run_inline_script(Node* script) {
     const NodeRef around = _js.current_script(), shower(frame);
     const LoadingNodes outer(*this);
     if (around) _loading_nodes.push_back(around->id);
-    _js.set_current_script(script);
+    std::optional<JsEngine::RunningScript> running(std::in_place, _js, script, false);
     const bool ok = frame ? _js.eval_in_iframe(frame, code, url, &err) : _js.eval(code, nullptr, &err, "<inline>");
-    _js.set_current_script(around);
+    running.reset();
     if (!ok && !err.empty() && (!frame || shower.get())) script_failed("<inline>", err, false, frame);
     return true;
 }
@@ -5136,10 +5140,10 @@ Browser::IframeState* Browser::frame_state(const Document& doc) {
     return nullptr;
 }
 
-DocumentParser* Browser::parser_of(const Document& doc) {
-    if (&doc == _doc.get()) return _parser.get();
+std::shared_ptr<DocumentParser> Browser::parser_of(const Document& doc) {
+    if (&doc == _doc.get()) return _parser;
     const IframeState* const frame = frame_state(doc);
-    return frame ? frame->parser.get() : nullptr;
+    return frame ? frame->parser : nullptr;
 }
 
 void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
@@ -5322,17 +5326,13 @@ void Browser::run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allo
     if (!started) _js.start_frame(shown());
 }
 
-// document.write(): true if the parser took the text
-bool Browser::write_markup(Document& doc, std::string_view text) {
-    DocumentParser* const parser = parser_of(doc);
-    if (!parser || !parser->takes_text()) return false;
-    parser->write(text);
+// What scripts have written, up to a script with an address: that one runs when they have ended, and the text behind it waits
+void Browser::read_written(Document& doc, const std::shared_ptr<DocumentParser>& parser) {
     auto& noted = doc.inserted_scripts;
     while (std::none_of(noted.begin(), noted.end(), blocks_parser)) {
         const bool more = parser->next_written();
         note_markup(doc, *parser);
-        if (!more) break;
-        // One with an address runs when this script has ended, and the text behind it waits
+        if (!more || parser_of(doc) != parser) break;
         const auto it = std::find_if(noted.begin(), noted.end(), blocks_parser);
         if (it == noted.end() || it->has_src) continue;
         const NodeRef node = it->node;
@@ -5341,7 +5341,97 @@ bool Browser::write_markup(Document& doc, std::string_view text) {
         run_inline_script(node);
         if (parser_of(doc) != parser) break; // the script removed the frame
     }
+    if (parser->opened() && (parser->done() || !noted.empty())) _pending_interactive_iframes = true; // for run_opened_document()
+}
+
+// document.write(): true if the parser took the text
+bool Browser::write_markup(Document& doc, std::string_view text) {
+    const std::shared_ptr<DocumentParser> parser = parser_of(doc);
+    if (!parser || !parser->takes_text()) return false;
+    parser->write(text);
+    read_written(doc, parser);
     return true;
+}
+
+// document.open() (HTML 8.4.1). False if the document is not shown, or its own markup is still read
+bool Browser::open_markup(Document& doc) {
+    if (const auto parser = parser_of(doc); parser && (!parser->opened() || parser->in_script())) return false;
+    Node* frame = nullptr;
+    std::shared_ptr<Document> keep;
+    if (&doc != _doc.get()) {
+        frame = _js.frame_element(doc);
+        if (!frame || !in_page(*frame)) return false;
+        keep = frame->iframe_doc;
+        if (!frame_state(doc)) show_blank_frame(*frame); // what was to load there does not come any more
+    }
+    doc.inserted_scripts.clear();
+    _js.empty_document(doc);
+    IframeState* const state = frame ? frame_state(doc) : nullptr;
+    if (frame && !state) return true; // a custom element that went took the frame with it
+    auto parser = std::make_shared<DocumentParser>(doc, std::string(), doc.sandbox.allows("allow-scripts"));
+    parser->open();
+    if (state) {
+        state->parser = std::move(parser);
+        state->base_url = state->around_base;
+        state->load_event = false;
+    } else {
+        _parser = std::move(parser);
+        _base_url = _current_url;
+        _parsing = true;
+    }
+    _js.set_ready_state(state ? shown_frame(frame->id, &doc) : nullptr, "loading");
+    return true;
+}
+
+// document.close(): what is not complete yet is the end of the document
+void Browser::close_markup(Document& doc) {
+    const std::shared_ptr<DocumentParser> parser = parser_of(doc);
+    if (!parser || !parser->opened()) return;
+    parser->close();
+    if (!parser->in_script()) read_written(doc, parser);
+}
+
+// Goes on with a document that scripts opened, 0 = the page. True if all but its load event is done
+bool Browser::run_opened_document(uint32_t frame_id, int64_t deadline_ms) {
+    const auto parser_now = [&] {
+        const auto it = _iframes.find(frame_id);
+        return !frame_id ? _parser : it != _iframes.end() ? it->second.parser : nullptr;
+    };
+    const std::shared_ptr<DocumentParser> parser = parser_now();
+    if (!parser || !parser->opened() || parser->in_script()) return false;
+    const std::shared_ptr<Document> inner = frame_id ? _iframes.at(frame_id).doc_keepalive : nullptr;
+    Document& doc = inner ? *inner : *_doc;
+    const auto now = [&] { return parser_now() == parser && !has_pending_navigation(); };
+    const auto run = [&](bool blocking_only) {
+        if (!frame_id) return run_scripts(_doc->root.get(), blocking_only);
+        sync_iframe_stylesheets(_doc->find_by_node_id(frame_id), _iframes.at(frame_id), deadline_ms);
+        run_iframe_scripts(frame_id, deadline_ms, true, blocking_only); // as for every document that is at hand
+    };
+    auto& noted = doc.inserted_scripts;
+    const auto blocked = [&] { return std::any_of(noted.begin(), noted.end(), blocks_parser); };
+    while (now() && blocked() && mono_ms() < deadline_ms) {
+        run(true);
+        if (now() && !blocked()) read_written(doc, parser);
+    }
+    if (!now()) return false;
+    if (!parser->done() || blocked()) {
+        if (blocked()) _frames_left = true; // no time for them
+        else if (!noted.empty()) run(false);
+        return false;
+    }
+    (frame_id ? _iframes.at(frame_id).parser : _parser).reset();
+    const auto shown = [&] { return !frame_id || shown_frame(frame_id, inner.get()); };
+    if (frame_id) _js.set_ready_state(shown_frame(frame_id, inner.get()), "interactive");
+    else end_parsing();
+    if (shown()) run(false);
+    if (shown()) _js.dispatch_event(doc.root.get(), "DOMContentLoaded");
+    return shown();
+}
+
+// The scripts that wait in the page, and the rest of its markup if scripts have opened it again
+void Browser::run_page_scripts(int64_t budget_ms) {
+    if (!_parser) return run_scripts(_doc->root.get());
+    if (run_opened_document(0, mono_ms() + budget_ms)) _load_event_pending = true;
 }
 
 void Browser::run_scripts(Node* root, bool blocking_only) {
@@ -5538,14 +5628,14 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
                 }
                 ++ran;
                 std::string err;
-                _js.set_current_script(slot.is_module ? nullptr : cur_node);
+                std::optional<JsEngine::RunningScript> running(std::in_place, _js, cur_node, slot.is_module);
                 std::optional<DocumentParser::ScriptRun> written;
                 if (blocking_only) written.emplace(*_parser);
                 bool ok = slot.is_module
                     ? _js.eval_module(code, slot.url, nullptr, &err)
                     : _js.eval(code, nullptr, &err, slot.is_inline ? std::string_view("<inline>") : std::string_view(slot.url));
                 written.reset();
-                _js.set_current_script(nullptr);
+                running.reset();
                 if (!ok && !err.empty()) {
                     script_failed(slot.is_inline ? "<inline>" : slot.url, err, !slot.is_inline && !slot.is_module && !script_error_readable(cur_node, came_from, _current_url));
                 }
@@ -6070,8 +6160,8 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         } else if (_headless || _doc->dirty_layout || _doc->dirty_style || new_frames_possible()) {
             load_iframes(true);
         }
-        if (_headless || _doc->dirty_layout || _doc->dirty_style || !_doc->inserted_scripts.empty()) {
-            run_scripts(_doc->root.get());
+        if (_headless || _doc->dirty_layout || _doc->dirty_style || !_doc->inserted_scripts.empty() || _parser) {
+            run_page_scripts(_headless ? 4000 : 1500);
         }
         load_inserted_media();
         if (!_iframes.empty()) {
@@ -7172,10 +7262,10 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             const std::shared_ptr<DocumentParser> parser = blocking_only ? sit->second.parser : nullptr;
             std::optional<DocumentParser::ScriptRun> written;
             if (parser) written.emplace(*parser);
-            _js.set_current_script(is_module ? nullptr : sc);
+            std::optional<JsEngine::RunningScript> running(std::in_place, _js, sc, is_module);
             const bool muted = has_src && !is_module && !script_error_readable(sc, sc_url.str(), client);
             const bool ok = _js.eval_in_iframe(rn, code, eval_url, &err, is_module);
-            _js.set_current_script(nullptr);
+            running.reset();
             written.reset();
             if (!ok && !err.empty())
                 if (const Node* frame = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr) script_failed(sc_url.str(), err, muted, frame);
@@ -7197,18 +7287,25 @@ bool Browser::adopt_blank_frame(Node* frame) {
     const std::string_view src = trim_view(frame->attr("src"));
     const Url base = document_base(*frame), address = Url::resolve(base, src);
     if (!src.empty() && address.scheme != "about") return false;
-    const ResourceScope around = resource_scope(frame);
+    show_blank_frame(*frame);
+    _iframes[frame->id].load_event = !src.empty();
+    return true;
+}
+
+// As if what the element asks for had loaded already
+void Browser::show_blank_frame(Node& frame) {
+    const Url base = document_base(frame);
     IframeState st;
-    if (!src.empty()) st.loaded_key = "src:" + address.str();
-    st.loaded_nav_gen = frame->iframe_nav_gen;
+    if (frame.has_attr("srcdoc")) st.loaded_key = "srcdoc:" + std::string(frame.attr("srcdoc"));
+    else if (const std::string_view src = trim_view(frame.attr("src")); !src.empty()) st.loaded_key = "src:" + Url::resolve(base, src).str();
+    st.loaded_nav_gen = frame.iframe_nav_gen;
     st.url = Url::parse("about:blank");
     st.base_url = st.around_base = base;
-    csp_of(*frame->iframe_doc); // it starts with what its maker has now
-    st.load_event = !src.empty();
-    st.doc_keepalive = frame->iframe_doc;
-    frame->iframe_doc->mark_dirty();
-    _iframes[frame->id] = std::move(st);
-    return true;
+    csp_of(*frame.iframe_doc); // it starts with what its maker has now
+    st.doc_keepalive = frame.iframe_doc;
+    frame.iframe_doc->mark_dirty();
+    _iframes[frame.id] = std::move(st);
+    _frame_navs.erase(frame.id);
 }
 
 void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
@@ -7574,7 +7671,7 @@ void Browser::load_iframes(bool allow_remote) {
             const uint32_t id = host.shown.back();
             host.shown.pop_back();
             const bool again = std::any_of(host.pending.begin(), host.pending.end(), [&](const PendingFrame& p) { return p.node && p.node->id == id; });
-            if (!again) enter(id, false);
+            if (!again) enter(id, run_opened_document(id, deadline));
         } else {
             const FrameHost done = std::move(host);
             hosts.pop_back();
