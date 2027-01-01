@@ -189,12 +189,12 @@ FrameColors frame_colors(const Node& n, const ComputedStyle& st) {
 
 bool replaces_frame(const LayoutBox& box) {
     const Node* n = box.node;
-    return n && n->is_element() && !box.style.appearance_none && (input_of_type(*n, "checkbox") || input_of_type(*n, "radio") || input_of_type(*n, "range"));
+    return n && n->is_element() && !box.generated && !box.style.appearance_none && (input_of_type(*n, "checkbox") || input_of_type(*n, "radio") || input_of_type(*n, "range"));
 }
 
 void paint_form_control(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
     const Node* n = box.node;
-    if (!n || !n->is_element() || box.border_box.empty()) return;
+    if (!n || !n->is_element() || box.generated || box.border_box.empty()) return;
     const ComputedStyle& st = box.style;
     const Color accent = color_or(st, "accent-color", st.dark ? Color::rgb(153, 200, 255) : Color::rgb(0, 117, 255));
     if (input_of_type(*n, "range")) return paint_slider(box, *n, accent, out, op);

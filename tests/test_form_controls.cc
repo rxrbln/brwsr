@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <string>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
@@ -57,8 +58,43 @@ void test_native_controls() {
           out == "0px,0px,auto,rgb(255, 0, 0)");
 }
 
+// ::after is in the content, which pictures and most controls do not have. As in Chromium
+void test_generated_content() {
+    static constexpr struct { const char* html; bool shown; } kCases[] = {
+        {"<img src='#'>", false}, {"<img src=data:image/png;base64,AAAA>", true}, {"<img>", false}, {"<canvas></canvas>", false}, {"<video></video>", false},
+        {"<iframe></iframe>", false}, {"<svg></svg>", false}, {"<object data='#'></object>", false}, {"<input>", false}, {"<input type=button value=v>", false},
+        {"<input type=image>", false}, {"<textarea></textarea>", false}, {"<select></select>", false}, {"<input type=checkbox>", true}, {"<input type=radio>", true},
+        {"<input type=range>", true}, {"<input type=file>", true}, {"<input type=checkbox style='appearance: none'>", true}, {"<button></button>", true},
+        {"<progress></progress>", true}, {"<div></div>", true}, {"<img src='#' id=late>", true},
+    };
+    static constexpr std::string_view kPicture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    std::string body;
+    for (const auto& c : kCases) {
+        std::string html = c.html;
+        if (const size_t at = html.find("'#'"); at != std::string::npos) html.replace(at, 3, kPicture);
+        body += html;
+    }
+    const int height = static_cast<int>(std::size(kCases)) * 40;
+    Browser b(60, height, true);
+    b.load_html("<!doctype html><style>body{margin:0}body>*{display:block;position:relative;box-sizing:border-box;margin:0;width:60px;height:40px}"
+                "body>*::after{content:'';position:absolute;left:0;top:0;width:20px;height:20px;background:red}</style>" + body, Url::parse("https://controls.test/"));
+    b.update();
+    b.render_software();
+    std::string out, err;
+    CHECK(b.js_engine().eval("document.getElementById('late').src = 'data:image/png;base64,AAAA'", &out, &err));
+    for (int i = 0; i < 3; ++i) b.update();
+    b.render_software();
+    for (size_t i = 0; i < std::size(kCases); ++i) {
+        const uint8_t* c = b.software_renderer().pixels() + ((i * 40u + 8u) * 60u + 8u) * 4u;
+        const bool same = (c[0] == 255 && c[1] == 0 && c[2] == 0) == kCases[i].shown;
+        if (!same) std::fprintf(stderr, "  %s: %02x%02x%02x\n", kCases[i].html, c[0], c[1], c[2]);
+        CHECK(same);
+    }
+}
+
 } // namespace
 
 void run_form_control_tests() {
     test_native_controls();
+    test_generated_content();
 }

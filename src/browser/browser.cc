@@ -6608,6 +6608,8 @@ bool Browser::fire_image_events() {
             if (node->img_announced == hash) return true;
             node->img_announced = hash;
             if (object && node->shows_image != loaded) node->shows_image = loaded, scope.doc->dirty_layout = true;
+            // Without its picture it shows ::before and ::after
+            if (const auto st = scope.styles->find(node); !loaded && st != scope.styles->end() && (st->second.before_style || st->second.after_style)) scope.doc->dirty_layout = true;
             events.push_back({node, loaded ? it->second : nullptr});
             return true;
         }, false);

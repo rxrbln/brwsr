@@ -74,6 +74,7 @@ struct LayoutBox {
     const Node*   node = nullptr;
     ComputedStyle style;
     uint32_t      dom_order = 0;
+    bool          generated = false; // of a pseudo-element of `node`
 
     Rect border_box;
     Rect content_box;

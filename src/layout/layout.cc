@@ -1013,7 +1013,7 @@ struct LayoutCtx {
         while (!work.empty()) {
             LayoutBox& b = *work.back();
             work.pop_back();
-            if (const StandIn* s = stand_in(b.node)) b.node = s->owner;
+            if (const StandIn* s = stand_in(b.node)) b.node = s->owner, b.generated = s->which != StandIn::Text;
             for (auto& run : b.inline_runs)
                 if (const StandIn* s = stand_in(run.node)) run.node = s->owner;
             for (auto& ch : b.children) work.push_back(ch.get());
@@ -1134,6 +1134,15 @@ struct LayoutCtx {
 
     static bool is_checkbox(const Node* n) {
         return n && n->is_element() && n->tag == "input" && (ascii_ieq(n->attr("type"), "checkbox") || ascii_ieq(n->attr("type"), "radio"));
+    }
+
+    // ::before and ::after are in the content, which these do not have; a picture that failed has (HTML 15.4.2)
+    bool has_generated(const Node* n) const {
+        if (n->tag == "img" && !n->shows_image) return n->img_announced && !find_img_for(n);
+        if (n->tag == "textarea" || n->tag == "select" || replaced(n)) return false;
+        if (n->tag != "input") return true;
+        for (const char* type : {"checkbox", "radio", "range", "file", "color"}) if (ascii_ieq(n->attr("type"), type)) return true;
+        return false;
     }
 
     static bool is_gauge(const Node* n) { return n && n->is_element() && (n->tag == "progress" || n->tag == "meter"); }
@@ -6688,11 +6697,10 @@ struct LayoutCtx {
             }
             box->content_box.h = h;
             }();
-        } else if (node->is_element() && (node->tag == "input" || node->tag == "textarea" || node->tag == "select")) {
+        } else if (node->is_element() && !(st.appearance_none && is_checkbox(node)) && (node->tag == "input" || node->tag == "textarea" || node->tag == "select")) {
             [&]() NOINLINE_LAMBDA {
             std::string_view type = node->attr("type");
             if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox"))) {
-                if (st.appearance_none) return;
                 box->border_box.w = box->content_box.w = st.width.is_auto() && !has_forced_w ? forced_width_clamp(node, kCheckSize, st, containing_w) : border_w;
                 box->content_box.h = kCheckSize;
             } else if (node->tag == "input" && ascii_ieq(type, "range")) {
@@ -6919,7 +6927,7 @@ struct LayoutCtx {
         const float natural_h = box->content_box.h;
         finish_height(*box, containing_h, forced_border_h, fills ? child_ch : 0.0f);
         if (lines_h > 0.0f) box->flow_h = lines_h;
-        if (is_control(node) && !is_flex_or_grid(st.display) && box->content_box.h != natural_h) {
+        if (is_control(node) && !is_checkbox(node) && !is_flex_or_grid(st.display) && box->content_box.h != natural_h) {
             center_content(*box, natural_h, deferred_out_of_flow);
         }
 
@@ -6935,7 +6943,7 @@ struct LayoutCtx {
             }
         }
         auto enqueue_oof_pseudo = [&](const std::shared_ptr<ComputedStyle>& pst, bool after) NOINLINE_LAMBDA {
-            if (!pst || !is_out_of_flow(*pst) || !pst->has_content) return;
+            if (!pst || !is_out_of_flow(*pst) || !pst->has_content || (node->is_element() && !has_generated(node))) return;
             PendingOof entry{box.get(), stand_in_for(node, *pst, after, false), 0.0f, 0.0f};
             if (pst->position == Position::Fixed) {
                 if (cur_pending_fixed) cur_pending_fixed->push_back(entry);
