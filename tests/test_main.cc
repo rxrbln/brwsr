@@ -2465,8 +2465,8 @@ void test_cssom_grid_typography_clip_and_sticky() {
             </body></html>
         )HTML", Url::parse("https://example.test/"));
         b.update();
-        const LayoutBox* ba = b.layout() ? b.layout()->find_box(b.document()->get_element_by_id("a")) : nullptr;
-        const LayoutBox* bb = b.layout() ? b.layout()->find_box(b.document()->get_element_by_id("b")) : nullptr;
+        const LayoutBox* ba = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("a")) : nullptr;
+        const LayoutBox* bb = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("b")) : nullptr;
         CHECK(ba && ba->style.background.g == 255 && ba->style.background.r == 0);
         CHECK(bb && bb->style.background.b == 255 && bb->style.background.r == 0);
         CHECK(b.document()->get_element_by_id("a")->attr("data-hits") == "1");
