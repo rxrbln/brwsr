@@ -11,6 +11,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <random>
 
 namespace brwsr {
 
@@ -626,6 +627,127 @@ std::string validation_message(const Node& n) {
     const double k = steps_to(l, value_number(type, value).value_or(0.0), whole), low = at_step(l, std::floor(k)), high = at_step(l, std::ceil(k));
     if (l.max && high > *l.max) return "Please enter a valid value. The nearest valid value is " + shown(type, low) + ".";
     return "Please enter a valid value. The two nearest valid values are " + shown(type, low) + " and " + shown(type, high) + ".";
+}
+
+bool is_submit_button(const Node& n) {
+    if (n.tag == "input") return input_type(n) == InputType::Submit || input_type(n) == InputType::Image;
+    return n.tag == "button" && !ascii_ieq(n.attr_lower("type"), "reset") && !ascii_ieq(n.attr_lower("type"), "button");
+}
+
+std::vector<FormItem> form_items(const Node& form, const Node* submitter, std::string_view charset) {
+    std::vector<FormItem> items;
+    for (Node* n : form_controls(&form)) {
+        if (n->is_disabled() || (is_submit_button(*n) && n != submitter)) continue;
+        const Node* above = n->parent;
+        while (above && above->tag != "datalist") above = above->parent;
+        if (above) continue;
+        std::string name(n->attr("name"));
+        if (n->is_custom_control()) {
+            items.push_back({std::move(name), {}, n});
+            continue;
+        }
+        const bool input = n->tag == "input";
+        const InputType type = input ? input_type(*n) : InputType::Text;
+        if (input && type == InputType::Image) {
+            const std::string prefix = name.empty() ? std::string() : name + ".";
+            items.push_back({prefix + "x", "0"});
+            items.push_back({prefix + "y", "0"});
+            continue;
+        }
+        if (name.empty()) continue;
+        if (n->tag == "select") {
+            for (std::string& v : n->selected_values()) items.push_back({name, std::move(v)});
+        } else if (n->tag == "textarea") {
+            items.push_back({std::move(name), n->control_value()});
+        } else if (n->tag == "button") {
+            if (n == submitter) items.push_back({std::move(name), std::string(n->attr("value"))});
+        } else if (type == InputType::Checkbox || type == InputType::Radio) {
+            if (n->is_checked()) items.push_back({std::move(name), n->has_attr("value") ? std::string(n->attr("value")) : "on"});
+        } else if (type == InputType::File) {
+            items.push_back({std::move(name), {}, n});
+        } else if (type == InputType::Hidden && ascii_ieq(name, "_charset_")) {
+            items.push_back({std::move(name), std::string(charset)});
+        } else if (input && type != InputType::Button && type != InputType::Reset) {
+            items.push_back({std::move(name), n->control_value()});
+        }
+    }
+    return items;
+}
+
+FormEncoding form_encoding(std::string_view enctype) {
+    return ascii_ieq(enctype, "multipart/form-data") ? FormEncoding::Multipart : ascii_ieq(enctype, "text/plain") ? FormEncoding::Plain : FormEncoding::Url;
+}
+
+namespace {
+
+std::string with_crlf(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '\r' && s[i] != '\n') {
+            out.push_back(s[i]);
+            continue;
+        }
+        out += "\r\n";
+        if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') ++i;
+    }
+    return out;
+}
+
+std::string url_encoded(std::string_view s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const char c : s) {
+        if (letter_or_digit(c) || c == '-' || c == '_' || c == '.' || c == '*') out.push_back(c);
+        else if (c == ' ') out.push_back('+');
+        else out += {'%', kHex[(static_cast<unsigned char>(c) >> 4) & 0xF], kHex[static_cast<unsigned char>(c) & 0xF]};
+    }
+    return out;
+}
+
+std::string quoted_name(std::string_view s) {
+    std::string out;
+    for (const char c : s) {
+        if (c == '\n') out += "%0A";
+        else if (c == '\r') out += "%0D";
+        else if (c == '"') out += "%22";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+} // namespace
+
+std::string encode_form(const std::vector<FormEntry>& entries, FormEncoding how, Encoding charset, std::string& content_type) {
+    std::string out;
+    const auto text = [&](std::string_view s) { return encode_text(with_crlf(s), charset); };
+    if (how == FormEncoding::Multipart) {
+        static std::random_device random;
+        std::string mark = "----brwsrFormBoundary";
+        for (int i = 0; i < 4; ++i) mark += format("%08x", static_cast<unsigned>(random()));
+        for (const FormEntry& e : entries) {
+            out += "--" + mark + "\r\nContent-Disposition: form-data; name=\"" + quoted_name(text(e.name)) + "\"";
+            if (e.file) out += "; filename=\"" + quoted_name(encode_text(e.file_name, charset)) + "\"\r\nContent-Type: " + (e.type.empty() ? "application/octet-stream" : e.type);
+            out += "\r\n\r\n";
+            out += e.file ? e.value : text(e.value);
+            out += "\r\n";
+        }
+        out += "--" + mark + "--\r\n";
+        content_type = "multipart/form-data; boundary=" + mark;
+        return out;
+    }
+    for (const FormEntry& e : entries) {
+        const std::string name = text(e.name), value = text(e.file ? e.file_name : e.value);
+        if (how == FormEncoding::Plain) {
+            out += name + "=" + value + "\r\n";
+            continue;
+        }
+        if (!out.empty()) out.push_back('&');
+        out += url_encoded(name) + "=" + url_encoded(value);
+    }
+    content_type = how == FormEncoding::Plain ? "text/plain" : "application/x-www-form-urlencoded";
+    return out;
 }
 
 void set_pattern_matcher(PatternMatcher fn) { g_pattern_matcher = fn; }

@@ -7,6 +7,7 @@
 #include "css/animation.h"
 #include "gfx/display_list.h"
 #include "html/dom.h"
+#include "html/form_values.h"
 
 #include <functional>
 #include <optional>
@@ -361,6 +362,9 @@ public:
     bool dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info);
     bool dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target = nullptr);
     bool dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info);
+    // What a form sends, after its "formdata" event; false if it is sent by a script of that event already
+    bool form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out);
+    void close_dialog_of(Node* form, Node* submitter);
     bool validate_form(Node* form); // and tells the user what is wrong
     bool dispatch_submit_event(Node* form, Node* submitter = nullptr);
     // To the target of info.changed; false if a script stopped the default action

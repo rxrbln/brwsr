@@ -5323,7 +5323,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         _restoreTopLayerStyle(this);
         _syncTopLayerFlag();
       }
-      this.dispatchEvent(new G.Event('close', { bubbles: false, cancelable: false }));
+      setTimeout(() => { HTMLElement.prototype.dispatchEvent.call(this, new G.Event('close')); }, 0);
     }
     requestClose(returnValue) {
       if (!_hasAttribute(this, 'open')) return;
@@ -5426,7 +5426,10 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   // A control can have the name of any member of its form, so these are not read from the form here
   const _listedControls = (form) => _H.__brwsr_form_controls(form).filter((el) => el.localName !== 'img' && !(el.localName === 'input' && /^image$/i.test(el.getAttribute('type') || '')));
-  const _formDialog = (form) => _H.__brwsr_ancestor_dialog(form);
+  _H.__brwsr_close_dialog_of = (form, submitter) => {
+    const dialog = _H.__brwsr_ancestor_dialog(form);
+    if (dialog) dialog.close(submitter && _hasAttribute(submitter, 'value') ? _getAttribute(submitter, 'value') : undefined);
+  };
   class HTMLFormElement extends HTMLElement {
     get elements() {
       const col = new HTMLFormControlsCollection();
@@ -5434,23 +5437,14 @@ constexpr const char* kWebApiPrelude = R"JS(
       return _populateCollectionNames(col);
     }
     get length() { return _listedControls(this).length; }
-    submit() {
-      if (String(_getAttribute(this, 'method') || '').toLowerCase() === 'dialog') {
-        const dlg = _formDialog(this);
-        if (dlg && typeof dlg.close === 'function') { dlg.close(); return; }
-      }
-      if (typeof _H.__brwsr_submit === 'function') _H.__brwsr_submit(this, null, false);
-    }
+    submit() { _H.__brwsr_submit(this, null, false); }
     requestSubmit(submitter) {
-      if (String(_getAttribute(this, 'method') || '').toLowerCase() === 'dialog') {
-        const dlg = _formDialog(this);
-        if (dlg && typeof dlg.close === 'function') {
-          const rv = (submitter && submitter.value !== undefined) ? submitter.value : undefined;
-          dlg.close(rv);
-          return;
-        }
+      const fail = "Failed to execute 'requestSubmit' on 'HTMLFormElement': ";
+      if (submitter !== undefined && submitter !== null) {
+        if (!(submitter instanceof HTMLElement) || !_H.__brwsr_is_submit_button(submitter)) throw new TypeError(fail + 'The specified element is not a submit button.');
+        if (submitter.form !== this) throw new G.DOMException(fail + 'The specified element is not owned by this form element.', 'NotFoundError');
       }
-      if (typeof _H.__brwsr_submit === 'function') _H.__brwsr_submit(this, submitter || null, true);
+      _H.__brwsr_submit(this, submitter || null, true);
     }
     reset() { if (_H.__brwsr_reset_form(this)) _H.__brwsr_form_was_reset(this); }
   }
@@ -12009,37 +12003,52 @@ R"JS(
       value: 'FileList', writable: false, enumerable: false, configurable: true
     });
   }
-  class FormData {
-    constructor(form) {
-      this._e = [];
-      if (form instanceof HTMLFormElement) {
-        const els = _H.__brwsr_form_controls(form).filter((el) => _faces.has(el) || /^(?:input|textarea|select)$/.test(el.localName));
-        for (let i = 0; i < els.length; i++) {
-          const el = els[i], face = _faces.get(el);
-          if (!el || (face ? _H.__brwsr_face_state(el)[1] : el.disabled)) continue;
-          if (face && Array.isArray(face.value)) { for (const e of face.value) this._e.push(e.slice()); continue; }
-          const nm = el.getAttribute('name');
-          if (nm && face && face.value !== null) this.append(nm, face.value);
-          if (face) continue;
-          if (!nm) continue;
-          if (el.localName === 'input') {
-            const t = String(el.getAttribute('type') || 'text').toLowerCase();
-            if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') continue;
-            if ((t === 'checkbox' || t === 'radio') && !el.checked) continue;
-            if (t === 'file') {
-              const fl = el.files;
-              if (fl && fl.length > 0) {
-                for (let j = 0; j < fl.length; j++) this.append(nm, fl[j]);
-              } else {
-                this.append(nm, new File([], '', { type: 'application/octet-stream' }));
-              }
-              continue;
-            }
-          }
-          if (el.localName === 'select') { for (const v of _H.__brwsr_selected_values(el)) this.append(nm, v); continue; }
-          this.append(nm, el.value !== undefined ? el.value : '');
-        }
+  // HTML 4.10.21.4; null while the same form is at it
+  const _listing = new WeakSet();
+  function _entryList(form, submitter, charset) {
+    if (_listing.has(form)) return null;
+    _listing.add(form);
+    try {
+      const data = new FormData(), items = _H.__brwsr_form_items(form, submitter || null, charset);
+      for (let i = 0; i < items.length; i += 2) {
+        const name = items[i], v = items[i + 1], face = typeof v === 'string' ? null : _faces.get(v);
+        if (typeof v === 'string') data.append(name, v);
+        else if (face) {
+          if (Array.isArray(face.value)) for (const e of face.value) data._e.push(e.slice());
+          else if (name && face.value !== null) data.append(name, face.value);
+        } else if (v.files.length) for (const file of v.files) data.append(name, file);
+        else data.append(name, new File([], '', { type: 'application/octet-stream' }));
       }
+      HTMLElement.prototype.dispatchEvent.call(form, new FormDataEvent('formdata', { bubbles: true, formData: data }));
+      return data._e.slice();
+    } finally { _listing.delete(form); }
+  }
+  // For the browser, five for each entry: name, value, whether it is a file, its name and type
+  _H.__brwsr_form_entries = (form, submitter, charset) => (_entryList(form, submitter, charset) || []).flatMap(([name, v]) =>
+    v instanceof Blob ? [name, v._u8, true, v.name, v.type] : [name, String(v), false, '', '']);
+  class FormDataEvent extends G.Event {
+    #data;
+    constructor(type, init) {
+      if (!init || !(init.formData instanceof FormData)) throw new TypeError("Failed to construct 'FormDataEvent': The provided value is not of type 'FormDataEventInit'.");
+      super(type, init);
+      this.#data = init.formData;
+    }
+    get formData() { return this.#data; }
+  }
+  G.FormDataEvent = FormDataEvent;
+  class FormData {
+    constructor(form, submitter) {
+      this._e = [];
+      if (form === undefined) return;
+      const fail = "Failed to construct 'FormData': ";
+      if (!(form instanceof HTMLFormElement)) throw new TypeError(fail + "parameter 1 is not of type 'HTMLFormElement'.");
+      if (submitter !== undefined && submitter !== null) {
+        if (!(submitter instanceof HTMLElement) || !_H.__brwsr_is_submit_button(submitter)) throw new TypeError(fail + 'The specified element is not a submit button.');
+        if (submitter.form !== form) throw new G.DOMException(fail + 'The specified element is not owned by this form element.', 'NotFoundError');
+      }
+      const list = _entryList(form, submitter, 'UTF-8');
+      if (!list) throw new G.DOMException(fail + 'The form is constructing entry list.', 'InvalidStateError');
+      this._e = list;
     }
     _normVal(v, filename) {
       if (v instanceof Blob) {
@@ -21543,6 +21552,25 @@ void init_dom_bindings(DomBridge* b) {
         const Node* form = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
         return wrap_node_list(br, form ? form_controls(form) : std::vector<Node*>());
     }, "__brwsr_form_controls"));
+    // (form, submitter, charset) returns [name, value or element, ...]
+    set_hook(b, rt, "__brwsr_form_items", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const Node* form = br && argc > 2 ? unwrap_node(r, a[0]) : nullptr;
+        JSArray* arr = r->newArray(0);
+        JSVal arr_v = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &arr_v, 1};
+        r->gcTop = &gf;
+        if (form) for (const FormItem& item : form_items(*form, unwrap_node(r, a[1]), r->toString(a[2]))) {
+            r->arrAppend(arr, fromPtr(TAG_STR, r->newString(item.name)));
+            r->arrAppend(arr, item.of ? wrap_node(br, item.of) : fromPtr(TAG_STR, r->newString(item.value)));
+        }
+        r->gcTop = gf.prev;
+        return arr_v;
+    }, "__brwsr_form_items"));
+    set_hook(b, rt, "__brwsr_is_submit_button", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return n && is_submit_button(*n) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_is_submit_button"));
     // The children of an element with one of these tags, or without tags the rows of a table
     set_hook(b, rt, "__brwsr_table_list", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -28626,6 +28654,48 @@ void JsEngine::change_attribute(Node* n, std::string_view name, const std::strin
     else n->remove_attr(name);
 }
 
+bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out) {
+    return form && host_call(_impl->of(form), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[5] = {get_hook(&br, &rt, "__brwsr_form_entries"), JS_UNDEF, JS_NULL, JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 5};
+        rt.gcTop = &gf;
+        roots[1] = wrap_node(&br, form);
+        if (submitter) roots[2] = wrap_node(&br, submitter);
+        roots[3] = fromPtr(TAG_STR, rt.newString(charset));
+        if (isTag(roots[0], TAG_FUNC)) roots[4] = rt.call(roots[0], rt.globalThisVal, &roots[1], 3);
+        const bool listed = isTag(roots[4], TAG_ARR);
+        JSArray* list = listed ? asPtr<JSArray>(roots[4]) : nullptr;
+        for (u32 i = 0; listed && i + 4 < list->len; i += 5) {
+            FormEntry e;
+            e.name = rt.toString(rt.arrGetAt(list, i));
+            e.file = rt.arrGetAt(list, i + 2) == JS_TRUE;
+            uint8_t* data = nullptr;
+            size_t size = 0;
+            if (const JSVal v = rt.arrGetAt(list, i + 1); !e.file) e.value = rt.toString(v);
+            else if (isTag(v, TAG_TYPED) && ta_valid_bytes(asPtr<JSTypedArray>(v), data, size)) e.value.assign(reinterpret_cast<const char*>(data), size);
+            e.file_name = rt.toString(rt.arrGetAt(list, i + 3));
+            e.type = rt.toString(rt.arrGetAt(list, i + 4));
+            out.push_back(std::move(e));
+        }
+        rt.gcTop = gf.prev;
+        return listed;
+    });
+}
+
+void JsEngine::close_dialog_of(Node* form, Node* submitter) {
+    if (!form) return;
+    host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_close_dialog_of"), JS_UNDEF, JS_NULL};
+        GcFrame gf{rt.gcTop, roots, 3};
+        rt.gcTop = &gf;
+        roots[1] = wrap_node(&br, form);
+        if (submitter) roots[2] = wrap_node(&br, submitter);
+        if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
 void JsEngine::form_was_reset(Node* form) {
     if (!form) return;
     host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
@@ -29516,6 +29586,12 @@ void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::page_step(std::string_view) {}
 void JsEngine::form_was_reset(Node*) {}
+void JsEngine::close_dialog_of(Node*, Node*) {}
+bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out) {
+    for (FormItem& item : form_items(*form, submitter, charset))
+        if (!item.of) out.push_back({std::move(item.name), std::move(item.value), false, {}, {}});
+    return true;
+}
 void JsEngine::tick_timers(double, int64_t, bool) {}
 void JsEngine::set_virtual_time(bool) {}
 double JsEngine::page_time_ms() const { return 0.0; }

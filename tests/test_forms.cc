@@ -255,6 +255,44 @@ void test_values_and_steps() {
     CHECK(res == want);
 }
 
+// The entries of a form, its "formdata" event, and forms that close their dialog: the values of Chromium
+void test_entries_and_dialogs() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<!doctype html><body></body>", brwsr::Url::parse("https://example.com/")));
+    std::string res, err;
+    CHECK(b.js_engine().eval(R"JS(var R = []; const L = (d) => [...d].map(([k, v]) => k + '=' + (v instanceof File ? 'File(' + v.name + ',' + v.size + ',' + v.type + ')' : v)).join('&');
+document.body.innerHTML = '<form id=f><input name=a value="1"><input name=c type=checkbox checked><input name=d type=checkbox value=x><input name=r type=radio value=1><input name=r type=radio value=2 checked><input type=file name=up><input type=hidden name=_charset_ value=z><select name=s multiple><option selected>m<option selected disabled>n<option selected value=o>p</select><textarea name=t>x\ny</textarea><input name=off disabled value=1><input value=noname><button name=b id=b value=go></button><input type=image name=im id=im><input type=image id=im2><button type=button name=bb id=bb value=1></button></form><button id=other></button>'
+  + '<dialog id=dlg><form method=dialog id=df><input name=q id=q required><button id=ok value=yes>ok</button><button id=ok2>ok</button></form></dialog>';
+const err = (fn) => { try { return fn(); } catch (e) { return e.name; } };
+R.push(L(new FormData(f)), L(new FormData(f, b)).slice(-30), L(new FormData(f, im)).slice(-20), L(new FormData(f, im2)).slice(-12));
+R.push(err(() => new FormData(f, bb)), err(() => new FormData(f, other)), err(() => new FormData(null)), err(() => new FormData(5)), L(new FormData(undefined)), err(() => f.requestSubmit(bb)), err(() => f.requestSubmit(other)));
+f.addEventListener('formdata', (e) => { e.formData.append('added', 'yes'); R.push(e.bubbles, e.cancelable, e instanceof FormDataEvent, err(() => new FormData(f))); e.formData.delete('t'); }, { once: true });
+R.push(L(new FormData(f)).slice(-40)); R.push(err(() => new FormDataEvent('x')), new FormDataEvent('x', { formData: new FormData() }).bubbles);
+let n = 0; df.onsubmit = (e) => { n++; R.push('submit ' + (e.submitter && e.submitter.id)); }; dlg.onclose = () => R.push('close'); dlg.showModal();
+ok.click(); R.push(dlg.open, n); q.value = 1; ok.click(); R.push(dlg.open, n, dlg.returnValue); dlg.show(); ok2.click(); R.push(dlg.open, dlg.returnValue); dlg.show(); df.requestSubmit(); R.push(dlg.open, n); dlg.show(); df.submit(); R.push(dlg.open, n);)JS", nullptr, &err));
+    if (!err.empty()) std::fprintf(stderr, "  %s\n", err.c_str());
+    for (int i = 0; i < 20; ++i) b.js_engine().tick_timers(4.0);
+    CHECK(b.js_engine().eval("JSON.stringify(R)", &res));
+    const std::string want = R"JS(["a=1&c=on&r=2&up=File(,0,application/octet-stream)&_charset_=UTF-8&s=m&s=o&t=x\ny","rset_=UTF-8&s=m&s=o&t=x\ny&b=go","&t=x\ny&im.x=0&im.y=0","=x\ny&x=0&y=0","TypeError","NotFoundError","TypeError","TypeError","","TypeError","NotFoundError",true,false,true,"InvalidStateError","tream)&_charset_=UTF-8&s=m&s=o&added=yes","TypeError",false,true,0,"submit ok",false,1,"yes","submit ok2",false,"yes","submit null",false,3,false,3,"close","close","close","close"])JS";
+    if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+    CHECK(res == want);
+}
+
+void test_encoding_of_forms() {
+    using namespace brwsr;
+    const std::vector<FormEntry> entries = {{"a b", "1&2\n\u00e4", false, {}, {}}, {"f\"\r", std::string("\0\r\nx", 4), true, "p\".txt", "text/x"}};
+    std::string type;
+    CHECK(encode_form(entries, form_encoding(""), Encoding::Utf8, type) == "a+b=1%262%0D%0A%C3%A4&f%22%0D%0A=p%22.txt");
+    CHECK(type == "application/x-www-form-urlencoded");
+    CHECK(encode_form(entries, form_encoding("TEXT/plain"), Encoding::Utf8, type) == "a b=1&2\r\n\u00e4\r\nf\"\r\n=p\".txt\r\n");
+    CHECK(type == "text/plain");
+    const std::string body = encode_form(entries, form_encoding("multipart/form-data"), Encoding::Windows1252, type);
+    CHECK(type.rfind("multipart/form-data; boundary=", 0) == 0);
+    const std::string mark = "--" + type.substr(30);
+    CHECK(body == mark + "\r\nContent-Disposition: form-data; name=\"a b\"\r\n\r\n1&2\r\n\xe4\r\n" + mark +
+                      "\r\nContent-Disposition: form-data; name=\"f%22%0D%0A\"; filename=\"p%22.txt\"\r\nContent-Type: text/x\r\n\r\n" + std::string("\0\r\nx", 4) + "\r\n" + mark + "--\r\n");
+}
+
 // What the user types, counted in UTF-16 units, and the style of what is wrong
 void test_typing_and_style() {
     brwsr::Browser b(400, 300, true);
@@ -285,5 +323,7 @@ void run_form_tests() {
     test_numbers_of_values();
     test_values_and_steps();
     test_typing_and_style();
+    test_entries_and_dialogs();
+    test_encoding_of_forms();
     test_validity();
 }

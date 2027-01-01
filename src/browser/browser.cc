@@ -7912,25 +7912,6 @@ Node* common_ancestor(Node* a, Node* b) {
     return nullptr;
 }
 
-std::string url_encode_component(std::string_view s) {
-    static const char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '*') {
-            out.push_back(static_cast<char>(c));
-        } else if (c == ' ') {
-            out.push_back('+');
-        } else {
-            out.push_back('%');
-            out.push_back(kHex[(c >> 4) & 0xF]);
-            out.push_back(kHex[c & 0xF]);
-        }
-    }
-    return out;
-}
-
 void collect_select_opts(Node* sel, std::vector<Node*>& out) {
     walk_nodes(sel, false, [&](Node* n) {
         if (n == sel) return true;
@@ -10903,43 +10884,11 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
     if (fire_event && !_js.dispatch_submit_event(form, submitter)) return;
     if (!form || (fire_event && has_pending_navigation())) return;
 
-    // Collect enabled named form controls (HTML5 §4.10.21)
-    std::vector<std::pair<std::string, std::string>> pairs;
-    std::vector<size_t> charset_fields; // they tell the server the encoding
-    for (Node* n : form_controls(form)) {
-        if (!n->is_disabled()) {
-            std::string_view name = n->attr("name");
-            if (n->is_custom_control()) {
-                pairs.insert(pairs.end(), n->custom->entries.begin(), n->custom->entries.end());
-                if (n->custom->value && !name.empty()) pairs.emplace_back(std::string(name), *n->custom->value);
-            } else if (!name.empty()) {
-                if (n->tag == "input") {
-                    std::string_view t = n->attr("type");
-                    if (ascii_ieq(t, "checkbox") || ascii_ieq(t, "radio")) {
-                        if (n->is_checked()) {
-                            std::string v = n->has_attr("value") ? std::string(n->attr("value")) : "on";
-                            pairs.emplace_back(std::string(name), std::move(v));
-                        }
-                    } else if (ascii_ieq(t, "submit") || ascii_ieq(t, "button") || ascii_ieq(t, "reset")) {
-                        if (n == submitter) {
-                            pairs.emplace_back(std::string(name), n->control_value());
-                        }
-                    } else if (ascii_ieq(t, "hidden") && ascii_ieq(name, "_charset_")) {
-                        charset_fields.push_back(pairs.size());
-                        pairs.emplace_back(std::string(name), std::string());
-                    } else if (!ascii_ieq(t, "file")) {
-                        pairs.emplace_back(std::string(name), n->control_value());
-                    }
-                } else if (n->tag == "select") {
-                    for (const std::string& v : n->selected_values()) pairs.emplace_back(std::string(name), v);
-                } else if (n->tag == "textarea") {
-                    pairs.emplace_back(std::string(name), n->control_value());
-                } else if (n->tag == "button" && n == submitter) {
-                    pairs.emplace_back(std::string(name), std::string(n->attr("value")));
-                }
-            }
-        }
-    }
+    // The button that submits may replace each of the form's own settings
+    const auto setting = [&](std::string_view of_button, std::string_view of_form) -> std::string_view {
+        return submitter && submitter->has_attr(of_button) ? submitter->attr(of_button) : form->attr(of_form);
+    };
+    if (ascii_ieq(setting("formmethod", "method"), "dialog")) return _js.close_dialog_of(form, submitter);
 
     // HTML 4.10.21.4 "pick an encoding for the form"
     Encoding encoding = Encoding::None;
@@ -10947,19 +10896,9 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
         if (encoding = encoding_of_label(label); encoding != Encoding::None) break;
     if (encoding == Encoding::None) encoding = form->has_attr("accept-charset") ? Encoding::Utf8 : form->owner_doc->encoding;
     encoding = output_encoding(encoding);
-    for (const size_t i : charset_fields) pairs[i].second = encoding_name(encoding);
-    std::string encoded;
-    for (size_t i = 0; i < pairs.size(); ++i) {
-        if (i > 0) encoded.push_back('&');
-        encoded += url_encode_component(encode_text(pairs[i].first, encoding));
-        encoded.push_back('=');
-        encoded += url_encode_component(encode_text(pairs[i].second, encoding));
-    }
+    std::vector<FormEntry> entries;
+    if (!_js.form_entries(form, submitter, encoding_name(encoding), entries) || !form || !_doc) return;
 
-    // The button that submits may replace each of the form's own settings
-    const auto setting = [&](std::string_view of_button, std::string_view of_form) -> std::string_view {
-        return submitter && submitter->has_attr(of_button) ? submitter->attr(of_button) : form->attr(of_form);
-    };
     std::string_view action_attr = setting("formaction", "action");
     Url action_url = document_base(*form);
     if (!action_attr.empty()) action_url = Url::resolve(action_url, action_attr);
@@ -10974,10 +10913,9 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
     if (ascii_ieq(method, "post")) {
         nav.kind = PendingNavigation::Kind::PostForm;
         nav.url = std::move(action_url);
-        nav.body = std::move(encoded);
-        nav.content_type = "application/x-www-form-urlencoded";
+        nav.body = encode_form(entries, form_encoding(setting("formenctype", "enctype")), encoding, nav.content_type);
     } else {
-        action_url.query = std::move(encoded);
+        if (!is_javascript_url(action_attr)) action_url.query = encode_form(entries, FormEncoding::Url, encoding, nav.content_type);
         action_url.fragment.clear();
         nav.kind = PendingNavigation::Kind::Get;
         nav.url = std::move(action_url);

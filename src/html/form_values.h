@@ -4,10 +4,13 @@
 
 #pragma once
 
+#include "core/encoding.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace brwsr {
 
@@ -46,5 +49,23 @@ std::string validation_message(const Node& control);
 // Whether all of the value matches a pattern of JavaScript; a pattern with an error matches everything
 using PatternMatcher = bool (*)(std::string_view pattern, std::string_view value);
 void set_pattern_matcher(PatternMatcher fn);
+
+// "Constructing the entry list" (HTML 4.10.21.4). charset: the value of hidden fields with the name _charset_
+struct FormItem {
+    std::string name, value;
+    Node* of = nullptr; // files and custom elements: only scripts have their value
+};
+std::vector<FormItem> form_items(const Node& form, const Node* submitter, std::string_view charset);
+bool is_submit_button(const Node& n);
+
+struct FormEntry {
+    std::string name, value; // of a file: its bytes
+    bool file = false;
+    std::string file_name, type;
+};
+enum class FormEncoding : uint8_t { Url, Multipart, Plain };
+FormEncoding form_encoding(std::string_view enctype);
+// The text for the query of an address or the body of a request
+std::string encode_form(const std::vector<FormEntry>& entries, FormEncoding how, Encoding charset, std::string& content_type);
 
 } // namespace brwsr
