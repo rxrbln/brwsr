@@ -24829,7 +24829,7 @@ void init_dom_bindings(DomBridge* b) {
         std::string file;
         u32 line, column;
         if (!r->errorPlace(error, file, line, column)) { // then it counts as thrown where this was called
-            r->thrownVal = error;
+            r->thrownVal = r->placedVal = error;
             r->throwPlace = {};
             const auto frames = r->framesNow(SIZE_MAX);
             const auto f = std::find_if(frames.begin(), frames.end(), [](const auto& at) { return at.proto && !at.proto->isHostScript; });
