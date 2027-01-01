@@ -158,6 +158,26 @@ void test_form_owner() {
     CHECK(p.expect("f.remove(); String(document.querySelector('input').form)", "null"));
 }
 
+// The wanted values are those of Chromium
+void test_table_interfaces() {
+    if (!JsEngine().available()) return;
+    Scripted p("<div id=d><table><tfoot><tr id=f><td>f</tfoot><tbody><tr id=a><td>a<table><tr id=n></table><th>b<tr id=b></tbody><thead><tr id=h></thead></table></div>");
+    CHECK(p.expect("var tb = d.firstChild, R = tb.rows, ids = () => [...R].map((e) => e.id || '-').join(''), $ = (i) => d.querySelector('#' + i), make = (t, id) => Object.assign(document.createElement(t), { id });"
+                   "var err = (f) => { try { f(); return 'no'; } catch (e) { return e.name; } }; ids()", "habf"));
+    CHECK(p.expect("[R === tb.rows, R instanceof HTMLCollection, R.length, R.a === $('a')].join()", "true,true,4,true"));
+    CHECK(p.expect("[$('f').rowIndex, $('f').sectionRowIndex, $('a').rowIndex, $('n').rowIndex, $('h').rowIndex, $('a').cells.length, $('a').cells[1].cellIndex, make('tr').rowIndex, make('td').cellIndex].join()", "3,0,1,0,0,2,1,-1,-1"));
+    CHECK(p.expect("$('b').remove(); var x = ids(); tb.tBodies[0].prepend(make('tr', 'p')); tb.append(make('tr', 'z')); x + ' ' + ids()", "haf hpazf"));
+    CHECK(p.expect("var h = tb.tHead; h.remove(); x = ids(); var k = document.createDocumentFragment(); k.append(h, make('tbody', 'k')); k.lastChild.innerHTML = '<tr id=q><tr id=r>'; tb.append(k); x + ' ' + ids()", "pazf hpazqrf"));
+    CHECK(p.expect("tb.insertRow(0).id = '0'; tb.insertRow().id = 'l'; tb.insertRow(3).id = '3'; tb.deleteRow(-1); ids() + ' ' + tb.rows[0].parentNode.localName + ' ' + tb.tBodies.length", "0hp3azqrf thead 2"));
+    CHECK(p.expect("[() => tb.insertRow(99), () => tb.insertRow(-2), () => tb.deleteRow(99), () => tb.deleteRow(), () => make('table').deleteRow(-1), () => { tb.tHead = make('tbody'); }, () => { tb.caption = make('p'); }].map(err).join()",
+                   "IndexSizeError,IndexSizeError,IndexSizeError,TypeError,no,HierarchyRequestError,TypeError"));
+    CHECK(p.expect("var t = document.createElement('table'); t.insertRow().insertCell().textContent = 'x'; t.rows[0].insertCell(0); t.createTFoot(); t.createCaption(); t.createTHead(); t.createTBody(); t.rows[0].deleteCell(0); t.outerHTML",
+                   "<table><caption></caption><thead></thead><tbody><tr><td>x</td></tr></tbody><tbody></tbody><tfoot></tfoot></table>"));
+    CHECK(p.expect("t.innerHTML = '<caption></caption><colgroup></colgroup><tbody></tbody>'; t.createTHead(); t.deleteCaption(); t.tFoot = document.createElement('tfoot'); t.tHead = null; t.innerHTML", "<colgroup></colgroup><tbody></tbody><tfoot></tfoot>"));
+    CHECK(p.expect("var c = document.createElement('td'), o = [c.colSpan, c.rowSpan]; c.setAttribute('colspan', '0'); c.setAttribute('rowspan', '0'); o.push(c.colSpan, c.rowSpan); c.setAttribute('colspan', '5000'); c.setAttribute('rowspan', 'x');"
+                   "o.push(c.colSpan, c.rowSpan); c.colSpan = 3; c.scope = 'COL'; o.push(c.getAttribute('colspan'), c.scope, 'insertRow' in document.body, 'rows' in document.body); o.join()", "1,1,1,0,1000,1,3,col,false,false"));
+}
+
 } // namespace
 
 void run_html_tests() {
@@ -170,4 +190,5 @@ void run_html_tests() {
     test_xml();
     test_script_functions();
     test_form_owner();
+    test_table_interfaces();
 }

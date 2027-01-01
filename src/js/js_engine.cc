@@ -126,7 +126,7 @@ struct FetchWaiter { // a request of the transport that is not finished
 // A live HTMLCollection or NodeList. Scripts read its array directly, so the engine updates it with every change of
 // the tree. The registry does not keep the array alive.
 struct LiveList {
-    enum class Kind : uint8_t { Children, ChildNodes, Tag, TagNS, Class, Name };
+    enum class Kind : uint8_t { Children, ChildNodes, ChildTags, TableRows, Tag, TagNS, Class, Name };
     Kind        kind = Kind::Children;
     bool        self = false; // the root itself may be in the list
     std::string arg, ns;
@@ -2981,12 +2981,27 @@ bool live_list_matches(const LiveList& l, const Node* n) {
     case LiveList::Kind::Tag: return l.arg == "*" || n->tag == l.arg;
     case LiveList::Kind::TagNS: return (l.arg == "*" || local_name(n->tag) == l.arg) && node_in_ns(n, l.ns);
     case LiveList::Kind::Name: return n->attr("name") == l.arg;
+    case LiveList::Kind::ChildTags: {
+        const auto tags = split_ws(l.arg);
+        return std::find(tags.begin(), tags.end(), n->tag) != tags.end();
+    }
+    case LiveList::Kind::TableRows: return n->tag == "tr";
     case LiveList::Kind::Class: {
         const auto classes = split_ws(l.arg);
         return !classes.empty() && std::all_of(classes.begin(), classes.end(), [&](auto c) { return n->has_class(c); });
     }
     default: return true;
     }
+}
+
+bool is_child_list(const LiveList& l) { return l.kind <= LiveList::Kind::ChildTags; }
+
+// Rows of a table come in the order head, bodies, foot (HTML 4.9.1); -1: not a row of this table
+int table_row_group(const Node* table, const Node* row) {
+    const Node* p = row->parent;
+    if (p == table) return 1;
+    if (!p || p->parent != table) return -1;
+    return p->tag == "thead" ? 0 : p->tag == "tbody" ? 1 : p->tag == "tfoot" ? 2 : -1;
 }
 
 // The nodes of the subtree of n which belong into the list, in tree order
@@ -2997,7 +3012,8 @@ void live_list_collect(const LiveList& l, Node* n, std::vector<Node*>& out) {
     }
     walk_nodes(n, false, [&](Node* c) {
         if (live_list_matches(l, c)) out.push_back(c);
-        return l.kind != LiveList::Kind::Children;
+        if (l.kind == LiveList::Kind::TableRows) return c == n && c->tag != "tr"; // a row, or the rows of a section
+        return !is_child_list(l);
     });
 }
 
@@ -3107,8 +3123,6 @@ void for_live_lists(DomBridge* b, const Node* root, Fn fn) {
     }
 }
 
-bool is_child_list(const LiveList& l) { return l.kind == LiveList::Kind::Children || l.kind == LiveList::Kind::ChildNodes; }
-
 void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
     b->import_maps_stale = true;
     if (b->live_lists.empty() || !parent || nodes.empty()) return;
@@ -3117,15 +3131,25 @@ void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& n
             if (is_child_list(l) && root != parent) return;
             std::vector<Node*> add;
             for (Node* n : nodes) live_list_collect(l, n, add);
-            if (add.empty()) return;
             // Mostly the end, otherwise a binary search in tree order
-            size_t lo = 0, hi = l.ids.size();
-            for (size_t mid = hi ? hi - 1 : 0; lo < hi; mid = lo + (hi - lo) / 2) {
-                const Node* m = find_node(b, l.ids[mid]);
-                if (m && node_precedes(m, add.front())) lo = mid + 1;
-                else hi = mid;
+            auto put = [&](const std::vector<Node*>& run, int group) {
+                if (run.empty()) return;
+                size_t lo = 0, hi = l.ids.size();
+                for (size_t mid = hi ? hi - 1 : 0; lo < hi; mid = lo + (hi - lo) / 2) {
+                    const Node* m = find_node(b, l.ids[mid]);
+                    const int of = m && group >= 0 ? table_row_group(root, m) : group;
+                    if (m && (of < group || (of == group && node_precedes(m, run.front())))) lo = mid + 1;
+                    else hi = mid;
+                }
+                live_list_insert(b, l, lo, run);
+            };
+            if (l.kind != LiveList::Kind::TableRows) return put(add, -1);
+            for (int group = 0; group < 3; ++group) {
+                std::vector<Node*> run;
+                for (Node* n : add)
+                    if (table_row_group(root, n) == group) run.push_back(n);
+                put(run, group);
             }
-            live_list_insert(b, l, lo, add);
         });
     }
 }
@@ -3176,6 +3200,10 @@ void live_list_rebuild(DomBridge* b, LiveList& l, Node* root) {
     std::vector<Node*> nodes;
     if (l.self) live_list_collect(l, root, nodes);
     else for (const auto& ch : root->children) live_list_collect(l, ch.get(), nodes);
+    if (l.kind == LiveList::Kind::TableRows) {
+        std::erase_if(nodes, [&](const Node* n) { return table_row_group(root, n) < 0; });
+        std::stable_sort(nodes.begin(), nodes.end(), [&](const Node* x, const Node* y) { return table_row_group(root, x) < table_row_group(root, y); });
+    }
     if (!nodes.empty()) live_list_insert(b, l, 0, nodes);
 }
 
@@ -7293,25 +7321,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     return Promise.resolve();
   };
   Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;
-  HTMLElement.prototype.insertRow = function(index) {
-    const tr = G.document ? G.document.createElement('tr') : null;
-    if (!tr) return null;
-    const parent = (this.localName === 'table') ? (this.querySelector('tbody') || this) : this;
-    const rows = Array.from(parent.children || []).filter(c => c.localName === 'tr');
-    const idx = (index === undefined || index === -1 || index >= rows.length) ? rows.length : Math.max(0, index | 0);
-    if (idx < rows.length) parent.insertBefore(tr, rows[idx]);
-    else parent.appendChild(tr);
-    return tr;
-  };
-  HTMLElement.prototype.insertCell = function(index) {
-    const td = G.document ? G.document.createElement('td') : null;
-    if (!td) return null;
-    const cells = Array.from(this.children || []).filter(c => c.localName === 'td' || c.localName === 'th');
-    const idx = (index === undefined || index === -1 || index >= cells.length) ? cells.length : Math.max(0, index | 0);
-    if (idx < cells.length) this.insertBefore(td, cells[idx]);
-    else this.appendChild(td);
-    return td;
-  };
 
   G.Node = Node; G.Element = Element; G.HTMLElement = HTMLElement;
   G.HTMLScriptElement = HTMLScriptElement; G.HTMLDivElement = HTMLDivElement;
@@ -7523,6 +7532,82 @@ constexpr const char* kWebApiPrelude = R"JS(
       for (let e = this; e; e = e.parentElement) { const v = e.getAttribute('translate'); if (v !== null) return v.toLowerCase() !== 'no'; }
       return true;
     }, function(v) { put(this, 'translate', v ? 'yes' : 'no'); });
+
+    // Tables (HTML 4.9)
+    {
+      const Table = G.HTMLTableElement.prototype, Section = G.HTMLTableSectionElement.prototype, Row = G.HTMLTableRowElement.prototype, Cell = G.HTMLTableCellElement.prototype;
+      const list = (el, tags) => tags ? _H.__brwsr_table_list(el, tags) : _H.__brwsr_table_list(el);
+      const make = (el, tag) => el.ownerDocument.createElement(tag);
+      const child = (el, tag) => { for (let c = el.firstElementChild; c; c = c.nextElementSibling) if (c.localName === tag) return c; return null; };
+      const tableOf = (row) => { let p = row.parentElement; if (p && p instanceof G.HTMLTableSectionElement) p = p.parentElement; return p && p instanceof G.HTMLTableElement ? p : null; };
+      const index = (items, el) => items ? Array.prototype.indexOf.call(items, el) : -1;
+      const checked = (i, n) => {
+        i |= 0;
+        if (i < -1 || i > n) throw new G.DOMException('The index ' + i + ' is not in the range from -1 to ' + n + '.', 'IndexSizeError');
+        return i < 0 ? n : i;
+      };
+      const insert = (into, items, i, tag) => { i = checked(i, items.length); return into.insertBefore(make(into, tag), items[i] || null); };
+      const remove = (items, i) => {
+        if (!i.length) throw new TypeError('1 argument required, but only 0 present.');
+        i = i[0] | 0;
+        if (i === -1 && !items.length) return;
+        if (i < -1 || i >= items.length) throw new G.DOMException('The index ' + i + ' is not in the list.', 'IndexSizeError');
+        items[i < 0 ? items.length - 1 : i].remove();
+      };
+      accessor(Table, 'rows', function() { return list(this); }, undefined);
+      accessor(Table, 'tBodies', function() { return list(this, 'tbody'); }, undefined);
+      accessor(Section, 'rows', function() { return list(this, 'tr'); }, undefined);
+      accessor(Row, 'cells', function() { return list(this, 'td th'); }, undefined);
+      accessor(Row, 'rowIndex', function() { const t = tableOf(this); return index(t && t.rows, this); }, undefined);
+      accessor(Row, 'sectionRowIndex', function() {
+        const p = this.parentElement;
+        return index(p && (p instanceof G.HTMLTableElement || p instanceof G.HTMLTableSectionElement) && p.rows, this);
+      }, undefined);
+      accessor(Cell, 'cellIndex', function() { const p = this.parentElement; return index(p instanceof G.HTMLTableRowElement && p.cells, this); }, undefined);
+      method(Table, 'insertRow', function(i = -1) {
+        const rows = this.rows;
+        i = checked(i, rows.length);
+        if (rows.length) return i < rows.length ? rows[i].parentNode.insertBefore(make(this, 'tr'), rows[i]) : rows[i - 1].parentNode.appendChild(make(this, 'tr'));
+        const bodies = this.tBodies;
+        return (bodies.length ? bodies[bodies.length - 1] : this.appendChild(make(this, 'tbody'))).appendChild(make(this, 'tr'));
+      });
+      method(Section, 'insertRow', function(i = -1) { return insert(this, this.rows, i, 'tr'); });
+      method(Row, 'insertCell', function(i = -1) { return insert(this, this.cells, i, 'td'); });
+      for (const proto of [Table, Section]) method(proto, 'deleteRow', function(...i) { remove(this.rows, i); });
+      method(Row, 'deleteCell', function(...i) { remove(this.cells, i); });
+      // A head comes after captions and columns, a caption first and a foot last
+      const place = (table, tag, el) => {
+        if (tag === 'caption') return table.insertBefore(el, table.firstChild);
+        if (tag === 'tfoot') return table.appendChild(el);
+        let c = table.firstElementChild;
+        while (c && (c.localName === 'caption' || c.localName === 'colgroup')) c = c.nextElementSibling;
+        return table.insertBefore(el, c);
+      };
+      for (const [name, prop, tag] of [['Caption', 'caption', 'caption'], ['THead', 'tHead', 'thead'], ['TFoot', 'tFoot', 'tfoot']]) {
+        accessor(Table, prop, function() { return child(this, tag); }, function(v) {
+          if (v !== null && v !== undefined && !(v instanceof (tag === 'caption' ? G.HTMLTableCaptionElement : G.HTMLTableSectionElement))) throw new TypeError('The value is not a ' + tag + ' element.');
+          if (v && v.localName !== tag) throw new G.DOMException('The element is not a ' + tag + '.', 'HierarchyRequestError');
+          const old = child(this, tag);
+          if (old && old !== v) old.remove();
+          if (v) place(this, tag, v);
+        });
+        method(Table, 'create' + name, function() { return child(this, tag) || place(this, tag, make(this, tag)); });
+        method(Table, 'delete' + name, function() { const old = child(this, tag); if (old) old.remove(); });
+      }
+      method(Table, 'createTBody', function() {
+        const bodies = this.tBodies, last = bodies[bodies.length - 1];
+        return this.insertBefore(make(this, 'tbody'), last ? last.nextSibling : null);
+      });
+      const span = (proto, name, low, high) => accessor(proto, name, function() {
+        const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(_getAttribute(this, name.toLowerCase()) || '');
+        return m ? Math.min(high, Math.max(low, +m[1])) : 1;
+      }, function(v) { v >>>= 0; put(this, name.toLowerCase(), v > 2147483647 ? 1 : v); });
+      span(Cell, 'colSpan', 1, 1000);
+      span(Cell, 'rowSpan', 0, 65534);
+      span(G.HTMLTableColElement.prototype, 'span', 1, 1000);
+      reflect('TableCell', 's', 'headers abbr');
+      accessor(Cell, 'scope', function() { const v = (_getAttribute(this, 'scope') || '').toLowerCase(); return /^(row|col|rowgroup|colgroup)$/.test(v) ? v : ''; }, function(v) { put(this, 'scope', v); });
+    }
 
     // Forms
     const labels = function() {
@@ -20485,6 +20570,13 @@ void init_dom_bindings(DomBridge* b) {
         const Node* form = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
         return wrap_node_list(br, form ? form_controls(form) : std::vector<Node*>());
     }, "__brwsr_form_controls"));
+    // The children of an element with one of these tags, or without tags the rows of a table
+    set_hook(b, rt, "__brwsr_table_list", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n) return wrap_html_collection(br, {});
+        return argc > 1 ? live_list(br, n, LiveList::Kind::ChildTags, r->toString(a[1])) : live_list(br, n, LiveList::Kind::TableRows);
+    }, "__brwsr_table_list"));
     // document.write() and createContextualFragment() parse like innerHTML, but their scripts run
     set_hook(b, rt, "__brwsr_scripts_run", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (Node* top = argc > 0 ? unwrap_node(r, a[0]) : nullptr) {
