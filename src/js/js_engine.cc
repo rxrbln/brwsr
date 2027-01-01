@@ -489,6 +489,8 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
     std::unordered_map<JSObject*, std::unique_ptr<LiveRange>> live_ranges; // of the Range objects that a script still has
     bool import_maps_stale = true; // the tree changed since the last search for import maps
+    std::vector<NodeRef> new_choices;  // <option> and <selectedcontent> elements that came into a <select>, see note_choices()
+    std::vector<NodeRef> old_choices;  // <select> elements whose <selectedcontent> waits for a microtask
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::unordered_map<uint64_t, FetchWaiter> fetch_waiters; // by handle of the transport
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
@@ -1525,6 +1527,37 @@ std::unique_ptr<Node> detach_node(DomBridge* b, Node* child) {
     return nullptr;
 }
 
+void show_choice(DomBridge* br, Node* select);
+
+Node* select_around(Node* n) {
+    while (n && !(n->is_element() && n->tag == "select")) n = n->parent;
+    return n;
+}
+
+// In a microtask
+void show_choice_soon(DomBridge* br, Node* select) {
+    if (!select || !select->owner_doc || !select->owner_doc->has_selected_content) return;
+    br->old_choices.emplace_back(select);
+    Microtask task;
+    task.fn = get_hook(br, br->rt, "__brwsr_old_choices");
+    if (br->old_choices.size() == 1 && isTag(task.fn, TAG_FUNC)) br->rt->enqueueMicrotask(task);
+}
+
+// Notes what has to change in <selectedcontent> elements: after the insertion, or in a microtask after a removal
+void note_choices(DomBridge* br, Node* parent, const std::vector<Node*>& nodes, bool come) {
+    if (!parent || !parent->owner_doc || !parent->owner_doc->has_selected_content || (come && !parent->connected)) return;
+    Node* select = select_around(parent);
+    if (!come && !select) return;
+    bool lost = false;
+    for (Node* of : nodes)
+        walk_nodes(of, false, [&](Node* n) {
+            if (!n->is_element() || (n->tag != "option" && (!come || n->tag != "selectedcontent"))) return;
+            if (come) br->new_choices.emplace_back(n);
+            else lost = true;
+        });
+    if (lost) show_choice_soon(br, select);
+}
+
 // Call after the insertion, or before or after the removal, while the nodes are alive
 void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& nodes);
 void live_lists_removed(DomBridge* b, Node* parent, const std::vector<Node*>& nodes);
@@ -1614,46 +1647,17 @@ std::string nonce_of(const DomBridge& br, const Node& n) {
     return it != br.crypto_nonces.end() ? it->second : std::string(n.attr("nonce"));
 }
 
-std::unique_ptr<Node> clone_node(DomBridge* br, Document* doc, Document* owner, const Node* src, bool deep) {
-    if (!doc || !owner || !src) return nullptr;
-    auto copy_one = [&](const Node* from) {
-        auto copy = std::make_unique<Node>();
-        copy->type = from->type;
-        copy->tag = from->tag;
-        copy->ns = from->ns;
-        copy->text = from->text;
-        copy->attrs = from->attrs;
-        copy->script_started = from->script_started;
-        owner->adopt(copy.get());
-        if (br) {
-            if (const auto named = br->other_ns.find(from->id); named != br->other_ns.end()) {
-                const std::string uri = named->second;
-                br->other_ns[copy->id] = uri;
-            }
-            auto nit = br->crypto_nonces.find(from->id);
-            if (nit != br->crypto_nonces.end()) {
-                const std::string nonce = nit->second;
-                br->crypto_nonces[copy->id] = nonce;
-            }
-        }
-        if (copy->is_element() && doc->defined_custom_elements.count(copy->tag))
-            copy->custom_defined = true;
-        return copy;
+std::unique_ptr<Node> clone_node(DomBridge& br, Document& owner, const Node& src, bool deep) {
+    const auto take = [](auto& map, uint32_t from, uint32_t to) {
+        const auto it = map.find(from);
+        if (it == map.end()) return;
+        std::string value = it->second;
+        map[to] = std::move(value);
     };
-    auto top = copy_one(src);
-    std::vector<std::pair<const Node*, Node*>> work;
-    if (deep) work.emplace_back(src, top.get());
-    while (!work.empty()) {
-        const auto [from, to] = work.back();
-        work.pop_back();
-        if (from->is_element() && from->tag == "template" && from->template_content) {
-            to->template_content = copy_one(from->template_content.get());
-            to->template_content->template_host = to;
-            work.emplace_back(from->template_content.get(), to->template_content.get());
-        }
-        for (const auto& ch : from->children) work.emplace_back(ch.get(), to->append_child(copy_one(ch.get())));
-    }
-    return top;
+    return owner.clone(src, deep, [&](const Node& from, Node& copy) {
+        take(br.other_ns, from.id, copy.id);
+        take(br.crypto_nonces, from.id, copy.id);
+    });
 }
 
 bool same_node_data(const Node* a, const Node* b) {
@@ -2201,6 +2205,7 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
         mark_attr_mutated(br->doc, n, name);
         if (ascii_istarts_with(name, "on") && is_scroll_input(name.substr(2))) scroll_listeners_changed(br);
         if (n->tag == "details" && had != (value != nullptr) && ascii_ieq(name, "open")) notify_details(br, n, value != nullptr);
+        if (n->tag == "option" ? ascii_ieq(name, "selected") : n->tag == "select" && ascii_ieq(name, "multiple")) show_choice_soon(br, select_around(n));
     }
     if (observed) notify_attribute_changed(br, n, name, had ? &old_v : nullptr, value ? &new_v : nullptr);
     notify_attr_slot_change(br, br->rt, n, name, changed);
@@ -2409,21 +2414,40 @@ bool insert_node_notify(DomBridge* br, Node* parent, Node* child, Node* ref, Nod
     return true;
 }
 
+bool node_precedes(const Node* a, const Node* b);
+
+// Shows an <option> that came into a <select> if it is the choice, or the choice in a new <selectedcontent>
+void show_new_choice(DomBridge* br, Node* n) {
+    if (Node* select = n && n->connected ? select_around(n->parent) : nullptr; select && (n->tag != "option" || n->option_selected())) show_choice(br, select);
+}
+
 // HTML 4.12.1.1: an inline classic script that a script inserts runs before the insertion returns.
 // Anything can have happened to the nodes afterwards.
 void run_inserted_scripts(DomBridge* br, uint32_t near_id) {
+    std::vector<NodeRef> choices;
+    choices.swap(br->new_choices);
     const Node* near = br->engine->inline_script_runner ? find_node(br, near_id) : nullptr;
     auto* doc = near ? static_cast<Document*>(near->owner_doc) : nullptr;
-    if (!doc || doc->inserted_scripts.empty()) return;
+    size_t shown = 0;
+    const auto show_before = [&](const Node* script) {
+        for (; shown < choices.size(); ++shown) {
+            Node* n = choices[shown];
+            if (script && n && n->connected && !node_precedes(n, script)) return;
+            show_new_choice(br, n);
+        }
+    };
+    if (!doc || doc->inserted_scripts.empty()) return show_before(nullptr);
     std::vector<Document::InsertedScript> now, later;
     for (auto& s : doc->inserted_scripts)
         (!s.has_src && !s.is_module && s.node && !s.node->parser_inserted ? now : later).push_back(std::move(s));
     doc->inserted_scripts = std::move(later);
     for (auto& s : now) {
+        if (const Node* n = s.node; n && n->connected) show_before(n);
         Node* n = s.node;
         if (!n || n->owner_doc != doc || br->engine->inline_script_runner(n)) continue;
         if (Node* left = s.node; left && left->owner_doc == doc) doc->inserted_scripts.push_back(std::move(s));
     }
+    show_before(nullptr);
 }
 
 void mark_inline_style_dirty(DomBridge* b, Node* n, std::string_view prop,
@@ -3447,6 +3471,7 @@ void for_live_lists(DomBridge* b, const Node* root, Fn fn) {
 
 void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
     b->import_maps_stale = true;
+    note_choices(b, parent, nodes, true);
     if (b->live_lists.empty() || !parent || nodes.empty()) return;
     for (Node* root = parent; root; root = root->parent) {
         for_live_lists(b, root, [&](LiveList& l) {
@@ -3477,6 +3502,7 @@ void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& n
 }
 
 void live_lists_removed(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
+    note_choices(b, parent, nodes, false);
     if (b->live_lists.empty() || !parent) return;
     for (Node* root = parent; root; root = root->parent) {
         for_live_lists(b, root, [&](LiveList& l) {
@@ -6264,9 +6290,12 @@ R"JS(
     if (arguments.length) this.insertBefore(nodesToNode(arguments), this.firstChild);
   };
   Element.prototype.replaceChildren = function() {
-    const node = arguments.length ? nodesToNode(arguments) : null;
-    while (this.firstChild) this.removeChild(this.firstChild);
-    if (node) this.appendChild(node);
+    const node = arguments.length ? nodesToNode(arguments) : null, from = node && node.parentNode;
+    if (from && from !== this) {
+      _H.__brwsr_replace_all(this, node, true);
+      from.removeChild(node);
+    }
+    _H.__brwsr_replace_all(this, node);
   };
   // W3C DOM ChildNode mixin on CharacterData (Text, Comment) and DocumentType
   CharacterData.prototype.before = Element.prototype.before;
@@ -7626,7 +7655,7 @@ R"JS(
     'HTMLLabelElement','HTMLFieldSetElement','HTMLDetailsElement','HTMLSourceElement',
     'HTMLTrackElement','HTMLPictureElement','HTMLAreaElement','HTMLMapElement','HTMLProgressElement',
     'HTMLMeterElement','HTMLOutputElement','HTMLDListElement','HTMLModElement','HTMLQuoteElement',
-    'HTMLTimeElement','HTMLDataElement','HTMLDataListElement','HTMLOptGroupElement','HTMLTitleElement',
+    'HTMLSelectedContentElement','HTMLTimeElement','HTMLDataElement','HTMLDataListElement','HTMLOptGroupElement','HTMLTitleElement',
     'HTMLBaseElement','HTMLObjectElement','HTMLEmbedElement','HTMLMenuElement','HTMLTableCaptionElement',
     'HTMLTableColElement','HTMLLegendElement','HTMLFontElement','HTMLParamElement','HTMLDirectoryElement','HTMLFrameSetElement']) {
     if (!G[nm]) Object.defineProperty(G[nm] = class extends HTMLElement {}, 'name', { value: nm, configurable: true });
@@ -18722,6 +18751,56 @@ void notify_slot_change_by_id(DomBridge* br, JSRuntime* r, uint32_t sr_id) {
     if (Node* sr = find_node(br, sr_id)) notify_slot_change(br, r, sr);
 }
 
+// DOM "replace all": `fill` puts the new children into the emptied node. Runs scripts at its end
+template <class F>
+void replace_all(DomBridge* br, Node* n, F&& fill) {
+    JSRuntime* r = br->rt;
+    ChildListRecord rec(br, n);
+    rec.removed(child_ptrs(n));
+    const bool plain_fragment = is_fragment(n) && !n->shadow_host;
+    Node* enc_sr = find_enclosing_shadow_root(n);
+    const uint32_t enc_sr_id = enc_sr ? enc_sr->id : 0;
+    const uint32_t host_sr_id = n->shadow_root ? n->shadow_root->id : 0;
+    const bool had_slot = enc_sr && subtree_has_slot(n);
+    const bool was_connected = is_connected_node(n->owner_doc->root.get(), n);
+    std::vector<Node*> old_ce;
+    live_lists_removed(br, n, child_ptrs(n));
+    if (was_connected) detach_and_collect_ce_children(br, n, old_ce);
+    untrack_children(br, n);
+    n->clear_children();
+    fill();
+    const bool slot_after = enc_sr_id != 0 && (had_slot || subtree_has_slot(n));
+    std::vector<uint32_t> new_ce_ids;
+    if (!plain_fragment && br->has_custom_elements) {
+        for (const auto& ch : n->children)
+            if (subtree_has_custom_tag(ch.get(), br->doc)) new_ce_ids.push_back(ch->id);
+    }
+    rec.added(child_ptrs(n));
+    rec.queue();
+    notify_ce_disconnect_list(br, r, old_ce);
+    if (!new_ce_ids.empty()) notify_ce_upgrade_list(br, r, resolve_live_nodes(br, new_ce_ids), was_connected);
+    if (host_sr_id) notify_slot_change_by_id(br, r, host_sr_id);
+    if (slot_after) notify_slot_change_by_id(br, r, enc_sr_id);
+}
+
+// HTML 4.10.7: lets the <selectedcontent> elements of a <select> show its choice. Runs scripts
+void show_choice(DomBridge* br, Node* select) {
+    if (!select || select->tag != "select" || !select->owner_doc || !select->owner_doc->has_selected_content) return;
+    std::vector<NodeRef> places;
+    for (Node* n : select->selected_contents()) places.emplace_back(n);
+    const NodeRef option(select->selected_option());
+    for (const NodeRef& place : places) {
+        leave_frames(br, place, false);
+        Node* n = place;
+        if (!n || (!option && n->children.empty())) continue;
+        replace_all(br, n, [&] {
+            if (option) for (const auto& ch : option->children) n->append_child(clone_node(*br, *n->owner_doc, *ch, true));
+            live_lists_inserted(br, n, child_ptrs(n));
+            mark_dom_mutated(br->doc, n, true, true);
+        });
+    }
+}
+
 // With `lines`, a <br> stands for each line end
 void replace_children_with_text(DomBridge* br, Node* n, std::string_view text, bool lines = false) {
     if (!br || !n || (text.empty() && n->children.empty())) return;
@@ -18789,6 +18868,13 @@ Node* this_control(JSRuntime* r, JSVal th) {
     Node* n = get_bridge(r) ? unwrap_node(r, th) : nullptr;
     if (!is_real_element(n)) r->throwTypeError("Illegal invocation");
     return n;
+}
+
+void show_choices_of(DomBridge* br, const Node* form) {
+    if (!form->owner_doc || !form->owner_doc->has_selected_content) return;
+    std::vector<NodeRef> selects;
+    for (Node* n : form_controls(form)) if (n->tag == "select") selects.emplace_back(n);
+    for (const NodeRef& select : selects) show_choice(br, select);
 }
 
 void reset_outputs(DomBridge* br, const Node* form) {
@@ -18862,7 +18948,7 @@ JSVal import_node(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
     auto* br = get_bridge(r);
     const Node* root = document_root(r, br, th);
     Document* to = root && root->owner_doc ? static_cast<Document*>(root->owner_doc) : br->doc;
-    auto copy = clone_node(br, to, to, n, argc > 1 && isTruthy(a[1]));
+    auto copy = clone_node(*br, *to, *n, argc > 1 && isTruthy(a[1]));
     Node* made = copy.get();
     JSVal res = wrap_new_node(r, br, th, std::move(copy));
     if (br->has_custom_elements && !is_inert_document(br, root) && !(made->is_element() && made->tag == "template") && subtree_has_custom_tag(made, br->doc)) {
@@ -19106,38 +19192,13 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 n = n->template_content.get();
             }
             if (html.empty() && n->children.empty()) return JS_UNDEF;
-            ChildListRecord rec(br, n);
-            rec.removed(child_ptrs(n));
-            Node* enc_sr = is_template ? nullptr : find_enclosing_shadow_root(n);
-            const uint32_t enc_sr_id = enc_sr ? enc_sr->id : 0;
-            const uint32_t host_sr_id = (!is_template && n->shadow_root) ? n->shadow_root->id : 0;
-            const bool had_slot = enc_sr && subtree_has_slot(n);
-            const bool was_connected = !is_template && is_connected_node(target_doc->root.get(), n);
-            std::vector<Node*> old_ce;
-            live_lists_removed(br, n, child_ptrs(n));
-            if (was_connected) detach_and_collect_ce_children(br, n, old_ce);
-            untrack_children(br, n);
             const Node* context = n;
             if (is_template) context = find_node(br, host_nid);
             else if (n->shadow_host) context = n->shadow_host;
-            parse_html_fragment(*target_doc, n, html, context, !is_template && !is_inert(br, n));
-            live_lists_inserted(br, n, child_ptrs(n));
-            const bool slot_after = enc_sr_id != 0 && (had_slot || subtree_has_slot(n));
-            std::vector<uint32_t> new_ce_ids;
-            if (!is_template && br->has_custom_elements) {
-                for (const auto& ch : n->children) {
-                    if (subtree_has_custom_tag(ch.get(), br->doc)) new_ce_ids.push_back(ch->id);
-                }
-            }
-            rec.added(child_ptrs(n));
-            rec.queue();
-            notify_ce_disconnect_list(br, r, old_ce);
-            if (!new_ce_ids.empty()) {
-                auto new_ce = resolve_live_nodes(br, new_ce_ids);
-                notify_ce_upgrade_list(br, r, new_ce, was_connected);
-            }
-            if (host_sr_id) notify_slot_change_by_id(br, r, host_sr_id);
-            if (slot_after) notify_slot_change_by_id(br, r, enc_sr_id);
+            replace_all(br, n, [&] {
+                parse_html_fragment(*target_doc, n, html, context, !is_template && !is_inert(br, n));
+                live_lists_inserted(br, n, child_ptrs(n));
+            });
             run_inserted_scripts(br, host_nid);
             return JS_UNDEF;
         });
@@ -19184,7 +19245,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             Node* parent = n->parent;
             Node* enc_sr = find_enclosing_shadow_root(parent);
             const uint32_t enc_sr_id = enc_sr ? enc_sr->id : 0;
-            const uint32_t parent_sr_id = parent->shadow_root ? parent->shadow_root->id : 0;
+            const uint32_t parent_sr_id = parent->shadow_root ? parent->shadow_root->id : 0, parent_id = parent->id;
             bool slot_touched = enc_sr && subtree_has_slot(n);
             const bool was_connected = is_connected_node(br->doc->root.get(), n);
             const bool old_has_ce = br->has_custom_elements && was_connected && subtree_has_custom_tag(n, br->doc);
@@ -19217,6 +19278,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             }
             if (parent_sr_id) notify_slot_change_by_id(br, r, parent_sr_id);
             if (slot_touched && enc_sr_id) notify_slot_change_by_id(br, r, enc_sr_id);
+            run_inserted_scripts(br, parent_id);
             return JS_UNDEF;
         });
 
@@ -19241,6 +19303,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 const bool same = n->tag != "select" && n->get_control_value() == s;
                 n->set_control_value(s);
                 if (!same) mark_dom_mutated(br->doc, n, true, true);
+                show_choice(br, n);
             }
             return JS_UNDEF;
         });
@@ -19289,6 +19352,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             Node* n = this_control(r, th);
             n->set_option_selected(argc && isTruthy(a[0]));
             mark_dom_mutated(get_bridge(r)->doc, n, true, true);
+            show_choice(get_bridge(r), select_around(n));
             return JS_UNDEF;
         });
     on_interfaces("Option", "value",
@@ -19813,7 +19877,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (!br || !br->doc || !n) return JS_NULL;
         bool deep = (argc > 0) && isTruthy(a[0]);
         Document* owner = n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc;
-        auto copy = clone_node(br, owner, owner, n, deep);
+        auto copy = clone_node(*br, *owner, *n, deep);
         if (!copy) return JS_NULL;
         Node* raw = copy.get();
         uint32_t nid = raw->id;
@@ -21485,12 +21549,40 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_STR, r->newString(base_of_document(br, n).str()));
     }, "__brwsr_base_uri"));
 
+    set_hook(b, rt, "__brwsr_old_choices", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        std::vector<NodeRef> selects;
+        if (br && !br->detached) selects.swap(br->old_choices);
+        for (const NodeRef& select : selects) show_choice(br, select);
+        return JS_UNDEF;
+    }, "__brwsr_old_choices"));
+    // (parent, node | null[, only check])
+    set_hook(b, rt, "__brwsr_replace_all", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || br->detached || argc < 2) return JS_UNDEF;
+        Node* n = unwrap_node(r, a[0]);
+        const Node* const with = unwrap_node(r, a[1]);
+        if (!n || (!with && n->children.empty())) return JS_UNDEF;
+        if (with) check_insertion(r, n, with, nullptr);
+        if (argc > 2 && isTruthy(a[2])) return JS_UNDEF;
+        const uint32_t id = n->id;
+        leave_frames(br, n, false);
+        n = find_node(br, id);
+        if (!n || !n->owner_doc) return JS_UNDEF;
+        replace_all(br, n, [&] {
+            if (Node* node = unwrap_node(r, a[1])) insert_node_before(br, n, node, nullptr);
+            else mark_dom_mutated(br->doc, n, true, true);
+        });
+        run_inserted_scripts(br, id);
+        return JS_UNDEF;
+    }, "__brwsr_replace_all"));
     // (select[, index]), (option[, selected])
     set_hook(b, rt, "__brwsr_selected_index", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
         if (!n || argc == 1) return fromNum(n ? n->selected_option_index() : -1);
         n->select_option_index(static_cast<int>(toNumber(a[1])));
         mark_dom_mutated(get_bridge(r)->doc, n, true, true);
+        show_choice(get_bridge(r), n);
         return JS_UNDEF;
     }, "__brwsr_selected_index"));
     set_hook(b, rt, "__brwsr_selected_values", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -21524,6 +21616,7 @@ void init_dom_bindings(DomBridge* b) {
             if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") n->reset_control();
         mark_dom_mutated(br->doc, form, true, true);
         reset_outputs(br, form);
+        if (Node* f = form_ref) show_choices_of(br, f);
         return JS_TRUE;
     }, "__brwsr_reset_form"));
 
@@ -25451,7 +25544,7 @@ void init_dom_bindings(DomBridge* b) {
         {"script", "HTMLScriptElement"}, {"div", "HTMLDivElement"}, {"span", "HTMLSpanElement"},
         {"a", "HTMLAnchorElement"}, {"base", "HTMLBaseElement"}, {"input", "HTMLInputElement"}, {"button", "HTMLButtonElement"},
         {"img", "HTMLImageElement"}, {"form", "HTMLFormElement"}, {"template", "HTMLTemplateElement"},
-        {"slot", "HTMLSlotElement"}, {"style", "HTMLStyleElement"}, {"link", "HTMLLinkElement"},
+        {"selectedcontent", "HTMLSelectedContentElement"}, {"slot", "HTMLSlotElement"}, {"style", "HTMLStyleElement"}, {"link", "HTMLLinkElement"},
         {"iframe", "HTMLIFrameElement"}, {"canvas", "HTMLCanvasElement"}, {"meta", "HTMLMetaElement"},
         {"head", "HTMLHeadElement"}, {"body", "HTMLBodyElement"}, {"html", "HTMLHtmlElement"},
         {"select", "HTMLSelectElement"}, {"option", "HTMLOptionElement"}, {"textarea", "HTMLTextAreaElement"},
@@ -27393,6 +27486,7 @@ void JsEngine::markup_added(Document& doc, const ParsedNodes& parsed) {
             if (br.has_custom_elements && subtree_has_custom_tag(n, &doc)) custom.push_back(id);
         }
         tell_lists();
+        br.new_choices.clear(); // the parser has shown them
         if (!custom.empty()) notify_ce_upgrade_list(&br, &rt, resolve_live_nodes(&br, custom), true);
         if (rt.callDepth == 0) drain_microtasks_safe(rt); // the next script sees what observers did
         return true;
@@ -27683,11 +27777,21 @@ void JsEngine::field_selected(Node* field, bool some) {
     });
 }
 
+void JsEngine::choice_changed(Node* select) {
+    if (!select || !select->owner_doc || !select->owner_doc->has_selected_content) return;
+    host_call(_impl->of(select), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime&) {
+        show_choice(&br, select);
+        return true;
+    });
+}
+
 void JsEngine::form_was_reset(Node* form) {
     if (!form) return;
     host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        const NodeRef form_ref(form);
         reset_outputs(&br, form);
-        if (!br.has_custom_controls) return true;
+        if (form_ref) show_choices_of(&br, form);
+        if (!form_ref || !br.has_custom_controls) return true;
         JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_form_was_reset"), JS_UNDEF};
         GcFrame gf{rt.gcTop, roots, 2};
         rt.gcTop = &gf;

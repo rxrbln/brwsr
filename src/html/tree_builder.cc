@@ -379,7 +379,18 @@ Node* TreeBuilder::insert(std::unique_ptr<Node> element, Tag tag, Node::Ns ns) {
     Place p = open.empty() ? Place{doc.root.get(), nullptr} : place(current());
     if (!p.before && open.size() > kMaxDepth) p.parent = content_of(open[kMaxDepth - 1].node);
     Node* n = insert_at(p, std::move(element));
+    if (tag == Tag::option_) {
+        note_option();
+        option = NodeRef(n);
+    }
     open.push_back({n, tag, ns});
+    if (tag == Tag::other && n->tag == "selectedcontent") {
+        const auto select = std::find_if(open.rbegin(), open.rend(), [](const Open& o) { return o.tag == Tag::select_; });
+        const Node* const chosen = select == open.rend() ? nullptr : select->node->selected_option();
+        if (chosen && !is_open(chosen))
+            for (Node* place : select->node->selected_contents())
+                if (place == n) show_option(*chosen, *n);
+    }
     if (noting && tag == Tag::other && ns == Node::Ns::Html && n->connected && doc.defined_custom_elements.contains(n->tag)) met_custom = true;
     if (form && ns == Node::Ns::Html && Tags::form_controls.has(tag)) note_form(n);
     return n;
@@ -416,6 +427,23 @@ void TreeBuilder::note_form(Node* control) {
     if (control->has_attr_lower("form") || has_open(Tag::template_)) return;
     for (const Node* n = control->parent; n; n = n->parent) if (n == form) return;
     associate_form(*control, *form);
+}
+
+// 4.10.10 "maybe clone an option into selectedcontent"
+void TreeBuilder::note_option() {
+    const Node* const n = option.get();
+    if (n && is_open(n)) return;
+    option = NodeRef();
+    if (!n || !doc.has_selected_content) return;
+    Node* select = n->parent;
+    while (select && !(select->is_element() && select->tag == "select")) select = select->parent;
+    if (!select || !n->option_selected()) return;
+    for (Node* place : select->selected_contents()) show_option(*n, *place);
+}
+
+void TreeBuilder::show_option(const Node& chosen, Node& place) {
+    while (!place.children.empty()) stand_ins.push_back(place.remove_child(place.children.back().get()));
+    for (const auto& ch : chosen.children) note(place.append_child(doc.clone(*ch, true)));
 }
 
 void TreeBuilder::open_head() {
@@ -573,6 +601,7 @@ TreeBuilder::Text TreeBuilder::start_tag(std::unique_ptr<Node> element, bool sel
         if (foreign && !start_foreign(t)) return t.text;
     }
     while (start_in_mode(t)) {}
+    if (option) note_option();
     return t.text;
 }
 
@@ -1007,6 +1036,7 @@ void TreeBuilder::end_tag(std::string_view name) {
     const Tag tag = tag_of(name);
     if (!open.empty() && adjusted_current().ns != Node::Ns::Html && !end_foreign(tag, name)) return;
     while (end_in_mode(tag, name)) {}
+    if (option) note_option();
 }
 
 bool TreeBuilder::end_foreign(Tag tag, std::string_view name) {
@@ -1319,6 +1349,9 @@ void TreeBuilder::end() {
     if (mode == Mode::InHeadNoscript) open.pop_back(), mode = Mode::InHead;
     if (mode == Mode::InHead) open.pop_back(), mode = Mode::AfterHead;
     if (mode == Mode::AfterHead) open_body();
+    if (!option) return;
+    open.clear();
+    note_option();
 }
 
 } // namespace brwsr

@@ -491,6 +491,7 @@ public:
     bool dispatch_window_event(std::string_view event_type);
     // For performance.timing of the page or a frame: a step of the load now, or before them "reload" or "back_forward"
     void page_step(std::string_view step, Node* iframe = nullptr);
+    void choice_changed(Node* select); // the user took another option
     void form_was_reset(Node* form); // tells its custom elements
     void change_attribute(Node* n, std::string_view name, const std::string_view* value); // as by a script; null removes it
     // Call after the host itself inserted or removed nodes: updates the live collections scripts hold

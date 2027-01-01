@@ -916,6 +916,18 @@ std::vector<Node*> Node::select_options() const {
     return out;
 }
 
+std::vector<Node*> Node::selected_contents() const {
+    std::vector<Node*> out;
+    if (has_attr_lower("multiple")) return out;
+    walk_nodes(const_cast<Node*>(this), false, [&](Node* n) {
+        if (n == this) return true;
+        const bool shows = is_tag(*n, "selectedcontent");
+        if (shows) out.push_back(n);
+        return !shows && n->is_element() && n->tag != "option" && n->tag != "select";
+    });
+    return out;
+}
+
 // Selectedness of the options of a <select> (HTML 4.10.7 and 4.10.10)
 namespace {
 bool own_selectedness(const Node& option) {
@@ -1584,6 +1596,36 @@ void Document::adopt(Node* subtree) {
     walk_nodes(subtree, true, [this](Node* n) { adopt_one(n); });
 }
 
+std::unique_ptr<Node> Document::clone(const Node& src, bool deep, const std::function<void(const Node&, Node&)>& each) {
+    const auto copy_one = [&](const Node& from) {
+        auto copy = std::make_unique<Node>();
+        copy->type = from.type;
+        copy->tag = from.tag;
+        copy->ns = from.ns;
+        copy->text = from.text;
+        copy->attrs = from.attrs;
+        copy->script_started = from.script_started;
+        adopt(copy.get());
+        if (each) each(from, *copy);
+        if (copy->is_element() && defined_custom_elements.count(copy->tag)) copy->custom_defined = true;
+        return copy;
+    };
+    auto top = copy_one(src);
+    std::vector<std::pair<const Node*, Node*>> work;
+    if (deep) work.emplace_back(&src, top.get());
+    while (!work.empty()) {
+        const auto [from, to] = work.back();
+        work.pop_back();
+        if (from->is_element() && from->tag == "template" && from->template_content) {
+            to->template_content = copy_one(*from->template_content);
+            to->template_content->template_host = to;
+            work.emplace_back(from->template_content.get(), to->template_content.get());
+        }
+        for (const auto& ch : from->children) work.emplace_back(ch.get(), to->append_child(copy_one(*ch)));
+    }
+    return top;
+}
+
 void Document::adopt_one(Node* n) {
     Document* old = n->owner_doc;
     if (old == this) return;
@@ -1601,6 +1643,7 @@ void Document::adopt_one(Node* n) {
     LivePoints::give(*n, points);
     if (n->iframe_doc) n->iframe_doc->join_page(*this);
     if (n->iframe_doc || (n->is_element() && n->tag == "iframe")) _has_iframes = true;
+    if (n->is_element() && n->tag == "selectedcontent") has_selected_content = true;
     note_loose_image(n);
 }
 

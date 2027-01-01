@@ -11501,11 +11501,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
             _open_select_hover = -1;
             _dirty_chrome = true;
             if (idx != prev_idx) {
-                sel->select_option_index(idx);
-                sel->owner_doc->mark_dirty();
-                _js.dispatch_input_event(sel, "input", DomInputEvent{"", "insertReplacementText"});
-                if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
-                commit_change(sel);
+                choose_option(sel, idx);
             }
             _mousedown_node = nullptr;
             return;
@@ -12213,6 +12209,15 @@ void Browser::reset_form(NodeRef form) {
     _doc->mark_dirty();
 }
 
+// The user takes another option of a <select>
+void Browser::choose_option(NodeRef select, int index) {
+    select->select_option_index(index);
+    select->owner_doc->mark_dirty();
+    _js.choice_changed(select);
+    _js.dispatch_input_event(select, "input", DomInputEvent{"", "insertReplacementText"});
+    if (!has_pending_navigation()) commit_change(select);
+}
+
 // The user is done with a new value
 void Browser::commit_change(NodeRef control) {
     if (!control) return;
@@ -12520,10 +12525,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             _open_select_hover = -1;
             _dirty_chrome = true;
             if (idx != prev_idx) {
-                sel->select_option_index(idx);
-                sel->owner_doc->mark_dirty();
-                _js.dispatch_input_event(sel, "input", DomInputEvent{"", "insertReplacementText"});
-                commit_change(sel);
+                choose_option(sel, idx);
             }
             return;
         }
@@ -12595,10 +12597,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 int cur = foc->selected_option_index();
                 int next = std::clamp(cur + (ev.key == KeyCode::Down ? 1 : -1), 0, static_cast<int>(opts.size()) - 1);
                 if (next != cur) {
-                    foc->select_option_index(next);
-                    foc->owner_doc->mark_dirty();
-                    _js.dispatch_input_event(foc, "input", DomInputEvent{"", "insertReplacementText"});
-                    commit_change(foc);
+                    choose_option(foc, next);
                 }
                 return;
             }

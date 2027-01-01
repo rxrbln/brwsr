@@ -382,6 +382,7 @@ struct Node {
     bool is_custom_control() const { return custom && custom->in_form; }
     void set_custom_states(std::vector<std::string> states);
     std::vector<Node*> select_options() const; // of a <select>, at any depth
+    std::vector<Node*> selected_contents() const; // the <selectedcontent> elements that show the choice of a <select>
     Node* selected_option() const;
     bool option_selected() const;
     void set_option_selected(bool on);
@@ -451,6 +452,7 @@ struct Document {
     mutable bool _id_map_valid = false;
     bool leaving = false; // its scripts hear that it goes away
     bool _has_iframes = false;
+    bool has_selected_content = false; // or had: a <selectedcontent>
     mutable bool _base_known = false; // _base is current; cleared when a <base> or its href changes
     mutable Node* _base = nullptr;
     mutable bool _title_known = false; // the same for the first <title>
@@ -556,6 +558,8 @@ struct Document {
     // Takes over an inclusive subtree (shadow and template content too). Nodes from the same page
     // keep their ids, all others get new ones. Inserting into an owned tree adopts implicitly.
     void adopt(Node* subtree);
+    // A copy that belongs to this document; `each` gets every node and its copy
+    std::unique_ptr<Node> clone(const Node& src, bool deep, const std::function<void(const Node&, Node&)>& each = {});
     // Inverse of adopt() for one node: clears id, owner and table slot.
     void release(Node* n);
     // Makes this document a frame of `page`: its nodes get ids that are unique across the page.

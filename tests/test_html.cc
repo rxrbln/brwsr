@@ -61,6 +61,14 @@ void test_trees() {
     CHECK(body("<button>a<button>b", "<button>a</><button>b</>"));
     CHECK(body("<pre>\n\na</pre><textarea>\nb</textarea>", "<pre>\na</><textarea>b</>"));
     CHECK(body("<select><option>1<option>2<optgroup><option>3</select>4", "<select><option>1</><option>2</><optgroup><option>3</></></>4"));
+    // The cases of html5lib for <selectedcontent>, and a tag that stays open inside of it
+    const auto shown = [](const char* html, const std::string& want) { return body(html, ("<select><button><selectedcontent>" + want).c_str()); };
+    CHECK(shown("<select><button><selectedcontent></button><option>X", "X</></><option>X</></>"));
+    CHECK(shown("<select><button><selectedcontent></button><option>x<i>i<b>ib</i>b", "x<i>i<b>ib</></><b>b</></></><option>x<i>i<b>ib</></><b>b</></></>"));
+    CHECK(shown("<select><button><selectedcontent></button><option>X<option>Y", "X</></><option>X</><option>Y</></>"));
+    CHECK(shown("<select><button><selectedcontent></button><option>X<option selected>Y", "Y</></><option>X</><option>Y</></>"));
+    CHECK(body("<select><option>X</option><button><selectedcontent>", "<select><option>X</><button><selectedcontent>X</></></>"));
+    CHECK(shown("<select><button><selectedcontent><i>a</button><option>X</select>b", "X</></><i><option>X</></></><i>b</>"));
     CHECK(body("<plaintext>a</plaintext><b>", "<plaintext>a</plaintext><b></>"));
     CHECK(body("<image src=a>", "<img></>"));
 }

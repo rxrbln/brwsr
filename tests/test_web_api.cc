@@ -552,6 +552,40 @@ o.push(m.options.length, m.selectedOptions.length, m.innerHTML); const k=documen
     CHECK(p.expect("o.join('|')", R"(0a1000|1b0100|3d0001|0a1000|1b0100|false|b|0c10|1d01|2|2|<div><option selected="">x</option></div><optgroup></optgroup><optgroup id="i"><option selected="">y</option></optgroup>|2|1|2)"));
 }
 
+// HTML 4.10.7: <selectedcontent> shows a copy of the choice
+void test_selected_content() {
+    Page p("<form id=f><select id=s><button><selectedcontent id=c>old</selectedcontent></button><option><i>1</i>a</option><div><option>b</option></div><option>c</option></select></form>");
+    p.eval(R"JS(var o = []; const mo = new MutationObserver(() => {}), st = (n) => o.push(n + '=' + c.innerHTML + '/' + mo.takeRecords().map(r => r.addedNodes.length + '-' + r.removedNodes.length).join());
+        st('parsed'); mo.observe(c, { childList: true }); s.value = 'b'; st('value'); s.selectedIndex = 2; st('index'); s.options[1].selected = true; st('selected'); f.reset(); st('reset');
+        s.options[0].text = 'new'; st('text'); s.selectedIndex = -1; st('none'); s.value = 'zz'; st('unknown'); s.value = 'b'; st('b');)JS");
+    CHECK(p.expect("o.join('|')", "parsed=<i>1</i>a/|value=b/1-2|index=c/1-1|selected=b/1-1|reset=<i>1</i>a/2-1|text=<i>1</i>a/|none=/0-2|unknown=/|b=b/1-0"));
+    // What the tree tells comes in a microtask
+    p.eval("o = []; s.options[1].remove(); st('removed');");
+    CHECK(p.expect("st('later'); o.join('|')", "removed=b/|later=new/"));
+    p.eval("s.options[1].setAttribute('selected', ''); s.multiple = true;");
+    CHECK(p.expect("c.innerHTML", "new"));
+    p.eval("s.multiple = false;");
+    CHECK(p.expect("c.innerHTML", "c"));
+    // New elements show it at once
+    p.eval(R"JS(o = []; const now = () => o.push(s.querySelector('selectedcontent').innerHTML);
+        s.innerHTML = '<button><selectedcontent></selectedcontent></button><option>x<option selected>y'; now();
+        s.insertAdjacentHTML('beforeend', '<option selected>z'); now();
+        s.querySelector('selectedcontent').outerHTML = '<selectedcontent>q</selectedcontent><selectedcontent><selectedcontent></selectedcontent></selectedcontent>'; now(); o.push(s.querySelector('button').innerHTML);
+        const d = document.createElement('div'), n = document.createElement('option'); n.textContent = 'n'; n.selected = true; d.append(n); s.append(d); now();
+        const k = document.createElement('select'); k.innerHTML = '<option>1<option>2'; const b = document.createElement('button'), sc = document.createElement('selectedcontent'); k.append(b); b.append(sc);
+        o.push(sc.textContent); k.value = '2'; o.push(sc.textContent); sc.textContent = ''; document.body.append(k); o.push(sc.textContent, sc.constructor.name);)JS");
+    CHECK(p.expect("o.join('|')", "y|z|z|<selectedcontent>z</selectedcontent><selectedcontent>z</selectedcontent>|n||2|2|HTMLSelectedContentElement"));
+}
+
+// DOM 4.2.6: one record, and nothing is lost if the new children cannot be there
+void test_replace_children() {
+    Page p("<p id=q>k</p>");
+    p.eval(R"JS(var o = []; const d = document.createElement('div'), mo = new MutationObserver(() => {}), st = () => o.push(d.innerHTML + ' ' + mo.takeRecords().map(r => r.addedNodes.length + '-' + r.removedNodes.length).join());
+        d.append('a', 'b'); mo.observe(d, { childList: true }); d.replaceChildren('x', document.createElement('b'), 'y'); st(); d.replaceChildren(d.firstChild); st(); d.replaceChildren(q); st(); o.push(document.body.children.length);
+        d.replaceChildren(); d.replaceChildren(); st(); d.append('k'); try { d.replaceChildren('q', d); } catch (e) { o.push(e.name); } try { d.replaceChildren(d); } catch (e) { o.push(e.name); } o.push(d.innerHTML);)JS");
+    CHECK(p.expect("o.join('|')", "x<b></b>y 3-2|x 1-3|<p id=\"q\">k</p> 1-1|0| 0-1|HierarchyRequestError|HierarchyRequestError|k"));
+}
+
 void test_select() {
     Page p("<html><body><form id=f><select id=s name=s><option disabled>x</option><option value=a>A</option><optgroup><option value=b>B</option></optgroup></select>"
            "<select id=m name=m multiple><option selected>1</option><option>2</option><option selected>3</option></select>"
@@ -1485,6 +1519,8 @@ void run_web_api_tests() {
     test_interface_tags();
     test_select();
     test_options_inside_elements();
+    test_selected_content();
+    test_replace_children();
     test_checked_state();
     test_input_values();
     test_retargeting();
