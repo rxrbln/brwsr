@@ -512,7 +512,7 @@ private:
     bool start_script_fetch(const Document::InsertedScript& script, Document& doc, uint32_t frame);
     bool run_arrived_scripts();
     bool run_arrived_script(const PendingScript& script);
-    void await_scripts(int64_t budget_ms);
+    void await_fetches(int64_t budget_ms, bool scripts = true);
     void run_scripts(Node* node, bool blocking_only = false); // those that the parser waits for, or all
     void open_document(std::unique_ptr<Document> doc, Encoding encoding);
     void show_preview(std::string_view html, Encoding encoding);
@@ -1114,6 +1114,7 @@ private:
         uint32_t frame = 0;      // the <iframe> that shows it, 0 for the page
         uint32_t js_node_id = 0; // non-zero for async JS HTMLImageElement.src loads
         bool delays_load = true; // the load event of the document; not if loading=lazy
+        int64_t since = 0;
     };
     // A script that no parser waits for. It runs once it is there; with in_order after those before it in its document
     struct PendingScript {
