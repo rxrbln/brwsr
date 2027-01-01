@@ -175,7 +175,7 @@ Color color_or(const ComputedStyle& st, std::string_view prop, Color other) {
 bool is_push_button(const Node& n) {
     if (n.tag == "button") return true;
     const std::string_view type = n.tag == "input" ? n.attr("type") : std::string_view();
-    return ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset");
+    return ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset") || ascii_ieq(type, "file"); // the button in it
 }
 
 // The own colors of a menu and of a disabled button are for the frames of pages
@@ -192,6 +192,8 @@ bool replaces_frame(const LayoutBox& box) {
     return n && n->is_element() && !box.generated && !box.style.appearance_none && (input_of_type(*n, "checkbox") || input_of_type(*n, "radio") || input_of_type(*n, "range"));
 }
 
+Rect color_well(const Rect& c) { return {c.x + 2.0f, c.y + 4.0f, std::max(0.0f, c.w - 4.0f), std::max(0.0f, c.h - 8.0f)}; }
+
 void paint_form_control(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
     const Node* n = box.node;
     if (!n || !n->is_element() || box.generated || box.border_box.empty()) return;
@@ -199,6 +201,14 @@ void paint_form_control(const LayoutBox& box, std::vector<DrawCmd>& out, float o
     const Color accent = color_or(st, "accent-color", st.dark ? Color::rgb(153, 200, 255) : Color::rgb(0, 117, 255));
     if (input_of_type(*n, "range")) return paint_slider(box, *n, accent, out, op);
     if (replaces_frame(box)) return paint_check(*n, box.border_box, st.dark, accent, out, op);
+    if (input_of_type(*n, "color")) {
+        const Rect well = color_well(box.content_box);
+        if (well.empty()) return;
+        Color shown = Color::black();
+        parse_css_color_with_current(n->get_control_value(), shown, shown);
+        DisplayList::fill_rect_into(out, well, shown, 0.0f, op);
+        return frame(out, well, Color::rgb(119, 119, 119), 0.0f, op);
+    }
     if (n->tag == "progress" || n->tag == "meter") return paint_gauge(box, *n, accent, out, op);
     if (n->tag == "select" && box.border_box.w > 20.0f && !st.appearance_none && n->list_rows() == 0) {
         const float x = box.border_box.x + box.border_box.w - st.border_right - 8.0f, y = std::floor(box.border_box.y + box.border_box.h * 0.5f) + 2.0f;

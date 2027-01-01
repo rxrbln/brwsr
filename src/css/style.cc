@@ -5890,7 +5890,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
             s.custom_props = std::move(custom);
             s.direction = direction;
-            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = s.backdrop_style = nullptr;
+            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = s.backdrop_style = s.file_button_style = nullptr;
             s.has_content = false;
             s.content.clear();
             s.content_parts.reset();
@@ -6279,9 +6279,12 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (fixed(s.min_height)) h = std::max(h, px(s.min_height));
             s.width = Length::px(h * s.aspect_ratio);
         };
+        const auto system_frame = [](const ComputedStyle& s, const std::vector<MatchedDecl>& decls, bool background) {
+            return !s.appearance_none && std::none_of(decls.begin(), decls.end(), [&](const MatchedDecl& m) { return m.origin != 0 && is_frame_prop(m.decl->prop_id, background); });
+        };
         if (has_native_frame(*node)) {
             const bool lines = node->tag == "hr" || node->tag == "iframe";
-            st.native_frame = !st.appearance_none && std::none_of(matched.begin(), matched.end(), [&](const MatchedDecl& m) { return m.origin != 0 && is_frame_prop(m.decl->prop_id, !lines); });
+            st.native_frame = system_frame(st, matched, !lines);
         }
         // No frame of the page around these
         if (node->tag == "input" && !st.appearance_none && (ascii_ieq(node->attr("type"), "checkbox") || ascii_ieq(node->attr("type"), "radio"))) {
@@ -6368,6 +6371,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 finalize_font_list(*ps, env);
                 finalize_ratio(*ps);
                 set_animation_tree(*ps, pdecls);
+                if (pe == PseudoElement::FileButton) ps->native_frame = system_frame(*ps, pdecls, true);
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
                 if (ps->display == Display::None && !keep) return nullptr;
                 if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
@@ -6384,6 +6388,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (node->tag == "input" || node->tag == "textarea") st.placeholder_style = build_pseudo(PseudoElement::Placeholder);
             st.first_letter_style = build_pseudo(PseudoElement::FirstLetter);
             if (node->top_layer) st.backdrop_style = build_pseudo(PseudoElement::Backdrop);
+            if (node->tag == "input" && ascii_ieq(node->attr("type"), "file")) st.file_button_style = build_pseudo(PseudoElement::FileButton);
             if (const auto bar = build_pseudo(PseudoElement::Scrollbar)) {
                 const auto none = [](const Length& l) { return !l.is_auto() && l.value == 0.0f; };
                 st.scrollbar_hidden = bar->display == Display::None || none(bar->width) || none(bar->height);
@@ -6897,7 +6902,7 @@ constexpr std::string_view kUaCss = R"CSS(
         hr { color: gray; border: 1px inset; margin: .5em auto; overflow: hidden; }
         fieldset { margin: 0 2px; border: 2px groove ThreeDFace; padding: .35em .75em .625em; }
         legend { padding: 0 2px; }
-        img, video, canvas, iframe, embed, input { overflow: clip; }
+        img, video, canvas, iframe, embed, input:not([type="range" i], [type="checkbox" i], [type="radio" i]) { overflow: clip; }
         img, video, canvas, iframe, embed { overflow-clip-margin: content-box; }
         progress, meter { display: inline-block; }
         img:-brwsr-no-picture { display: inline; }
@@ -6921,9 +6926,13 @@ constexpr std::string_view kUaCss = R"CSS(
         meter, progress { appearance: auto; }
         input:is([type="file" i], [type="hidden" i], [type="image" i]) { appearance: none; }
         input { padding: 1px 2px; border: 2px inset light-dark(#767676, #858585); background-color: Field; white-space: nowrap; }
-        input[type="search" i], input[type="checkbox" i], input[type="radio" i], input[type="range" i], input[type="color" i], select, button { box-sizing: border-box; }
+        input[type="search" i], input[type="checkbox" i], input[type="radio" i], input[type="color" i], select, button { box-sizing: border-box; }
         button, input:is([type="submit" i], [type="reset" i], [type="button" i]) { box-sizing: border-box; padding: 1px 6px; border: 2px outset ButtonBorder; background-color: ButtonFace; text-align: center; }
         input:is([type="submit" i], [type="reset" i], [type="button" i]) { white-space: pre; }
+        input::file-selector-button { display: inline-block; box-sizing: border-box; margin: 0 4px 0 0; padding: 1px 6px; border: 2px outset ButtonBorder; background-color: ButtonFace; color: ButtonText; font-family: Arial;
+            font-weight: normal; font-style: normal; line-height: normal; letter-spacing: normal; word-spacing: normal; white-space: pre; text-align: center; text-transform: none; text-indent: 0; }
+        input:disabled::file-selector-button { color: light-dark(rgba(16, 16, 16, .3), rgba(255, 255, 255, .3)); background-color: light-dark(rgba(239, 239, 239, .3), rgba(19, 1, 1, .3));
+            border-color: light-dark(rgba(118, 118, 118, .3), rgba(195, 195, 195, .3)); }
         input[type="checkbox" i] { margin: 3px 3px 3px 4px; }
         input[type="radio" i] { margin: 3px 3px 0 5px; }
         input:is([type="checkbox" i], [type="radio" i], [type="image" i], [type="file" i], [type="range" i]) { padding: 0; border: 0; background-color: transparent; }
@@ -6934,6 +6943,7 @@ constexpr std::string_view kUaCss = R"CSS(
         select:is([multiple], [size]:not([size="1"])) { border-radius: 2px; background-color: Field; vertical-align: text-bottom; }
         textarea { font-family: monospace; padding: 2px; border: 1px solid light-dark(#767676, #858585); background-color: Field; white-space: pre-wrap; overflow: auto; }
         :is(input, textarea):disabled { cursor: default; color: light-dark(#545454, #aaa); background-color: light-dark(rgba(239, 239, 239, .3), rgba(59, 59, 59, .3)); border-color: rgba(118, 118, 118, .3); }
+        input:is([type="checkbox" i], [type="radio" i], [type="image" i], [type="file" i], [type="range" i]):disabled { background-color: transparent; }
         :is(button, select, input:is([type="submit" i], [type="reset" i], [type="button" i])):disabled {
             color: light-dark(rgba(16, 16, 16, .3), rgba(255, 255, 255, .3)); background-color: light-dark(rgba(239, 239, 239, .3), rgba(19, 1, 1, .3));
             border-color: light-dark(rgba(118, 118, 118, .3), rgba(195, 195, 195, .3)); }
@@ -7518,6 +7528,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     if (same(a.placeholder_style, b.placeholder_style)) t.placeholder_style = b.placeholder_style;
     if (same(a.first_letter_style, b.first_letter_style)) t.first_letter_style = b.first_letter_style;
     if (same(a.backdrop_style, b.backdrop_style)) t.backdrop_style = b.backdrop_style;
+    if (same(a.file_button_style, b.file_button_style)) t.file_button_style = b.file_button_style;
     t.scrollbar_width = b.scrollbar_width;
     t.scrollbar_hidden = b.scrollbar_hidden;
     if (t == b) return StyleChange::None;

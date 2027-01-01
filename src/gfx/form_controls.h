@@ -16,6 +16,7 @@ bool is_push_button(const Node& n);
 // What the frame of any other control is drawn in
 struct FrameColors { Color fill, line; };
 FrameColors frame_colors(const Node& n, const ComputedStyle& st);
+Rect color_well(const Rect& content); // where an <input type=color> shows its color
 void paint_form_control(const LayoutBox& box, std::vector<DrawCmd>& out, float op);
 
 // A color property with `auto`, in which case or without a value it is `other`

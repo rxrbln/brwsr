@@ -12,6 +12,7 @@
 #include "core/str.h"
 #include "core/text.h"
 #include "core/url.h"
+#include "gfx/form_controls.h"
 #include "gfx/paint.h"
 #include "gfx/svg.h"
 #include "gfx/svg_file.h"
@@ -909,11 +910,11 @@ struct LayoutCtx {
         std::unique_ptr<Node> node{}; // empty if it is inside of another one
         ComputedStyle style{};
         const Node* owner = nullptr;
-        enum Which : uint8_t { Before, After, Letter, Backdrop, Text, Picture } which = Before;
+        enum Which : uint8_t { Before, After, Letter, Backdrop, Text, Picture, FileButton, FileName } which = Before;
         std::vector<const Node*> parts{}; // text nodes of the page that are one item
     };
     mutable std::unordered_map<const Node*, StandIn> stand_ins{};
-    mutable std::unordered_map<const Node*, const Node*> stand_in_of[6]{}; // [which]
+    mutable std::unordered_map<const Node*, const Node*> stand_in_of[8]{}; // [which]
 
     const StandIn* stand_in(const Node* n) const {
         if (stand_ins.empty() || !n) return nullptr;
@@ -928,7 +929,7 @@ struct LayoutCtx {
         StandIn s;
         s.node = std::make_unique<Node>();
         s.node->type = NodeType::Element;
-        s.node->tag = which == StandIn::After ? "::after" : which == StandIn::Before ? "::before" : which == StandIn::Letter ? "::first-letter" : which == StandIn::Picture ? "::picture" : "::backdrop";
+        s.node->tag = which == StandIn::After ? "::after" : which == StandIn::Before ? "::before" : which == StandIn::Letter ? "::first-letter" : which == StandIn::Picture ? "::picture" : which == StandIn::FileButton ? "::file-selector-button" : which == StandIn::FileName ? "::file-name" : "::backdrop";
         s.node->parent = const_cast<Node*>(owner);
         auto add = [&](NodeType type) -> Node& {
             auto n = std::make_unique<Node>();
@@ -985,6 +986,42 @@ struct LayoutCtx {
             st.line_height_px = -1.0f;
         }
         return stand_in_for(img, st, StandIn::Picture, false, {});
+    }
+
+    static bool is_color_field(const Node* n) { return n->is_element() && n->tag == "input" && ascii_ieq(n->attr("type"), "color"); }
+    static bool is_file_field(const Node* n) { return n->is_element() && n->tag == "input" && ascii_ieq(n->attr("type"), "file"); }
+
+    // HTML 15.5.9: a button and the name of the file
+    void add_file_parts(const Node* field, std::vector<const Node*>& out) const {
+        const ComputedStyle& own = style_of(field);
+        const bool item = is_flex_or_grid(own.display), many = field->has_attr("multiple");
+        if (own.file_button_style && own.file_button_style->display != Display::None)
+            out.push_back(stand_in_for(field, *own.file_button_style, StandIn::FileButton, item, many ? "Choose files" : "Choose file"));
+        ComputedStyle st;
+        inherit_style(st, own);
+        st.display = Display::Inline;
+        out.push_back(stand_in_for(field, st, StandIn::FileName, item, "No file chosen"));
+    }
+
+    // Takes letters out of the middle of the name until it fits
+    void fit_file_name(LayoutBox& box) const {
+        const float end = box.content_box.x + box.content_box.w;
+        for (InlineRun& run : box.inline_runs) {
+            const StandIn* s = stand_in(run.node);
+            if (!s || s->which != StandIn::FileName || run.rect.x + run.rect.w <= end + 0.5f) continue;
+            std::vector<size_t> at; // where the letters begin
+            for (size_t i = 0; i < run.text.size(); ++i) if ((static_cast<uint8_t>(run.text[i]) & 0xC0u) != 0x80u) at.push_back(i);
+            const std::string whole = std::move(run.text);
+            at.push_back(whole.size());
+            const auto with = [&](size_t n) { return whole.substr(0, at[(n + 1) / 2]) + "\xE2\x80\xA6" + whole.substr(at[at.size() - 1 - n / 2]); };
+            size_t few = 0, many = at.size() - 1;
+            while (many - few > 1) {
+                const size_t n = (few + many) / 2;
+                (measure_text_spaced(with(n), s->style) <= end - run.rect.x ? few : many) = n;
+            }
+            run.text = with(few);
+            run.rect.w = measure_text_spaced(run.text, s->style);
+        }
     }
 
     void add_stand_in(const Node* owner, const ComputedStyle* pst, bool after, std::vector<const Node*>& out) const {
@@ -1323,6 +1360,7 @@ struct LayoutCtx {
         const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
         const bool closed = parent->is_element() && parent->tag == "details" && !parent->has_attr("open"); // shows the summary only
         bool summary = false;
+        if (is_file_field(parent)) add_file_parts(parent, out);
         for (const auto& ch : children) {
             if (!ch->is_element() && !ch->is_text()) continue;
             if (closed && (summary || !ch->is_element() || ch->tag != "summary")) continue;
@@ -1717,6 +1755,8 @@ struct LayoutCtx {
         const std::string* shown = b.style.svg.find("display");
         const bool flow = !is_flex_or_grid(b.style.display) && b.style.display != Display::Table && !(shown && *shown == "inline-table");
         if (!control && flow && has_scroll_overflow(b.style)) return bottom;
+        if (control && ascii_ieq(n->attr("type"), "range") && n->tag == "input") return b.mar_t + b.border_box.h;
+        if (control && is_color_field(n)) return color_well(b.content_box).y + color_well(b.content_box).h - b.border_box.y + b.mar_t;
         if (find_baseline(b, flow, y)) return y - b.border_box.y + b.mar_t;
         if (control && n->tag != "button" && !ascii_ieq(n->attr("type"), "checkbox") && !ascii_ieq(n->attr("type"), "radio")) {
             const FontMetrics m = metrics_of(style_of(n));
@@ -3372,10 +3412,10 @@ struct LayoutCtx {
             }
             return clamp_intrinsic_w(node, st, sw + pad, pad, max_w, unconstrained, depth > 0);
         }
-        if (node->is_element() && (node->tag == "input" || node->tag == "select")) {
+        if (node->is_element() && (node->tag == "input" || node->tag == "select") && !(is_checkbox(node) && st.appearance_none)) {
             std::string_view type = node->attr("type");
-            if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox")))
-                return clamp_intrinsic_w(node, st, st.appearance_none ? pad : kCheckSize, pad, max_w, unconstrained, depth > 0);
+            if (is_checkbox(node) && !st.appearance_none) return clamp_intrinsic_w(node, st, kCheckSize, pad, max_w, unconstrained, depth > 0);
+            if (is_file_field(node)) return clamp_intrinsic_w(node, st, std::ceil(34.0f * measure_text_spaced("0", st)) + pad, pad, max_w, unconstrained, depth > 0); // as in other browsers
             if (is_input_button(node)) {
                 return clamp_intrinsic_w(node, st, measure_text_spaced(apply_text_transform(button_label(node), st.text_transform), st) + len(st.text_indent, 0.0f, st.font_size) + pad, pad, max_w, unconstrained, depth > 0);
             }
@@ -6766,6 +6806,8 @@ struct LayoutCtx {
 
         std::vector<DeferredOof> deferred_out_of_flow;
         bool pseudos_placed = false; // those out of flow
+        const bool slider = node->is_element() && node->tag == "input" && ascii_ieq(node->attr("type"), "range");
+        const bool has_flow = is_checkbox(node) || slider || is_file_field(node); // other fields show their text only
         float lines_h = 0.0f; // of the text in a <textarea>, which is as high as its rows
         if (node->is_element() && node->tag == "svg") {
             float iw = 0, ih = 0;
@@ -6793,16 +6835,9 @@ struct LayoutCtx {
             }
             box->content_box.h = h;
             }();
-        } else if (node->is_element() && !(st.appearance_none && is_checkbox(node)) && (node->tag == "input" || node->tag == "textarea" || node->tag == "select")) {
+        } else if (node->is_element() && !has_flow && (node->tag == "input" || node->tag == "textarea" || node->tag == "select")) {
             [&]() NOINLINE_LAMBDA {
-            std::string_view type = node->attr("type");
-            if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox"))) {
-                box->border_box.w = box->content_box.w = st.width.is_auto() && !has_forced_w ? forced_width_clamp(node, kCheckSize, st, containing_w) : border_w;
-                box->content_box.h = kCheckSize;
-            } else if (node->tag == "input" && ascii_ieq(type, "range")) {
-                // HTML5 §4.10.5.1.13 Range state: track + thumb painted in paint.cc; no text runs
-                box->content_box.h = 16.0f;
-            } else if (node->tag == "select") {
+            if (node->tag == "select") {
                 const int rows = node->list_rows();
                 const bool menu = rows == 0 && !st.appearance_none;
                 const float lh = menu || rows > 0 ? normal_line_height(metrics_of(st)) : line_height_of(st);
@@ -6835,6 +6870,10 @@ struct LayoutCtx {
                 box->content_box.h = rows > 0 ? row_h * static_cast<float>(rows) : lh + (menu ? 2.0f : 0.0f);
             } else {
                 if (is_input_button(node)) return layout_button_text(*box, node, content_x, content_y, content_w);
+                if (is_color_field(node)) {
+                    box->content_box.h = line_height_of(st);
+                    return;
+                }
                 const bool area = node->tag == "textarea";
                 const FieldText field(*node, st, fonts, content_w);
                 const ComputedStyle& shown = field.style();
@@ -7019,11 +7058,15 @@ struct LayoutCtx {
             pseudos_placed = true;
         }
 
+        if (slider) box->content_box.h = 16.0f;
+        else if (is_checkbox(node) && !st.appearance_none) box->content_box.h = kCheckSize;
+        else if (is_file_field(node)) fit_file_name(*box);
+
         if (st.container_type == ContainerType::Size && !is_control(node) && !replaced(node)) box->content_box.h = 0.0f; // as if it was empty
         const float natural_h = box->content_box.h;
         finish_height(*box, containing_h, forced_border_h, fills ? child_ch : 0.0f);
         if (lines_h > 0.0f) box->flow_h = lines_h;
-        if (is_control(node) && !is_checkbox(node) && !is_flex_or_grid(st.display) && box->content_box.h != natural_h) {
+        if (is_control(node) && !is_checkbox(node) && !is_file_field(node) && !is_flex_or_grid(st.display) && box->content_box.h != natural_h) {
             center_content(*box, natural_h, deferred_out_of_flow);
         }
 

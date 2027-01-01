@@ -416,6 +416,7 @@ enum class PseudoElement : uint8_t {
     Placeholder,
     FirstLetter,
     Backdrop,
+    FileButton, // ::file-selector-button
     Scrollbar, // ::-webkit-scrollbar
     Slotted,
     Other,

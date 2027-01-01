@@ -60,8 +60,10 @@ struct ClipEntry {
 
 bool box_clip_rect(const LayoutBox& box, Rect& out_pb, CornerRadii& out_radii) {
     const auto& st = box.style;
-    const bool is_form_clip = (box.node && box.node->is_element() &&
-                               (box.node->tag == "input" || box.node->tag == "textarea" || box.node->tag == "select"));
+    const auto of_type = [&](const char* type) { return ascii_ieq(box.node->attr("type"), type); };
+    const bool is_form_clip = box.node && box.node->is_element() &&
+                              (box.node->tag == "textarea" || box.node->tag == "select" ||
+                               (box.node->tag == "input" && !of_type("checkbox") && !of_type("radio") && !of_type("range")));
     // CSS Overflow L3 §3.1: `overflow-x: clip` with `overflow-y: visible` (and vice versa)
     // clips ONLY the clipped axis, leaving the visible axis unclipped. Scroll-container values
     // (`hidden`/`scroll`/`auto`) already compute the opposite axis to `auto`/`hidden` in style.cc.

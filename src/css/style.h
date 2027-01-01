@@ -845,6 +845,7 @@ struct ComputedStyle {
     std::shared_ptr<ComputedStyle> after_style;
     std::shared_ptr<ComputedStyle> placeholder_style, first_letter_style; // when a rule is for it
     std::shared_ptr<ComputedStyle> backdrop_style; // of an element in the top layer
+    std::shared_ptr<ComputedStyle> file_button_style; // of an <input type=file>
 
     ScrollbarWidth scrollbar_width = ScrollbarWidth::Auto;
     bool scrollbar_hidden = false; // by ::-webkit-scrollbar

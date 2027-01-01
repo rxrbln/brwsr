@@ -92,9 +92,48 @@ void test_generated_content() {
     }
 }
 
+std::string shown_texts(Browser& b) {
+    std::string out;
+    for (const DrawCmd& c : b.display_list().cmds) if (c.op == DrawOp::Text) out += c.text + "|";
+    return out;
+}
+
+// A file field shows a button, which pages can style, and the name; check boxes and sliders show inline ::before and ::after
+void test_fields_with_contents() {
+    Browser b(600, 400, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px sans-serif}p{margin:0;height:50px}input{margin:0}#b{padding:0 2px}#b,#n{font:13.3333px Arial}#n{position:absolute}
+.s::file-selector-button{border:0;background:#0000ff;padding:8px 16px;margin-right:16px}.g::before{content:"BA"}</style>
+<p><input type=file id=f><p><input type=file id=m multiple style="width:125px"><p><input type=file class=s id=s><p><input type=file class=g style="width:400px">
+<p><input type=checkbox class=g id=c style="margin-right:9px"><input type=checkbox class=g id=d style="appearance:none"><input type=range class=g id=r><b id=n>BA</b>
+<p><input type=color id=k value=#00ff00 style="display:block"><input type=range id=q style="border:1px solid">)_", Url::parse("https://controls.test/"));
+    b.update();
+    b.render_software();
+    const std::string texts = shown_texts(b);
+    const std::string wanted = "No file chosen|Choose file|N\xE2\x80\xA6n|Choose files|No file chosen|Choose file|BA|No file chosen|Choose file|BA|BA|BA|BA|"; // as painted, buttons last
+    CHECK(texts == wanted);
+    if (texts != wanted) std::fprintf(stderr, "  got:  %s\n", texts.c_str());
+    std::string out, err;
+    b.js_engine().eval(R"_((() => { const size = e => e.offsetWidth + 'x' + e.offsetHeight, css = getComputedStyle(s, '::file-selector-button');
+        return [size(f), size(m), size(s), size(c), Math.abs(d.getBoundingClientRect().width - n.getBoundingClientRect().width) < .1, size(r), size(k), size(q),
+                css.display, css.padding, css.marginRight, css.backgroundColor, CSS.supports('selector(::file-selector-button)')].join(' ') })())_", &out, &err);
+    const std::string want = "253x21 125x21 253x31 13x13 true 129x16 50x27 131x18 inline-block 8px 16px 16px rgb(0, 0, 255) true";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", out.c_str(), want.c_str());
+    const auto at = [&](int x, int y) {
+        const uint8_t* c = b.software_renderer().pixels() + (static_cast<size_t>(y) * 600u + static_cast<size_t>(x)) * 4u;
+        return (c[0] << 16) | (c[1] << 8) | c[2];
+    };
+    CHECK(at(6, 104) == 0x0000ff && at(20, 2) == 0xefefef && at(200, 2) == 0xffffff);
+    bool over = false; // what does not fit into the small box is shown beside it
+    for (int y = 200; y < 216; ++y) for (int x = 0; x < 18; ++x) over = over || (x > 13 && at(x, y) != at(599, 0));
+    CHECK(over);
+    CHECK(at(5, 262) == 0x777777 && at(6, 262) == 0x00ff00 && at(43, 262) == 0x00ff00 && at(4, 262) == 0xefefef && at(46, 262) == 0xefefef && at(25, 255) == 0xefefef); // the color as in Chromium
+}
+
 } // namespace
 
 void run_form_control_tests() {
     test_native_controls();
     test_generated_content();
+    test_fields_with_contents();
 }

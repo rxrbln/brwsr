@@ -1968,6 +1968,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 }
                 if (!st_ptr) return false;
                 box = nullptr;
+            } else if ((ascii_ieq(pseudo, "::file-selector-button") || ascii_ieq(pseudo, "::-webkit-file-upload-button")) && base_st->file_button_style) {
+                st_ptr = base_st->file_button_style.get();
+                box = nullptr;
             } else if (ascii_ieq(pseudo, "::backdrop") && base_st->backdrop_style) {
                 st_ptr = base_st->backdrop_style.get();
                 box = nullptr;
@@ -4576,7 +4579,7 @@ void Browser::collect_images(const ResourceScope& scope) {
             if (sit != scope.styles->end()) {
                 if (sit->second.display == Display::None) return false;
                 queue_fills(sit->second);
-                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style, sit->second.backdrop_style})
+                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style, sit->second.backdrop_style, sit->second.file_button_style})
                     if (pseudo && pseudo->display != Display::None) queue_fills(*pseudo);
             }
             if (node->tag == "img" || node->tag == "a-img") {
@@ -6265,7 +6268,7 @@ bool Browser::wants_images(const Node* n, const ComputedStyle* old_style, const 
         return s.content_parts && std::any_of(s.content_parts->begin(), s.content_parts->end(), [&](const auto& p) { return missing(p.url); });
     };
     if (any(st)) return true;
-    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.backdrop_style}) if (*pseudo && (*pseudo)->display != Display::None && any(**pseudo)) return true;
+    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.backdrop_style, &st.file_button_style}) if (*pseudo && (*pseudo)->display != Display::None && any(**pseudo)) return true;
     return false;
 }
 
@@ -10034,24 +10037,7 @@ void Browser::paint_modern_input_widgets(std::vector<DrawCmd>& dst) const {
             std::string_view type = box->node->attr("type");
             const Rect& bb = box->border_box;
             const Rect& cb = box->content_box;
-            if (ascii_ieq(type, "color") && bb.w >= 12.0f && bb.h >= 10.0f) {
-                Color sw = Color::black();
-                parse_hex_rgb(box->node->get_control_value(), sw);
-                const float pad = 3.0f;
-                const float sh = std::max(6.0f, bb.h - pad * 2.0f);
-                const float sw_w = (bb.w >= 86.0f) ? std::min(22.0f, sh + 4.0f) : std::max(6.0f, bb.w - pad * 2.0f);
-                Rect sr = (bb.w >= 86.0f)
-                              ? Rect{bb.x + bb.w - sw_w - pad - 1.0f, bb.y + pad, sw_w, sh}
-                              : Rect{bb.x + pad, bb.y + pad, sw_w, sh};
-                DisplayList::fill_rect_into(dst, sr, sw, 3.0f);
-                DrawCmd b;
-                b.op = DrawOp::BorderRect;
-                b.rect = sr;
-                b.radius = 3.0f;
-                b.bt = b.br = b.bb = b.bl = 1.0f;
-                b.ct = b.cr = b.cb = b.cl = Color::rgba(15, 23, 42, 120);
-                dst.push_back(std::move(b));
-            } else if ((ascii_ieq(type, "date") || ascii_ieq(type, "time")) && bb.w >= 24.0f && bb.h >= 12.0f) {
+            if ((ascii_ieq(type, "date") || ascii_ieq(type, "time")) && bb.w >= 24.0f && bb.h >= 12.0f) {
                 if (box->node->get_control_value().empty() && !cb.empty()) {
                     DrawCmd ph;
                     ph.op = DrawOp::Text;
