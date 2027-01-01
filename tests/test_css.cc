@@ -6896,6 +6896,119 @@ end: rgb(0, 0, 0) rgb(0, 255, 0) rgb(255, 0, 0) rgb(255, 0, 0) rgb(0, 0, 255) rg
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Sizing 4: aspect-ratio with and without auto on pictures, and with which box it counts
+void test_ratio_of_replaced() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;height:60px;width:300px}.g{display:grid;grid-template-columns:60px 60px;width:300px}img,svg,canvas,video,iframe{border:0;vertical-align:top}.p{padding:5px;box-sizing:border-box}</style><section></section>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const I="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'/%3E",G='data:image/gif;base64,R0lGODlhAgABAIAAAAAAAP///yH5BAAAAAAALAAAAAACAAEAAAICBAoAOw==';const o=[],S=document.querySelector('section');
+const E=[`<div></div>`,`<div class=p></div>`,`<img src="${G}">`,`<img>`,`<svg viewBox="0 0 4 1"></svg>`,`<svg width=40 height=20></svg>`,`<canvas width=40 height=20></canvas>`,`<iframe></iframe>`,`<video></video>`];
+const R=['auto','2','1/2','auto 1/2','1/2 auto','0/1','1/0','2/1 1','auto auto','calc(1 + 1)/1','auto 3'],D=['width:30px','height:30px;width:auto','width:30px;max-height:20px;height:auto'];
+return E.flatMap((e,i)=>R.map(r=>i+' '+r+': '+D.map(d=>{S.innerHTML=e;const n=S.firstChild;n.style.cssText=d+';aspect-ratio:'+r+(n.localName=='div'&&/^h/.test(d)?';float:left':'');const b=n.getBoundingClientRect();return [b.width,b.height].map(v=>+v.toFixed(1)).join('x')}).join(' ')+' '+CSS.supports('aspect-ratio',r))).join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(0 auto: 30x0 0x30 30x0 true
+0 2: 30x15 60x30 30x15 true
+0 1/2: 30x60 15x30 30x20 true
+0 auto 1/2: 30x60 15x30 30x20 true
+0 1/2 auto: 30x60 15x30 30x20 true
+0 0/1: 30x0 0x30 30x0 true
+0 1/0: 30x0 0x30 30x0 true
+0 2/1 1: 30x0 0x30 30x0 false
+0 auto auto: 30x0 0x30 30x0 false
+0 calc(1 + 1)/1: 30x15 60x30 30x15 true
+0 auto 3: 30x10 90x30 30x10 true
+1 auto: 30x10 10x30 30x10 true
+1 2: 30x15 60x30 30x15 true
+1 1/2: 30x60 15x30 30x20 true
+1 auto 1/2: 30x50 20x30 30x20 true
+1 1/2 auto: 30x50 20x30 30x20 true
+1 0/1: 30x10 10x30 30x10 true
+1 1/0: 30x10 10x30 30x10 true
+1 2/1 1: 30x10 10x30 30x10 false
+1 auto auto: 30x10 10x30 30x10 false
+1 calc(1 + 1)/1: 30x15 60x30 30x15 true
+1 auto 3: 30x16.7 70x30 30x16.7 true
+2 auto: 30x0 0x30 30x0 true
+2 2: 30x15 60x30 30x15 true
+2 1/2: 30x60 15x30 30x20 true
+2 auto 1/2: 30x60 15x30 30x20 true
+2 1/2 auto: 30x60 15x30 30x20 true
+2 0/1: 30x0 0x30 30x0 true
+2 1/0: 30x0 0x30 30x0 true
+2 2/1 1: 30x0 0x30 30x0 false
+2 auto auto: 30x0 0x30 30x0 false
+2 calc(1 + 1)/1: 30x15 60x30 30x15 true
+2 auto 3: 30x10 90x30 30x10 true
+3 auto: 30x0 0x30 30x0 true
+3 2: 30x15 60x30 30x15 true
+3 1/2: 30x60 15x30 30x20 true
+3 auto 1/2: 30x60 15x30 30x20 true
+3 1/2 auto: 30x60 15x30 30x20 true
+3 0/1: 30x0 0x30 30x0 true
+3 1/0: 30x0 0x30 30x0 true
+3 2/1 1: 30x0 0x30 30x0 false
+3 auto auto: 30x0 0x30 30x0 false
+3 calc(1 + 1)/1: 30x15 60x30 30x15 true
+3 auto 3: 30x10 90x30 30x10 true
+4 auto: 30x7.5 120x30 30x7.5 true
+4 2: 30x15 60x30 30x15 true
+4 1/2: 30x60 15x30 30x20 true
+4 auto 1/2: 30x7.5 120x30 30x7.5 true
+4 1/2 auto: 30x7.5 120x30 30x7.5 true
+4 0/1: 30x7.5 120x30 30x7.5 true
+4 1/0: 30x7.5 120x30 30x7.5 true
+4 2/1 1: 30x7.5 120x30 30x7.5 false
+4 auto auto: 30x7.5 120x30 30x7.5 false
+4 calc(1 + 1)/1: 30x15 60x30 30x15 true
+4 auto 3: 30x7.5 120x30 30x7.5 true
+5 auto: 30x20 60x30 30x15 true
+5 2: 30x20 60x30 30x15 true
+5 1/2: 30x20 15x30 30x20 true
+5 auto 1/2: 30x20 60x30 30x15 true
+5 1/2 auto: 30x20 60x30 30x15 true
+5 0/1: 30x20 60x30 30x15 true
+5 1/0: 30x20 60x30 30x15 true
+5 2/1 1: 30x20 60x30 30x15 false
+5 auto auto: 30x20 60x30 30x15 false
+5 calc(1 + 1)/1: 30x20 60x30 30x15 true
+5 auto 3: 30x20 60x30 30x15 true
+6 auto: 30x15 60x30 30x15 true
+6 2: 30x15 60x30 30x15 true
+6 1/2: 30x60 15x30 30x20 true
+6 auto 1/2: 30x15 60x30 30x15 true
+6 1/2 auto: 30x15 60x30 30x15 true
+6 0/1: 30x15 60x30 30x15 true
+6 1/0: 30x15 60x30 30x15 true
+6 2/1 1: 30x15 60x30 30x15 false
+6 auto auto: 30x15 60x30 30x15 false
+6 calc(1 + 1)/1: 30x15 60x30 30x15 true
+6 auto 3: 30x15 60x30 30x15 true
+7 auto: 30x150 300x30 30x20 true
+7 2: 30x15 60x30 30x15 true
+7 1/2: 30x60 15x30 30x20 true
+7 auto 1/2: 30x60 15x30 30x20 true
+7 1/2 auto: 30x60 15x30 30x20 true
+7 0/1: 30x150 300x30 30x20 true
+7 1/0: 30x150 300x30 30x20 true
+7 2/1 1: 30x150 300x30 30x20 false
+7 auto auto: 30x150 300x30 30x20 false
+7 calc(1 + 1)/1: 30x15 60x30 30x15 true
+7 auto 3: 30x10 90x30 30x10 true
+8 auto: 30x150 300x30 30x20 true
+8 2: 30x15 60x30 30x15 true
+8 1/2: 30x60 15x30 30x20 true
+8 auto 1/2: 30x60 15x30 30x20 true
+8 1/2 auto: 30x60 15x30 30x20 true
+8 0/1: 30x150 300x30 30x20 true
+8 1/0: 30x150 300x30 30x20 true
+8 2/1 1: 30x150 300x30 30x20 false
+8 auto auto: 30x150 300x30 30x20 false
+8 calc(1 + 1)/1: 30x15 60x30 30x15 true
+8 auto 3: 30x10 90x30 30x10 true)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7212,6 +7325,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_ratio_of_replaced();
     test_growing_document();
     test_focus_in_shadow_trees();
     test_dialog_focus();

@@ -489,6 +489,8 @@ struct ComputedStyle {
     int       z_index = 0;
     bool      z_index_auto = true;
     float     aspect_ratio = 0.0f; // width / height, 0 = auto
+    bool      aspect_ratio_auto = false; // the natural ratio comes first, and the ratio is that of the content box
+    bool      ratio_of_border_box() const { return box_sizing == BoxSizing::BorderBox && !aspect_ratio_auto; }
     bool      has_content = false;
     std::string content; // its text
     struct ContentPart {
@@ -531,7 +533,7 @@ struct ComputedStyle {
     bool  border_radius_tr_pct = false;
     bool  border_radius_br_pct = false;
     bool  border_radius_bl_pct = false;
-    float border_spacing = 0.0f;
+    float border_spacing = 0.0f, border_spacing_y = 0.0f;
     bool  border_collapse = false;
     bool  table_layout_fixed = false;
 

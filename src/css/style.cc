@@ -1653,7 +1653,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::OverflowY: reset(&S::overflow_y); break;
     case PropId::ObjectFit: reset(&S::object_fit); break;
     case PropId::ObjectPosition: reset(&S::object_x, &S::object_y); break;
-    case PropId::AspectRatio: reset(&S::aspect_ratio); break;
+    case PropId::AspectRatio: reset(&S::aspect_ratio, &S::aspect_ratio_auto); break;
     case PropId::Clip: reset(&S::clip); break;
     case PropId::ClipPath: reset(&S::clip_path); break;
     case PropId::Filter:
@@ -1749,7 +1749,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         reset(&S::border_radius_bl, &S::border_radius_bl_pct);
         st.sync_border_radius_scalar();
         break;
-    case PropId::BorderSpacing: inherit(&S::border_spacing); break;
+    case PropId::BorderSpacing: inherit(&S::border_spacing, &S::border_spacing_y); break;
     case PropId::BorderCollapse: inherit(&S::border_collapse); break;
     case PropId::TableLayout: reset(&S::table_layout_fixed); break;
     case PropId::Outline:
@@ -2843,6 +2843,41 @@ bool known_keyword(PropId pid, std::string_view val) {
     }
 }
 
+// CSS Sizing 4 5.1: auto || <number> [/ <number>]?; a ratio with 0 is like auto
+bool parse_aspect_ratio(std::string_view val, float& ratio, bool& with_auto) {
+    ratio = 0.0f;
+    with_auto = false;
+    val = trim_view(val);
+    if (ascii_ieq(val, "auto")) return with_auto = true;
+    if (val.size() > 5 && ascii_istarts_with(val, "auto") && is_ascii_space(val[4])) {
+        with_auto = true;
+        val = trim_view(val.substr(5));
+    } else if (val.size() > 5 && ascii_ieq(val.substr(val.size() - 4), "auto") && is_ascii_space(val[val.size() - 5])) {
+        with_auto = true;
+        val = trim_view(val.substr(0, val.size() - 5));
+    }
+    size_t slash = 0;
+    for (int depth = 0; slash < val.size() && (val[slash] != '/' || depth > 0); ++slash) depth += (val[slash] == '(') - (val[slash] == ')');
+    float a = 0.0f, b = 1.0f;
+    if (!parse_number(trim_view(val.substr(0, slash)), a) || a < 0.0f) return false;
+    if (slash < val.size() && (!parse_number(trim_view(val.substr(slash + 1)), b) || b < 0.0f)) return false;
+    if (a > 0.0f && b > 0.0f && std::isfinite(a / b)) ratio = a / b;
+    return true;
+}
+
+// CSS 2.1 17.6.1: one length for both directions, or that between the columns and that between the rows
+bool parse_border_spacing(std::string_view val, float& x, float& y, float fp, float root_font, float vw, float vh) {
+    const auto toks = split_css_tokens(val);
+    if (toks.empty() || toks.size() > 2) return false;
+    Length l[2];
+    for (size_t i = 0; i < toks.size(); ++i)
+        if (!parse_length(toks[i], l[i], fp, root_font, vw, vh) || !is_fixed_size(l[i]) || l[i].unit == Length::Unit::Percent || l[i].calc_pct != 0.0f) return false;
+    if (toks.size() == 1) l[1] = l[0];
+    x = std::max(0.0f, l[0].resolve(0.0f, fp, root_font, vw, vh));
+    y = std::max(0.0f, l[1].resolve(0.0f, fp, root_font, vw, vh));
+    return true;
+}
+
 // CSS Grid 2 7.3: a string for each row; a row of dots or a name is a cell. False if the rows differ in length or an area is no rectangle
 bool parse_grid_areas(std::string_view val, GridAreas& out) {
     std::vector<std::vector<std::string_view>> rows;
@@ -3071,20 +3106,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::AspectRatio: {
-        if (ascii_ieq(val, "auto")) {
-            st.aspect_ratio = 0.0f;
-        } else {
-            size_t sl = 0;
-            for (int depth = 0; sl < val.size() && (val[sl] != '/' || depth > 0); ++sl) depth += (val[sl] == '(') - (val[sl] == ')');
-            if (sl == val.size()) sl = std::string_view::npos;
-            float a = 0.0f, b = 1.0f;
-            if (sl != std::string_view::npos) {
-                if (parse_number(val.substr(0, sl), a) && parse_number(val.substr(sl + 1), b) && a > 0.0f && b > 0.0f)
-                    st.aspect_ratio = a / b;
-            } else if (parse_number(val, a) && a > 0.0f) {
-                st.aspect_ratio = a;
-            }
-        }
+        float ratio = 0.0f;
+        bool with_auto = false;
+        if (!parse_aspect_ratio(val, ratio, with_auto)) break;
+        st.aspect_ratio = ratio;
+        st.aspect_ratio_auto = with_auto;
         break;
     }
     case PropId::Clip: {
@@ -3654,8 +3680,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::BorderCollapse: st.border_collapse = ascii_ieq(val, "collapse"); break;
     case PropId::TableLayout: st.table_layout_fixed = ascii_ieq(val, "fixed"); break;
     case PropId::BorderSpacing: {
-        auto t = split_css_tokens(val);
-        if (!t.empty()) st.border_spacing = parse_px_val(t[0], fp, root_font, vw, vh, 0.0f);
+        float x = 0.0f, y = 0.0f;
+        if (!parse_border_spacing(val, x, y, fp, root_font, vw, vh)) break;
+        st.border_spacing = x;
+        st.border_spacing_y = y;
         break;
     }
     case PropId::Outline: {
@@ -5680,7 +5708,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             } else if (tag == "table") {
                 if (node->has_attr("cellspacing")) {
                     float cs = 0.0f;
-                    if (parse_float(node->attr("cellspacing"), cs) && cs >= 0.0f) st.border_spacing = cs;
+                    if (parse_float(node->attr("cellspacing"), cs) && cs >= 0.0f) st.border_spacing = st.border_spacing_y = cs;
                 }
                 if (node->has_attr("border")) {
                     float bw = 0.0f;
@@ -5812,7 +5840,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             const auto fixed = [](const Length& l) {
                 return !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Percent && l.calc_pct == 0.0f && !l.math;
             };
-            if (s.aspect_ratio <= 0.0f || !s.width.is_auto() || !fixed(s.height)) return;
+            if (s.aspect_ratio <= 0.0f || (s.aspect_ratio_auto && s.box_sizing == BoxSizing::BorderBox) || !s.width.is_auto() || !fixed(s.height)) return;
             const auto px = [&](const Length& l) { return l.resolve(0.0f, s.font_size, root_font, vw, vh); };
             float h = px(s.height);
             if (fixed(s.max_height)) h = std::min(h, px(s.max_height));
@@ -7179,6 +7207,11 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     case PropId::Fill: {
         std::string text;
         return parse_svg_property("stroke", val, 16.0f, 16.0f, 1280.0f, 800.0f, text); // has the same values
+    }
+    case PropId::AspectRatio: {
+        float ratio;
+        bool with_auto;
+        return parse_aspect_ratio(val, ratio, with_auto);
     }
     case PropId::GridTemplateAreas: {
         GridAreas areas;

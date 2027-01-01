@@ -1013,7 +1013,7 @@ void test_shadow_dom_esm_and_standards() {
 }
 
 void test_spa_js_and_layout_standards() {
-    // 1. CSS 2.1 §10.1 absolute containing blocks + flex percentage max-width + <video> 300x150 default box
+    // 1. CSS 2.1 §10.1 absolute containing blocks + flex percentage max-width + <video> default box
     auto doc = brwsr::parse_html(
         "<html><body style='margin:0'>"
         "<div style='display:flex;width:1000px'>"
@@ -1041,7 +1041,7 @@ void test_spa_js_and_layout_standards() {
     const auto* vid = find_id(lay.get(), "vid");
     CHECK(col != nullptr && col->border_box.w > 199.0f && col->border_box.w < 201.0f);
     CHECK(inner != nullptr && inner->border_box.w == 1280.0f && inner->border_box.h == 900.0f);
-    CHECK(vid != nullptr && vid->border_box.w == 600.0f && vid->border_box.h == 300.0f);
+    CHECK(vid != nullptr && vid->border_box.w == 600.0f && vid->border_box.h == 150.0f);
 
     // 2. ES2015+, DOM interfaces, Fetch/XHR/FormData, and currentScript
     brwsr::JsEngine js;
