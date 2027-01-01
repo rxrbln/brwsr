@@ -1615,7 +1615,7 @@ bool only_selectors_read(const Node* n, std::string_view name) {
     if (ascii_istarts_with(name, "data-")) {
         if (ascii_ieq(name, "data-src") || ascii_ieq(name, "data-srcset") || ascii_ieq(name, "data-resolved-src")) return false;
     } else if (!ascii_istarts_with(name, "aria-") && !ascii_ieq(name, "class") && !ascii_ieq(name, "id") &&
-               !ascii_ieq(name, "role") && !ascii_ieq(name, "tabindex") && !ascii_ieq(name, "content")) {
+               !ascii_ieq(name, "role") && !ascii_ieq(name, "tabindex") && (!ascii_ieq(name, "content") || n->tag == "meta")) { // color-scheme of the page
         return false;
     }
     return !in_svg(n); // references by id

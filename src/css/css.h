@@ -209,6 +209,7 @@ enum class PropId : uint16_t {
     WebkitTextStrokeWidth,
     WebkitTextStrokeColor,
     TextShadow,
+    ColorScheme,
     BackgroundRepeat,
     BackgroundSize,
     BackgroundPosition,

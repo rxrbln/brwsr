@@ -256,7 +256,7 @@ struct SvgCacheKeyHash {
             return (static_cast<uint32_t>(c.r) << 24) | (static_cast<uint32_t>(c.g) << 16) | (static_cast<uint32_t>(c.b) << 8) | c.a;
         };
         h ^= ((static_cast<uint64_t>(rgba(k.colors.current)) << 32) | rgba(k.colors.fill)) * 11400714819323198485ull;
-        h += k.colors.fill_is_current + 2u * k.open;
+        h += k.colors.fill_is_current + 2u * k.open + 4u * k.colors.dark;
         return static_cast<size_t>(h ^ (h >> 32));
     }
 };
@@ -7948,7 +7948,7 @@ const LayoutBox* LayoutBox::find_box(const Node* target) const {
 void draw_svg_box(LayoutBox& b, FontEngine& fonts, SvgDrawing how) {
     if (!b.node || !b.style.visible || b.style.visually_hidden || b.content_box.w < 1.0f || b.content_box.h < 1.0f) return;
     const int tw = static_cast<int>(std::lround(std::min(b.content_box.w, 1e6f))), th = static_cast<int>(std::lround(std::min(b.content_box.h, 1e6f)));
-    const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current, b.style.svg};
+    const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current, b.style.dark, b.style.svg};
     const bool open = b.style.overflow_x == Overflow::Visible && b.style.overflow_y == Overflow::Visible;
     if (how != SvgDrawing::Later) {
         b.image = rasterize_svg_cached(b.node, tw, th, open, colors, b.style.custom_props, &fonts, how == SvgDrawing::Now);

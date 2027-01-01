@@ -850,13 +850,8 @@ bool paint_border_image(const LayoutBox& box, const Rect& bb, float op, std::vec
     return true;
 }
 
-bool is_push_button(const Node& n) {
-    if (n.tag == "button") return true;
-    const std::string_view type = n.tag == "input" ? n.attr("type") : std::string_view();
-    return ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset");
-}
-
-void add_borders(const ComputedStyle& st, const Rect& bb, const CornerRadii& radii, float op, bool lines, std::vector<DrawCmd>& out) {
+void add_borders(const LayoutBox& box, const Rect& bb, const CornerRadii& radii, float op, bool lines, std::vector<DrawCmd>& out) {
+    const ComputedStyle& st = box.style;
     DrawCmd cmd;
     cmd.op = DrawOp::BorderRect;
     cmd.rect = bb;
@@ -872,7 +867,7 @@ void add_borders(const ComputedStyle& st, const Rect& bb, const CornerRadii& rad
     }
     if (st.native_frame && !lines) { // controls: one thin line, whatever width the layout has for it
         cmd.bt = cmd.br = cmd.bb = cmd.bl = std::min(1.0f, st.border_top);
-        cmd.ct = cmd.cr = cmd.cb = cmd.cl = Color::rgba(118, 118, 118, st.border_top_color.a);
+        cmd.ct = cmd.cr = cmd.cb = cmd.cl = frame_colors(*box.node, st).line;
         add_border_layers(cmd, {BorderStyle::Solid, BorderStyle::Solid, BorderStyle::Solid, BorderStyle::Solid}, out);
         return;
     }
@@ -914,9 +909,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         // 2. Background color and images
         const bool framed = !replaces_frame(box);
         if (framed && control) {
-            // The own colors of a menu and of a disabled button are for the frames of pages
-            const bool field = box.node->tag == "select" && st.background.a == 255, disabled = is_push_button(*box.node) && st.background.a < 255;
-            DisplayList::fill_rect_into(out, bb, field ? Color::white() : disabled ? Color::rgb(238, 238, 238) : st.background, radii, op);
+            DisplayList::fill_rect_into(out, bb, frame_colors(*box.node, st).fill, radii, op);
         } else if (framed && &box != canvas_background && (!st.background.transparent() || st.bg)) {
             const FillArea area(box);
             auto fill = [&] {
@@ -954,7 +947,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         if (!framed || paint_border_image(box, bb, op, out)) {
         } else if (st.border_top > 0 || st.border_right > 0 || st.border_bottom > 0 || st.border_left > 0) {
             std::vector<DrawCmd> borders;
-            add_borders(st, bb, radii, op, lines, borders);
+            add_borders(box, bb, radii, op, lines, borders);
             if (box.frame_gap_w > 0.0f) { // left of the legend, right of it and below
                 const float x0 = bb.x + box.frame_gap_x, x1 = x0 + box.frame_gap_w, y1 = bb.y + st.border_top;
                 for (const Rect& part : {Rect{bb.x, bb.y, x0 - bb.x, st.border_top}, Rect{x1, bb.y, bb.x + bb.w - x1, st.border_top}, Rect{bb.x, y1, bb.w, bb.h - st.border_top}}) {
@@ -1555,15 +1548,15 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     Color clear = canvas_background ? canvas_background->style.background : Color::clear();
     if (!transparent_canvas) {
         if (clear.transparent()) {
-            clear = Color::white();
+            clear = canvas_color(root->style.dark);
         } else if (clear.a < 255) {
-            // Top-level canvas backdrop is opaque white (CSS Backgrounds L3 §2.11.2)
+            const Color paper = canvas_color(root->style.dark);
             const uint32_t a = clear.a;
             const uint32_t inv = 255u - a;
             clear = Color::rgb(
-                static_cast<uint8_t>((static_cast<uint32_t>(clear.r) * a + 255u * inv + 127u) / 255u),
-                static_cast<uint8_t>((static_cast<uint32_t>(clear.g) * a + 255u * inv + 127u) / 255u),
-                static_cast<uint8_t>((static_cast<uint32_t>(clear.b) * a + 255u * inv + 127u) / 255u));
+                static_cast<uint8_t>((static_cast<uint32_t>(clear.r) * a + paper.r * inv + 127u) / 255u),
+                static_cast<uint8_t>((static_cast<uint32_t>(clear.g) * a + paper.g * inv + 127u) / 255u),
+                static_cast<uint8_t>((static_cast<uint32_t>(clear.b) * a + paper.b * inv + 127u) / 255u));
         }
     }
     out.clear_color = clear;

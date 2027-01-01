@@ -402,6 +402,7 @@ struct Document {
     struct ContainerSize { float w = 0.0f, h = 0.0f; };
     std::unordered_map<const Node*, ContainerSize> containers;
     bool has_containers = false; // some element was one
+    mutable bool page_dark = false; // what color-scheme: normal is, by the <meta> of the page
     // What animations make of custom properties: of an element, its ::before and its ::after
     using CustomValues = std::vector<std::pair<std::string, std::string>>;
     std::unordered_map<const Node*, std::array<CustomValues, 3>> animated_custom;

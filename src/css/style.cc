@@ -1653,6 +1653,31 @@ void copy_corners(ComputedStyle& st, const ComputedStyle& from, PropId pid) {
     st.corners.set(c);
 }
 
+// Of the value or, without one, by the <meta> of the page. Light where both are allowed, as the user prefers that
+bool uses_dark(const std::string* scheme, bool page) {
+    if (!scheme) return page;
+    bool dark = false;
+    for (std::string_view w : split_css_tokens(*scheme)) {
+        if (w == "light") return false;
+        dark = dark || w == "dark";
+    }
+    return dark;
+}
+
+// HTML 4.2.5.1: the first <meta name=color-scheme> with a valid value
+bool page_wants_dark(const Document& doc) {
+    const Node* top = doc.document_element();
+    if (!top) return false;
+    for (const auto& head : top->children) {
+        if (!head->is_element() || head->tag != "head") continue;
+        for (const auto& n : head->children) {
+            if (!n->is_element() || n->tag != "meta" || !ascii_ieq(trim_view(n->attr("name")), "color-scheme")) continue;
+            if (const std::string text = color_scheme_text(n->attr("content")); !text.empty()) return uses_dark(&text, false);
+        }
+    }
+    return false;
+}
+
 template <class Change>
 void set_ink(ComputedStyle& st, Change change) {
     TextInk ink = st.text_ink ? *st.text_ink : TextInk{};
@@ -1852,7 +1877,11 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         break;
     case PropId::Background: reset(&S::background, &S::bg); break;
     case PropId::BackgroundColor: reset(&S::background); break;
-    case PropId::Color: inherit(&S::color); break;
+    case PropId::Color:
+        inherit(&S::color);
+        if (st.dark && (kw == CssWideKw::Initial || !parent)) st.color = Color::white();
+        break;
+    case PropId::ColorScheme: inherit(&S::color_scheme); break;
     case PropId::Fill: {
         inherit(&S::svg_fill, &S::svg_fill_current);
         const std::string* url = kw != CssWideKw::Initial && parent ? parent->svg.find("fill") : nullptr;
@@ -2928,6 +2957,7 @@ bool known_keyword(PropId pid, std::string_view val) {
         Length l;
         return has_plain_number(val) || (parse_length(val, l) && !l.is_auto() && !l.is_intrinsic());
     }
+    case PropId::ColorScheme: return !color_scheme_text(val).empty();
     case PropId::TextBox: case PropId::TextBoxTrim: case PropId::TextBoxEdge: {
         uint8_t trim;
         TextBoxEdge edge;
@@ -4010,6 +4040,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (parse_color_or_current(val, st.color, c)) st.background = c;
         break;
     }
+    case PropId::ColorScheme:
+        if (std::string text = color_scheme_text(val); text == "normal") st.color_scheme = nullptr;
+        else if (!text.empty()) st.color_scheme = std::make_shared<const std::string>(std::move(text));
+        break;
     case PropId::Color: {
         // CSS Color 4 §4.4: `currentColor` on `color` itself computes to the parent's color (`inherit`).
         const Color inh_color = parent ? parent->color : ComputedStyle{}.color;
@@ -5740,7 +5774,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             return pid == PropId::FontSize || pid == PropId::Font || pid == PropId::WritingMode || pid == PropId::Direction || pid == PropId::Color;
         };
         // `font` runs again in pass 2 for its other parts; the size of pass 1 stays, whichever came last
-        auto is_done = [&](PropId pid) { return pid != PropId::Font && is_pass1(pid); };
+        auto is_done = [&](PropId pid) { return pid == PropId::ColorScheme || (pid != PropId::Font && is_pass1(pid)); };
         auto apply_rest = [&](ComputedStyle& s, const ComputedStyle* par, const Declaration& d, float par_font, std::string* content) {
             const float size = s.font_size;
             const bool absolute = s.font_size_absolute;
@@ -5748,6 +5782,18 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (d.prop_id != PropId::Font) return;
             s.font_size = size;
             s.font_size_absolute = absolute;
+        };
+        // Before all colors: what light-dark() and the colors of the system are depends on it
+        auto set_scheme = [&](ComputedStyle& s, const ComputedStyle* par, const std::vector<MatchedDecl>& decls, bool anew) {
+            const bool page = node->owner_doc && node->owner_doc->page_dark;
+            if (anew) s.dark = page;
+            for (const auto& m : decls) {
+                if (m.decl->prop_id != PropId::ColorScheme) continue;
+                apply_decl(s, par, m.decl->prop_id, m.decl->value, 16.0f, root_font, vw, vh, nullptr, &budget);
+                s.dark = uses_dark(s.color_scheme.get(), page);
+            }
+            if (anew && s.dark) s.color = Color::white();
+            return s.dark;
         };
         // `monospace` alone has 13 px where others have 16; sizes in px or relative to such stay
         auto select_mono = [&](ComputedStyle& s, const std::vector<MatchedDecl>& decls, float& par_font) {
@@ -5778,6 +5824,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             st.text_align_set = false;
             st.block_align = BlockAlign::None;
         }
+        const bool top = node->parent && node->parent->is_document();
+        const DarkScheme use_scheme(set_scheme(st, parent, matched, top || ascii_ieq(all_reset, "initial")));
         select_mono(st, matched, pfont);
         // Pass 1: font-size, writing-mode & color (UA -> HTML5 §15 <font>/<body text> hints -> author/inline)
         // Applying `color` before Pass 2 ensures `currentColor` in background/border/outline/shadow always
@@ -6143,6 +6191,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 units.rules = &pdecls;
                 const ContainerUnitsScope use_own_units(&units);
                 float own_font = st.font_size;
+                const DarkScheme use_own_scheme(set_scheme(*ps, &st, pdecls, ascii_ieq(pseudo_reset, "initial")));
                 select_mono(*ps, pdecls, own_font);
                 for (const auto& m : pdecls) {
                     if (is_pass1(m.decl->prop_id))
@@ -6401,6 +6450,8 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.tab_size_px = from.tab_size_px;
     st.caption_below = from.caption_below;
     st.underline_offset = from.underline_offset;
+    st.color_scheme = from.color_scheme;
+    st.dark = from.dark;
     st.text_ink = from.text_ink;
     st.text_box_edge = from.text_box_edge;
     st.white_space = from.white_space;
@@ -6417,15 +6468,32 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.list_style_inside = from.list_style_inside;
 }
 
+std::string color_scheme_text(std::string_view val) {
+    std::string out;
+    const auto words = split_css_tokens(val);
+    bool only = false;
+    for (size_t i = 0; i < words.size(); ++i) {
+        const std::string w = ascii_lower(words[i]);
+        if (w == "only" && !only && words.size() > 1 && (i == 0 || i + 1 == words.size())) { only = true; continue; }
+        if (w == "normal" && words.size() == 1) return w;
+        const bool name = !w.empty() && std::all_of(w.begin(), w.end(), [](char c) { return is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '_' || (c & 0x80); }) && !is_ascii_digit(w[0]);
+        if (!name || w == "only" || w == "normal" || w == "default" || w == "initial" || w == "inherit" || w == "unset" || w == "revert" || w == "revert-layer") return {};
+        out += (out.empty() ? "" : " ") + (w == "light" || w == "dark" ? w : std::string(words[i]));
+    }
+    return only ? out + " only" : out;
+}
+
 bool parse_css_length(std::string_view s, Length& out) { return parse_length(s, out); }
 
 void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env) {
     const float pfont = parent ? parent->font_size : 16.0f;
+    const DarkScheme use_scheme(st.dark);
     // As in the cascade: first what other values are computed from
     for (const bool first : {true, false}) {
         for (const Declaration* d : decls) {
             const bool early = d->prop_id == PropId::FontSize || d->prop_id == PropId::WritingMode || d->prop_id == PropId::Direction || d->prop_id == PropId::Color;
             if (early != first) continue;
+            if (d->prop_id == PropId::ColorScheme) continue;
             if (d->prop_id == PropId::SvgStyle) apply_mask_decl(st, parent, d->property, d->value, root_font, env.vw, env.vh, nullptr);
             else apply_decl(st, parent, d->prop_id, d->value, pfont, root_font, env.vw, env.vh);
         }
@@ -6570,7 +6638,7 @@ constexpr std::string_view kUaCss = R"CSS(
         sup { vertical-align: super; }
         u, ins, :link { text-decoration: underline; }
         s, strike, del { text-decoration: line-through; }
-        :link { color: #0000ee; cursor: pointer; }
+        :link { color: -webkit-link; cursor: pointer; }
         area { cursor: pointer; }
         mark { background-color: yellow; color: black; }
         q::before { content: "\201C"; }
@@ -6604,7 +6672,7 @@ constexpr std::string_view kUaCss = R"CSS(
         th { font-weight: bold; text-align: center; }
 
         hr { color: gray; border: 1px inset; margin: .5em auto; overflow: hidden; }
-        fieldset { margin: 0 2px; border: 2px groove #efefef; padding: .35em .75em .625em; }
+        fieldset { margin: 0 2px; border: 2px groove ThreeDFace; padding: .35em .75em .625em; }
         legend { padding: 0 2px; }
         img, svg, video, canvas, iframe, progress, meter { display: inline-block; }
         svg, foreignobject { overflow: hidden; }
@@ -6613,34 +6681,35 @@ constexpr std::string_view kUaCss = R"CSS(
         video { object-fit: contain; }
         iframe { border: 2px inset; }
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
-        dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: white; color: black; }
+        dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: Canvas; color: CanvasText; }
         dialog:modal { position: fixed; top: 0; bottom: 0; overflow: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
         dialog::backdrop, [popover]::backdrop { display: block; position: fixed; top: 0; right: 0; bottom: 0; left: 0; }
         dialog:modal::backdrop { background-color: rgba(0, 0, 0, .1); }
-        [popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: .25em; overflow: auto; background-color: white; color: black; }
+        [popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: .25em; overflow: auto; background-color: Canvas; color: CanvasText; }
 
-        input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: black; letter-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; cursor: text; appearance: auto; }
+        input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: FieldText; letter-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; cursor: text; appearance: auto; }
         label, select, option, optgroup, button, input:is([type="button" i], [type="checkbox" i], [type="color" i], [type="date" i], [type="datetime-local" i], [type="file" i], [type="hidden" i], [type="month" i],
             [type="radio" i], [type="range" i], [type="reset" i], [type="submit" i], [type="time" i], [type="week" i]) { cursor: default; }
         input[type="image" i] { cursor: pointer; }
         meter, progress { appearance: auto; }
         input:is([type="file" i], [type="hidden" i], [type="image" i]) { appearance: none; }
-        input { padding: 1px 2px; border: 2px inset #767676; background-color: white; white-space: nowrap; }
+        input { padding: 1px 2px; border: 2px inset light-dark(#767676, #858585); background-color: Field; white-space: nowrap; }
         input[type="search" i], input[type="checkbox" i], input[type="radio" i], input[type="range" i], input[type="color" i], select, button { box-sizing: border-box; }
-        button, input:is([type="submit" i], [type="reset" i], [type="button" i]) { box-sizing: border-box; padding: 1px 6px; border: 2px outset black; background-color: #efefef; text-align: center; }
+        button, input:is([type="submit" i], [type="reset" i], [type="button" i]) { box-sizing: border-box; padding: 1px 6px; border: 2px outset ButtonBorder; background-color: ButtonFace; text-align: center; }
         input:is([type="submit" i], [type="reset" i], [type="button" i]) { white-space: pre; }
         input[type="checkbox" i] { margin: 3px 3px 3px 4px; }
         input[type="radio" i] { margin: 3px 3px 0 5px; }
         input:is([type="checkbox" i], [type="radio" i], [type="image" i], [type="file" i], [type="range" i]) { padding: 0; border: 0; background-color: transparent; }
         input[type="range" i] { width: 129px; height: 16px; margin: 2px; }
-        input[type="color" i] { width: 50px; height: 27px; border: 1px solid #767676; background-color: #efefef; }
+        input[type="color" i] { width: 50px; height: 27px; border: 1px solid ButtonBorder; background-color: ButtonFace; }
         option { padding: 0 2px 1px; }
-        select { border: 1px solid #767676; background-color: #efefef; white-space: pre; }
-        select:is([multiple], [size]:not([size="1"])) { border-radius: 2px; background-color: white; vertical-align: text-bottom; }
-        textarea { font-family: monospace; padding: 2px; border: 1px solid #767676; background-color: white; white-space: pre-wrap; overflow: auto; }
-        :is(input, textarea):disabled { cursor: default; color: #545454; background-color: rgba(239, 239, 239, .3); border-color: rgba(118, 118, 118, .3); }
+        select { border: 1px solid light-dark(#767676, #858585); background-color: ButtonFace; white-space: pre; }
+        select:is([multiple], [size]:not([size="1"])) { border-radius: 2px; background-color: Field; vertical-align: text-bottom; }
+        textarea { font-family: monospace; padding: 2px; border: 1px solid light-dark(#767676, #858585); background-color: Field; white-space: pre-wrap; overflow: auto; }
+        :is(input, textarea):disabled { cursor: default; color: light-dark(#545454, #aaa); background-color: light-dark(rgba(239, 239, 239, .3), rgba(59, 59, 59, .3)); border-color: rgba(118, 118, 118, .3); }
         :is(button, select, input:is([type="submit" i], [type="reset" i], [type="button" i])):disabled {
-            color: rgba(16, 16, 16, .3); background-color: rgba(239, 239, 239, .3); border-color: rgba(118, 118, 118, .3); }
+            color: light-dark(rgba(16, 16, 16, .3), rgba(255, 255, 255, .3)); background-color: light-dark(rgba(239, 239, 239, .3), rgba(19, 1, 1, .3));
+            border-color: light-dark(rgba(118, 118, 118, .3), rgba(195, 195, 195, .3)); }
 )CSS";
 
 constexpr std::string_view kUaQuirksCss = R"CSS(
@@ -6808,6 +6877,7 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     StyleMap out;
     out.reserve(doc.node_count() / 2u + 8u);
     if (doc.root) {
+        doc.page_dark = page_wants_dark(doc);
         const std::string target = target_id(doc);
         StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, target,
                            sync_selector_deps(doc, all, compiled, true), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}};
@@ -6881,6 +6951,7 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
     if (styles.empty()) return false;
     for (const Node* r : roots)
         if (r == doc.root.get() || r->is_root_element()) return false;
+    if (page_wants_dark(doc) != doc.page_dark) return false;
 
     std::vector<const Stylesheet*> all;
     build_light_doc_sheets(doc, author_sheets, all);
@@ -7105,6 +7176,8 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.decoration_thickness = from.decoration_thickness;
     to.underline_offset = from.underline_offset;
     to.text_ink = from.text_ink;
+    to.color_scheme = from.color_scheme;
+    to.dark = from.dark;
     to.opacity = from.opacity;
     to.shadows = from.shadows;
     to.background = from.background;
@@ -7182,6 +7255,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     by_value(t.filters, b.filters);
     by_value(t.clip, b.clip);
     by_value(t.text_ink, b.text_ink);
+    by_value(t.color_scheme, b.color_scheme);
     by_value(t.container_names, b.container_names);
     by_value(t.content_parts, b.content_parts);
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {

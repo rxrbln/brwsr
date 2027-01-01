@@ -35,6 +35,7 @@ struct SvgColors {
     Color current = Color::black();
     Color fill = Color::black(); // clear for `none`
     bool  fill_is_current = false;
+    bool  dark = false; // the color scheme
     SvgValuesRef values = {}; // strokes and the rest
     bool  operator==(const SvgColors&) const = default;
 };

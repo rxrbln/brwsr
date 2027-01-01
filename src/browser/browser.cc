@@ -7605,7 +7605,11 @@ void Browser::draw_frame(Node& n, IframeState& st) {
     Document* sdoc = n.iframe_doc.get();
     if (!st.layout || (n.media_image && (st.animated || !sdoc->dirty_paint))) return;
     DisplayList sdl;
-    build_display_list(st.layout.get(), sdl, /*transparent_canvas=*/true, &_fonts);
+    // CSS Color Adjustment 1 §2.4: the canvas is seen through only in the same scheme
+    const StyleScope around = style_scope(static_cast<const Document*>(n.owner_doc));
+    const auto own = around.styles ? around.styles->find(&n) : _styles.end();
+    const bool same_scheme = st.layout->style.dark == (around.styles && own != around.styles->end() && own->second.dark);
+    build_display_list(st.layout.get(), sdl, /*transparent_canvas=*/same_scheme, &_fonts);
     st.sw.resize(st.width, st.height);
     st.sw.render(sdl, _fonts, st.scroll_y);
     auto img = std::make_shared<Image>();

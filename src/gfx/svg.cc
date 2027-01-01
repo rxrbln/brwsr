@@ -2280,6 +2280,7 @@ struct SvgPicture {
 
 bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
                         Image& out, FontEngine* fonts, const std::shared_ptr<const CustomPropMap>& vars, bool as_image, bool open) {
+    const DarkScheme use_scheme(colors.dark);
     SvgPicture p;
     if (!p.set_up(svg_node, target_w, target_h, colors, fonts, vars, as_image, open)) return false;
     out.width = p.w;

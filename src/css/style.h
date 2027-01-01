@@ -692,6 +692,8 @@ struct ComputedStyle {
     Color         decoration_color;
     float         decoration_thickness = TextLines::kAuto;
     float         underline_offset = TextLines::kAuto;
+    std::shared_ptr<const std::string> color_scheme; // null for normal
+    bool          dark = false; // the scheme in use
     std::shared_ptr<const TextInk> text_ink; // null for the color alone
     TextBoxEdge   text_box_edge;
     uint8_t       text_box_trim = 0; // kTrimStart, kTrimEnd
@@ -814,6 +816,9 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, const
 void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env);
 bool contains_var(std::string_view val); // or env()
 bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out);
+
+// CSS Color Adjustment 1 §2.1: the value as it is serialized, empty if invalid
+std::string color_scheme_text(std::string_view val);
 
 inline constexpr Color kPlaceholderColor = Color::rgb(117, 117, 117);
 

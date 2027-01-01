@@ -399,7 +399,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "border-end-start-radius", "border-inline-end-color", "border-inline-end-style", "border-inline-end-width", "border-inline-start-color", "border-inline-start-style",
             "border-inline-start-width", "border-left-color", "border-left-style", "border-left-width", "border-right-color", "border-right-style", "border-right-width",
             "border-spacing", "border-start-end-radius", "border-start-start-radius", "border-top-color", "border-top-left-radius", "border-top-right-radius", "border-top-style",
-            "border-top-width", "bottom", "box-shadow", "box-sizing", "break-inside", "caption-side", "clear", "clip", "clip-path", "color", "column-count", "column-gap",
+            "border-top-width", "bottom", "box-shadow", "box-sizing", "break-inside", "caption-side", "clear", "clip", "clip-path", "color", "color-scheme", "column-count", "column-gap",
             "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "contain", "container-name", "container-type", "content",
             "counter-increment", "counter-reset", "direction", "display", "fill", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float",
             "font-family", "font-feature-settings", "font-size", "font-style", "font-variant-ligatures", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",

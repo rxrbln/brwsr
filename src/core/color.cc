@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -312,6 +313,12 @@ constexpr Form kForms[] = {
     {"oklch", Space::Oklch, {"l", "c", "h"}, {1, 0.4, 0}, 1, false}};
 constexpr Form kRgbForm{"color", Space::Srgb, {"r", "g", "b"}, {1, 1, 1}, 1, false}, kXyzForm{"color", Space::XyzD65, {"x", "y", "z"}, {1, 1, 1}, 1, false};
 
+#ifndef BRWSR_KRNL
+thread_local bool g_dark = false;
+#else
+bool g_dark = false;
+#endif
+
 class Parser {
 public:
     explicit Parser(const Color* current) : _current(current) {}
@@ -355,7 +362,7 @@ private:
 
     static bool named(std::string_view s, Tone& out) {
         struct Named { std::string_view name; Color color; };
-        // Sorted. System colors are those of the light scheme
+        // Sorted. System colors are those of the light scheme, the dark ones are below
         static constexpr Named kNamed[] = {
     {"-webkit-activelink", {255, 0, 0, 255}}, {"-webkit-link", {0, 0, 238, 255}}, {"activeborder", {0, 0, 0, 255}}, {"activecaption", {0, 0, 0, 255}},
     {"activetext", {255, 0, 0, 255}}, {"aliceblue", {240, 248, 255, 255}}, {"antiquewhite", {250, 235, 215, 255}},
@@ -411,11 +418,27 @@ private:
     {"whitesmoke", {245, 245, 245, 255}}, {"window", {255, 255, 255, 255}}, {"windowframe", {0, 0, 0, 255}}, {"windowtext", {0, 0, 0, 255}},
     {"yellow", {255, 255, 0, 255}}, {"yellowgreen", {154, 205, 50, 255}},
         };
+        static constexpr Color kPaper = Color::rgb(18, 18, 18), kFace = Color::rgb(107, 107, 107), kInk = Color::white();
+        static constexpr Named kDark[] = {
+    {"-webkit-activelink", {255, 158, 158, 255}}, {"-webkit-link", {158, 158, 255, 255}}, {"activeborder", kInk}, {"activecaption", kInk},
+    {"appworkspace", kPaper}, {"background", kPaper}, {"buttonborder", kInk}, {"buttonface", kFace}, {"buttonhighlight", kFace}, {"buttonshadow", kFace},
+    {"buttontext", kInk}, {"canvas", kPaper}, {"canvastext", kInk}, {"captiontext", kInk}, {"field", {59, 59, 59, 255}}, {"fieldtext", kInk},
+    {"inactiveborder", kInk}, {"inactivecaption", kPaper}, {"infobackground", kPaper}, {"infotext", kInk}, {"linktext", {158, 158, 255, 255}},
+    {"menu", kPaper}, {"menutext", kInk}, {"scrollbar", kPaper}, {"selecteditem", {153, 200, 255, 255}}, {"selecteditemtext", {59, 59, 59, 255}},
+    {"threeddarkshadow", kInk}, {"threedface", kFace}, {"threedhighlight", kInk}, {"threedlightshadow", kInk}, {"threedshadow", kInk},
+    {"visitedtext", {208, 173, 240, 255}}, {"window", kPaper}, {"windowframe", kInk}, {"windowtext", kInk},
+        };
         char low[20];
         if (s.size() > sizeof(low)) return false;
         for (size_t i = 0; i < s.size(); ++i) low[i] = ascii_lower_char(s[i]);
         const std::string_view name(low, s.size());
-        const Named* const it = std::lower_bound(std::begin(kNamed), std::end(kNamed), name, [](const Named& n, std::string_view v) { return n.name < v; });
+        const auto before = [](const Named& n, std::string_view v) { return n.name < v; };
+        if (g_dark)
+            if (const Named* const it = std::lower_bound(std::begin(kDark), std::end(kDark), name, before); it != std::end(kDark) && it->name == name) {
+                out = to_tone(it->color);
+                return true;
+            }
+        const Named* const it = std::lower_bound(std::begin(kNamed), std::end(kNamed), name, before);
         if (it == std::end(kNamed) || it->name != name) return false;
         out = to_tone(it->color);
         return true;
@@ -427,8 +450,10 @@ private:
         if (ascii_ieq(name, "color-mix")) return mixture(split_args(body, ','), out);
         if (!ascii_ieq(name, "light-dark")) return false;
         const auto args = split_args(body, ',');
-        Tone dark;
-        return args.size() == 2 && color(args[0], out) && color(args[1], dark);
+        Tone light, dark;
+        if (args.size() != 2 || !color(args[0], light) || !color(args[1], dark)) return false;
+        out = g_dark ? dark : light;
+        return true;
     }
 
     // [from <color>]? [<space>]? three parts, and alpha
@@ -567,6 +592,11 @@ Color mix_colors(Space space, HueMethod method, Color c1, Color c2, float w1, fl
 }
 
 } // namespace color_detail
+
+DarkScheme::DarkScheme(bool dark) : _outer(std::exchange(color_detail::g_dark, dark)) {}
+DarkScheme::~DarkScheme() { color_detail::g_dark = _outer; }
+
+Color canvas_color(bool dark) { return dark ? Color::rgb(18, 18, 18) : Color::white(); }
 
 bool parse_css_color(std::string_view text, Color& out) {
     color_detail::Tone t;

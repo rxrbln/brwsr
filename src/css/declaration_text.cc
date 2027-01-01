@@ -150,6 +150,8 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
     val = trim_view(val);
     if (prop.starts_with("--") || contains_var(val)) return std::string(val);
     const PropId id = lookup_prop_id(prop);
+    if (id == PropId::ColorScheme)
+        if (std::string text = color_scheme_text(val); !text.empty()) return text;
     const bool own_names = has_own_names(id), length = takes_lengths(id);
     std::string out;
     int depth = 0; // of functions

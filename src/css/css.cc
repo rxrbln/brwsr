@@ -3007,6 +3007,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 'c':
         if (p == "color") return PropId::Color;
+        if (p == "color-scheme") return PropId::ColorScheme;
         if (p == "container") return PropId::ContainerShorthand;
         if (p == "container-type") return PropId::ContainerType;
         if (p == "container-name") return PropId::ContainerName;

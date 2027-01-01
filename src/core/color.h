@@ -51,6 +51,18 @@ Color mix_colors(Space space, HueMethod method, Color c1, Color c2, float w1, fl
 
 } // namespace color_detail
 
+// Which colors light-dark() and the names of the system mean, as long as one of these is in place
+class DarkScheme {
+public:
+    explicit DarkScheme(bool dark);
+    ~DarkScheme();
+    DarkScheme(const DarkScheme&) = delete;
+    DarkScheme& operator=(const DarkScheme&) = delete;
+private:
+    bool _outer;
+};
+Color canvas_color(bool dark);
+
 // False for what is no color, `currentColor` included
 bool parse_css_color(std::string_view text, Color& out);
 bool parse_css_color_with_current(std::string_view text, Color current_color, Color& out);
