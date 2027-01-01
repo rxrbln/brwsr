@@ -3453,6 +3453,73 @@ void test_broken_sheets() {
 45 true)_");
 }
 
+// CSS Sizing 3 5.1; the answers are those of Chromium
+void test_fit_content_in_narrow_boxes() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.w{width:10px;margin-bottom:5px}.r{position:relative;height:10px}i{display:inline-block;width:40px;height:10px}.t{width:fit-content}.a{position:absolute}</style>
+<div class=w><div class=t><i></i></div></div><div class=w><div class=t><i></i><i></i></div></div><div class=w style="width:60px"><div class=t><i></i><i></i></div></div><div class=w style="width:90px"><div class=t><i></i><i></i></div></div><div class="w r"><div class="a t"><i></i></div></div><div class="w r" style="width:0"><div class="a t" style="right:0"><i></i></div></div><div class="w r" style="width:50px"><div class="a t" style="left:20px"><i></i><i></i></div></div><div class="w r" style="width:50px"><div class="a t" style="left:20px;right:10px"><i></i><i></i></div></div>
+<div class=w style="display:flex"><div class=t><i></i></div></div><div class=w style="display:flex"><div class=t style="flex-shrink:0"><i></i><i></i></div></div><div class=w style="display:flex;flex-direction:column"><div class=t><i></i></div></div><div class=w style="display:grid"><div class=t><i></i></div></div><div class=w><div class=t style="float:left"><i></i><i></i></div></div><div class=w style="clear:both"><span class=t style="display:inline-block"><i></i></span></div><div class=w><div class=t style="padding:0 5px;margin:0 3px"><i></i></div></div><div class=w><div class=t style="overflow:hidden"><i></i></div></div><div class=w><div class=t style="min-width:50px"><i></i></div></div><div class=w><div class=t style="max-width:20px"><i></i></div></div><div class=w><div style="max-width:fit-content;width:100px"><i></i></div></div><div class=w><div style="min-width:fit-content"><i></i></div></div>
+<div class=w><table class=t><tr><td><i></i></table></div><div class=w><button class=t><i></i></button></div><div class=w style="width:50px"><div class=t style="display:flex"><i></i><i></i></div></div><div class=w style="width:50px"><div class=t style="display:grid;grid-template-columns:auto auto"><i></i><i></i></div></div><div class=w><div style="width:min-content"><i></i><i></i></div></div><div class=w><div style="width:max-content"><i></i><i></i></div></div>
+<div class=w style="width:70px"><div class=t style="margin:0 auto"><i></i></div></div><div class=w><img class=t width=30 height=10></div><div class=w><div class=t style="display:list-item">a</div></div>)_",
+        R"_([...document.querySelectorAll('div,table,button,span,img')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 DIV w 0 0 10 20
+1 DIV t 0 0 40 20
+2 DIV w 0 25 10 40
+3 DIV t 0 25 40 40
+4 DIV w 0 70 60 40
+5 DIV t 0 70 60 40
+6 DIV w 0 115 90 20
+7 DIV t 0 115 80 20
+8 DIV w r 0 140 10 10
+9 DIV a t 0 140 40 20
+10 DIV w r 0 155 0 10
+11 DIV a t -40 155 40 20
+12 DIV w r 0 170 50 10
+13 DIV a t 20 170 40 40
+14 DIV w r 0 185 50 10
+15 DIV a t 20 185 40 40
+16 DIV w 0 200 10 20
+17 DIV t 0 200 40 20
+18 DIV w 0 225 10 40
+19 DIV t 0 225 40 40
+20 DIV w 0 270 10 20
+21 DIV t 0 270 40 20
+22 DIV w 0 295 10 20
+23 DIV t 0 295 40 20
+24 DIV w 0 320 10 0
+25 DIV t 0 320 40 40
+26 DIV w 0 360 10 20
+27 SPAN t 0 360 40 20
+28 DIV w 0 385 10 20
+29 DIV t 3 385 50 20
+30 DIV w 0 410 10 20
+31 DIV t 0 410 40 20
+32 DIV w 0 435 10 20
+33 DIV t 0 435 50 20
+34 DIV w 0 460 10 20
+35 DIV t 0 460 20 20
+36 DIV w 0 485 10 20
+37 DIV  0 485 40 20
+38 DIV w 0 510 10 20
+39 DIV  0 510 40 20
+40 DIV w 0 535 10 26
+41 TABLE t 0 535 46 26
+42 DIV w 0 566 10 21
+43 BUTTON t 0 566 56 21
+44 DIV w 0 592 50 10
+45 DIV t 0 592 80 10
+46 DIV w 0 607 50 10
+47 DIV t 0 607 80 10
+48 DIV w 0 622 10 40
+49 DIV  0 622 40 40
+50 DIV w 0 667 10 20
+51 DIV  0 667 80 20
+52 DIV w 0 692 70 20
+53 DIV t 15 692 40 20
+54 DIV w 0 717 10 20
+55 IMG t 0 722 30 10
+56 DIV w 0 742 10 20
+57 DIV t 0 742 8.9 20)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11477,6 +11544,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_fit_content_in_narrow_boxes();
     test_broken_sheets();
     test_wide_items_of_rows();
     test_used_sizes();

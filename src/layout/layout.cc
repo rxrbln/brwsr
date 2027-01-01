@@ -7649,9 +7649,9 @@ struct LayoutCtx {
             border_w = forced_width_clamp(node, forced_border_w, st, containing_w);
         } else if (st.width.is_intrinsic()) {
             float avail_w = std::max(0.0f, room_w - box->mar_l - box->mar_r);
-            const bool least = st.width.unit == Length::Unit::MinContent;
-            border_w = least && !is_replaced ? compute_min_content_width(node, avail_w)
-                                             : compute_intrinsic_width(node, avail_w, 0, least || st.width.unit == Length::Unit::MaxContent);
+            const Length::Unit by = st.width.unit;
+            border_w = by == Length::Unit::MaxContent || is_replaced ? compute_intrinsic_width(node, avail_w, 0, true)
+                     : by == Length::Unit::MinContent ? compute_min_content_width(node, avail_w) : fit_content_width(node, avail_w);
         } else if (!st.width.is_auto()) {
             float w = len(st.width, containing_w, st.font_size);
             border_w = (st.box_sizing == BoxSizing::BorderBox) ? w : (w + horiz_pb);
