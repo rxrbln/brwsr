@@ -4224,6 +4224,21 @@ void test_old_boxes_with_lines() {
 159 "t" 73 2 9 17)_");
 }
 
+// CSSOM View 6; the answers are those of Chromium
+void test_rects_of_slots() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial;width:600px}</style><div id=a>some slotted text that wraps to the next line</div><div id=b>text <b>bold</b></div><div id=c>slotted</div><div id=d>slotted text</div>
+<script>
+a.attachShadow({mode:'open'}).innerHTML='<style>slot{display:inline}p{margin:0;width:200px;display:-webkit-box;-webkit-box-orient:vertical}</style><p><slot></slot></p>';
+b.attachShadow({mode:'open'}).innerHTML='<style>slot{display:inline}p{margin:0;width:200px;display:-webkit-box;-webkit-box-orient:vertical}</style><p><slot></slot></p>';
+c.attachShadow({mode:'open'}).innerHTML='<style>slot{display:inline}p{margin:0;width:200px}</style><p><slot></slot></p>';
+d.attachShadow({mode:'open'}).innerHTML='<style>slot{display:inline}p{margin:0;width:200px;text-align:center}</style><p>a <slot></slot> b <slot name=x>fallback</slot></p>';
+</script>)_",
+        R"_([a,b,c,d].map((e,i)=>i+' '+[...e.shadowRoot.querySelectorAll('p,slot')].map(s=>{const r=s.getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(v=>Math.round(v)).join(' ')+' '+(s.offsetWidth|0)}).join(' | ')).join('\n'))_", R"_(0 0 0 200 40 200 | 0 1 199 37 199
+1 0 40 200 20 200 | 0 41 64 17 64
+2 0 60 200 20 200 | 0 61 47 17 47
+3 0 80 200 20 200 | 32 81 77 17 77 | 127 81 54 17 54)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -12252,6 +12267,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_rects_of_slots();
     test_old_boxes_with_lines();
     test_host_in_lists();
     test_slots_in_slots();

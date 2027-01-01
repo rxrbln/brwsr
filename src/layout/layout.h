@@ -43,6 +43,7 @@ struct InlineRun {
     TextLines   lines;
     std::shared_ptr<const TextInk> ink; // with the colors that are not `color`
     bool        visible = true;
+    bool        slotted = false; // `node` is a host, the text is in the slot without a name of it
 
     Rect text_rect() const { return text_h > 0.0f ? Rect{rect.x, rect.y + std::floor((rect.h - text_h) * 0.5f), rect.w, text_h} : rect; }
 };

@@ -1712,6 +1712,7 @@ struct LayoutCtx {
         VerticalAlign valign = VerticalAlign::Baseline; // Top and Bottom only: aligned to the line
         float opacity = 1.0f;
         bool wrap = true;     // Box: lines may break around it
+        bool slotted = false; // as in InlineRun
         bool after = false;   // pseudo is ::after
         size_t floats = SIZE_MAX; // Br: those before it
         bool boxes = false;   // Open: with a box on each line
@@ -2057,7 +2058,11 @@ struct LayoutCtx {
                 }
                 txt.erase(0, to);
             }
-            if (!txt.empty()) add(InlinePiece::Kind::Text, pnode, pst).text = std::move(txt);
+            if (!txt.empty()) {
+                InlinePiece& p = add(InlinePiece::Kind::Text, pnode, pst);
+                p.text = std::move(txt);
+                p.slotted = pnode->shadow_root != nullptr;
+            }
             return;
         }
         if (!node->is_element()) return;
@@ -2845,6 +2850,7 @@ struct LayoutCtx {
             InlineRun& run = it.run;
             const FontMetrics m = metrics_of(st);
             run.node = p.node;
+            run.slotted = p.slotted;
             run.text.assign(word);
             run.text_h = std::round(m.ascent) + std::round(m.descent);
             run.color = st.color;
@@ -8887,8 +8893,9 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
     if (!block) return false;
     // The cells are in the box of the table, not in those of its rows
     while (block->parent && (block->style->display == Display::TableRow || block->style->display == Display::TableRowGroup)) block = block->parent;
+    const bool flat = target->tree_root()->shadow_host != nullptr; // what is in a slot of it has another parent
     auto inside = [&](const Node* n) {
-        while (n && n != target && n != block->node) n = n->parent ? n->parent : n->shadow_host;
+        while (n && n != target && n != block->node) n = flat ? flat_parent(n) : n->parent ? n->parent : n->shadow_host;
         return n == target;
     };
     bool found = false;
@@ -8919,7 +8926,12 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         const LayoutBox* b = todo.back();
         todo.pop_back();
         if (!own) for (const InlineRun& run : b->inline_runs) {
-            if (!inside(run.node)) continue;
+            const Node* from = run.node;
+            if (flat && run.slotted) {
+                const auto text = std::find_if(from->children.begin(), from->children.end(), [](const auto& ch) { return ch->is_text(); });
+                if (text != from->children.end()) from = flat_parent(text->get());
+            }
+            if (!inside(from)) continue;
             add(run.text_rect());
         }
         const size_t next = todo.size();
