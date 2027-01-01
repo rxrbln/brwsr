@@ -895,10 +895,14 @@ void Browser::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env,
     OldStyles before, shown_before;
     const auto snap = [&](const Node* n, const ComputedStyle& shown) { before.emplace(n, unanimated_style(n, shown)); };
     std::vector<Node*> roots;
+    const bool sheets_came = std::exchange(st.sheets_came, false);
+    doc.dirty_style.sheets_done();
+    if (!st.styles.empty() && !doc.needs_style_recompute()) return;
     if (!st.styles.empty() && !doc.dirty_style && doc.has_subtree_dirty_style) {
         update_styles(doc, st.sheets, env, st.styles, &st.rule_cache, &roots, [&](const Node* n, const ComputedStyle* old_style, const ComputedStyle* new_style) {
             if (new_style && !doc.resources_dirty && wants_images(n, old_style, *new_style, st.images, st.attempted_images)) doc.resources_dirty = true;
-            if (old_style && ((new_style && new_style->transition && !fresh) || _transitions.count(n))) snap(n, *old_style);
+            const bool fades = new_style && new_style->transition && !fresh && !(sheets_came && old_style && !old_style->transition); // as in the page
+            if (old_style && (fades || _transitions.count(n))) snap(n, *old_style);
         });
     } else {
         for (const auto& [n, ps] : st.styles) if (ps.transition || _transitions.count(n)) snap(n, ps);

@@ -447,8 +447,23 @@ struct Document {
     std::unique_ptr<Node> root;
     Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8
     bool quirks = false; // HTML quirks mode
-    bool dirty_style = true;
-    bool dirty_layout = true;
+    // Set for everything, or only since the style sheets changed: then their rules tell which elements that can concern
+    class SheetsFlag {
+    public:
+        SheetsFlag& operator=(bool on) {
+            _all = on;
+            _sheets = false;
+            return *this;
+        }
+        operator bool() const { return _all || _sheets; }
+        void by_sheets() { _sheets = true; }
+        void sheets_done() { _sheets = false; }
+        bool all() const { return _all; }
+    private:
+        bool _all = true, _sheets = false;
+    };
+    SheetsFlag dirty_style;
+    SheetsFlag dirty_layout;
     bool dirty_paint = true;
     // Counts how often it was set, for what is kept as long as the style sheets are the same
     class CountedFlag {
@@ -548,7 +563,7 @@ struct Document {
     std::vector<Node*> dirty_subtrees() const;
     void forget_dirty_subtrees();
     void mark_paint_dirty();
-    void mark_stylesheets_dirty();
+    void mark_stylesheets_dirty(const Node* changed = nullptr); // the <style> or <link>, null for a sheet of the document itself
     void mark_resources_dirty();
     bool needs_style_recompute() const { return dirty_style || has_subtree_dirty_style; }
 

@@ -1553,11 +1553,19 @@ void rewrite_css_urls(std::string& val, const Url& base) {
     val = std::move(out);
 }
 
+// FNV-1a of a text that follows others
+uint64_t fingerprint(uint64_t h, std::string_view text) {
+    for (const unsigned char c : text) h = (h ^ c) * 1099511628211ULL;
+    return (h ^ 0x1ffu) * 1099511628211ULL;
+}
+constexpr uint64_t kNoText = 14695981039346656037ULL;
+
 void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, std::string_view decl_text,
                        Stylesheet& sheet, uint32_t& order, const MediaEnv& env, int depth,
                        const std::string& cur_layer, const std::vector<ScopeCondition>& cur_scopes,
-                       const ContainerConditions& cur_containers, const Url& base) {
+                       const ContainerConditions& cur_containers, const Url& base, uint64_t around) {
     if (depth > 8) return;
+    around = fingerprint(around, sel_text);
     std::string sel_clean_buf;
     if (sel_text.find("/*") != std::string_view::npos) {
         sel_clean_buf = strip_comments(sel_text);
@@ -1654,13 +1662,15 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
     rule.layer = cur_layer;
     rule.scopes = cur_scopes;
     rule.containers = cur_containers;
+    rule.source = fingerprint(around, flat_decls_view);
     if (!rule.declarations.empty())
-        sheet.rules.push_back(std::move(rule));
+        sheet.rules.edit().push_back(std::move(rule));
 
     for (const auto& nr : nested_rules) {
         ContainerConditions within = cur_containers;
         if (nr.container) within.push_back(nr.container);
-        parse_style_block(nr.selectors, selectors, nr.body, sheet, order, env, depth + 1, cur_layer, cur_scopes, within, base);
+        const uint64_t inside = nr.container ? fingerprint(fingerprint(around, nr.container->name), nr.container->query) : around;
+        parse_style_block(nr.selectors, selectors, nr.body, sheet, order, env, depth + 1, cur_layer, cur_scopes, within, base, inside);
     }
 }
 
@@ -1700,7 +1710,7 @@ size_t read_css_url(std::string_view rest, std::string& raw_url) {
 
 void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, const MediaEnv& env,
                       int depth, const std::string& cur_layer, uint32_t& anon_layer_id,
-                      const std::vector<ScopeCondition>& cur_scopes, const ContainerConditions& cur_containers, const Url& base) {
+                      const std::vector<ScopeCondition>& cur_scopes, const ContainerConditions& cur_containers, const Url& base, uint64_t around) {
     if (depth > 8) return;
     size_t i = 0, n = s.size();
     // CSS Cascade 5 2: what may still come: @layer statements before @import, then @import alone, @namespace, other rules
@@ -1756,6 +1766,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             if (i >= n || s[i] == ';') { // the end of the sheet closes it, too
                 ++i;
                 if (head != Head::Rules && g_namespaces && ascii_istarts_with(prelude, "@namespace")) {
+                    sheet.other_rules = fingerprint(sheet.other_rules, prelude);
                     head = Head::Namespaces;
                     std::string_view rest = trim_view(prelude.substr(10));
                     std::string prefix, url;
@@ -1817,6 +1828,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                             if (!resolved.empty()) {
                                 import.url = std::move(resolved);
                                 sheet.imports.push_back(std::move(import));
+                                sheet.other_rules = fingerprint(sheet.other_rules, prelude);
                             }
                         }
                     }
@@ -1865,9 +1877,10 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                 const std::string_view name = prelude.substr(0, std::min(prelude.find_first_of(" \t\r\n\f(\"'"), prelude.size()));
                 if (std::any_of(std::begin(kBlocks), std::end(kBlocks), [&](std::string_view known) { return ascii_ieq(known, name); })) head = Head::Rules;
             }
+            const auto note_other = [&] { sheet.other_rules = fingerprint(fingerprint(fingerprint(sheet.other_rules, cur_layer), prelude), body); };
             if (ascii_istarts_with(prelude, "@media")) {
                 if (eval_media_query(prelude.substr(6), env))
-                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, cur_containers, base);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, cur_containers, base, around);
             } else if (ascii_istarts_with(prelude, "@layer") &&
                        (prelude.size() == 6 || is_ascii_space(prelude[6]))) {
                 std::string_view raw_nm = trim_view(prelude.substr(6));
@@ -1881,23 +1894,23 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     std::string full = sub_nm.empty() ? std::string{} : join_layer_name(cur_layer, sub_nm);
                     if (!full.empty()) {
                         register_layer(sheet, full);
-                        parse_rules_into(body, sheet, order, env, depth + 1, full, anon_layer_id, cur_scopes, cur_containers, base);
+                        parse_rules_into(body, sheet, order, env, depth + 1, full, anon_layer_id, cur_scopes, cur_containers, base, around);
                     }
                 }
             } else if (ascii_istarts_with(prelude, "@supports")) {
                 if (eval_supports(prelude.substr(9)))
-                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, cur_containers, base);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, cur_containers, base, around);
             } else if (ascii_istarts_with(prelude, "@container")) {
                 ContainerConditions within = cur_containers;
                 within.push_back(parse_container_condition(prelude.substr(10)));
-                parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, within, base);
+                parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, within, base, fingerprint(around, prelude));
             } else if (ascii_istarts_with(prelude, "@scope") &&
                        (prelude.size() == 6 || is_ascii_space(prelude[6]) || prelude[6] == '(')) {
                 ScopeCondition sc;
                 if (parse_scope_prelude(prelude.substr(6), sc)) {
                     std::vector<ScopeCondition> next_scopes = cur_scopes;
                     next_scopes.push_back(std::move(sc));
-                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, next_scopes, cur_containers, base);
+                    parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, next_scopes, cur_containers, base, fingerprint(around, prelude));
                 }
             } else if (ascii_istarts_with(prelude, "@property") &&
                        (prelude.size() == 9 || is_ascii_space(prelude[9]))) {
@@ -1924,7 +1937,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                         }
                     }
                     if (has_syntax && has_inherits && (has_initial || pr.syntax == "*"))
-                        sheet.properties.push_back(std::move(pr));
+                        sheet.properties.push_back(std::move(pr)), note_other();
                 }
             } else if (ascii_istarts_with(prelude, "@keyframes") || ascii_istarts_with(prelude, "@-webkit-keyframes")) {
                 size_t klen = ascii_istarts_with(prelude, "@keyframes") ? 10 : 18;
@@ -1970,11 +1983,11 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     }
                     std::sort(kr.stops.begin(), kr.stops.end(),
                               [](const KeyframeStop& a, const KeyframeStop& b) { return a.offset < b.offset; });
-                    if (!kr.stops.empty()) sheet.keyframes.push_back(std::move(kr));
+                    if (!kr.stops.empty()) sheet.keyframes.push_back(std::move(kr)), note_other();
                 }
             } else if (ascii_istarts_with(prelude, "@font-face")) {
                 FontFaceRule ff = font_face_rule(parse_inline_style(body), base);
-                if (!ff.family.empty() && !ff.src_url.empty()) sheet.font_faces.push_back(std::move(ff));
+                if (!ff.family.empty() && !ff.src_url.empty()) sheet.font_faces.push_back(std::move(ff)), note_other();
             }
             continue;
         }
@@ -2016,7 +2029,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
         }
         std::string_view decl_text = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1);
         if (head != Head::Rules && is_valid_selector(sel_text)) head = Head::Rules;
-        parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes, cur_containers, base);
+        parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes, cur_containers, base, around);
     }
 }
 
@@ -3444,13 +3457,13 @@ Stylesheet parse_css(std::string_view css, const MediaEnv& env, std::string_view
     std::vector<ScopeCondition> scopes;
     NamespaceMap namespaces;
     NamespaceMap* const outer = std::exchange(g_namespaces, &namespaces);
-    parse_rules_into(css, sheet, order, env, 0, {}, anon_layer_id, scopes, {}, base);
+    parse_rules_into(css, sheet, order, env, 0, {}, anon_layer_id, scopes, {}, base, fingerprint(kNoText, base_url));
     g_namespaces = outer;
     return sheet;
 }
 
 void put_into_layer(Stylesheet& sheet, const std::string& layer) {
-    for (StyleRule& rule : sheet.rules) rule.layer = rule.layer.empty() ? layer : join_layer_name(layer, rule.layer);
+    for (StyleRule& rule : sheet.rules.edit()) rule.layer = rule.layer.empty() ? layer : join_layer_name(layer, rule.layer);
     const std::vector<std::string> inner = std::exchange(sheet.layer_order, {});
     register_layer(sheet, layer);
     for (const std::string& name : inner) register_layer(sheet, join_layer_name(layer, name));

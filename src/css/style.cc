@@ -7218,6 +7218,12 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
     std::vector<const Stylesheet*> all;
     build_light_doc_sheets(doc, author_sheets, all);
     const auto compiled = get_or_build_compiled(all, cache);
+    // Dependencies of rules that are gone are dropped with the next restyle of the whole document
+    if (doc.selector_deps && doc.selector_deps->rule_set != compiled) {
+        size_t rules = kMaxShadowDepSheets;
+        for (const Stylesheet* s : all) rules += s->rules.size();
+        if (doc.selector_deps->added_rules() > 2 * rules) return false;
+    }
     float root_font = 16.0f;
     if (const Node* doc_el = doc.document_element())
         if (auto rit = styles.find(doc_el); rit != styles.end()) root_font = rit->second.font_size;

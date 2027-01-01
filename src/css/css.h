@@ -580,6 +580,7 @@ struct StyleRule {
     std::string layer; // cascade layer name (empty = unlayered)
     std::vector<ScopeCondition> scopes; // enclosing @scope blocks (outermost to innermost)
     ContainerConditions containers;     // enclosing @container blocks
+    uint64_t source = 0;                // fingerprint of its text, and of the rules and conditions around it without the layer
 };
 
 struct PropertyRule {
@@ -627,8 +628,28 @@ struct SheetImport {
     size_t layers_before = 0; // of layer_order, those named in front of it
 };
 
+// The rules of a sheet. Its copies have them in common until one is changed
+class RuleList {
+public:
+    const StyleRule* data() const { return _rules ? _rules->data() : nullptr; }
+    size_t size() const { return _rules ? _rules->size() : 0; }
+    bool empty() const { return size() == 0; }
+    const StyleRule* begin() const { return data(); }
+    const StyleRule* end() const { return data() + size(); }
+    const StyleRule& operator[](size_t i) const { return (*_rules)[i]; }
+    const StyleRule& front() const { return _rules->front(); }
+    const StyleRule& back() const { return _rules->back(); }
+    std::vector<StyleRule>& edit() {
+        if (!_rules) _rules = std::make_shared<std::vector<StyleRule>>();
+        else if (_rules.use_count() > 1) _rules = std::make_shared<std::vector<StyleRule>>(*_rules);
+        return *_rules;
+    }
+private:
+    std::shared_ptr<std::vector<StyleRule>> _rules;
+};
+
 struct Stylesheet {
-    std::vector<StyleRule> rules;
+    RuleList rules;
     std::vector<KeyframesRule> keyframes;
     std::vector<FontFaceRule> font_faces;
     std::vector<PropertyRule> properties;
@@ -638,6 +659,7 @@ struct Stylesheet {
     Encoding encoding = Encoding::None;   // of the file, None for one that is part of a document
     uint64_t sheet_id = 0;
     uint64_t source_hash = 0; // FNV-1a hash of original CSS source text
+    uint64_t other_rules = 0; // fingerprint of all that are no style rules, 0 without any
 };
 
 // The sheet as it counts when it is imported into a layer

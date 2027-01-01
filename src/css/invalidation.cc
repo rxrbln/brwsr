@@ -251,6 +251,8 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
 void SelectorDeps::add_sheet(const Stylesheet& sheet) {
     _seen.clear(); // addresses are only unique while the sheet exists
     for (const auto& rule : sheet.rules) {
+        if (rule.source != 0 && !_known_rules.insert(rule.source).second) continue;
+        ++_added;
         add_list(rule.selectors, Reach{Reach::Self, 0}, nullptr, false);
         for (const auto& scope : rule.scopes) {
             // Whether a rule applies inside a scope depends on its root and limits above
@@ -269,7 +271,9 @@ void SelectorDeps::add_sheet(const Stylesheet& sheet) {
 }
 
 void SelectorDeps::add_shadow_sheet(const Stylesheet& sheet) {
+    const size_t of_document = _added;
     if (_shadow_sources.insert(sheet.source_hash).second) add_sheet(sheet);
+    _added = of_document;
 }
 
 void SelectorDeps::spread(Node& n, Reach reach) {
@@ -379,6 +383,75 @@ void SelectorDeps::connection_changed(Node& n) {
     if (std::none_of(_has_args.begin(), _has_args.end(), [&](uint64_t a) { return (a & ~bloom) == 0; })) return;
     _has_args_changed = true;
     _structure_marked = 0;
+}
+
+namespace {
+
+// What only one of two lists of sheets has; false if that is more than style rules
+bool differing_rules(const std::vector<Stylesheet>& was, const std::vector<Stylesheet>& now, std::vector<const StyleRule*>& out) {
+    const auto same_sheet = [](const Stylesheet& a, const Stylesheet& b) { return a.sheet_id != 0 && a.sheet_id == b.sheet_id; };
+    const size_t common = std::min(was.size(), now.size());
+    size_t head = 0, tail = 0;
+    while (head < common && same_sheet(was[head], now[head])) ++head;
+    while (tail < common - head && same_sheet(was[was.size() - 1 - tail], now[now.size() - 1 - tail])) ++tail;
+    struct Part {
+        std::vector<const StyleRule*> rules;
+        std::vector<std::string_view> layers;
+        std::vector<uint64_t> others;
+    };
+    const auto part_of = [&](const std::vector<Stylesheet>& sheets) {
+        Part p;
+        for (size_t i = head; i < sheets.size() - tail; ++i) {
+            for (const StyleRule& r : sheets[i].rules) p.rules.push_back(&r);
+            p.layers.insert(p.layers.end(), sheets[i].layer_order.begin(), sheets[i].layer_order.end());
+            if (sheets[i].other_rules) p.others.push_back(sheets[i].other_rules);
+        }
+        return p;
+    };
+    const Part a = part_of(was), b = part_of(now);
+    if (a.layers != b.layers || a.others != b.others) return false;
+    const auto same_rule = [](const StyleRule* x, const StyleRule* y) { return x->source != 0 && x->source == y->source && x->layer == y->layer; };
+    const size_t both = std::min(a.rules.size(), b.rules.size());
+    size_t first = 0, last = 0;
+    while (first < both && same_rule(a.rules[first], b.rules[first])) ++first;
+    while (last < both - first && same_rule(a.rules[a.rules.size() - 1 - last], b.rules[b.rules.size() - 1 - last])) ++last;
+    for (const Part* p : {&a, &b})
+        out.insert(out.end(), p->rules.begin() + static_cast<std::ptrdiff_t>(first), p->rules.end() - static_cast<std::ptrdiff_t>(last));
+    return true;
+}
+
+} // namespace
+
+bool mark_changed_rules(Document& doc, const std::vector<Stylesheet>& was, const std::vector<Stylesheet>& now) {
+    constexpr size_t kMaxKeys = 64; // compared with every element
+    struct Key {
+        uint64_t bloom;
+        std::string attr;
+        bool operator==(const Key&) const = default;
+    };
+    std::vector<const StyleRule*> rules;
+    if (!differing_rules(was, now, rules)) return false;
+    std::vector<Key> keys;
+    for (const StyleRule* rule : rules) {
+        for (const ComplexSelector& sel : rule->selectors) {
+            if (sel.parts.empty() || sel.parts.back().host_only) continue;
+            const SimpleSelector& subject = sel.parts.back();
+            Key key{sel.subject_bloom, sel.subject_bloom == 0 && !subject.attrs.empty() ? ascii_lower(subject.attrs[0].name) : std::string()};
+            if (!subject.part_names.empty() || (key.bloom == 0 && key.attr.empty())) return false;
+            if (std::find(keys.begin(), keys.end(), key) != keys.end()) continue;
+            if (keys.size() == kMaxKeys) return false;
+            keys.push_back(std::move(key));
+        }
+    }
+    if (keys.empty()) return true;
+    walk_nodes(doc.root.get(), false, [&](Node* n) {
+        if (!n->is_element()) return true;
+        const uint64_t bits = node_bloom_bits(n);
+        if (std::none_of(keys.begin(), keys.end(), [&](const Key& k) { return (k.bloom & ~bits) == 0 && (k.attr.empty() || n->has_attr_lower(k.attr)); })) return true;
+        doc.mark_style_dirty(n, false);
+        return false; // everything below is styled again as well
+    });
+    return true;
 }
 
 } // namespace brwsr

@@ -13,6 +13,7 @@
 #include "core/str.h"
 #include "core/thread_pool.h"
 #include "css/computed_names.h"
+#include "css/invalidation.h"
 #include "gfx/paint.h"
 #include "gfx/svg_file.h"
 #include "html/form_values.h"
@@ -3903,7 +3904,7 @@ bool Browser::sync_stylesheets() {
     }
     _loaded_sheet_keys = std::move(new_keys);
 
-    _author_sheets.clear();
+    const std::vector<Stylesheet> before = std::exchange(_author_sheets, {});
     _author_sheets.reserve(sheet_slots.size());
     std::vector<HttpRequest> missing_css;
     for (const auto& slot : sheet_slots) {
@@ -3940,6 +3941,7 @@ bool Browser::sync_stylesheets() {
     }
 
     add_with_imports(_loaded_sheet_keys, resource_scope(0u), menv, nullptr, true, _author_sheets);
+    if (_styles.empty() || !mark_changed_rules(*_doc, before, _author_sheets)) _doc->dirty_style = _doc->dirty_layout = true;
     sheet_cache_trim(_author_sheets.size()); // the sheets of the page were used last
     _fonts_synced = false;
     if (_doc) _doc->resources_dirty = true;
@@ -6425,12 +6427,13 @@ void Browser::recompute_styles() {
     _hidden_styles.clear();
     _boxless_styles.clear();
     if (!_doc) return;
+    bool sheets_came = false;
     if (_doc->stylesheets_dirty || !_sheets_synced) {
-        if (sync_stylesheets()) {
-            _doc->dirty_style = true;
-            _doc->dirty_layout = true;
-        }
+        sheets_came = sync_stylesheets();
     }
+    _doc->dirty_style.sheets_done();
+    _doc->dirty_layout.sheets_done();
+    if (!_doc->needs_style_recompute() && !_styles.empty()) return; // the new rules are for nothing in the page
     // Subtree-only restyle (e.g. range slider drag / single-node mutation) or the whole document
     const bool subtrees = !_doc->dirty_style && _doc->has_subtree_dirty_style && !_styles.empty();
     bool need_layout = !subtrees || _doc->dirty_layout || !_layout || _layout_node_died;
@@ -6447,12 +6450,13 @@ void Browser::recompute_styles() {
         } else if (!need_layout) {
             if (!old_style || !new_style || !can_keep_layout(n, *old_style, *new_style, repaint)) need_layout = true;
         }
-        if (old_style && ((new_style && new_style->transition && !_fresh_containers) || _transitions.count(n))) snap(n, *old_style);
+        // A style sheet that arrives must not fade in what had no transition before
+        const bool fades = new_style && new_style->transition && !_fresh_containers && !(sheets_came && old_style && !old_style->transition);
+        if (old_style && (fades || _transitions.count(n))) snap(n, *old_style);
     };
     if (subtrees) {
         update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &dirty_roots, observe);
     } else {
-        // Often a stylesheet arrived: that must not fade in what had no transition before
         for (const auto& [n, ps] : _styles) if (ps.transition || _transitions.count(n)) snap(n, ps);
         _styles.clear();
         _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
@@ -7187,7 +7191,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     if (new_keys == st.loaded_sheet_keys) return false;
     st.loaded_sheet_keys = std::move(new_keys);
 
-    st.sheets.clear();
+    const std::vector<Stylesheet> before = std::exchange(st.sheets, {});
     st.sheets.reserve(slots.size());
     const bool late = !css_reqs.empty() && deadline_ms > 0 && mono_ms() >= deadline_ms;
     auto css_res = (css_reqs.empty() || late) ? FetchedMap{} : fetch_resources(css_reqs, 6);
@@ -7217,7 +7221,8 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
         st.loaded_sheet_keys.clear();
     }
     st.rule_cache.clear();
-    sdoc->dirty_style = true;
+    if (st.styles.empty() || !mark_changed_rules(*sdoc, before, st.sheets)) sdoc->dirty_style = true;
+    st.sheets_came = true;
     sdoc->dirty_layout = true;
     sdoc->dirty_paint = true;
     declare_web_fonts();

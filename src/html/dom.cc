@@ -1642,10 +1642,16 @@ void Document::mark_paint_dirty() {
     dirty_paint = true;
 }
 
-void Document::mark_stylesheets_dirty() {
+static bool in_shadow_tree(const Node* n) {
+    while (n && !n->shadow_host) n = n->parent;
+    return n != nullptr;
+}
+
+void Document::mark_stylesheets_dirty(const Node* changed) {
     stylesheets_dirty = true;
-    dirty_style = true;
-    dirty_layout = true;
+    dirty_style.by_sheets();
+    dirty_layout.by_sheets();
+    if (in_shadow_tree(changed)) dirty_style = dirty_layout = true;
     dirty_paint = true;
 }
 
@@ -1697,14 +1703,14 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
     }
     if (const Node* e = target->is_element() ? target : target->parent; e && namespace_of(e) == Node::Ns::Svg) ++doc->_svg_gen; // known from the first time on
     if (is_stylesheet_node(target->is_element() ? target : target->parent)) {
-        doc->mark_stylesheets_dirty();
+        doc->mark_stylesheets_dirty(target);
         return;
     }
     if (!affects_style && in_hidden_head(target)) return; // like a new title
     if (is_resource_node(target) || (target->is_element() && target->tag == "script")) doc->resources_dirty = true;
     if (doc->stylesheets_dirty) {
-        doc->mark_style_dirty();
-        return;
+        doc->dirty_style.by_sheets();
+        doc->dirty_layout.by_sheets();
     }
     if (affects_style) {
         Node* scope = target;

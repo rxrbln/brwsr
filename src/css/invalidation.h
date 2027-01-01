@@ -27,6 +27,7 @@ struct SelectorDeps {
     void add_sheet(const Stylesheet& sheet);
     // Shadow trees share one set with the document; a source is added once.
     void add_shadow_sheet(const Stylesheet& sheet);
+    size_t added_rules() const { return _added; } // of the document, also those that are gone
     size_t shadow_sheets() const { return _shadow_sources.size(); }
     // Styles are up to date again.
     void restyled() { _has_args_changed = false; _structure_marked = 0; }
@@ -85,8 +86,13 @@ private:
     bool _has_args_changed = false;  // since the last restyle, a node that a :has() may look for came or went
     uint32_t _structure_marked = 0;  // last parent handled by structure_changed()
     std::unordered_set<uint64_t> _shadow_sources;
+    std::unordered_set<uint64_t> _known_rules; // StyleRule::source
+    size_t _added = 0;
     // Lists already covered; `&` makes many compounds share one list
     std::set<std::tuple<const void*, uint32_t, uint64_t, uint32_t>> _seen;
 };
+
+// Marks the elements that the rules can match that only one of two lists of sheets has; false when everything is concerned
+bool mark_changed_rules(Document& doc, const std::vector<Stylesheet>& was, const std::vector<Stylesheet>& now);
 
 } // namespace brwsr

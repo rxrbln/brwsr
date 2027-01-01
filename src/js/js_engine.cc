@@ -20860,7 +20860,7 @@ void init_dom_bindings(DomBridge* b) {
         std::vector<std::string> texts = string_list(r, a[3]);
         replace_rules(n->sheet_rules->rules, r->toNumberVal(a[1]), r->toNumberVal(a[2]), std::move(texts));
         n->sheet_rules->changed = true;
-        (n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc)->mark_stylesheets_dirty();
+        (n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc)->mark_stylesheets_dirty(n);
         return JS_UNDEF;
     }, "__brwsr_sheet_rules"));
     // (element, whether its sheet does not count)
@@ -20869,7 +20869,7 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
         if (!br || !br->doc || !n || !n->sheet_rules || n->sheet_rules->disabled == isTruthy(a[1])) return JS_UNDEF;
         n->sheet_rules->disabled = isTruthy(a[1]);
-        (n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc)->mark_stylesheets_dirty();
+        (n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc)->mark_stylesheets_dirty(n);
         return JS_UNDEF;
     }, "__brwsr_sheet_disable"));
     // (number, index, removed, texts): rules of a constructed sheet; false if no document or shadow root has it

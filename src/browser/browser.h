@@ -893,6 +893,7 @@ private:
         std::vector<Stylesheet> sheets;
         std::vector<std::string> loaded_sheet_keys;
         bool sheets_synced = false;
+        bool sheets_came = false; // since the last restyle
         size_t sheet_events_seen = 0;
         bool load_event = false; // a blank document with an address fires it once
         bool retry_truncated_layout = false; // see _retry_truncated_layout

@@ -8370,6 +8370,54 @@ v=[r.x,r.y,r.width,r.height];return want[i].split(',').some((w,k)=>Math.abs(w-v[
           "0.0,0.0,600.0,22.0 4.0,0.0,124.0,12.0 12.0,1.0,50.0,10.0 72.0,1.0,30.0,10.0 0.0,12.0,132.0,10.0 0.0,12.0,20.0,10.0 72.0,12.0,60.0,10.0 0.0,28.0,600.0,20.0 0.0,28.0,185.0,10.0 0.0,28.0,50.0,10.0 80.0,28.0,30.0,10.0 145.0,28.0,40.0,10.0 70.0,38.0,115.0,10.0 70.0,38.0,60.0,10.0 130.0,38.0,20.0,10.0 0.0,54.0,600.0,30.0 5.0,54.0,77.0,20.0 49.0,54.0,33.0,10.0 5.0,64.0,44.0,10.0 0.0,74.0,5.0,10.0 0.0,90.0,600.0,42.0 25.0,90.0,60.0,42.0 65.0,90.0,20.0,10.0 25.0,102.0,40.0,30.0 25.0,90.0,15.0,12.0 0.0,102.0,25.0,10.0 0.0,138.0,600.0,10.0 0.0,138.0,65.0,10.0 0.0,138.0,35.0,10.0 5.0,138.0,10.0,10.0 15.0,138.0,20.0,10.0 35.0,138.0,30.0,10.0 0.0,154.0,400.0,40.0 0.0,154.0,400.0,40.0 0.0,154.0,35.6,40.0 35.6,154.0,56.0,40.0 91.6,154.0,308.4,40.0 0.0,200.0,97.5,31.0 0.0,200.0,97.5,25.0 0.0,200.0,97.5,20.0 0.0,200.0,56.0,20.0 61.0,200.0,36.5,20.0 0.0,225.0,97.5,0.0 0.0,231.0,63.2,40.0 0.0,231.0,63.2,40.0 0.0,231.0,63.2,40.0 0.0,231.0,26.7,40.0 26.7,231.0,36.5,40.0 0.0,277.0,600.0,30.0 0.0,277.0,31.0,30.0 22.0,277.0,9.0,10.0 3.0,287.0,19.0,10.0 0.0,297.0,3.0,10.0");
 }
 
+// Changed rules restyle only what they can match: after each step the styles have to be those of a restyle of everything
+void test_changed_rules() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!DOCTYPE html><style>@layer one,two;@keyframes k{to{opacity:.5}}*{line-height:20px}div{counter-increment:n}</style><style id=s>.a{color:red}@layer two{.b{color:blue}}</style><style id=t media=screen>p{margin:1px}</style>
+<body class=a><div id=r></div><div id=h class=b><span slot=x class=a>s</span><em class=b>e</em></div><svg id=v width=20 height=20><rect class="a b" width=9 height=9 /></svg><script>
+const h=document.getElementById('h').attachShadow({mode:'open'});h.innerHTML='<style>::slotted(.a){padding:3px}.in{color:green}</style><p class="in a" part=pp>i<slot name=x></slot></p><slot></slot>';
+let seed=7;const rnd=n=>(seed=(seed*1103515245+12345)%2147483648,Math.floor(seed/65536)%n),cls=['a','b','c','d'],tags=['p','div','span','b','*'];
+for(let i=0;i<12;i++){const d=document.createElement(['div','p','span'][i%3]);d.className=cls[i%4];d.innerHTML='<b data-k='+i+'>x</b><p class='+cls[(i+1)%4]+'><span>y</span></p>';document.getElementById('r').append(d)}
+const sel=()=>['.'+cls[rnd(4)],tags[rnd(5)],'.'+cls[rnd(4)]+' .'+cls[rnd(4)],'.'+cls[rnd(4)]+'>'+tags[rnd(4)],'[data-k="'+rnd(12)+'"]','.'+cls[rnd(4)]+'+'+tags[rnd(4)],':root',':is(.a,p) span','p:has(span)','.'+cls[rnd(4)]+'::before','::part(pp)','.zz'+rnd(9),'div:nth-child('+(1+rnd(4))+')','#h','rect'][rnd(15)];
+const decl=()=>['color:rgb('+rnd(9)+',0,0)','padding:'+rnd(9)+'px','--v:'+rnd(9)+'px','margin-left:var(--v,1px)','content:"q'+rnd(3)+'"','font-size:'+(10+rnd(9))+'px','display:'+['none','block','inline','flex'][rnd(4)],'counter-reset:n','animation:k 1000s paused','fill:rgb(0,'+rnd(200)+',0)'][rnd(10)];
+const rule=()=>{const r=sel()+'{'+decl()+';'+decl()+'}';return ['@media (min-width:1px){'+r+'}','@layer '+['one','two','three'+rnd(2)][rnd(3)]+'{'+r+'}','@container (min-width:1px){'+r+'}','@scope (.a){'+r+'}','@keyframes k{to{opacity:.'+(1+rnd(8))+'}}'][rnd(14)]||r};
+const sheets=()=>[...document.querySelectorAll('#s,#t')].map(e=>e.sheet).filter(x=>x);
+const extra=new CSSStyleSheet();
+const step=()=>{for(let i=rnd(3);i>=0;i--){const x=sheets()[rnd(2)]||extra,n=x.cssRules.length;switch(rnd(12)){
+case 0:case 1:case 2:case 3:x.insertRule(rule(),rnd(n+1));break;case 4:case 5:case 6:if(n)x.deleteRule(rnd(n));break;
+case 7:extra.replaceSync(rule()+rule());document.adoptedStyleSheets=rnd(2)?[extra]:[];break;
+case 8:{const e=[...document.querySelectorAll('#r *'),...h.querySelectorAll('p')];e[rnd(e.length)].className=cls[rnd(4)];if(rnd(3)==0)h.append(Object.assign(document.createElement('p'),{className:cls[rnd(4)],textContent:'n'}));else if(rnd(3)==0&&h.lastChild.textContent=='n')h.lastChild.remove();break}
+case 9:document.getElementById('t').textContent=rule()+rule()+rule();break;
+case 10:h.querySelector('style').textContent='.in{color:rgb(0,'+rnd(200)+',1)}::slotted(*){padding:'+rnd(5)+'px}';break;
+case 11:{const e=document.createElement('style');e.className='new';e.textContent=rule();const old=document.querySelector('.new');if(old)old.remove();else document.head.append(e)}}}};
+const state=()=>[document.documentElement,document.body,...document.querySelectorAll('#r,#r *,#h,#h *,#v,#v *'),...h.querySelectorAll('p,slot')].map(e=>{const s=getComputedStyle(e),q=getComputedStyle(e,'::before');return e.localName+'.'+e.className+':'+[s.color,s.padding,s.marginLeft,s.fontSize,s.display,s.fill,s.animationName,s.opacity,s.getPropertyValue('--v'),q.content,q.color,e.getBoundingClientRect().height].join()}).join('\n');
+</script>)_", Url::parse("https://css.test/"));
+    b.update();
+    size_t wrong = 0;
+    for (int i = 0; i < 400 && wrong < 3; ++i) {
+        std::string got, want, e;
+        b.js_engine().eval("step();state()", &got, &e);
+        CHECK(e.empty());
+        const_cast<Document*>(b.document())->mark_style_dirty();
+        b.js_engine().eval("state()", &want, &e);
+        if (got == want) continue;
+        ++wrong;
+        size_t at = 0;
+        while (at < got.size() && at < want.size() && got[at] == want[at]) ++at;
+        at = got.rfind('\n', at) + 1;
+        std::fprintf(stderr, "  step %d: %s\n  not %s\n", i, got.substr(at, 160).c_str(), want.substr(at, 160).c_str());
+    }
+    CHECK(wrong == 0);
+
+    // Rules for nothing in the page keep the boxes
+    b.js_engine().eval("for(const e of document.querySelectorAll('style'))e.remove();document.adoptedStyleSheets=[];const z=document.createElement('style');document.head.append(z);state()");
+    b.update();
+    const LayoutBox* const boxes = b.layout_root();
+    std::string got, e;
+    b.js_engine().eval("const w=document.querySelector('#r>*').offsetWidth;for(let i=0;i<20;i++){z.sheet.insertRule('.never'+i+' b{padding:9px}');if(document.querySelector('#r>*').offsetWidth!==w)throw 1}'ok'", &got, &e);
+    CHECK(got == "ok" && e.empty() && b.layout_root() == boxes);
+}
+
 // getComputedStyle() has the properties of border images
 void test_border_image_names() {
     Browser b(1280, 744, true);
@@ -8735,6 +8783,7 @@ void run_css_tests() {
     test_clip_edges();
     test_text_area_baselines();
     test_subgrids();
+    test_changed_rules();
     test_sizes_of_missing_pictures();
     test_pictures_of_new_styles();
     test_lines_in_columns();
