@@ -6058,6 +6058,47 @@ void test_absolute_sizes() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Only the shapes of a <clipPath> count, not their paint; clip-rule, clipped clips and hidden ones
+void test_svg_clip_shapes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;background:#fff}svg{display:block;float:left;width:40px;height:40px;margin:0}</style>
+<svg viewBox="0 0 10 10"><defs><clipPath id="a"><path fill="none" d="M0 0h5v10H0z"/></clipPath></defs><g clip-path="url(#a)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="b"><path d="M0 0h5v10H0z"/></clipPath></defs><g clip-path="url(#b)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="c"><path opacity="0" fill-opacity="0" stroke="red" stroke-width="9" d="M0 0h5v10H0z"/></clipPath></defs><g clip-path="url(#c)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="d" fill="none"><path d="M0 0h5v10H0z"/></clipPath></defs><g fill="none" clip-path="url(#d)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="e"><path visibility="hidden" d="M0 0h5v10H0z"/></clipPath></defs><g clip-path="url(#e)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="f"><path display="none" d="M0 0h5v10H0z"/></clipPath></defs><g clip-path="url(#f)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="g"><path fill="none" d="M0 0h10v10H0z"/></clipPath><clipPath id="h"><path fill="none" d="M0 0h5v10H0z"/></clipPath></defs><g clip-path="url(#g)"><g fill="none" clip-path="url(#h)"><path fill="red" d="M0 0h10v10H0z"/></g></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="i"><path fill="none" fill-rule="evenodd" clip-rule="evenodd" d="M0 0h5v10H0zM1 1h3v8H1z"/></clipPath></defs><g clip-path="url(#i)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10" clip-rule="evenodd"><defs><clipPath id="j"><path d="M0 0h5v10H0zM1 1h3v8H1z"/></clipPath></defs><g clip-path="url(#j)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="k"><g><path d="M0 0h5v10H0z"/></g><path d="M0 0h2v10H0z"/></clipPath></defs><g clip-path="url(#k)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><path id="q" fill="none" d="M0 0h5v10H0z"/><clipPath id="l"><use href="#q"/></clipPath></defs><g clip-path="url(#l)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="n"><path d="M0 0h10v5H0z"/></clipPath><clipPath id="m" clip-path="url(#n)"><path d="M0 0h5v10H0z"/></clipPath></defs><g clip-path="url(#m)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="o" style="display:none"><path class="x" d="M0 0h5v10H0z"/></clipPath><style>.x{fill:none}</style></defs><g clip-path="url(#o)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="p"><path d="M0 5h5"/><line x1="0" y1="5" x2="10" y2="5" stroke="red" stroke-width="4"/></clipPath></defs><g clip-path="url(#p)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><clipPath id="r"><path opacity="0.2" d="M0 0h5v10H0z"/></clipPath></defs><g clip-path="url(#r)" opacity="0.5"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><g visibility="hidden"><clipPath id="s"><path d="M0 0h5v10H0z"/></clipPath></g></defs><g clip-path="url(#s)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg style="display:none"><defs><clipPath id="t1"><path d="M0 0h20v40H0z"/></clipPath></defs></svg><div style="display:none"><svg><defs><clipPath id="t2"><path d="M0 0h20v40H0z"/></clipPath></defs></svg></div><svg width="0" height="0" style="width:0;height:0;position:absolute"><defs><clipPath id="t3"><path fill="none" d="M0 0h5v10H0z"/></clipPath></defs></svg>
+<svg viewBox="0 0 10 10"><g clip-path="url(#t1)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><g clip-path="url(#t2)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><g clip-path="url(#t3)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>
+<svg viewBox="0 0 10 10"><defs><g style="display:none"><clipPath id="t4"><path d="M0 0h5v10H0z"/></clipPath></g></defs><g clip-path="url(#t4)"><path fill="red" d="M0 0h10v10H0z"/></g></svg>)_", Url::parse("https://css.test/"));
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    // Every 5 pixels of some rows: red, green, blue, white, black, ? for others
+    const std::pair<int, std::string_view> rows[] = {{4, "rrrrwwwwrrrrwwwwrrrrwwwwrrrrwwwwwwwwwwwwwwwwwwwwrrrrwwwwrwwrwwwwrwwrwwwwrrwwwwwwrrrrwwwwrrrrwwwwrrrrrrrrwwwwwwww????wwwwwwwwwwwwrrrrrrrrrrrrrrrrrrrrwwwwrrrrwwwwwwwwwwww"}, {8, "rrrrwwwwrrrrwwwwrrrrwwwwrrrrwwwwwwwwwwwwwwwwwwwwrrrrwwwwrwwrwwwwrwwrwwwwrrwwwwwwrrrrwwwwrrrrwwwwrrrrrrrrwwwwwwww????wwwwwwwwwwwwrrrrrrrrrrrrrrrrrrrrwwwwrrrrwwwwwwwwwwww"}, {30, "rrrrwwwwrrrrwwwwrrrrwwwwrrrrwwwwwwwwwwwwwwwwwwwwrrrrwwwwrwwrwwwwrwwrwwwwrrwwwwwwrrrrwwwwwwwwwwwwrrrrrrrrwwwwwwww????wwwwwwwwwwwwrrrrrrrrrrrrrrrrrrrrwwwwrrrrwwwwwwwwwwww"}};
+    for (const auto& [y, want] : rows) {
+        std::string got;
+        for (size_t i = 0; i < want.size(); ++i) {
+            const uint8_t* p = sw.pixels() + (static_cast<size_t>(y) * static_cast<size_t>(sw.width()) + i * 5 + 2) * 4u;
+            const auto is = [&](int r, int g, int b) { return std::abs(p[0] - r) < 64 && std::abs(p[1] - g) < 64 && std::abs(p[2] - b) < 64; };
+            got += want[i] == '?' ? '?' : is(255, 255, 255) ? 'w' : is(255, 0, 0) ? 'r' : is(0, 255, 0) ? 'g' : is(0, 0, 255) ? 'b' : is(0, 0, 0) ? 'k' : '-';
+        }
+        CHECK(got == want);
+        if (got != want) std::fprintf(stderr, "  row %d\n  %s\n  %s\n", y, got.c_str(), std::string(want).c_str());
+    }
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -6374,6 +6415,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_svg_clip_shapes();
     test_absolute_sizes();
     test_absolute_margins();
     test_joined_tokens_in_sheets();

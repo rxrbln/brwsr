@@ -127,6 +127,7 @@ struct SvgStyle {
     bool  fill_is_current = false;
     float fill_opacity = 1.0f;
     bool  evenodd = false;
+    bool  clip = false, clip_evenodd = false; // in a <clipPath>: only the shapes count, not their paint
     Color stroke = Color::clear();
     const Node* stroke_grad = nullptr;
     bool  has_stroke = false;
@@ -850,6 +851,12 @@ std::vector<SvgRule> svg_rules(const Node* node, const SvgContext& ctx, std::vec
     return entries;
 }
 
+// CSS Masking 1, 5.1: what a <clipPath> can be made of
+bool clips(const Node& n) {
+    for (const char* tag : {"path", "rect", "circle", "ellipse", "polygon", "polyline", "line", "text", "use"}) if (n.tag == tag) return true;
+    return false;
+}
+
 // `fx` gets the effects of `node` alone, `st` is inherited.
 void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects& fx) {
     fx = {};
@@ -904,6 +911,9 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         } else if (ascii_ieq(k, "fill-rule")) {
             if (ascii_ieq(v, "evenodd")) st.evenodd = true;
             else if (ascii_ieq(v, "nonzero")) st.evenodd = false;
+        } else if (ascii_ieq(k, "clip-rule")) {
+            if (ascii_ieq(v, "evenodd")) st.clip_evenodd = true;
+            else if (ascii_ieq(v, "nonzero")) st.clip_evenodd = false;
         } else if (ascii_ieq(k, "opacity")) {
             float o = 1.0f;
             if (!ascii_ieq(v, "inherit") && parse_float(v, o)) fx.opacity = std::clamp(o, 0.0f, 1.0f);
@@ -956,6 +966,17 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
             (ascii_ieq(k, "text-anchor") ? st.anchor : st.baseline) = ascii_lower(v);
         }
     }
+    if (st.clip) {
+        st.fill = Color::white();
+        st.fill_grad = nullptr;
+        st.has_fill = true;
+        st.fill_is_current = st.has_stroke = false;
+        st.fill_opacity = fx.opacity = 1.0f;
+        st.evenodd = st.clip_evenodd;
+        for (auto& marker : st.markers) marker = nullptr;
+        fx.mask.clear();
+        fx.filter.clear();
+    }
     if (node->svg_font) {
         st.font = *node->svg_font;
         return;
@@ -986,6 +1007,20 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
     for (const Declaration& d : fonts) decls.push_back(&d);
     apply_declarations(own, &parent, decls, 16.0f, MediaEnv{});
     st.font = SvgFont(own);
+}
+
+// What an element that is referred to inherits from where it stands; false: there or above is display: none
+bool inherit_in_place(const Node* n, SvgStyle& st, SvgContext& ctx) {
+    std::vector<const Node*> outer;
+    for (const Node* up = n; up && up->is_element(); up = up->parent) outer.push_back(up);
+    SvgEffects fx;
+    for (size_t i = outer.size(); i-- > 0;) {
+        SvgStyle own = st;
+        apply_svg_style(outer[i], own, ctx, fx);
+        if (fx.display_none && outer[i]->tag != "g") return false; // a <g> keeps them, as in other browsers
+        if (i) st = std::move(own);
+    }
+    return true;
 }
 
 void compute_polys_bbox(const std::vector<Subpath>& polys,
@@ -1836,7 +1871,9 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
 
     // SVG <clipPath> masking: clip offscreen layer & mask buffers tightly to element/clipPath bounding box
     if (!(done & kClipDone) && !fx.clip_path.empty()) {
-        if (const Node* cp = ctx.find_by_id(fx.clip_path); cp && cp->tag == "clippath") {
+        SvgStyle mst;
+        if (const Node* cp = ctx.find_by_id(fx.clip_path); cp && cp->tag == "clippath" && inherit_in_place(cp, mst, ctx)) {
+            mst.clip = true;
             Mat2D clip_xf = m;
             if (cp->has_attr("clippathunits") &&
                 ascii_ieq(trim_view(cp->attr("clippathunits")), "objectBoundingBox")) {
@@ -1858,14 +1895,8 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
 
             std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u, 0);
             std::vector<uint8_t> mask(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u, 0);
-            SvgStyle mst;
-            mst.fill = Color::white();
-            mst.has_fill = true;
-            mst.has_stroke = false;
-            mst.opacity = 1.0f;
-            mst.fill_opacity = 1.0f;
             const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(bx0), -static_cast<float>(by0)};
-            if (const ActiveRef ref(ctx, cp, n); ref.ok) render_svg_rec(cp, shift.mul(clip_xf), mst, ctx, mask.data(), bw, bh, true, kAllDone);
+            if (const ActiveRef ref(ctx, cp, n); ref.ok) render_svg_rec(cp, shift.mul(clip_xf), mst, ctx, mask.data(), bw, bh, true, kAllDone & ~kClipDone);
             else return;
             render_svg_rec(n, shift.mul(xf), orig_st, ctx, layer.data(), bw, bh, is_ref_root, done | kClipDone);
             composite_layer_rect(rgba, w, h, bx0, by0, layer.data(), bw, bh, 1.0f, mask.data());
@@ -1916,7 +1947,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
         std::string_view href = n->has_attr("href") ? n->attr("href") : n->attr("xlink:href");
         std::string_view rid = extract_ref_id(href);
         const Node* ref = ctx.find_by_id(rid);
-        if (const ActiveRef followed(ctx, ref, n); ref && followed.ok) {
+        if (const ActiveRef followed(ctx, ref, n); ref && followed.ok && (!st.clip || (clips(*ref) && ref->tag != "use"))) {
             float ux = attr_f("x"), uy = attr_f("y");
             if (ref->tag == "svg") ux += svg_length(ref, "x", ctx, 0.0f), uy += svg_length(ref, "y", ctx, 0.0f);
             Mat2D um = (ux != 0.0f || uy != 0.0f) ? m.mul(Mat2D{1, 0, 0, 1, ux, uy}) : m;
@@ -2039,7 +2070,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     }
 
     for (const auto& ch : n->children)
-        render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, false, 0);
+        if (!st.clip || clips(*ch)) render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, false, 0);
 }
 
 } // namespace
