@@ -2314,6 +2314,31 @@ void test_svg_multiplied_references() {
     }
 }
 
+// However long a chain of references is, only a circle ends it
+void test_svg_reference_chains() {
+    auto chain = [](const std::string& first, const std::function<std::string(int)>& next, const std::string& last) {
+        std::string svg = "<svg viewBox='0 0 64 64'><defs>" + first;
+        for (int i = 1; i < 40; ++i) svg += next(i);
+        Image img;
+        CHECK(decode_svg(svg + "</defs>" + last + "</svg>", 64, 64, Color::black(), img));
+        return img;
+    };
+    auto red = [](const Image& img, int x, int y) { const uint8_t* p = img.rgba.data() + (y * 64 + x) * 4; return p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255; };
+    auto empty = [](const Image& img, int x, int y) { return img.rgba[static_cast<size_t>(y * 64 + x) * 4 + 3] == 0; };
+    const auto n = [](int i) { return std::to_string(i); };
+    const Image use = chain("<rect id='u0' width='8' height='8' fill='#f00'/>", [&](int i) { return "<use id='u" + n(i) + "' href='#u" + n(i - 1) + "' x='1'/>"; }, "<use href='#u39'/>");
+    CHECK(red(use, 40, 4) && empty(use, 37, 4));
+    const Image clip = chain("<clipPath id='c0'><path d='M0 0h32v64h-32z'/></clipPath>", [&](int i) { return "<clipPath id='c" + n(i) + "'><path clip-path='url(#c" + n(i - 1) + ")' d='M0 0h64v64h-64z'/></clipPath>"; },
+                             "<path clip-path='url(#c39)' fill='#f00' d='M0 0h64v64h-64z'/>");
+    CHECK(red(clip, 10, 10) && empty(clip, 50, 10));
+    const Image grad = chain("<linearGradient id='g0'><stop stop-color='#f00'/></linearGradient>", [&](int i) { return "<linearGradient id='g" + n(i) + "' href='#g" + n(i - 1) + "'/>"; },
+                             "<path fill='url(#g39)' d='M0 0h64v64h-64z'/>");
+    CHECK(red(grad, 10, 10));
+    // What refers to an element around it is not drawn, the rest once
+    const Image circle = chain("<g id='a'><path fill='#f00' fill-opacity='.5' d='M0 0h64v64h-64z'/><use href='#a'/><use href='#b'/></g><g id='b'><use href='#a'/></g>", [](int) { return std::string(); }, "<use href='#a'/>");
+    CHECK(circle.rgba[3] >= 127 && circle.rgba[3] <= 128);
+}
+
 // The rules of the page and its variables reach the parts of an inline <svg>, also those <use> refers to
 void test_svg_page_styles() {
     const std::string css = "<style>:root{--a:#f00}svg{display:block;width:40px;height:40px}.g{fill:#0f0}.s{fill:none;stroke:var(--a);stroke-width:20}"
@@ -2724,6 +2749,7 @@ void run_gfx_tests() {
     test_svg_image();
     test_svg_sizes();
     test_svg_multiplied_references();
+    test_svg_reference_chains();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {

@@ -158,8 +158,7 @@ struct SvgContext {
     int64_t repeated = 0;             // work for what references draw once more, about a microsecond each
     std::vector<Stylesheet> sheets;
     bool spreads = false;             // a filter or marker may draw outside the shapes
-    std::vector<const Node*> active;  // masks, patterns and markers being drawn
-    int layers = 0;                   // nested offscreen buffers
+    std::vector<const Node*> active;  // elements whose references are being followed
     std::unordered_map<const Node*, std::unique_ptr<Image>> images; // decoded <image> elements
     int64_t canvas_px = 0;            // size of the picture
     int64_t live_px = 0;              // offscreen buffers that exist now
@@ -210,12 +209,18 @@ struct SvgContext {
     }
 };
 
-// Marks a referenced element as being drawn. Fails if it is already, which ends reference cycles.
+// A reference from `site` to `n` that is being followed. Fails if it leads back into `n`.
 class ActiveRef {
 public:
-    ActiveRef(SvgContext& ctx, const Node* n) : _ctx(ctx) {
-        ok = std::find(ctx.active.begin(), ctx.active.end(), n) == ctx.active.end();
-        if (ok) ctx.active.push_back(n);
+    ActiveRef(SvgContext& ctx, const Node* n, const Node* site) : _ctx(ctx) {
+        int64_t steps = 0;
+        auto outside = [&](const Node* p) {
+            for (; p && p != n; p = p->parent) ++steps;
+            return p == nullptr;
+        };
+        ok = outside(site) && std::all_of(ctx.active.begin(), ctx.active.end(), outside);
+        ctx.repeated += steps / 256;
+        if (ok) ctx.active.push_back(site);
     }
     ~ActiveRef() { if (ok) _ctx.active.pop_back(); }
     ActiveRef(const ActiveRef&) = delete;
@@ -233,14 +238,12 @@ public:
     LayerScope(SvgContext& ctx, int w, int h, int cost = 1) : _ctx(ctx), _px(static_cast<int64_t>(w) * h) {
         ctx.layer_px += _px * cost;
         const int64_t live = std::max<int64_t>(active_memory_profile().image_cache_bytes, 128 << 20) / 4;
-        ok = ctx.layers < kMaxNested && ctx.live_px + _px <= live && ctx.layer_px <= std::max(kMaxPixels, 256 * ctx.canvas_px);
+        ok = ctx.live_px + _px <= live && ctx.layer_px <= std::max(kMaxPixels, 256 * ctx.canvas_px);
         if (!ok) return;
-        ++ctx.layers;
         ctx.live_px += _px;
     }
     ~LayerScope() {
         if (!ok) return;
-        --_ctx.layers;
         _ctx.live_px -= _px;
     }
     LayerScope(const LayerScope&) = delete;
@@ -248,7 +251,6 @@ public:
     bool ok = false;
 
 private:
-    static constexpr int kMaxNested = 32;
     static constexpr int64_t kMaxPixels = 1024ll << 20;
     SvgContext& _ctx;
     const int64_t _px;
@@ -555,27 +557,21 @@ void collect_gradient_stops(const Node* grad, Color current_color, SvgContext& c
     }
 }
 
+// The gradient and those it refers to, each once
+std::vector<const Node*> gradient_chain(const Node* g, SvgContext& ctx) {
+    std::vector<const Node*> chain;
+    while (g && (g->tag == "lineargradient" || g->tag == "radialgradient") && std::find(chain.begin(), chain.end(), g) == chain.end()) {
+        chain.push_back(g);
+        g = ctx.find_by_id(extract_ref_id(g->has_attr("href") ? g->attr("href") : g->attr("xlink:href")));
+    }
+    return chain;
+}
+
 bool resolve_gradient(const Node* grad_node, const Mat2D& elem_xf,
                       float bx0, float by0, float bx1, float by1,
                       Color current_color, SvgContext& ctx, ResolvedGradient& out) {
     if (!grad_node) return false;
-    std::vector<const Node*> chain;
-    chain.reserve(8);
-    const Node* cur = grad_node;
-    while (cur && chain.size() < 8) {
-        bool seen = false;
-        for (const Node* p : chain) {
-            if (p == cur) { seen = true; break; }
-        }
-        if (seen) break;
-        chain.push_back(cur);
-        std::string_view href = cur->has_attr("href") ? cur->attr("href") : cur->attr("xlink:href");
-        std::string_view rid = extract_ref_id(href);
-        if (rid.empty()) break;
-        const Node* next = ctx.find_by_id(rid);
-        if (!next || (next->tag != "lineargradient" && next->tag != "radialgradient")) break;
-        cur = next;
-    }
+    const std::vector<const Node*> chain = gradient_chain(grad_node, ctx);
 
     auto find_attr = [&](std::string_view name, std::string_view& val) -> bool {
         for (const Node* g : chain) {
@@ -676,17 +672,14 @@ bool resolve_gradient(const Node* grad_node, const Mat2D& elem_xf,
     return true;
 }
 
-bool resolve_gradient_color(const Node* grad, Color current_color, SvgContext& ctx, Color& out, int depth = 0) {
-    if (!grad || depth > 8) return false;
+bool resolve_gradient_color(const Node* grad, Color current_color, SvgContext& ctx, Color& out) {
     std::vector<GradientStop> stops;
-    collect_gradient_stops(grad, current_color, ctx, stops);
-    if (!stops.empty()) {
+    for (const Node* g : gradient_chain(grad, ctx)) {
+        collect_gradient_stops(g, current_color, ctx, stops);
+        if (stops.empty()) continue;
         out = stops[stops.size() / 2].color;
         return true;
     }
-    std::string_view href = grad->has_attr("href") ? grad->attr("href") : grad->attr("xlink:href");
-    std::string_view rid = extract_ref_id(href);
-    if (!rid.empty()) return resolve_gradient_color(ctx.find_by_id(rid), current_color, ctx, out, depth + 1);
     return false;
 }
 
@@ -1039,9 +1032,9 @@ struct SvgViewport {
 void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
                            bool& bounded, bool& has_any,
                            float& min_x, float& min_y, float& max_x, float& max_y,
-                           float inherited_sw, int use_depth = 0, bool is_ref_root = false,
+                           float inherited_sw, bool is_ref_root = false,
                            float exact_scale = 0.0f) {
-    if (!bounded || !n || !n->is_element() || use_depth > 8 || stack_low()) return;
+    if (!bounded || !n || !n->is_element() || stack_low()) return;
     // Nested effects measure their content again. Without bounds they take the whole picture.
     if (++ctx.bbox_visits > std::max<size_t>(20000, 64 * ctx.elements)) {
         bounded = false;
@@ -1104,11 +1097,12 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
     } else if (n->tag == "use") {
         std::string_view href = n->has_attr("href") ? n->attr("href") : n->attr("xlink:href");
         std::string_view rid = extract_ref_id(href);
-        if (const Node* ref = ctx.find_by_id(rid)) {
+        const Node* ref = ctx.find_by_id(rid);
+        if (const ActiveRef followed(ctx, ref, n); ref && followed.ok) {
             float ux = attr_f("x"), uy = attr_f("y");
             Mat2D um = (ux != 0.0f || uy != 0.0f) ? m.mul(Mat2D{1, 0, 0, 1, ux, uy}) : m;
             if (ref->tag == "symbol" || ref->tag == "svg") um = um.mul(viewport.enter(ref, n));
-            estimate_svg_bbox_rec(ref, um, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, use_depth + 1, true, exact_scale);
+            estimate_svg_bbox_rec(ref, um, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, true, exact_scale);
         }
         return;
     } else if (n->tag == "svg" && n != ctx.svg_root && !is_ref_root) {
@@ -1149,7 +1143,7 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
     }
 
     for (const auto& ch : n->children) {
-        estimate_svg_bbox_rec(ch.get(), m, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, use_depth, false, exact_scale);
+        estimate_svg_bbox_rec(ch.get(), m, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, false, exact_scale);
         if (!bounded) return;
     }
 }
@@ -1160,7 +1154,7 @@ void compute_clipped_layer_box(const Node* n, const Mat2D& xf, SvgContext& ctx,
     bool bounded = true, has_any = false;
     float min_x = 0, min_y = 0, max_x = 0, max_y = 0;
     if (ctx.spreads) bounded = false;
-    estimate_svg_bbox_rec(n, xf, ctx, bounded, has_any, min_x, min_y, max_x, max_y, stroke_w, 0, is_ref_root, 0);
+    estimate_svg_bbox_rec(n, xf, ctx, bounded, has_any, min_x, min_y, max_x, max_y, stroke_w, is_ref_root, 0);
     if (!bounded) {
         bx0 = 0; by0 = 0; bw = canvas_w; bh = canvas_h;
         return;
@@ -1179,7 +1173,7 @@ void compute_clipped_layer_box(const Node* n, const Mat2D& xf, SvgContext& ctx,
 }
 
 void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
-                    uint8_t* rgba, int w, int h, int use_depth = 0,
+                    uint8_t* rgba, int w, int h,
                     bool is_ref_root = false, uint8_t done = 0);
 
 // Bounding box of an element without strokes, in its own user space; `m` maps that to pixels.
@@ -1188,7 +1182,7 @@ Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx) {
     if (n->has_attr("transform") && !parse_transform(n->attr("transform")).invert(inv)) return {};
     bool bounded = true, has_any = false;
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    estimate_svg_bbox_rec(n, inv, ctx, bounded, has_any, x0, y0, x1, y1, 0.0f, 0, false, std::max(1e-3f, m.max_scale()));
+    estimate_svg_bbox_rec(n, inv, ctx, bounded, has_any, x0, y0, x1, y1, 0.0f, false, std::max(1e-3f, m.max_scale()));
     if (!bounded) return {0.0f, 0.0f, ctx.vb_w, ctx.vb_h};
     return {x0, y0, x1 - x0, y1 - y0};
 }
@@ -1211,7 +1205,7 @@ std::vector<Subpath> rect_poly(const Rect& r, const Mat2D& m) {
 
 // Draws element `n` through mask `mk`; `m` includes the transform of `n`, `xf` does not.
 void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
-                   int use_depth, bool is_ref_root, uint8_t done, const Node* mk, const Mat2D& m) {
+                   bool is_ref_root, uint8_t done, const Node* mk, const Mat2D& m) {
     const Rect box = object_bbox(n, m, ctx);
     const bool user = ascii_ieq(trim_view(mk->attr("maskunits")), "userSpaceOnUse");
     const Rect region{region_length(mk->attr("x"), user, ctx.vb_w, box.w, box.x, -0.1f),
@@ -1230,9 +1224,9 @@ void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContex
     SvgStyle mst;
     mst.current_color = st.current_color;
     {
-        const ActiveRef ref(ctx, mk); // only for the mask: the element may use it for its children again
+        const ActiveRef ref(ctx, mk, n); // only for the mask: the element may use it for its children again
         if (!ref.ok) return;
-        render_svg_rec(mk, shift.mul(content), mst, ctx, mask.data(), bw, bh, use_depth + 1, true, kAllDone);
+        render_svg_rec(mk, shift.mul(content), mst, ctx, mask.data(), bw, bh, true, kAllDone);
     }
 
     std::string type(mk->attr("mask-type"));
@@ -1249,12 +1243,12 @@ void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContex
         const uint32_t lum = alpha ? 255u : (54u * p[0] + 183u * p[1] + 19u * p[2] + 128u) >> 8;
         p[3] = div255_round(div255_round(lum * p[3]) * cov[i]);
     }
-    render_svg_rec(n, shift.mul(xf), st, ctx, layer.data(), bw, bh, use_depth, is_ref_root, done | kClipDone | kMaskDone);
+    render_svg_rec(n, shift.mul(xf), st, ctx, layer.data(), bw, bh, is_ref_root, done | kClipDone | kMaskDone);
     composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
 }
 
 void render_filtered(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
-                     int use_depth, bool is_ref_root, const Node& filter, const Mat2D& m, Color current_color) {
+                     bool is_ref_root, const Node& filter, const Mat2D& m, Color current_color) {
     const Rect box = object_bbox(n, m, ctx);
     SvgFilterFrame frame{m, box.x, box.y, box.w, box.h, ctx.vb_w, ctx.vb_h, current_color};
     // What lies a little outside the picture can still be blurred or moved into it.
@@ -1267,14 +1261,14 @@ void render_filtered(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgCont
     const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
     frame.to_px = shift.mul(m);
     std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u);
-    render_svg_rec(n, shift.mul(xf), st, ctx, layer.data(), bw, bh, use_depth, is_ref_root, kAllDone);
+    render_svg_rec(n, shift.mul(xf), st, ctx, layer.data(), bw, bh, is_ref_root, kAllDone);
     apply_svg_filter(filter, frame, layer.data(), bw, bh);
     composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f);
 }
 
 // Renders one tile of pattern `node` for a shape with bounding box `box`; `m` maps user space to pixels.
-bool resolve_pattern(const Node* node, const Mat2D& m, const Rect& box, SvgContext& ctx, Color current_color,
-                     int use_depth, PatternTile& out) {
+bool resolve_pattern(const Node* node, const Node* site, const Mat2D& m, const Rect& box, SvgContext& ctx, Color current_color,
+                     PatternTile& out) {
     std::vector<const Node*> chain;
     for (const Node* p = node; p && p->tag == "pattern" && std::find(chain.begin(), chain.end(), p) == chain.end();) {
         chain.push_back(p);
@@ -1308,27 +1302,26 @@ bool resolve_pattern(const Node* node, const Mat2D& m, const Rect& box, SvgConte
     Mat2D inner;
     if (const Node* vb = owner("viewbox"); vb->has_attr("viewbox")) inner = viewbox_fit(vb, t.w, t.h);
     else if (ascii_ieq(trim_view(attr("patterncontentunits")), "objectBoundingBox")) inner = {box.w, 0, 0, box.h, 0, 0};
-    ActiveRef ref(ctx, content);
+    const ActiveRef ref(ctx, content, site);
     const LayerScope scope(ctx, out.w, out.h);
     if (!ref.ok || !scope.ok) return false;
     SvgStyle pst;
     pst.current_color = current_color;
-    render_svg_rec(content, to_texel.mul(inner), pst, ctx, out.rgba.data(), out.w, out.h, use_depth + 1, true, kAllDone);
+    render_svg_rec(content, to_texel.mul(inner), pst, ctx, out.rgba.data(), out.w, out.h, true, kAllDone);
     return true;
 }
 
 // Fills polygons with a colour, a gradient or a pattern.
-void paint_polys(uint8_t* rgba, int w, int h, const std::vector<Subpath>& polys, const Node* server, Color color,
-                 float opacity, bool evenodd, const Mat2D& m, const Rect& box, Color current_color, SvgContext& ctx,
-                 int use_depth) {
-    if (use_depth > 0) {
+void paint_polys(uint8_t* rgba, int w, int h, const std::vector<Subpath>& polys, const Node* site, const Node* server, Color color,
+                 float opacity, bool evenodd, const Mat2D& m, const Rect& box, Color current_color, SvgContext& ctx) {
+    if (!ctx.active.empty()) {
         float x0, y0, x1, y1;
         compute_polys_bbox(polys, x0, y0, x1, y1);
         ctx.add_repeated_area(std::min(x1, static_cast<float>(w)) - std::max(x0, 0.0f), std::min(y1, static_cast<float>(h)) - std::max(y0, 0.0f));
     }
     if (server && server->tag == "pattern") {
         PatternTile tile;
-        if (resolve_pattern(server, m, box, ctx, current_color, use_depth, tile))
+        if (resolve_pattern(server, site, m, box, ctx, current_color, tile))
             raster_polys(rgba, w, h, polys, color, opacity, evenodd, nullptr, &tile);
         return;
     }
@@ -1338,15 +1331,15 @@ void paint_polys(uint8_t* rgba, int w, int h, const std::vector<Subpath>& polys,
 }
 
 // Draws one marker at (x, y), turned so that its x axis points along the unit vector (dx, dy).
-void draw_marker(const Node* mk, float x, float y, float dx, float dy, const Mat2D& m, const SvgStyle& st,
-                 SvgContext& ctx, uint8_t* rgba, int w, int h, int use_depth) {
+void draw_marker(const Node* mk, const Node* site, float x, float y, float dx, float dy, const Mat2D& m, const SvgStyle& st,
+                 SvgContext& ctx, uint8_t* rgba, int w, int h) {
     float mw = 3.0f, mh = 3.0f, rx = 0.0f, ry = 0.0f;
     if (mk->has_attr("markerwidth")) parse_float(mk->attr("markerwidth"), mw);
     if (mk->has_attr("markerheight")) parse_float(mk->attr("markerheight"), mh);
     parse_float(mk->attr("refx"), rx);
     parse_float(mk->attr("refy"), ry);
     const float unit = ascii_ieq(trim_view(mk->attr("markerunits")), "userSpaceOnUse") ? 1.0f : st.stroke_w;
-    ActiveRef ref(ctx, mk);
+    const ActiveRef ref(ctx, mk, site);
     if (!ref.ok || !(mw > 0.0f) || !(mh > 0.0f) || !(unit > 0.0f)) return;
     const Mat2D fit = viewbox_fit(mk, mw, mh);
     const auto at = fit.apply(rx, ry);
@@ -1363,7 +1356,7 @@ void draw_marker(const Node* mk, float x, float y, float dx, float dy, const Mat
     std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u), mask;
     SvgStyle mst;
     mst.current_color = st.current_color;
-    render_svg_rec(mk, shift.mul(port).mul(fit), mst, ctx, layer.data(), bw, bh, use_depth + 1, true, kAllDone);
+    render_svg_rec(mk, shift.mul(port).mul(fit), mst, ctx, layer.data(), bw, bh, true, kAllDone);
     if (!open) {
         mask.resize(layer.size());
         raster_polys(mask.data(), bw, bh, rect_poly({0, 0, mw, mh}, shift.mul(port)), Color::white(), 1.0f, false);
@@ -1371,8 +1364,7 @@ void draw_marker(const Node* mk, float x, float y, float dx, float dy, const Mat
     composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, st.opacity, open ? nullptr : mask.data());
 }
 
-void draw_markers(const Node* n, const Mat2D& m, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
-                  int use_depth) {
+void draw_markers(const Node* n, const Mat2D& m, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h) {
     std::vector<Subpath> polys;
     std::vector<std::vector<size_t>> ends;
     if (n->tag == "path") {
@@ -1424,7 +1416,7 @@ void draw_markers(const Node* n, const Mat2D& m, const SvgStyle& st, SvgContext&
             dx = std::cos(deg * kSvgPi / 180.0f);
             dy = std::sin(deg * kSvgPi / 180.0f);
         }
-        draw_marker(mk, v.x, v.y, dx, dy, m, st, ctx, rgba, w, h, use_depth);
+        draw_marker(mk, n, v.x, v.y, dx, dy, m, st, ctx, rgba, w, h);
     }
 }
 
@@ -1467,10 +1459,9 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
 }
 
 void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
-                    uint8_t* rgba, int w, int h, int use_depth,
-                    bool is_ref_root, uint8_t done) {
-    if (!n || !n->is_element() || use_depth > 8 || stack_low()) return;
-    if (use_depth > 0 && !ctx.may_repeat(n)) return;
+                    uint8_t* rgba, int w, int h, bool is_ref_root, uint8_t done) {
+    if (!n || !n->is_element() || stack_low()) return;
+    if (!ctx.active.empty() && !ctx.may_repeat(n)) return;
 
     if (!is_ref_root) {
         if (n->tag == "defs" || n->tag == "symbol" || n->tag == "title" || n->tag == "desc" ||
@@ -1518,8 +1509,9 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             mst.opacity = 1.0f;
             mst.fill_opacity = 1.0f;
             const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(bx0), -static_cast<float>(by0)};
-            render_svg_rec(cp, shift.mul(clip_xf), mst, ctx, mask.data(), bw, bh, use_depth + 1, true, kAllDone);
-            render_svg_rec(n, shift.mul(xf), orig_st, ctx, layer.data(), bw, bh, use_depth, is_ref_root, done | kClipDone);
+            if (const ActiveRef ref(ctx, cp, n); ref.ok) render_svg_rec(cp, shift.mul(clip_xf), mst, ctx, mask.data(), bw, bh, true, kAllDone);
+            else return;
+            render_svg_rec(n, shift.mul(xf), orig_st, ctx, layer.data(), bw, bh, is_ref_root, done | kClipDone);
             composite_layer_rect(rgba, w, h, bx0, by0, layer.data(), bw, bh, 1.0f, mask.data());
             return;
         }
@@ -1528,7 +1520,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     if (!(done & kMaskDone) && !fx.mask.empty()) {
         const Node* mk = ctx.find_by_id(fx.mask);
         if (mk && mk->tag == "mask") {
-            render_masked(n, xf, orig_st, ctx, rgba, w, h, use_depth, is_ref_root, done, mk, m);
+            render_masked(n, xf, orig_st, ctx, rgba, w, h, is_ref_root, done, mk, m);
             return;
         }
     }
@@ -1549,7 +1541,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             SvgStyle child_st = orig_st;
             child_st.opacity = 1.0f;
             const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(bx0), -static_cast<float>(by0)};
-            render_svg_rec(n, shift.mul(xf), child_st, ctx, gbuf.data(), bw, bh, use_depth, is_ref_root,
+            render_svg_rec(n, shift.mul(xf), child_st, ctx, gbuf.data(), bw, bh, is_ref_root,
                            done | kClipDone | kMaskDone | kOpacityDone);
             composite_layer_rect(rgba, w, h, bx0, by0, gbuf.data(), bw, bh, orig_st.opacity * fx.opacity);
             return;
@@ -1557,7 +1549,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
         st.opacity *= fx.opacity;
     }
     if (filter) {
-        render_filtered(n, xf, orig_st, ctx, rgba, w, h, use_depth, is_ref_root, *filter, m, st.current_color);
+        render_filtered(n, xf, orig_st, ctx, rgba, w, h, is_ref_root, *filter, m, st.current_color);
         return;
     }
 
@@ -1567,11 +1559,12 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     if (n->tag == "use") {
         std::string_view href = n->has_attr("href") ? n->attr("href") : n->attr("xlink:href");
         std::string_view rid = extract_ref_id(href);
-        if (const Node* ref = ctx.find_by_id(rid)) {
+        const Node* ref = ctx.find_by_id(rid);
+        if (const ActiveRef followed(ctx, ref, n); ref && followed.ok) {
             float ux = attr_f("x"), uy = attr_f("y");
             Mat2D um = (ux != 0.0f || uy != 0.0f) ? m.mul(Mat2D{1, 0, 0, 1, ux, uy}) : m;
             if (ref->tag == "symbol" || ref->tag == "svg") um = um.mul(viewport.enter(ref, n));
-            render_svg_rec(ref, um, st, ctx, rgba, w, h, use_depth + 1, true, 0);
+            render_svg_rec(ref, um, st, ctx, rgba, w, h, true, 0);
         }
         return;
     }
@@ -1588,7 +1581,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
 
     if (st.visible) {
         if (n->tag == "image") {
-            if (use_depth > 0) ctx.add_repeated_area(static_cast<float>(w), static_cast<float>(h));
+            if (!ctx.active.empty()) ctx.add_repeated_area(static_cast<float>(w), static_cast<float>(h));
             draw_image(n, m, st.opacity, ctx, rgba, w, h);
             return;
         }
@@ -1709,20 +1702,20 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                 for (auto& pt : sp.pts) pt = m.apply(pt.first, pt.second);
 
             if (st.has_fill && n->tag != "line") {
-                paint_polys(rgba, w, h, polys, st.fill_grad, st.fill, st.opacity * st.fill_opacity, st.evenodd,
-                            m, {bx0, by0, bx1 - bx0, by1 - by0}, st.current_color, ctx, use_depth);
+                paint_polys(rgba, w, h, polys, n, st.fill_grad, st.fill, st.opacity * st.fill_opacity, st.evenodd,
+                            m, {bx0, by0, bx1 - bx0, by1 - by0}, st.current_color, ctx);
             }
             if (st.has_stroke && st.stroke_w > 0.0f) {
-                paint_polys(rgba, w, h, outline, st.stroke_grad, st.stroke, st.opacity * st.stroke_opacity, false,
-                            m, {bx0, by0, bx1 - bx0, by1 - by0}, st.current_color, ctx, use_depth);
+                paint_polys(rgba, w, h, outline, n, st.stroke_grad, st.stroke, st.opacity * st.stroke_opacity, false,
+                            m, {bx0, by0, bx1 - bx0, by1 - by0}, st.current_color, ctx);
             }
             if (st.markers[0] || st.markers[1] || st.markers[2])
-                draw_markers(n, m, st, ctx, rgba, w, h, use_depth);
+                draw_markers(n, m, st, ctx, rgba, w, h);
         }
     }
 
     for (const auto& ch : n->children)
-        render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, use_depth, false, 0);
+        render_svg_rec(ch.get(), m, st, ctx, rgba, w, h, false, 0);
 }
 
 } // namespace
