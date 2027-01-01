@@ -273,6 +273,7 @@ public:
         RequestDestination destination = RequestDestination::Document;
         const char* fetch_site = "none"; // Sec-Fetch-Site
         HttpPriority priority = HttpPriority::Normal;
+        bool prefetch = false; // its response is for the next request like it
     };
     // Request headers as sent over HTTP/1, and their HTTP/2 form.
     HttpHeaderList build_request_headers(const Hop& hop);
@@ -347,6 +348,8 @@ private:
         std::condition_variable cv;
         bool done = false;
         bool cancelled = false;
+        bool joined = false;     // by a request that gets the response; under _inflight_mu
+        bool prefetched = false; // stays for one request (HTML "consume a preloaded resource"); under _inflight_mu
         std::shared_ptr<const HttpResponse> response;
     };
     struct DiskWriteJob {

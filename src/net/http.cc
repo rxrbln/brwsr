@@ -3718,7 +3718,9 @@ void HttpClient::async_worker_loop() {
         }
         if (job.kind == AsyncJobKind::Prefetch) {
             if (!tok.is_cancelled()) {
-                (void)fetch_shared(job.req, job.max_redirects, tok);
+                FetchState st(job.req, job.max_redirects, this);
+                st.hop.prefetch = true;
+                (void)run_request(st, tok);
             }
             continue;
         }
@@ -4017,6 +4019,8 @@ void HttpClient::cancel_pending_async() {
         std::lock_guard<std::mutex> slk(_swr_mu);
         for (const auto& k : dropped_swr) _swr_inflight.erase(k);
     }
+    std::lock_guard<std::mutex> ilk(_inflight_mu);
+    std::erase_if(_inflight_fetches, [](const auto& f) { return f.second->prefetched; });
 #else
     std::deque<PendingAsync> keep;
     while (!_async_queue.empty()) {
@@ -4161,17 +4165,17 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
             {
                 std::lock_guard<std::mutex> lk(_inflight_mu);
                 auto it = _inflight_fetches.find(flight_key);
+                if (it == _inflight_fetches.end()) {
+                    it = _inflight_fetches.find(alt_flight_key);
+                    joined_alt = it != _inflight_fetches.end();
+                }
                 if (it != _inflight_fetches.end()) {
                     existing = it->second;
+                    if (existing->prefetched && !hop.prefetch) _inflight_fetches.erase(it);
+                    else if (!hop.prefetch) existing->joined = true;
                 } else {
-                    auto ait = _inflight_fetches.find(alt_flight_key);
-                    if (ait != _inflight_fetches.end()) {
-                        existing = ait->second;
-                        joined_alt = true;
-                    } else {
-                        my_inflight = std::make_shared<InflightFetch>();
-                        _inflight_fetches.emplace(flight_key, my_inflight);
-                    }
+                    my_inflight = std::make_shared<InflightFetch>();
+                    _inflight_fetches.emplace(flight_key, my_inflight);
                 }
             }
             if (existing) {
@@ -4199,6 +4203,7 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
             std::shared_ptr<InflightFetch> inf;
             std::shared_ptr<const HttpResponse> result;
             bool cancelled = false;
+            bool prefetch = false;
             ~InflightGuard() {
                 if (!inf) return;
                 {
@@ -4211,12 +4216,13 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
                     std::lock_guard<std::mutex> lk(self->_inflight_mu);
                     auto it = self->_inflight_fetches.find(key);
                     if (it != self->_inflight_fetches.end() && it->second == inf) {
-                        self->_inflight_fetches.erase(it);
+                        if (prefetch && !cancelled && !inf->joined && result && result->ok()) inf->prefetched = true;
+                        else self->_inflight_fetches.erase(it);
                     }
                 }
                 inf->cv.notify_all();
             }
-        } sf_guard{this, flight_key, my_inflight, nullptr, false};
+        } sf_guard{this, flight_key, my_inflight, nullptr, false, hop.prefetch};
 #endif
 
         Hop req = hop;

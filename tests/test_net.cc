@@ -1536,6 +1536,34 @@ std::string html(const std::string& body, const std::string& headers = {}) {
     return http_ok("<!doctype html><html><head></head><body>" + body + "</body></html>", "Content-Type: text/html\r\n" + headers);
 }
 
+// A prefetched response serves one request, also if it must not be stored (HTML "consume a preloaded resource")
+void test_prefetched_once() {
+    TestServer srv([](const std::string& req) {
+        if (req.compare(0, 9, "GET /page") != 0) return http_ok("log(1)", "Content-Type: text/javascript\r\nCache-Control: no-store\r\n");
+        return html("<script>var n = 0; const log = (v) => n += v;</script><script src=/a.js></script><script src=/b.js></script><script src=/a.js></script>");
+    });
+    HttpClient http;
+    HttpRequest req;
+    req.url = Url::parse(srv.url("/x.js"));
+    http.prefetch(req);
+    for (int i = 0; i < 500 && srv.requests("GET /x.js").empty(); ++i) ::usleep(1000);
+    for (const size_t count : {1u, 2u}) {
+        CHECK(http.fetch_shared(req, 4)->body.size() == 6);
+        CHECK(srv.requests("GET /x.js").size() == count);
+    }
+    http.prefetch(req);
+    for (int i = 0; i < 500 && srv.requests("GET /x.js").size() < 3; ++i) ::usleep(1000);
+    ::usleep(20000);
+    http.cancel_pending_async(); // the page is left
+    CHECK(http.fetch_shared(req, 4)->body.size() == 6 && srv.requests("GET /x.js").size() == 4);
+
+    Browser b(320, 240, true);
+    if (!b.js_engine().available()) return;
+    std::string n;
+    CHECK(b.navigate(srv.url("/page")) && b.js_engine().eval("n", &n) && n == "3");
+    CHECK(srv.requests("GET /b.js").size() == 1 && srv.requests("GET /a.js").size() <= 2);
+}
+
 // Runs the page until its console shows `last`; returns the console, one message per line
 std::string console_until(Browser& b, const std::string& last) {
     std::string all;
@@ -3992,6 +4020,7 @@ void run_net_tests() {
     test_request_headers();
     test_cors();
     test_cors_redirects();
+    test_prefetched_once();
     test_cors_and_cache();
     test_post_on_used_connection();
     test_parallel_requests();
