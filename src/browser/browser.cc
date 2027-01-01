@@ -1650,6 +1650,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             JsHttpCompletion res;
             res.handle = c.id;
             res.part = c.part;
+            res.timing = std::move(c.response.timing);
             res.ok = convert_page_response(std::move(c.response), res.response);
             out.push_back(std::move(res));
         }

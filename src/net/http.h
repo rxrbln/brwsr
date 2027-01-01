@@ -121,6 +121,7 @@ struct HttpResponse {
     bool streamed = false;                   // the body went to a HttpBodySink
     uint64_t streamed_size = 0;
     std::shared_ptr<const FetchSteps> steps; // of the exchange that brought it
+    std::shared_ptr<const ResourceTiming> timing; // with a HttpBodySink: to be reported when the page has read the body
 
     bool ok() const { return status >= 200 && status < 300 && error.empty(); }
     std::string body_text() const {

@@ -39,6 +39,7 @@ size_t FetchQueue::take_ready(std::vector<FetchCompletion>& out, uint64_t owner)
             HttpResponse rest;
             rest.body = std::exchange(job->response.body, {});
             rest.error = std::exchange(job->response.error, {});
+            rest.timing = std::exchange(job->response.timing, {});
             c.response = std::exchange(job->response, std::move(rest));
             job->told_head = true;
         } else {
@@ -212,7 +213,7 @@ void FetchQueue::worker() {
         lk.lock();
         if (!job->dropped && !_stop) {
             if (!job->has_head) job->response = std::move(res);
-            else job->response.error = std::move(res.error);
+            else job->response.error = std::move(res.error), job->response.timing = std::move(res.timing);
             job->ended = true;
             if (note_ready(*job)) wake(lk);
         }
