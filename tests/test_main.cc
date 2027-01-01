@@ -10312,6 +10312,7 @@ void test_phase2_js_hooks_streams_webgl2_apis() {
           idoc.body.appendChild(host);
           const sr = host.attachShadow({ mode: 'closed' });
           const chart = idoc.createElement('interactive-time-series-chart');
+          chart.style.cssText = 'display: block; height: 50px'; // an inline element has a clientWidth of 0
           sr.appendChild(chart);
           return JSON.stringify({
             hasMouseOffsets: got !== null && typeof got.ox === 'number' && !isNaN(got.ox) && typeof got.oy === 'number' && !isNaN(got.oy) && got.x === 118 && got.y === 155,
