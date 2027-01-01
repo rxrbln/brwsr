@@ -15909,19 +15909,30 @@ constexpr const char* kLazyIndexedDB = R"JS(
   G.IDBDatabase = IDBDatabase;
   class IDBFactory {
     open(name, version) {
+      const fail = (why) => { throw new TypeError("Failed to execute 'open' on 'IDBFactory': " + why); };
+      if (!arguments.length) fail('1 argument required, but only 0 present.');
+      const dbName = String(name);
+      if (version !== undefined) {
+        version = Math.trunc(Number(version));
+        if (!Number.isFinite(version)) fail("Value is not of type 'unsigned long long'.");
+        if (version < 0 || version > Number.MAX_SAFE_INTEGER) fail("Value is outside the 'unsigned long long' value range.");
+        if (!version) fail('The version provided must not be 0.');
+      }
       const area = _idbArea('open'), req = new IDBOpenDBRequest();
-      const dbName = String(name || 'default');
+      const older = (than) => _idbError('VersionError', `The requested version (${version}) is less than the existing version (${than}).`);
       const run = _bind(() => {
         if (area.txs.some(t => t.mode === 'versionchange' && t.db.name === dbName)) { area.waiting.push(run); return; }
         if (!area.writer) _idbSync(area);
         const meta = area.dbs.get(dbName);
-        const wanted = version !== undefined ? Math.max(1, Number(version) | 0) : meta ? meta.version : 1;
-        if (meta && meta.version >= wanted) { req._resolve(new IDBDatabase(area, dbName, meta)); return; }
+        const wanted = version !== undefined ? version : meta ? meta.version : 1;
+        if (meta && meta.version > wanted) { req._reject(older(meta.version)); return; }
+        if (meta && meta.version === wanted) { req._resolve(new IDBDatabase(area, dbName, meta)); return; }
         const db = new IDBDatabase(area, dbName, meta || { version: 0, stores: {} });
         const tx = new IDBTransaction(db, null, 'versionchange');
         tx._onstart = () => {
           const now = area.dbs.get(dbName), oldVersion = now ? now.version : 0;
           if (now) db._meta = now;
+          if (oldVersion > wanted && version !== undefined) { tx._abort(older(oldVersion)); return; }
           if (oldVersion >= wanted) return; // another process was faster
           tx._change({ op: 'open', version: wanted, meta: db._meta });
           db._version = wanted;
@@ -15940,8 +15951,9 @@ constexpr const char* kLazyIndexedDB = R"JS(
       return req;
     }
     deleteDatabase(name) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'deleteDatabase' on 'IDBFactory': 1 argument required, but only 0 present.");
       const area = _idbArea('deleteDatabase'), req = new IDBOpenDBRequest();
-      const tx = new IDBTransaction({ name: String(name || 'default'), _area: area, objectStoreNames: [] }, null, 'versionchange');
+      const tx = new IDBTransaction({ name: String(name), _area: area, objectStoreNames: [] }, null, 'versionchange');
       tx._onstart = () => { if (area.dbs.has(tx.db.name)) tx._change({ op: 'drop' }); };
       tx._ondone = failed => { if (failed) req._reject(failed); else req._resolve(undefined); };
       return req;

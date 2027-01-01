@@ -449,6 +449,16 @@ void test_idb_transactions() {
 }
 
 // A transaction without an end, with callbacks or promises, holds nobody up and is not cut
+// Indexed Database 4.3 and 5.1. The results are Chromium's
+void test_idb_versions() {
+    IdbPage p;
+    p.run("const go = async v => { try { const d = await open(v, () => {}); log.push(d.version); d.close(); } catch (e) { log.push(e.name + ' ' + e.message); } };"
+          " for (const v of [3, 2, undefined, 1750000000000, 3]) await go(v);");
+    CHECK(same_text(p.take(), "up 0-3|3|VersionError The requested version (2) is less than the existing version (3).|3|up 3-1750000000000|1750000000000|"
+                              "VersionError The requested version (3) is less than the existing version (1750000000000).|end"));
+    CHECK(same_text(p.eval("[0, null, -1, 'x', 0.5, 2 ** 53].map(v => { try { indexedDB.open('d', v); return 'ok'; } catch (e) { return e.name; } }).join()"), "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"));
+}
+
 void test_idb_long_transaction() {
     for (const char* more : {"(function more() { s.count().onsuccess = () => { n++; if (go) more(); }; })();", "(async () => { while (go) { await wait(s.count()); n++; } })();"}) {
         IdbPage p;
@@ -491,6 +501,11 @@ void test_idb_files() {
     }
     const std::string path = only_file(dir.path, "idb_", ".dat");
     CHECK(path == file);
+    for (const char* code : {"await open(1750000000000, () => {});", "log.push((await wait(indexedDB.open('d'))).version);"}) {
+        IdbPage p; // the second one reads the file
+        p.run(code);
+        CHECK(p.take().find("1750000000000|end") != std::string::npos);
+    }
     for (const std::string& bytes : {wrap(old), old}) {
         put(path, bytes);
         IdbPage p;
@@ -1947,6 +1962,7 @@ void run_frame_tests() {
     test_storage_objects();
     test_idb_place();
     test_idb_transactions();
+    test_idb_versions();
     test_idb_long_transaction();
     test_idb_files();
     test_body_handlers();

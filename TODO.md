@@ -61,8 +61,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] Hidden names on the global object are listed by `Object.keys(window)`; `window.x = v` passes an inherited setter (rivr, reported).
 - [ ] Workers lack `Notification`, `scheduler` and `webkitRequestFileSystem`; modules have no check of their type; `location = 'javascript:…'` is ignored.
 - [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
-- [ ] [checked] `Image.prototype` is not `HTMLImageElement.prototype`.
-- [ ] [checked] `indexedDB.open()` with an older version succeeds, a `VersionError` is right.
 - [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
 - [ ] Without a window a timer of the page that runs during the load still sees the old document of a frame that was navigated.
 - [ ] [checked] Names of units in `Intl` are English for all languages ("1 hour" for German).
