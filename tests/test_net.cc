@@ -524,7 +524,7 @@ void test_content_decoder() {
 }
 
 // A small answer comes as one part; what there is when the server pauses comes at once, as events and long polling need it.
-// The server sends the answer to /all without a pause and waits for `gate` in /head (before and after "one") and in /events.
+// The server sends the answers to /all and /frames (1000 parts "x") at once and waits for `gate` in /head (before and after "one") and in /events.
 void check_parts_told(HttpClient& c, const std::function<Url(const std::string&)>& url, std::atomic<int>& gate) {
     FetchQueue q([&c](const HttpRequest& r, CancelToken cancel, const HttpBodySink* sink) { return c.fetch_for_page(r, 20, cancel, sink); });
     const auto start = [&](const std::string& path) {
@@ -548,16 +548,19 @@ void check_parts_told(HttpClient& c, const std::function<Url(const std::string&)
         if (!good) std::fprintf(stderr, "  part %d '%s' %s\n", static_cast<int>(got.part), got.response.body_text().c_str(), got.response.error.c_str());
         return good;
     };
-    int whole = 0;
-    for (int i = 0; i < 50; ++i) {
-        const uint64_t id = start("/all");
-        const FetchCompletion got = next();
-        whole += got.part == FetchPart::Whole;
-        if (got.part == FetchPart::Head) q.want(id, FetchWant::Rest);
-        CHECK(got.part == FetchPart::Head ? is(next(), FetchPart::End, "onetwo") : is(got, FetchPart::Whole, "onetwo"));
+    const std::string many(1000, 'x');
+    for (const auto& [path, body] : {std::pair<const char*, const char*>{"/all", "onetwo"}, {"/frames", many.c_str()}}) {
+        int whole = 0;
+        for (int i = 0; i < 50; ++i) {
+            const uint64_t id = start(path);
+            const FetchCompletion got = next();
+            whole += got.part == FetchPart::Whole;
+            if (got.part == FetchPart::Head) q.want(id, FetchWant::Rest);
+            CHECK(got.part == FetchPart::Head ? is(next(), FetchPart::End, body) : is(got, FetchPart::Whole, body));
+        }
+        if (whole < 45) std::fprintf(stderr, "  %s: %d of 50 came whole\n", path, whole);
+        CHECK(whole >= 45); // a thread that had to wait for the processor may see the head alone
     }
-    if (whole < 45) std::fprintf(stderr, "  %d of 50 came whole\n", whole);
-    CHECK(whole >= 45); // a thread that had to wait for the processor may see the head alone
 
     uint64_t id = start("/head");
     CHECK(is(next(), FetchPart::Head, ""));
@@ -598,6 +601,11 @@ void test_answers_in_parts() {
             return gate >= n;
         };
         if (has(req, "GET /all ")) return send(chunked + one + two);
+        if (has(req, "GET /frames ")) {
+            std::string all = chunked;
+            for (int i = 0; i < 1000; ++i) all += "1\r\nx\r\n";
+            return send(all + "0\r\n\r\n");
+        }
         if (has(req, "GET /head ")) return send(chunked) && wait(1) && send(one) && wait(2) && send(two);
         if (has(req, "GET /events ")) return send(chunked + one) && wait(1) && send(two);
         if (!has(req, "GET /drip ")) return false;
@@ -1015,6 +1023,11 @@ void test_http2_responses() {
         H2TestServer parts(cert, [](const HttpHeaderList& req, uint32_t id) {
             const auto path = std::find_if(req.begin(), req.end(), [](const auto& kv) { return kv.first == ":path"; })->second;
             const std::string head = h2_head(id, {{":status", "200"}, {"cache-control", "no-store"}}), one = h2_data(id, "one", false), two = h2_data(id, "two"), pause(H2TestServer::kPause);
+            if (path == "/frames") {
+                std::string all = head;
+                for (int i = 0; i < 1000; ++i) all += h2_data(id, "x", i == 999);
+                return all;
+            }
             return path == "/all" ? head + one + two : path == "/head" ? head + pause + one + pause + two : head + one + pause + two;
         }, &gate);
         check_parts_told(c, [&](const std::string& path) { return parts.url(path); }, gate);

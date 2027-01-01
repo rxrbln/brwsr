@@ -242,7 +242,7 @@ void run_fetch_queue_tests() {
         // What came with the head is told at once, a transport that has to wait shows what there is
         wakes = 0;
         q.start(request("fast"), 0, true);
-        CHECK((c = next()).part == FetchPart::Whole && c.response.status == 201 && body(c) == "onetwo" && wakes == 1);
+        CHECK((c = next()).part == FetchPart::Whole && c.response.status == 201 && body(c) == "onetwo" && eventually([&] { return wakes == 1; }));
         step = 0;
         id = q.start(request("fast", "/waits"), 0, true);
         CHECK((c = next()).part == FetchPart::Head && c.response.status == 201 && c.response.body.empty());

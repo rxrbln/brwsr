@@ -5734,8 +5734,19 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         return reused_conn && (idempotent || nothing_sent || (confirmed && !unclear && confirmed_bytes(fd) == confirmed));
     };
 
+    // Whether a read surely brings data at once; encrypted bytes may be half a record
+    const auto more_arrived = [&] {
+        if (use_tls) return tls->pending() > 0;
+#ifdef BRWSR_KRNL
+        return false;
+#else
+        auto pfd = sockets::poll_fd(fd, POLLIN);
+        return sockets::poll(&pfd, 1, 0) > 0;
+#endif
+    };
+    bool head_shown = false;
     auto read_some = [&](uint8_t* buf, size_t len, bool* out_cancelled, bool* out_timed_out) -> ssize_t {
-        idle();
+        if (head && !head_shown && !more_arrived()) head_shown = true, idle();
         const int to_ms = effective_timeout_ms(idle_limit_ms);
         if (to_ms <= 0) { *out_timed_out = true; return -1; }
         errno = 0;
