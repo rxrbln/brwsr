@@ -747,6 +747,7 @@ struct LayoutCtx {
     uint32_t laid_out = 0;
     const Document* doc = nullptr;
     LayoutBox* last = nullptr; // see compute_layout()
+    std::unordered_map<const Node*, std::unique_ptr<LayoutBox::Cell>> cells{}; // that were measured and have no box yet
     mutable std::unordered_map<FontKey, FontMetrics, FontKeyHash> font_metrics{};
     mutable const std::pair<const FontKey, FontMetrics>* last_metrics = nullptr;
     float page_x = 0.0f, page_y = 0.0f; // how far the page is scrolled
@@ -1283,6 +1284,12 @@ struct LayoutCtx {
         for (LineSpan& l : box.line_spans) l.top += dy, l.bottom += dy;
         move_marks(box, dx, dy);
         for (auto& ch : box.children) offset_tree(*ch, by_x, by_y, kept);
+    }
+
+    // Moves the border box of one of the last layout there
+    static void move_kept(LayoutBox& box, double x, double y) {
+        const LayoutBox::Shift& s = box.shift;
+        offset_tree(box, s.on ? x - s.border_x - s.dx : x - box.border_box.x, s.on ? y - s.border_y - s.dy : y - box.border_box.y, true);
     }
 
     static void move_marks(LayoutBox& box, float dx, float dy) {
@@ -6058,6 +6065,37 @@ struct LayoutCtx {
     }
 
     // CSS 2.1 17.5.2.2 and CSS Tables 3 9.1: minimum and preferred width of each column
+    // The box of a cell in the last layout, if neither the cell nor what is around it up to the table changed
+    LayoutBox* last_cell(const Node* cell) const {
+        if (!last || doc->layout_changed(cell) || first_letter || cur_clamp || across || notes_lines || line_trim) return nullptr;
+        for (const Node* p = cell->parent; p;) {
+            if (p->shadow_host || p->shadow_root || p->layout_mark == (doc->layout_round | 1u)) return nullptr;
+            const Display d = style_of(p).display;
+            p = d == Display::TableRow || d == Display::TableRowGroup || d == Display::Contents ? p->parent : nullptr;
+        }
+        const auto it = last->box_index->find(cell);
+        if (it == last->box_index->end()) return nullptr;
+        LayoutBox& old = const_cast<LayoutBox&>(*it->second);
+        return old.cell && old.plain && !old.open_items ? &old : nullptr;
+    }
+
+    LayoutBox::Cell::Widths cell_widths(const Node* n, float room) {
+        auto& cell = cells[n];
+        if (!cell) cell = std::make_unique<LayoutBox::Cell>();
+        const auto find = [room](const LayoutBox::Cell& c) {
+            return std::find_if(c.widths.begin(), c.widths.end(), [room](const auto& w) { return w.room == room; });
+        };
+        if (const auto it = find(*cell); it != cell->widths.end()) return *it;
+        const LayoutBox* const old = last_cell(n);
+        if (const auto it = old ? find(*old->cell) : cell->widths.end(); old && it != old->cell->widths.end()) {
+            cell->widths.push_back(*it);
+        } else {
+            const float min = compute_content_min_width(n, room);
+            cell->widths.push_back({room, min, std::max(min, compute_intrinsic_width(n, room, 0, true))});
+        }
+        return cell->widths.back();
+    }
+
     TableColumns measure_table(const TableGrid& g, const ComputedStyle& st, float avail) {
         TableColumns t;
         const size_t n = g.ncols;
@@ -6098,8 +6136,9 @@ struct LayoutCtx {
             if (cell.is_explicit) {
                 const Node* cn = cell.nodes[0];
                 const auto& cs = style_of(cn);
-                mn = compute_content_min_width(cn, avail);
-                mx = std::max(mn, compute_intrinsic_width(cn, avail, 0, true));
+                const auto own = cell_widths(cn, avail);
+                mn = own.min;
+                mx = own.max;
                 if (cs.width.unit == Length::Unit::Percent) pct = cs.width.value / 100.0f;
                 else fixed = !cs.width.is_auto() && !cs.width.is_intrinsic() && cs.width.unit != Length::Unit::Calc && len(cs.width, avail, cs.font_size) > 0.0f;
             } else {
@@ -6351,7 +6390,7 @@ struct LayoutCtx {
         const bool rtl = st.direction == Direction::Rtl;
         if (rtl) row_x = content_x + t.gap_x[ncols];
 
-        struct Laid { std::unique_ptr<LayoutBox> box; float w = 0.0f; std::vector<PendingOof> abs, fixed; };
+        struct Laid { std::unique_ptr<LayoutBox> box; float w = 0.0f, base = 0.0f; bool kept = false; std::vector<PendingOof> abs, fixed; };
         std::vector<Laid> laid(g.cells.size());
         std::vector<float> row_h(nrows, 0.0f), row_y(nrows);
         std::vector<float> row_pct(nrows, 0.0f);
@@ -6366,14 +6405,40 @@ struct LayoutCtx {
         }
         auto lay_cell = [&](size_t i, float h) {
             Laid& l = laid[i];
+            const Node* const n = g.cells[i].is_explicit ? g.cells[i].nodes[0] : nullptr;
+            auto cell = l.box ? std::move(l.box->cell) : nullptr;
+            if (!cell && n) cell = std::move(cells[n]);
+            l.kept = false;
             l.abs.clear();
             l.fixed.clear();
             auto* saved_abs = std::exchange(cur_pending_abs, &l.abs);
             auto* saved_fixed = std::exchange(cur_pending_fixed, &l.fixed);
-            l.box = g.cells[i].is_explicit ? layout_element_impl(g.cells[i].nodes[0], l.w, -1.0f, 0.0f, 0.0f, false, l.w, h)
-                                           : layout_anonymous_cell(box, g.cells[i], l.w, h);
+            l.box = n ? layout_element_impl(n, l.w, -1.0f, 0.0f, 0.0f, false, l.w, h) : layout_anonymous_cell(box, g.cells[i], l.w, h);
             cur_pending_abs = saved_abs;
             cur_pending_fixed = saved_fixed;
+            if (!l.box || !n) return;
+            l.base = l.box->style->vertical_align == VerticalAlign::Baseline ? item_baseline(*l.box) : 0.0f;
+            if (!cell) cell = std::make_unique<LayoutBox::Cell>();
+            const bool alone = h < 0.0f && l.abs.empty() && l.fixed.empty() && !first_letter && !cur_clamp && !across && !notes_lines && !line_trim;
+            cell->w = alone ? l.w : -1.0f;
+            cell->h = l.box->border_box.h;
+            cell->content_h = l.box->content_box.h;
+            cell->baseline = l.base;
+            l.box->cell = std::move(cell);
+        };
+        auto keep_cell = [&](size_t i) {
+            Laid& l = laid[i];
+            const Node* const n = g.cells[i].is_explicit ? g.cells[i].nodes[0] : nullptr;
+            LayoutBox* const old = n ? last_cell(n) : nullptr;
+            if (!old || old->cell->w != l.w) return false;
+            l.box = std::make_unique<LayoutBox>(std::move(*old));
+            LayoutBox::Cell& c = *l.box->cell;
+            if (auto& now = cells[n]) c.widths = std::move(now->widths);
+            l.box->border_box.h = c.h;
+            l.box->content_box.h = c.content_h;
+            l.base = c.baseline;
+            if (const uint32_t order = order_of(n); order != l.box->dom_order) renumber(*l.box, order - l.box->dom_order);
+            return l.kept = true;
         };
         std::vector<size_t> tall;
         std::vector<float> base(nrows, 0.0f); // the common baseline of the cells of a row
@@ -6382,9 +6447,9 @@ struct LayoutCtx {
             const TableCell& c = g.cells[i];
             for (size_t k = 0; k < c.colspan; ++k) laid[i].w += col_w[c.col + k] + (k ? t.gap_x[c.col + k] : 0.0f);
             laid[i].w = std::max(0.0f, laid[i].w);
-            lay_cell(i, -1.0f);
+            if (!keep_cell(i)) lay_cell(i, -1.0f);
             if (!laid[i].box) continue;
-            if (by_line(i)) base[c.row] = std::max(base[c.row], item_baseline(*laid[i].box));
+            if (by_line(i)) base[c.row] = std::max(base[c.row], laid[i].base);
         }
         for (size_t i = 0; i < g.cells.size(); ++i) {
             const TableCell& c = g.cells[i];
@@ -6392,7 +6457,7 @@ struct LayoutCtx {
             if (c.rowspan > 1) { tall.push_back(i); continue; }
             if (c.is_explicit) row_pct[c.row] = std::max(row_pct[c.row], own_percent(c.nodes[0]));
             if (c.is_explicit && has_definite_h(laid[i].box->style->height, -1.0f) && len(laid[i].box->style->height, 0.0f, 16.0f) > 0.0f) row_set[c.row] = true;
-            row_h[c.row] = std::max(row_h[c.row], laid[i].box->border_box.h + (by_line(i) ? std::max(0.0f, base[c.row] - item_baseline(*laid[i].box)) : 0.0f));
+            row_h[c.row] = std::max(row_h[c.row], laid[i].box->border_box.h + (by_line(i) ? std::max(0.0f, base[c.row] - laid[i].base) : 0.0f));
         }
         // Adds `extra` to rows [first, end), those with percentages first; `whole`: what these refer to, negative if nothing
         auto raise_rows = [&](size_t first, size_t end, float extra, float whole) {
@@ -6518,23 +6583,35 @@ struct LayoutCtx {
                 const TableCell& c = g.cells[cell];
                 Laid& l = laid[cell];
                 if (!l.box) continue;
-                const float h = span_h(c), extra = h - l.box->border_box.h;
-                if (extra > 0.0f) {
-                    if ((c.is_explicit && l.box->has_abs_children) || has_pct_height_descendant(*l.box)) lay_cell(cell, h);
-                    else { l.box->border_box.h += extra; l.box->content_box.h += extra; }
-                }
-                if (c.is_explicit) {
+                // Into the height of the row; returns how far down the content goes
+                const auto fit = [&]() -> float {
+                    const float h = span_h(c), extra = h - l.box->border_box.h;
+                    if (extra > 0.0f) {
+                        if ((c.is_explicit && l.box->has_abs_children) || has_pct_height_descendant(*l.box)) lay_cell(cell, h);
+                        else { l.box->border_box.h += extra; l.box->content_box.h += extra; }
+                    }
+                    if (!c.is_explicit || !l.box) return 0.0f;
                     const VerticalAlign va = l.box->style->vertical_align;
                     const float room = l.box->content_box.h - l.box->flow_h;
-                    const float dy = va == VerticalAlign::Middle ? room * 0.5f : va == VerticalAlign::Bottom ? room : by_line(cell) ? base[r] - item_baseline(*l.box) : 0.0f;
-                    if (dy > 0.0f) {
+                    return std::max(0.0f, va == VerticalAlign::Middle ? room * 0.5f : va == VerticalAlign::Bottom ? room : by_line(cell) ? base[r] - l.base : 0.0f);
+                };
+                float dy = fit();
+                if (l.kept && dy != l.box->cell->down) {
+                    lay_cell(cell, -1.0f);
+                    dy = l.box ? fit() : 0.0f;
+                }
+                if (!l.box) continue;
+                if (c.is_explicit) {
+                    l.box->cell->down = dy;
+                    if (dy > 0.0f && !l.kept) {
                         for (auto& run : l.box->inline_runs) run.rect.y += dy;
                         l.box->baselines.move(dy);
                         for (auto& ch : l.box->children)
                             if (!is_out_of_flow(ch->style)) offset_tree(*ch, 0.0f, dy);
                     }
                 }
-                place_at(*l.box, rtl ? row_x + x - col_x[c.col] - l.w : col_x[c.col], row_y[r]);
+                if (const float left = rtl ? row_x + x - col_x[c.col] - l.w : col_x[c.col]; l.kept) move_kept(*l.box, static_cast<double>(left) + l.box->rel_x, static_cast<double>(row_y[r]) + l.box->rel_y);
+                else place_at(*l.box, left, row_y[r]);
                 if (to_abs) to_abs->insert(to_abs->end(), l.abs.begin(), l.abs.end());
                 if (to_fixed) to_fixed->insert(to_fixed->end(), l.fixed.begin(), l.fixed.end());
                 parent->children.push_back(std::move(l.box));
@@ -7729,9 +7806,7 @@ struct LayoutCtx {
                                std::any_of(old.children.begin(), old.children.end(), [](const auto& ch) { return ch->open_items; }))) return nullptr;
         auto box = std::make_unique<LayoutBox>(std::move(old));
         old.closed = false;
-        const LayoutBox::Shift& s = box->shift;
-        const double to_x = static_cast<double>(x) - box->origin.x + box->origin.box.x, to_y = static_cast<double>(y) - box->origin.y + box->origin.box.y;
-        offset_tree(*box, s.on ? to_x - s.border_x - s.dx : to_x - box->border_box.x, s.on ? to_y - s.border_y - s.dy : to_y - box->border_box.y, true);
+        move_kept(*box, static_cast<double>(x) - box->origin.x + box->origin.box.x, static_cast<double>(y) - box->origin.y + box->origin.box.y);
         if (const uint32_t order = order_of(node); order != box->dom_order) renumber(*box, order - box->dom_order);
         return box;
     }

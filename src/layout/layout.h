@@ -117,6 +117,14 @@ struct LayoutBox {
     bool closed = false; // all that it depends on is in `origin` and its own nodes, and nothing around it depends on more than its size
     bool plain = false;  // nothing in it is moved or sized after the layout
     bool open_items = false; // it contains items of a list that is around it
+    // Of a cell of a table, also for the next layout: its widths in tables with so much room, and its box before it was fitted into the row
+    struct Cell {
+        struct Widths { float room, min, max; };
+        std::vector<Widths> widths;
+        float w = -1.0f, h = 0.0f, content_h = 0.0f, baseline = 0.0f; // w: below 0 if the box cannot be kept
+        float down = 0.0f; // how far its content was moved in the row
+    };
+    std::unique_ptr<Cell> cell;
     float scroll_h = 0.0f;
     float scroll_left = 0.0f;
     float scroll_top = 0.0f;
