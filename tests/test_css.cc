@@ -2951,6 +2951,143 @@ void test_widths_of_columns() {
 44 I  0 315.4 65 5)_");
 }
 
+void test_baselines_of_boxes() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}div{margin-bottom:4px}button{border:0;padding:0;margin:0;font:inherit}svg{display:block;width:24px;height:24px}span.a{position:absolute}</style>
+<div><button><svg></svg></button></div><div><button><svg></svg><span class=a>x</span></button></div><div><button><span class=a>x</span></button></div><div><button></button></div><div><button><svg></svg>x</button></div>
+<div><button style="height:40px"><svg></svg></button></div><div><button style="padding:5px;border:2px solid"><svg></svg></button></div><div><button style="overflow:hidden"><svg></svg></button></div><div><button style="overflow:hidden">x</button></div>
+<div><button style="display:flex"><svg></svg></button></div><div><button style="display:inline-flex"><svg></svg></button></div><div><button style="display:inline-flex;padding:5px"></button></div><div>a<button><div style="height:30px"></div></button></div><div>a<button><img width=20 height=30></button></div>
+<div>a<button style="display:inline-block;width:20px;height:20px"></button></div><div>a<input type=button style="height:30px"></div><div>a<input type=button value=x style="height:50px"></div><div>a<span style="display:inline-block"><svg></svg></span></div><div>a<button style="padding:10px 0"><div style="height:10px;margin:5px"></div></button></div>
+<div><button><svg style="overflow:hidden"></svg></button></div><div><button><svg style="vertical-align:middle"></svg></button></div><div><button> <svg></svg> <span class=a style="display:block;margin-top:-14px">x</span> </button></div><div><button style="appearance:none"><svg></svg></button></div><div><button style="height:30px;line-height:10px"><svg></svg></button></div><div>a<button style="height:40px"><div style="height:10px;overflow:hidden"></div></button></div><div>a<button><div style="height:10px;overflow:hidden">x</div></button></div><div>a<button><div style="height:30px;overflow:auto;width:20px">x</div></button></div><div>a<span style="display:inline-block"><div style="height:10px;overflow:hidden">x</div></span></div><div>a<span style="display:inline-block"><svg style="overflow:hidden"></svg></span></div><div>a<span style="display:inline-block">x<svg style="overflow:hidden"></svg></span></div><div>a<span style="display:inline-block">x<div style="height:10px;overflow:hidden">x</div></span></div>
+<style>li{list-style:none;padding-top:10px}ul{margin:0;padding:0}ul:after{content:"";display:block;clear:both}</style><ul><li><button><svg></svg></button></li></ul><ul><li style="float:left"><button><svg></svg></button></li></ul><ul><li> <button><svg></svg></button> </li></ul><ul><li style="float:left;position:relative"> <button><svg></svg></button><!-- --></li></ul>)_",
+        R"_([...document.querySelectorAll('div,li,button,svg,input,span')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 DIV  0 0 1280 29
+1 BUTTON  0 0 24 24
+2 svg [object SVGAnimatedString] 0 0 24 24
+3 DIV  0 33 1280 29
+4 BUTTON  0 33 24 24
+5 svg [object SVGAnimatedString] 0 33 24 24
+6 SPAN a 12 57 8 20
+7 DIV  0 66 1280 20
+8 BUTTON  0 81 0 0
+9 SPAN a 0 81 8 20
+10 DIV  0 90 1280 20
+11 BUTTON  0 105 0 0
+12 DIV  0 114 1280 44
+13 BUTTON  0 114 24 44
+14 svg [object SVGAnimatedString] 0 114 24 24
+15 DIV  0 162 1280 45
+16 BUTTON  0 162 24 40
+17 svg [object SVGAnimatedString] 0 170 24 24
+18 DIV  0 211 1280 38
+19 BUTTON  0 211 38 38
+20 svg [object SVGAnimatedString] 7 218 24 24
+21 DIV  0 253 1280 29
+22 BUTTON  0 253 24 24
+23 svg [object SVGAnimatedString] 0 253 24 24
+24 DIV  0 286 1280 20
+25 BUTTON  0 286 8 20
+26 DIV  0 310 1280 24
+27 BUTTON  0 310 24 24
+28 svg [object SVGAnimatedString] 0 310 24 24
+29 DIV  0 338 1280 29
+30 BUTTON  0 338 24 24
+31 svg [object SVGAnimatedString] 0 338 24 24
+32 DIV  0 371 1280 20
+33 BUTTON  0 381 10 10
+34 DIV  0 395 1280 39
+35 BUTTON  8.9 395 0 34
+36 DIV  8.9 395 0 30
+37 DIV  0 438 1280 35
+38 BUTTON  8.9 438 20 35
+39 DIV  0 477 1280 25
+40 BUTTON  8.9 477 20 20
+41 DIV  0 506 1280 30
+42 INPUT  8.9 506 16 30
+43 DIV  0 540 1280 50
+44 INPUT  8.9 540 22.7 50
+45 DIV  0 594 1280 29
+46 SPAN  8.9 594 24 24
+47 svg [object SVGAnimatedString] 8.9 594 24 24
+48 DIV  0 627 1280 40
+49 BUTTON  8.9 627 10 40
+50 DIV  13.9 642 0 10
+51 DIV  0 671 1280 29
+52 BUTTON  0 671 24 24
+53 svg [object SVGAnimatedString] 0 671 24 24
+54 DIV  0 704 1280 29
+55 BUTTON  0 704 24 24
+56 svg [object SVGAnimatedString] 0 704 24 24
+57 DIV  0 737 1280 29
+58 BUTTON  0 737 24 24
+59 svg [object SVGAnimatedString] 0 737 24 24
+60 SPAN a 0 747 8 20
+61 DIV  0 770 1280 29
+62 BUTTON  0 770 24 24
+63 svg [object SVGAnimatedString] 0 770 24 24
+64 DIV  0 803 1280 35
+65 BUTTON  0 803 24 30
+66 svg [object SVGAnimatedString] 0 806 24 24
+67 DIV  0 842 1280 40
+68 BUTTON  8.9 842 0 40
+69 DIV  8.9 855 0 10
+70 DIV  0 886 1280 20
+71 BUTTON  8.9 887 8 14
+72 DIV  8.9 887 8 10
+73 DIV  0 910 1280 39
+74 BUTTON  8.9 910 20 34
+75 DIV  8.9 910 20 30
+76 DIV  0 953 1280 20
+77 SPAN  8.9 954 8 14
+78 DIV  8.9 954 8 10
+79 DIV  0 977 1280 29
+80 SPAN  8.9 977 24 24
+81 svg [object SVGAnimatedString] 8.9 977 24 24
+82 DIV  0 1010 1280 44
+83 SPAN  8.9 1010 24 44
+84 svg [object SVGAnimatedString] 8.9 1030 24 24
+85 DIV  0 1058 1280 39
+86 SPAN  8.9 1058 8 34
+87 DIV  8.9 1078 8 10
+88 LI  0 1101 1280 39
+89 BUTTON  0 1111 24 24
+90 svg [object SVGAnimatedString] 0 1111 24 24
+91 LI  0 1140 24 39
+92 BUTTON  0 1150 24 24
+93 svg [object SVGAnimatedString] 0 1150 24 24
+94 LI  0 1179 1280 39
+95 BUTTON  0 1189 24 24
+96 svg [object SVGAnimatedString] 0 1189 24 24
+97 LI  0 1218 24 39
+98 BUTTON  0 1228 24 24
+99 svg [object SVGAnimatedString] 0 1228 24 24)_");
+    check_answers(__LINE__, R"_(<style>body{margin:0;font:16px/20px Arial}div{margin-bottom:4px}button{border:0;padding:0;margin:0;font:inherit}svg{display:block;width:24px;height:24px}span.a{position:absolute}</style><style>li{list-style:none;padding-top:10px}ul{margin:0;padding:0}ul:after{content:"";display:block;clear:both}</style><style>li{list-style:none;padding-top:10px}ul{margin:0;padding:0}ul:after{content:"";display:block;clear:both}</style><ul><li><button><svg></svg></button></li></ul><ul><li style="float:left"><button><svg></svg></button></li></ul><ul><li> <button><svg></svg></button> </li></ul><ul><li style="float:left;position:relative"> <button><svg></svg></button><!-- --></li></ul>
+<ul><li>x<button><svg></svg></button></li></ul><ul><li style="display:block"><button><svg></svg></button></li></ul><div style="display:list-item"><button><svg></svg></button></div><div style="display:list-item"><span><button><svg></svg></button></span></div>)_",
+        R"_([...document.querySelectorAll('div,li,button,svg,input,span')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 LI  0 0 1280 39
+1 BUTTON  0 10 24 24
+2 svg [object SVGAnimatedString] 0 10 24 24
+3 LI  0 39 24 39
+4 BUTTON  0 49 24 24
+5 svg [object SVGAnimatedString] 0 49 24 24
+6 LI  0 78 1280 39
+7 BUTTON  0 88 24 24
+8 svg [object SVGAnimatedString] 0 88 24 24
+9 LI  0 117 24 39
+10 BUTTON  0 127 24 24
+11 svg [object SVGAnimatedString] 0 127 24 24
+12 LI  0 156 1280 39
+13 BUTTON  8 166 24 24
+14 svg [object SVGAnimatedString] 8 166 24 24
+15 LI  0 195 1280 34
+16 BUTTON  0 205 24 24
+17 svg [object SVGAnimatedString] 0 205 24 24
+18 DIV  0 229 1280 29
+19 BUTTON  0 229 24 24
+20 svg [object SVGAnimatedString] 0 229 24 24
+21 DIV  0 262 1280 29
+22 SPAN  0 272 24 17
+23 BUTTON  0 262 24 24
+24 svg [object SVGAnimatedString] 0 262 24 24)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -10971,6 +11108,7 @@ void run_css_tests() {
     test_percent_height_in_items();
     test_row_heights();
     test_widths_of_columns();
+    test_baselines_of_boxes();
     test_used_sizes();
     test_offsets_in_scrollers();
     test_zoom();

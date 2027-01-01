@@ -1839,7 +1839,8 @@ struct LayoutCtx {
             if (atomic && in_lines) continue;
             if (atomic && d != Display::Inline && is_flex_or_grid(b.style->display)) add(find_baseline(*ch, last, v) ? v : ch->border_box.y + ch->border_box.h); // blocks there
             else if (atomic) add(ch->border_box.y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
-            else if (last && has_scroll_overflow(ch->style)) add(ch->border_box.y + ch->border_box.h); // CSS Align 9.1
+            else if (ch->node && ch->node->is_element() && replaced(ch->node)) continue;
+            else if (last && has_scroll_overflow(ch->style)) add(ch->border_box.y + ch->border_box.h + ch->mar_b); // CSS Align 9.1
             else if (find_baseline(*ch, last, v)) add(v);
         }
         return found;
@@ -3110,7 +3111,7 @@ struct LayoutCtx {
             ellipsize_line(lines.back(), true);
         }
 
-        const bool quirks = parent.node && parent.node->owner_doc && parent.node->owner_doc->quirks;
+        const bool quirks = parent.node && parent.node->owner_doc && parent.node->owner_doc->quirks && ps.display != Display::ListItem;
         // Inline elements that are open, with their box on the current line; none goes on between lines with an order
         struct OpenBox { InlinePiece* piece; LayoutBox* box; float x; };
         std::vector<OpenBox> open;
