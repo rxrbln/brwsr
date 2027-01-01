@@ -1809,7 +1809,11 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::MixBlendMode: reset(&S::mix_blend_mode); break;
     case PropId::Isolation:
     case PropId::WillChange: reset(&S::isolate); break;
-    case PropId::Contain: reset(&S::isolate, &S::contain_layout); break;
+    case PropId::Contain: reset(&S::isolate, &S::contain_layout, &S::contain_w, &S::contain_h); break;
+    case PropId::ContentVisibility: reset(&S::content_visibility); break;
+    case PropId::ContainIntrinsicSize: reset(&S::intrinsic_w, &S::intrinsic_h, &S::intrinsic_auto_w, &S::intrinsic_auto_h); break;
+    case PropId::ContainIntrinsicWidth: reset(&S::intrinsic_w, &S::intrinsic_auto_w); break;
+    case PropId::ContainIntrinsicHeight: reset(&S::intrinsic_h, &S::intrinsic_auto_h); break;
     case PropId::ContainerType: reset(&S::container_type); break;
     case PropId::ContainerName: reset(&S::container_names); break;
     case PropId::ContainerShorthand: reset(&S::container_type, &S::container_names); break;
@@ -3695,11 +3699,13 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Contain: {
-        st.contain_layout = false;
+        st.contain_layout = st.contain_w = st.contain_h = false;
         if (ascii_ieq(val, "none")) {
             st.isolate = st.flat_group = false;
         } else {
             for (auto tok : split_css_tokens(val)) {
+                st.contain_h |= ascii_ieq(tok, "size") || ascii_ieq(tok, "strict");
+                st.contain_w |= st.contain_h || ascii_ieq(tok, "inline-size");
                 if (ascii_ieq(tok, "layout") || ascii_ieq(tok, "paint") ||
                     ascii_ieq(tok, "strict") || ascii_ieq(tok, "content")) {
                     st.isolate = st.contain_layout = true;
@@ -3707,6 +3713,29 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 }
             }
         }
+        break;
+    }
+    case PropId::ContentVisibility:
+        st.content_visibility = ascii_ieq(val, "auto") ? ContentVisibility::Auto : ascii_ieq(val, "hidden") ? ContentVisibility::Hidden : ContentVisibility::Visible;
+        break;
+    case PropId::ContainIntrinsicSize:
+    case PropId::ContainIntrinsicWidth:
+    case PropId::ContainIntrinsicHeight: {
+        // [auto? [none | <length>]]{1,2}
+        float size[2] = {-1.0f, -1.0f};
+        bool remembered[2] = {false, false}, before = false;
+        size_t n = 0;
+        for (const std::string_view t : split_css_tokens(val)) {
+            if (ascii_ieq(t, "auto")) { before = true; continue; }
+            Length l;
+            if (n > 1 || (!ascii_ieq(t, "none") && !parse_length(t, l, fp, root_font, vw, vh))) { n = 0; break; }
+            if (!l.is_auto()) size[n] = std::max(0.0f, l.resolve(0.0f, fp, root_font, vw, vh));
+            remembered[n++] = std::exchange(before, false);
+        }
+        if (!n) break;
+        const size_t second = n - 1;
+        if (pid != PropId::ContainIntrinsicHeight) st.intrinsic_w = size[0], st.intrinsic_auto_w = remembered[0];
+        if (pid != PropId::ContainIntrinsicWidth) st.intrinsic_h = size[second], st.intrinsic_auto_h = remembered[second];
         break;
     }
     case PropId::ContainerType: set_container_type(st, val); break;
@@ -6267,6 +6296,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 else if (s.overflow_y == Overflow::Clip) s.overflow_y = Overflow::Hidden;
             }
             s.overflow = (s.overflow_x != Overflow::Visible) ? s.overflow_x : s.overflow_y;
+            if (s.skips_contents_by_display()) { // CSS Containment 2 4: layout, style and paint containment
+                s.contain_layout = s.isolate = s.flat_group = true;
+                if (s.overflow == Overflow::Visible) s.overflow = Overflow::Clip;
+            }
             const std::string* c = s.contain_layout ? s.svg.find("contain") : nullptr;
             if (!c) return;
             if (s.display == Display::TableRow || s.display == Display::TableRowGroup) { // CSS Containment 2 3: not for these
@@ -6465,6 +6498,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
 
     if (st.container_type != ContainerType::Normal) node->owner_doc->has_containers = true;
+    if (st.content_visibility == ContentVisibility::Auto) node->owner_doc->has_auto_content = true;
     const auto [it, fresh] = out.emplace(node, ComputedStyle{});
     if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &it->second, &st);
     if (rule_index.has_counters && !counters_touched) {

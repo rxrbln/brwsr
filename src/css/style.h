@@ -460,6 +460,8 @@ struct CssGradient {
 
 namespace brwsr {
 
+enum class ContentVisibility : uint8_t { Visible, Auto, Hidden };
+
 struct ClipPath {
     enum class Kind : uint8_t { None, Inset, Circle, Ellipse, Polygon, Path };
     Kind   kind = Kind::None;
@@ -620,6 +622,10 @@ struct ComputedStyle {
     bool      flow_root = false;       // display: flow-root
     bool      contain_layout = false;
     ContainerType container_type = ContainerType::Normal;
+    ContentVisibility content_visibility = ContentVisibility::Visible;
+    bool      contain_w = false, contain_h = false; // size containment
+    float     intrinsic_w = -1.0f, intrinsic_h = -1.0f; // contain-intrinsic-size, -1: none
+    bool      intrinsic_auto_w = false, intrinsic_auto_h = false;
     std::shared_ptr<const std::vector<std::string>> container_names;
     ListStyle list_style = ListStyle::Disc; // list-style-type
     bool list_style_inside = false;
@@ -669,6 +675,12 @@ struct ComputedStyle {
     float border_spacing = 0.0f, border_spacing_y = 0.0f;
     bool  border_collapse = false;
     bool  table_layout_fixed = false;
+
+    // content-visibility is not for inline boxes and not for (parts of) tables
+    bool skips_contents_by_display() const {
+        return content_visibility != ContentVisibility::Visible && display != Display::Inline && display != Display::Table && display != Display::TableRow &&
+               display != Display::TableRowGroup && display != Display::Contents && display != Display::None;
+    }
 
     // Percentages are of the width along x and of the height along y
     CornerRadii resolve_border_radii(float w, float h) const {

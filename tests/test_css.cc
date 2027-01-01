@@ -1593,6 +1593,55 @@ void test_list_markers() {
     CHECK(box("n") && box("n")->inline_runs.size() == 2 && box("n")->inline_runs[0].text == "!");
 }
 
+// Chromium's answers; far contents of content-visibility: auto are laid out when a script asks for them or the window comes near
+void test_skipped_contents() {
+    Browser b(1265, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.b{height:30px;width:50px}</style>
+<div id=a style="contain:size"><div class=b></div></div><div id=b style="contain:size;contain-intrinsic-size:70px 40px;float:left"><div class=b></div></div>
+<div id=c style="contain:inline-size;float:left"><div class=b></div></div><br style="clear:both">
+<div id=d style="contain:size;contain-intrinsic-size:auto 200px auto 25px;display:inline-block;border:2px solid;padding:3px"><div class=b></div></div>
+<div id=e style="content-visibility:hidden">text<div id=e1 class=b></div></div><div id=f style="content-visibility:hidden;contain-intrinsic-height:33px;contain-intrinsic-width:44px;display:flex"><i id=f1>x</i></div>
+<span id=g style="content-visibility:hidden">inline</span><div id=h style="display:grid;contain:size;contain-intrinsic-size:10px 15px"><div class=b></div></div>
+<div id=n style="content-visibility:auto;contain-intrinsic-size:auto 500px"><div class=b></div></div>
+<div style="height:5000px"></div>
+<div id=k style="content-visibility:auto;contain-intrinsic-size:auto 500px"><div id=k1 class=b></div></div><div id=l style="content-visibility:auto;contain-intrinsic-size:100px"><div class=b></div></div>
+<div id=m style="content-visibility:auto"><div class=b></div></div><div id=o style="contain-intrinsic-size:none"></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto answer = [&](const std::string& js) {
+        std::string out, err;
+        CHECK(b.js_engine().eval(js, &out, &err));
+        return out;
+    };
+    const auto rect = [&](const std::string& id) {
+        return answer("(r=>[r.x,r.y,r.width,r.height].map(v=>v.toFixed(0)).join())(document.getElementById('" + id + "').getBoundingClientRect())");
+    };
+    const auto size = [&](const std::string& id) { const std::string r = rect(id); return r.substr(r.rfind(',', r.rfind(',') - 1) + 1); };
+    const std::pair<const char*, const char*> sizes[] = {{"a", "1265,0"}, {"b", "70,40"}, {"c", "0,30"}, {"d", "210,35"}, {"e", "1265,0"}, {"f", "1265,33"}, {"h", "1265,15"}, {"n", "1265,30"}, {"k", "1265,500"}, {"l", "1265,100"}, {"m", "1265,0"}};
+    for (const auto& [id, expect] : sizes) {
+        const std::string got = size(id);
+        if (got != expect) std::fprintf(stderr, "contained %s: %s instead of %s\n", id, got.c_str(), expect);
+        CHECK(got == expect);
+    }
+    const LayoutBox* k = b.layout_root()->find_box(b.document()->get_element_by_id("k"));
+    CHECK(k && k->children.empty());
+    CHECK(size("k1") == "50,30" && size("k") == "1265,500");
+    const std::pair<const char*, const char*> styles[] = {{"b", "70px 40px | 70px | 40px | visible"},
+        {"d", "auto 200px auto 25px | auto 200px | auto 25px | visible"},
+        {"f", "44px 33px | 44px | 33px | hidden"},
+        {"n", "auto 500px | auto 500px | auto 500px | auto"},
+        {"k", "auto 500px | auto 500px | auto 500px | auto"},
+        {"l", "auto 100px | auto 100px | auto 100px | auto"},
+        {"o", "none | none | none | visible"}};
+    for (const auto& [id, expect] : styles) {
+        const std::string got = answer("(c=>['containIntrinsicSize','containIntrinsicWidth','containIntrinsicHeight','contentVisibility'].map(p=>c[p]).join(' | '))(getComputedStyle(document.getElementById('" + std::string(id) + "')))");
+        if (got != expect) std::fprintf(stderr, "contained %s: %s instead of %s\n", id, got.c_str(), expect);
+        CHECK(got == expect);
+    }
+    answer("scrollTo(0, 4000)");
+    b.update();
+    CHECK(size("k") == "1265,30" && size("l") == "1265,30" && size("m") == "1265,30");
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9247,6 +9296,7 @@ void run_css_tests() {
     test_selector_errors();
     test_list_styles();
     test_list_markers();
+    test_skipped_contents();
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();
     test_controls_and_stretching();

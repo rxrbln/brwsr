@@ -754,6 +754,10 @@ private:
                                        int detail, Node* related) const;
     DomKeyboardEvent make_keyboard_event(const InputEvent& ev) const;
     void flush_layout();
+    bool show_near_content();               // content-visibility: auto; true if there is more to lay out now
+    void show_content_of(const Node& n);    // a script asks for its place
+    void view_moved();
+    float _last_near_check_y = 0.0f;
     void report_truncated_layout(const LayoutBox* root);
     bool layout_has_dead_nodes() const { return _layout_node_died && _doc && _doc->dirty_layout; }
     // The layout tree holds raw node pointers: look nodes up through this, not through _layout.

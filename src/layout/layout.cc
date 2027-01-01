@@ -1235,6 +1235,23 @@ struct LayoutCtx {
         for (Rect& r : box.marks->selected) r.x += dx, r.y += dy;
     }
 
+    static bool skips_contents(const Node* n, const ComputedStyle& st) {
+        if (!st.skips_contents_by_display() || !n->is_element() || replaced(n) || fits_content(n)) return false;
+        return st.content_visibility == ContentVisibility::Hidden || (!n->near_view && n->owner_doc && n->owner_doc->skips_far);
+    }
+    // A script asked for the place of something in it: laid out, but the size stays as it is
+    static bool lays_out_far(const Node* n, const ComputedStyle& st) { return n->asked_view && st.content_visibility == ContentVisibility::Auto; }
+
+    // CSS Containment 3: the size does not depend on what is in it; -1 if it does
+    static float contained_w(const Node* n, const ComputedStyle& st) {
+        if ((!st.contain_w && st.container_type == ContainerType::Normal && !skips_contents(n, st)) || replaced(n) || is_control(n)) return -1.0f;
+        return std::max(0.0f, st.intrinsic_w);
+    }
+    static float contained_h(const Node* n, const ComputedStyle& st) {
+        if ((!st.contain_h && st.container_type != ContainerType::Size && !skips_contents(n, st)) || replaced(n) || is_control(n)) return -1.0f;
+        return std::max(0.0f, st.intrinsic_h);
+    }
+
     // Controls shrink to their content and keep it in the middle of their height
     static bool is_control(const Node* n) {
         return n && n->is_element() && (n->tag == "button" || n->tag == "input" || n->tag == "select");
@@ -3257,7 +3274,7 @@ struct LayoutCtx {
         }
         if (atomic) return compute_intrinsic_width(node, max_w, depth, true);
         if (!ignore_own_width && node != bare && st.width.unit == Length::Unit::MaxContent) return clamp_intrinsic_w(node, st, width_by_content(node, st.width, max_w), pad, max_w, true, depth > 0);
-        if (st.container_type != ContainerType::Normal) return clamp_intrinsic_w(node, st, pad, pad, max_w, true, depth > 0);
+        if (const float w = contained_w(node, st); w >= 0.0f) return clamp_intrinsic_w(node, st, w + pad, pad, max_w, true, depth > 0);
         float inner_max = std::max(0.0f, max_w - pad);
         if (st.display == Display::Table) return measure_table(build_table(node), st, inner_max).min_sum + pad;
         if (st.display == Display::Grid || st.display == Display::InlineGrid)
@@ -3434,8 +3451,7 @@ struct LayoutCtx {
         }
         if (node != bare && st.width.unit == Length::Unit::MinContent && !replaced(node) && !is_control(node))
             return clamp_intrinsic_w(node, st, width_by_content(node, st.width, max_w), pad, max_w, unconstrained, depth > 0);
-        // CSS Containment 3: the size of a container does not depend on what is in it
-        if (st.container_type != ContainerType::Normal && !replaced(node) && !is_control(node)) return clamp_intrinsic_w(node, st, pad, pad, max_w, unconstrained, depth > 0);
+        if (const float w = contained_w(node, st); w >= 0.0f) return clamp_intrinsic_w(node, st, w + pad, pad, max_w, unconstrained, depth > 0);
         if (node->is_element() && (is_img(node) || node->tag == "svg" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
             float sw = 0, sh = 0;
             bool ratio_only = false;
@@ -6984,6 +7000,8 @@ struct LayoutCtx {
             // its content is only for browsers that do not know it
         } else if (stack_low()) {
             truncated = true; // the box stays, without its content
+        } else if (skips_contents(node, st) && !lays_out_far(node, st)) {
+            pseudos_placed = true; // not placed at all
         } else if (st.display == Display::Flex || st.display == Display::InlineFlex) {
             layout_flex(*box, content_x, content_y, content_w, child_ch, deferred_out_of_flow, containing_h);
         } else if (st.display == Display::Grid || st.display == Display::InlineGrid) {
@@ -7133,7 +7151,7 @@ struct LayoutCtx {
         else if (is_checkbox(node) && !st.appearance_none) box->content_box.h = kCheckSize;
         else if (is_file_field(node)) fit_file_name(*box);
 
-        if (st.container_type == ContainerType::Size && !is_control(node) && !replaced(node)) box->content_box.h = 0.0f; // as if it was empty
+        if (const float h = contained_h(node, st); h >= 0.0f) box->content_box.h = h;
         const float natural_h = box->content_box.h;
         finish_height(*box, containing_h, forced_border_h, fills ? child_ch : 0.0f);
         if (lines_h > 0.0f) box->flow_h = lines_h;

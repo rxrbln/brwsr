@@ -221,6 +221,8 @@ struct Node {
     bool dirty_style_subtree : 1;
     bool dirty_style_listed : 1; // in the list of its document
     bool connected : 1;
+    mutable bool near_view : 1; // content-visibility: auto was near the window once, so its contents are laid out
+    mutable bool asked_view : 1; // see LayoutCtx::lays_out_far()
     mutable bool not_shown : 1; // display: none in the last style pass; of a removed text: it had no box
     bool script_started : 1; // HTML "already started": does not run (again)
     bool in_page_objects : 1; // see DomBridge::page_objects
@@ -294,7 +296,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), live_points(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), near_view(false), asked_view(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), live_points(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -450,6 +452,7 @@ struct Document {
     struct ContainerSize { float w = 0.0f, h = 0.0f; };
     std::unordered_map<const Node*, ContainerSize> containers;
     bool has_containers = false; // some element was one
+    bool has_auto_content = false, skips_far = false; // some element has content-visibility: auto; far ones are laid out without contents
     mutable bool page_dark = false; // what color-scheme: normal is, by the <meta> of the page
     // What animations make of custom properties: of an element, its ::before and its ::after
     using CustomValues = std::vector<std::pair<std::string, std::string>>;

@@ -1875,6 +1875,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_text_rects_query([this](Node* n, size_t from, size_t to, std::vector<Rect>& out) {
         if (!n->connected) return false;
+        show_content_of(*n);
         flush_layout();
         const auto in = [&](const LayoutBox* layout, const StyleMap& styles, float sx, float sy) {
             if (!layout) return false;
@@ -1896,6 +1897,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines) -> bool {
         if (!n || !n->connected) return false; // no box, whatever the last layout says
+        show_content_of(*n);
         flush_layout();
         auto in = [&](const LayoutBox* layout, const StyleMap& styles, float sx, float sy) {
             Rect r;
@@ -2242,6 +2244,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "text-decoration-thickness" || prop == "text-underline-offset") {
             const float v = prop == "text-underline-offset" ? st.underline_offset : st.decoration_thickness;
             out = v == TextLines::kAuto ? "auto" : fmt_px(v);
+            return true;
+        }
+        if (prop == "content-visibility") {
+            out = st.content_visibility == ContentVisibility::Auto ? "auto" : st.content_visibility == ContentVisibility::Hidden ? "hidden" : "visible";
+            return true;
+        }
+        if (prop.rfind("contain-intrinsic-", 0) == 0) {
+            const auto one = [&](float size, bool last) { return ((last || st.content_visibility == ContentVisibility::Auto) ? "auto " : "") + (size < 0.0f ? std::string("none") : fmt_px(size)); };
+            const std::string w = one(st.intrinsic_w, st.intrinsic_auto_w), h = one(st.intrinsic_h, st.intrinsic_auto_h);
+            out = prop.ends_with("width") || prop.ends_with("inline-size") ? w : prop.ends_with("height") || prop.ends_with("block-size") || w == h ? h : w + " " + h;
             return true;
         }
         if (prop == "container-type") {
@@ -3215,12 +3227,15 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
 }
 
 void Browser::layout_page() {
-    _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
-    // Every round settles one more level of nested containers
-    for (size_t round = 0; _layout && update_containers(*_doc, *_layout, _fresh_containers) && round <= _doc->containers.size(); ++round) {
-        recompute_styles();
+    _doc->skips_far = _doc->has_auto_content;
+    do {
         _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
-    }
+        // Every round settles one more level of nested containers
+        for (size_t round = 0; _layout && update_containers(*_doc, *_layout, _fresh_containers) && round <= _doc->containers.size(); ++round) {
+            recompute_styles();
+            _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+        }
+    } while (show_near_content());
     _fresh_containers = false;
     _marked_svgs.clear();
     _svg_users = nullptr;
@@ -3235,6 +3250,41 @@ void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) 
         st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
     }
     _js.layout_changed();
+}
+
+// What was near the window once stays laid out
+bool Browser::show_near_content() {
+    if (!_doc || !_doc->skips_far || !_layout || !_layout->box_index) return false;
+    _last_near_check_y = _scroll_y;
+    const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom)), margin = std::max(vis_h * 1.5f, 600.0f);
+    bool more = false;
+    for (const auto& [n, box] : *_layout->box_index) {
+        if (box->style.content_visibility != ContentVisibility::Auto || n->near_view) continue;
+        Rect r;
+        if (!_layout->screen_rect(n, r)) continue;
+        float sx = _scroll_x, sy = _scroll_y;
+        scrolled_by(*_layout, _styles, n, sx, sy);
+        if (r.y - sy > vis_h + margin || r.y + r.h - sy < -margin) continue;
+        more = n->near_view = true;
+    }
+    return more;
+}
+
+void Browser::show_content_of(const Node& n) {
+    if (!_doc || !_doc->skips_far || n.owner_doc != _doc.get()) return;
+    for (const Node* p = n.parent ? n.parent : n.shadow_host; p; p = p->parent ? p->parent : p->shadow_host) {
+        if (p->near_view || p->asked_view) continue;
+        const auto st = _styles.find(p);
+        if (st == _styles.end() || st->second.content_visibility != ContentVisibility::Auto) continue;
+        p->asked_view = true;
+        _doc->dirty_layout = true;
+    }
+}
+
+void Browser::view_moved() {
+    if (_has_deferred_lazy_images && !_headless && _layout && std::fabs(_scroll_y - _last_lazy_check_scroll_y) >= 150.0f) collect_visible_images();
+    if (!_doc || !_doc->skips_far || _doc->dirty_layout || std::fabs(_scroll_y - _last_near_check_y) < 150.0f || layout_has_dead_nodes()) return;
+    if (show_near_content()) _doc->dirty_layout = true;
 }
 
 // Brings style and layout up to date if, and only if, something changed
@@ -3651,6 +3701,7 @@ bool Browser::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
 }
 
 bool Browser::offset_from(Node& n, Node* parent, float& x, float& y) {
+    if (n.connected) show_content_of(n);
     const LayoutBox* layout = n.connected ? flushed_layout(n) : nullptr;
     Rect r;
     std::vector<Rect> lines;
@@ -3704,6 +3755,7 @@ void Browser::set_scroll_position(Node& n, IframeState* frame, float x, float y,
         _instant_scroll = ended;
         set_scroll_x(x);
         set_scroll_y(y);
+        view_moved();
         _instant_scroll = false;
         _scroll_request_smooth = false;
         ++_scroll_requests;
@@ -3795,6 +3847,7 @@ void Browser::scroll_into_view(Node& start, JsEngine::ScrollAlign block, JsEngin
         return std::fabs(to_start) < std::fabs(to_end) ? to_start : to_end;
     };
     NodeRef n(&start);
+    show_content_of(start);
     Rect r;
     bool have_rect = false;
     while (n && n->connected) {
@@ -6076,10 +6129,7 @@ void Browser::set_scroll_y(float y) {
     if (_scroll_y != prev) {
         _dirty_present = true;
         sync_js_visual_viewport();
-        if (_has_deferred_lazy_images && !_headless && _layout &&
-            std::fabs(_scroll_y - _last_lazy_check_scroll_y) >= 150.0f) {
-            collect_visible_images();
-        }
+        view_moved();
     }
 }
 
@@ -6347,10 +6397,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         clamp_scroll();
         _dirty_present = true;
         sync_js_visual_viewport();
-        if (_has_deferred_lazy_images && !_headless && _layout &&
-            std::fabs(_scroll_y - _last_lazy_check_scroll_y) >= 150.0f) {
-            collect_visible_images();
-        }
+        view_moved();
     }
 
     if (needs_redraw()) return true;
@@ -12828,10 +12875,7 @@ void Browser::sync_scroll_from_compositor(float sx, float sy, float zoom) {
     }
     clamp_scroll();
     sync_js_visual_viewport();
-    if (_has_deferred_lazy_images && !_headless && _layout &&
-        std::fabs(_scroll_y - _last_lazy_check_scroll_y) >= 150.0f) {
-        collect_visible_images();
-    }
+    view_moved();
 }
 
 void Browser::copy_page_display_list(DisplayList& out) const {

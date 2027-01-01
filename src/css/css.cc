@@ -2984,6 +2984,10 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "column-rule-color") return PropId::ColumnRuleColor;
         if (p == "column-span") return PropId::ColumnSpan;
         if (p == "contain") return PropId::Contain;
+        if (p == "content-visibility") return PropId::ContentVisibility;
+        if (p == "contain-intrinsic-size") return PropId::ContainIntrinsicSize;
+        if (p == "contain-intrinsic-width" || p == "contain-intrinsic-inline-size") return PropId::ContainIntrinsicWidth;
+        if (p == "contain-intrinsic-height" || p == "contain-intrinsic-block-size") return PropId::ContainIntrinsicHeight;
         if (p == "counter-reset") return PropId::CounterReset;
         if (p == "counter-increment") return PropId::CounterIncrement;
         return PropId::Unknown;
