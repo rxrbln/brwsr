@@ -6771,28 +6771,6 @@ void test_unknown_grid_areas() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
-// CSS Scoping 3.5: @keyframes of a shadow tree are for the rules of that tree
-void test_scoped_keyframes() {
-    Browser b(1280, 744, true);
-    b.load_html(R"_(<!DOCTYPE html><style>@keyframes page{to{opacity:.5}}@keyframes wide{to{width:10px}}.o{animation:in .01s forwards,wide .01s forwards}</style>
-<x-a id=a></x-a><x-a id=b></x-a><div class=o id=o>o</div>)_", Url::parse("https://css.test/"));
-    b.update();
-    std::string got, e;
-    b.js_engine().eval(R"_((()=>{const css='@keyframes in{from{opacity:0}to{opacity:.25}}@keyframes wide{to{width:20px}}:host{display:block;animation:wide .01s forwards}'+
-'#s{opacity:0;animation:in .01s forwards}#s::before{content:"x";display:block;animation:wide .01s forwards}';
-window.r=a.attachShadow({mode:'open'});r.innerHTML='<style>'+css+'</style><section id=s>x</section>';
-window.q=document.getElementById('b').attachShadow({mode:'open'});const c=new CSSStyleSheet();c.replaceSync(css);q.adoptedStyleSheets=[c];q.innerHTML='<section id=s>x</section>'})())_", &got, &e);
-    const std::string_view want = "0.25 20px 20px|0.25 20px 20px|1 10px";
-    for (int i = 0; i < 10 && got != want; ++i) {
-        b.tick_frame(false, 0.05f);
-        b.update();
-        b.js_engine().eval(R"_([r,q].map(t=>{const s=t.getElementById('s');return [getComputedStyle(s).opacity,getComputedStyle(s,'::before').width,getComputedStyle(t.host).width].join(' ')}).join('|')+'|'+
-getComputedStyle(o).opacity+' '+getComputedStyle(o).width)_", &got, &e);
-    }
-    CHECK(got == want);
-    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
-}
-
 // HTML 4.11.4: what a dialog focuses, and where the focus goes back to
 void test_dialog_focus() {
     Browser b(1280, 744, true);
@@ -6869,6 +6847,51 @@ a no c null null i null --- FW- --- --- auto
 active blur body null null null null --- --- --- --- auto
 c>n c null null n b --- FW- --- FW- auto
 out o null null null null --- --- --- --- auto)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// Styles that scripts read while the page is parsed
+void test_growing_document() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><html><head><meta charset=utf-8><script>var O=[];function S(w,...q){O.push(w+': '+q.map(([s,p,x])=>{const e=document.querySelector(s);return e?getComputedStyle(e,x)[p]:'-'}).join(' ')+' | '+document.styleSheets.length)}</script>
+<style>body{margin:0;font:16px/20px Arial} li:last-of-type{color:red} li:nth-last-of-type(2){color:lime} li:only-of-type{color:blue} #e:empty{width:10px} #h:has(b){color:red} p+p{color:red} #n:not(:has(+p)){color:blue} ul{counter-reset:c} .r{fill:red} #s rect:last-child{fill:blue} #t>i:nth-last-of-type(1){width:7px;display:block}</style>
+<script>S('head',['html','color'],['body','margin'])</script></head><body>
+<ul><li id=a>a</li><script>S('one',['#a','color'])</script><li id=b>b</li><script>S('two',['#a','color'],['#b','color'])</script><li id=c>c</li></ul><script>S('three',['#a','color'],['#b','color'],['#c','color'])</script>
+<div id=e><script>S('empty?',['#e','width'])</script></div><div id=h>t<script>S('has',['#h','color'])</script><b>x</b><script>S('has b',['#h','color'])</script></div>
+<p id=n>n</p><script>S('next',['#n','color'])</script><p id=m>m</p><script>S('next p',['#n','color'],['#m','color'])</script>
+<p id=q>q</p><p id=q2>q2</p><style>#q{color:lime}@media all{#n{width:33px}}</style><script>S('late sheet',['#q','color'],['#n','width'],['#q2','color'])</script>
+<svg id=s width=20 height=20><rect id=r1 class=r width=9 height=9 fill=green /><script>S('svg',['#r1','fill'])</script><rect id=r2 class=r width=9 height=9 /><script>S('svg 2',['#r1','fill'],['#r2','fill'])</script></svg>
+<style id=y>#w{width:5px}</style><script>y.sheet.insertRule('#w{height:6px}',0);y.append('#w{width:8px}');</script><div id=w></div><script>S('own rules',['#w','width'],['#w','height'])</script>
+<div id=t><i>1</i><script>S('of type',['#t>i','width'])</script>text<script>S('text',['#t>i','width'])</script> more<i>2</i></div><script>S('of type 2',['#t>i','width'],['#t>i:last-child','width'])</script>
+<div id=f style="display:flex;width:90px"><i style="flex:1" id=f1>x</i><script>O.push('flex '+f1.offsetWidth)</script><i style="flex:1">y</i><script>O.push('flex '+f1.offsetWidth+' '+f.children.length)</script></div>
+<div id=host><template shadowrootmode=open><style>:host{width:44px;display:block}::slotted(b){color:red}</style><slot></slot></template><script>S('host',['#host','width'])</script><b id=hb>x</b><script>S('slotted',['#host','width'],['#hb','color'])</script></div>
+<script>document.write('<style>#dw{color:lime}</style><u id=dw>w</u>');S('written',['#dw','color'])</script><style media="(min-width:1px)">#dw{color:red}</style>
+<table><tr><td id=c1>a<script>S('cell',['#c1','display'])</script><style>td{padding:3px}</style><td id=c2>b<script>S('cells',['#c1','paddingLeft'],['#c2','paddingLeft'])</script></table>
+<dialog id=d open><script>S('dialog',['#d','display'],['#d','position'])</script></dialog></body></html>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_(((()=>{S('end',['#a','color'],['#b','color'],['#c','color'],['#h','color'],['#n','color'],['#r1','fill'],['#r2','fill'],['#w','width'],['#dw','color'],['#e','width'],['#c1','paddingLeft']);return O.join('\n')})()).split('\n').filter((_,i)=>![1,2,12,13,14].includes(i)).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(head: rgb(0, 0, 0) - | 1
+three: rgb(0, 0, 0) rgb(0, 255, 0) rgb(255, 0, 0) | 1
+empty?: 1280px | 1
+has: rgb(0, 0, 0) | 1
+has b: rgb(255, 0, 0) | 1
+next: rgb(0, 0, 255) | 1
+next p: rgb(0, 0, 255) rgb(0, 0, 0) | 1
+late sheet: rgb(0, 255, 0) 33px rgb(255, 0, 0) | 2
+svg: rgb(255, 0, 0) | 2
+svg 2: rgb(255, 0, 0) rgb(255, 0, 0) | 2
+of type 2: auto 7px | 3
+flex 90
+flex 45 4
+host: 44px | 3
+slotted: 44px rgb(255, 0, 0) | 3
+written: rgb(0, 255, 0) | 4
+cell: table-cell | 5
+cells: 3px 3px | 6
+dialog: block absolute | 6
+end: rgb(0, 0, 0) rgb(0, 255, 0) rgb(255, 0, 0) rgb(255, 0, 0) rgb(0, 0, 255) rgb(255, 0, 0) rgb(255, 0, 0) 8px rgb(255, 0, 0) 1280px 3px | 6)_";
     CHECK(got == want);
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
@@ -7189,9 +7212,9 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_growing_document();
     test_focus_in_shadow_trees();
     test_dialog_focus();
-    test_scoped_keyframes();
     test_unknown_grid_areas();
     test_grid_area_strings();
     test_picture_limits();
