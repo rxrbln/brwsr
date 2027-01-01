@@ -599,6 +599,7 @@ struct EngineState {
     DomBridge* running = nullptr; // whose scripts run now
     DomBridge* page = nullptr;    // null between the pages
     double task_limit_ms = 60000.0;
+    double fetch_patience_ms = std::numeric_limits<double>::infinity();
     uint64_t layout_serial = 1; // raised by each layout and scrolling
     FrameRouter<RuntimeState> runtimes;
     std::shared_ptr<ResourceLog> resources; // finished requests, for the performance objects
@@ -27926,7 +27927,6 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     return out;
 }
 
-// Hands finished requests to their scripts; waits up to wait_ms for the first one. False: the host gives up waiting.
 // Shows the finished requests to the performance objects of this runtime and their observers
 void deliver_resources(JSRuntime& rt, DomBridge& br) {
     if (br.engine) sort_resources(*br.engine);
@@ -27937,11 +27937,14 @@ void deliver_resources(JSRuntime& rt, DomBridge& br) {
     br.resources.clear();
 }
 
-bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms) {
+// Hands finished requests to their scripts; waits up to wait_ms for the first one. False: the host gives up waiting.
+bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = nullptr) {
     if (br.fetch_waiters.empty()) return true;
     if (!br.http_transport || !br.http_transport->poll) return false;
     std::vector<JsHttpCompletion> done;
+    const double start = vmNowMs();
     const bool go_on = br.http_transport->poll(br.runtime_id, done, wait_ms);
+    if (patience) *patience = std::max(0.0, *patience - (vmNowMs() - start)); // without what the callbacks take
     if (!done.empty()) deliver_resources(rt, br);
     for (auto& c : done) {
         if (br.detached) return false;
@@ -27968,7 +27971,7 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms) {
 double fetch_wait_ms(const DomBridge& br, double now) {
     double wait = 0.0;
     for (const auto& kv : br.fetch_waiters) wait = std::max(wait, kv.second.start_ms + kFetchWaitMs - now);
-    return wait;
+    return std::min(wait, br.engine->fetch_patience_ms);
 }
 
 } // namespace
@@ -28011,6 +28014,7 @@ bool JsEngine::has_pending_work() const {
 void JsEngine::set_start_script(std::string code) { _impl->start_script = std::move(code); }
 void JsEngine::set_task_limit(double ms) { _impl->state.task_limit_ms = ms; }
 void JsEngine::set_resource_log(std::shared_ptr<ResourceLog> log) { _impl->state.resources = std::move(log); }
+void JsEngine::set_fetch_patience(double ms) { _impl->state.fetch_patience_ms = ms; }
 
 double JsEngine::page_time_ms() const {
     const auto page = _impl->runtimes.page();
@@ -28255,7 +28259,8 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 if (frames) due = std::min(due, br.next_frame_ms);
                 const double wait = std::max(0.0, due - now_ms);
                 if (fetch_wait > 0.0) {
-                    if (!poll_fetches(rt, br, static_cast<int>(std::ceil(std::min({wait, fetch_wait, loop_deadline - now_ms}))))) break;
+                    const bool go_on = poll_fetches(rt, br, static_cast<int>(std::ceil(std::min({wait, fetch_wait, loop_deadline - now_ms}))), &br.engine->fetch_patience_ms);
+                    if (!go_on) break;
                     continue;
                 }
                 if (wait > remaining) {
@@ -28522,6 +28527,7 @@ double JsEngine::page_time_ms() const { return 0.0; }
 void JsEngine::set_start_script(std::string) {}
 void JsEngine::set_task_limit(double) {}
 void JsEngine::set_resource_log(std::shared_ptr<ResourceLog>) {}
+void JsEngine::set_fetch_patience(double) {}
 void JsEngine::tree_changed_by_host() {}
 void JsEngine::run_animation_frame() {}
 double JsEngine::next_wakeup_ms() const { return -1.0; }

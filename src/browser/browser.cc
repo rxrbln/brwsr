@@ -276,6 +276,7 @@ constexpr int64_t kInitialLoadScriptBudgetMs = 45000;
 constexpr int64_t kInitialLoadIframeBudgetMs = 6000;
 constexpr int64_t kLoadTickMs = 16;
 constexpr int64_t kLoadEventWaitMs = 5000; // of a headless navigation; the event itself can come later
+constexpr double  kLoadFetchPatienceMs = 6000.0; // idle time for requests after the load event of a headless navigation
 constexpr int64_t kPerIframeScriptBudgetMs   = 8000;
 constexpr int     kMaxInitialNavHops         = 3;
 
@@ -2729,6 +2730,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         run_timers(0.0, kLoadTickMs);
         if (try_flush_initial_nav()) return true;
     }
+
+    // All steps from here on share it: some requests never end, and pages repeat them
+    struct FetchPatience {
+        JsEngine& js;
+        explicit FetchPatience(JsEngine& j) : js(j) { js.set_fetch_patience(kLoadFetchPatienceMs); }
+        ~FetchPatience() { js.set_fetch_patience(std::numeric_limits<double>::infinity()); }
+    } const patience(_js);
 
     static constexpr double kSettleSteps[] = { 100.0, 200.0, 1050.0 };
     const int64_t settle_deadline = mono_ms() + 6000;
