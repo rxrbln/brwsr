@@ -51,6 +51,7 @@ public:
     static std::vector<std::pair<uint32_t, uint32_t>> coverage_of(FontBytes cmap);
 
     bool has_axis(const char (&name)[5]) const;
+    FontSynthesis own_style() const; // that the file has without our help, by OS/2 or head
     // The instance of a variable font for this style, null if the font is not variable.
     std::shared_ptr<const FontFile> instance(float weight, bool italic, float em_px) const;
 

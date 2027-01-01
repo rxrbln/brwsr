@@ -929,6 +929,13 @@ std::shared_ptr<const FontFile> FontFile::instance(float weight, bool italic, fl
 
 const std::vector<uint8_t>& FontFile::bytes() const { return _t->bytes; }
 
+FontSynthesis FontFile::own_style() const {
+    const FontBytes &os2 = _t->os2, &head = _t->head;
+    if (os2.n >= 64) return {os2.u16(4) >= 600, (os2.u16(62) & 0x201u) != 0}; // usWeightClass; ITALIC or OBLIQUE
+    if (head.n >= 46) return {(head.u16(44) & 1u) != 0, (head.u16(44) & 2u) != 0};
+    return {};
+}
+
 void FontFile::vmetrics(float em_px, float& ascent, float& descent, float& line_gap) const {
     int a = _t->hhea.s16(4), d = _t->hhea.s16(6), g = _t->hhea.s16(8);
     // USE_TYPO_METRICS, or no values in hhea

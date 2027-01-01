@@ -49,6 +49,7 @@ struct FontOptions {
     Bytes gpos = {};
     Bytes gsub = {};
     Bytes colr = {}, cpal = {};
+    int mac_style = 0; // 1 bold, 2 italic
 };
 
 Bytes cff_index(const std::vector<Bytes>& items) {
@@ -105,6 +106,7 @@ Bytes make_font(const std::vector<Glyph>& glyphs, const FontOptions& opt = {}) {
     head[18] = 1000 >> 8;
     head[19] = 1000 & 255;
     head[51] = 1; // long offsets
+    head[45] = static_cast<uint8_t>(opt.mac_style);
     auto put = [](Bytes& b, size_t at, int v) { b[at] = static_cast<uint8_t>(v >> 8); b[at + 1] = static_cast<uint8_t>(v); };
     put(hhea, 4, opt.ascent);
     put(hhea, 6, opt.descent);
@@ -512,6 +514,21 @@ void test_font_overrides() {
         if (!ok) std::fprintf(stderr, "  FontFace: %s\n", got.c_str());
     }
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// A bold or italic file stays as it is, whatever its rule says; the results are Chromium's
+void test_own_style() {
+    const auto list = make_font_family_list({"own"});
+    for (int style = 0; style < 4; ++style) {
+        FontOptions opt;
+        opt.mac_style = style;
+        const Bytes f = make_font({{'A', 800, 600, 800}}, opt);
+        FontEngine e;
+        CHECK(e.register_web_font("own", 400, false, f.data(), f.size()));
+        const auto shape = [&](int weight, bool italic) { return e.glyph('A', FontFamily::Sans, 100.0f, weight, italic, list.get()).alpha; };
+        const auto plain = shape(400, false);
+        CHECK(!plain.empty() && (shape(700, false) == plain) == ((style & 1) != 0) && (shape(400, true) == plain) == ((style & 2) != 0));
+    }
 }
 
 // local() takes an installed font by its full or its PostScript name; without one the next source is used
@@ -1143,6 +1160,7 @@ void run_font_tests() {
     test_fonts_on_page();
     test_font_overrides();
     test_standard_font();
+    test_own_style();
     test_local_fonts();
     test_early_layout();
     test_script_fonts();

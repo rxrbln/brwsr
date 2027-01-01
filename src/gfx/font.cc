@@ -911,7 +911,11 @@ struct FontEngine::Impl {
             const uint8_t off = families ? families->no_synthesis : 0;
             const FontFile& base = *font->file;
             const float w = std::clamp(static_cast<float>(weight), std::min(decl.weight_min, decl.weight_max), std::max(decl.weight_min, decl.weight_max));
-            const FontSynthesis synth{weight >= 600 && decl.weight_max < 600.0f && !(off & kSynthWeight), italic && !decl.italic && !(off & kSynthStyle)};
+            FontSynthesis synth{weight >= 600 && decl.weight_max < 600.0f && !(off & kSynthWeight), italic && !decl.italic && !(off & kSynthStyle)};
+            if (synth.bold || synth.slant) { // a file may have more than its rule says
+                const FontSynthesis own = base.own_style();
+                synth = {synth.bold && !own.bold, synth.slant && !own.slant};
+            }
             const uint32_t size = base.has_axis("opsz") ? std::min(static_cast<uint32_t>((px + 32) / 64), 8191u) : 0u;
             const uint64_t key = static_cast<uint64_t>(w * 16.0f) << 16 | size << 3 | (synth.bold ? 4u : 0u) | (synth.slant ? 2u : 0u) | (italic ? 1u : 0u);
             FaceRef& f = instances[key];

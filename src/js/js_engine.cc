@@ -14040,6 +14040,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
       return new DOMMatrix([m.a, m.b, m.c, m.d, m.e, m.f]);
     }
     getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: false }; }
+    isContextLost() { return false; }
     setLineDash(segs) {
       if (!segs || typeof segs[Symbol.iterator] !== 'function') throw new TypeError('setLineDash needs a sequence');
       const out = [];
