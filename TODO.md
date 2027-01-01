@@ -88,6 +88,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `backdrop-filter`: no `url()`, `drop-shadow()` draws nothing; at the outer edge of a blur Chromium fades into the page, ours repeats the last pixels.
 - [ ] [checked] Canvas 2D has no `filter`, `letterSpacing`, `direction`, `fontKerning`.
 - [ ] `<foreignObject>` is drawn above the whole SVG, and not inside `<use>` or SVG files of `<img>`.
+- [ ] [checked] `filter: url(#id)` does nothing on HTML elements, in canvas filters the value is refused. In `backdrop-filter`, too. Not known whether a site of the list uses it.
+- [ ] `<feImage>` sends no `load` and no `error`.
 - [ ] The blue part of a slider with `::before` goes up to the knob, in Chromium it ends before it.
 - [ ] No input methods (IME) for Chinese, Japanese and others.
 
@@ -98,7 +100,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] telegram.org: "LOG IN BY PASSKEY" is missing, cause open.
 - [ ] gsmarena.com: no consent dialog, it comes with Google's advertising script, which we block.
 - [ ] vercel.com: a WebGL canvas stays transparent. windy.com: black map, the state of vertex array objects is lost (`webgl.cc`).
-- [ ] uber.com: the arrow of the location is red, black in Chromium.
+- [ ] uber.com: the arrow of the location is red, black in Chromium. The page sets the colour itself (`rgb(225, 25, 0)` by a class); likely because we answer "denied" for the permission `geolocation`, not proven.
 - [ ] stepstone.de: new script errors in the last run, could not be repeated. bild.de: its own script against ad blockers.
 - [ ] Seen on 1 January, not looked at since: a row on wise.com, cards on kayak.com, icons on idealo.de, menu of allrecipes.com.
 - [ ] 40 of the 202 sites show us a bot check or a block page. We do not work around these.
