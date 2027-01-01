@@ -379,6 +379,7 @@ struct DomBridge {
     JsHttpTransport*         http_transport = nullptr;
     const uint64_t           runtime_id = next_runtime_id();
     JsEngine::FocusHandler*  focus_handler = nullptr;
+    JsEngine::SelectionHandler* selection_handler = nullptr;
     JsEngine::SubmitHandler* submit_handler = nullptr;
     JsEngine::InvalidHandler* invalid_handler = nullptr;
     JsEngine::LeaveHandler* leave_handler = nullptr;
@@ -7961,7 +7962,12 @@ R"JS(
     return out;
   }
   const _comparePoints = _H.__brwsr_compare_points;
-  const _rangeAt = _H.__brwsr_range_at, _rangeSet = _H.__brwsr_range_set;
+  const _rangeAt = _H.__brwsr_range_at;
+  const _rangeSet = (range, ...points) => {
+    _H.__brwsr_range_set(range, ...points);
+    const selection = _rangeOwner.get(range);
+    if (selection && selection._range) selection._changed();
+  };
   const _staticRanges = new WeakMap();
   function _nextTreeNode(node, root) {
     if (!node) return null;
@@ -8274,73 +8280,175 @@ R"JS(
     }
   }
   Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
-  const _fieldSelection = () => { // of the text field that has the focus
-    const el = _H.__brwsr_active_element(true);
-    return el ? _H.__brwsr_field_selection(el) : null;
+  // Selection API: one for each document. The browser shows the last one, and tells what the user selects
+  const _selections = new WeakMap(), _rangeOwner = new WeakMap();
+  let _selectionFor = null, _shownSelection = null;
+  const _selectionNode = (method, node) => {
+    if (!(node instanceof Node)) throw new TypeError(`Failed to execute '${method}' on 'Selection': parameter 1 is not of type 'Node'.`);
+    if (node.nodeType === 10) throw new DOMException(`Failed to execute '${method}' on 'Selection': The node provided is of type '${node.nodeName}'.`, 'InvalidNodeTypeError');
+    return node;
+  };
+  const _selectionPoint = (method, node, offset) => {
+    const n = offset >>> 0, length = _nodeLength(_selectionNode(method, node));
+    if (n > length) throw new DOMException(`Failed to execute '${method}' on 'Selection': The offset ${n} is larger than the node's length (${length}).`, 'IndexSizeError');
+    return n;
+  };
+  const _selectionArgs = (method, args, n) => {
+    if (args.length < n) throw new TypeError(`Failed to execute '${method}' on 'Selection': ${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`);
   };
   class Selection {
     constructor() {
-      this._ranges = [];
+      if (!_selectionFor) throw new TypeError("Failed to construct 'Selection': Illegal constructor");
+      this._document = _selectionFor;
+      _selectionFor = null;
+      this._held = null; // the range
       this._backward = false; // the anchor is its end
+      this._told = [null, 0, null, 0];
+      this._waits = false; // for its event
     }
-    _select(r, backward = false) { this._ranges = r ? [r] : []; this._backward = backward; }
-    _end(what) { const r = this._ranges[0]; return !r ? null : what ? [r.endContainer, r.endOffset] : [r.startContainer, r.startOffset]; }
-    get rangeCount() { return this._ranges.length; }
-    get isCollapsed() { return this._ranges.length === 0 || this._ranges[0].collapsed; }
-    get anchorNode() { const p = this._end(this._backward); return p && p[0]; }
-    get anchorOffset() { const p = this._end(this._backward); return p ? p[1] : 0; }
-    get focusNode() { const p = this._end(!this._backward); return p && p[0]; }
-    get focusOffset() { const p = this._end(!this._backward); return p ? p[1] : 0; }
-    get type() { const s = _fieldSelection(); return s ? (s[0] === s[1] ? 'Caret' : 'Range') : this._ranges.length ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
-    getRangeAt(i) {
-      const idx = i | 0;
-      if (idx < 0 || idx >= this._ranges.length) throw new RangeError('IndexSizeError: Invalid range index');
-      return this._ranges[idx];
+    _has(node) { return node.isConnected && (node.nodeType === 9 ? node : node.ownerDocument) === this._document; }
+    get _range() { const r = this._held; return r && !this._has(r.startContainer) ? this._select(null) : r; }
+    _select(r, backward = false) {
+      if (this._held) _rangeOwner.delete(this._held);
+      if (r) _rangeOwner.set(r, this);
+      this._held = r;
+      this._backward = backward;
+      this._changed();
+      return r;
     }
-    addRange(r) { if (r) { this._backward = false; this._ranges.push(r); } }
-    removeRange(r) { const i = this._ranges.indexOf(r); if (i >= 0) { this._ranges.splice(i, 1); this._backward = false; } }
+    _points() { const r = this._held; return !r ? [null, 0, null, 0] : this._backward ? [r.endContainer, r.endOffset, r.startContainer, r.startOffset] : [r.startContainer, r.startOffset, r.endContainer, r.endOffset]; }
+    _changed() {
+      const now = this._points();
+      if (now.every((v, i) => v === this._told[i])) return;
+      this._told = now;
+      if (now[0] || _shownSelection === this) { _shownSelection = now[0] && this; _H.__brwsr_show_selection(...now); }
+      if (this._waits) return;
+      this._waits = true;
+      _sys.setTimeout(() => { this._waits = false; this._tell(); }, 0);
+    }
+    _tell() { this._document.dispatchEvent(_H.__brwsr_own_event('Event', 'selectionchange')); }
+    _field() { const el = _H.__brwsr_active_element(true); return el && el.ownerDocument === this._document ? _H.__brwsr_field_selection(el) : null; } // of the text field that has the focus
+    _end(focus) { return this._range ? this._points().slice(focus ? 2 : 0) : [null, 0]; }
+    get anchorNode() { return this._end(false)[0]; }
+    get anchorOffset() { return this._end(false)[1]; }
+    get focusNode() { return this._end(true)[0]; }
+    get focusOffset() { return this._end(true)[1]; }
+    get isCollapsed() { const r = this._range; return !r || r.collapsed; }
+    get rangeCount() { return this._range ? 1 : 0; }
+    get type() { const s = this._field(), r = this._range; return s ? (s[0] === s[1] ? 'Caret' : 'Range') : !r ? 'None' : r.collapsed ? 'Caret' : 'Range'; }
+    get direction() { return !this._range ? 'none' : this._backward && !this.isCollapsed ? 'backward' : 'forward'; }
+    get baseNode() { return this.anchorNode; }
+    get baseOffset() { return this.anchorOffset; }
+    get extentNode() { return this.focusNode; }
+    get extentOffset() { return this.focusOffset; }
+    getRangeAt(index) {
+      _selectionArgs('getRangeAt', arguments, 1);
+      if (index >>> 0 || !this._range) throw new DOMException(`Failed to execute 'getRangeAt' on 'Selection': ${index >>> 0} is not a valid index.`, 'IndexSizeError');
+      return this._range;
+    }
+    addRange(range) {
+      _selectionArgs('addRange', arguments, 1);
+      if (!(range instanceof Range)) throw new TypeError("Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.");
+      if (this._has(range.startContainer) && !this._range) this._select(range);
+    }
+    removeRange(range) {
+      _selectionArgs('removeRange', arguments, 1);
+      if (!(range instanceof Range)) throw new TypeError("Failed to execute 'removeRange' on 'Selection': parameter 1 is not of type 'Range'.");
+      if (range !== this._range) throw new DOMException("Failed to execute 'removeRange' on 'Selection': The range is not that of the selection.", 'NotFoundError');
+      this._select(null);
+    }
     removeAllRanges() { this._select(null); }
-    empty() { this.removeAllRanges(); }
-    collapse(node, offset) {
-      if (!node) { this.removeAllRanges(); return; }
-      const r = new Range();
-      r.setStart(node, offset | 0);
-      r.collapse(true);
-      this._select(r);
+    empty() { this._select(null); }
+    collapse(node, offset = 0) {
+      _selectionArgs('collapse', arguments, 1);
+      if (node === null || node === undefined) this._select(null);
+      else { offset = _selectionPoint('collapse', node, offset); this._set(node, offset, node, offset); }
     }
-    collapseToStart() { if (this._ranges.length) { this._ranges[0].collapse(true); this._backward = false; } }
-    collapseToEnd() { if (this._ranges.length) { this._ranges[0].collapse(false); this._backward = false; } }
-    setPosition(node, offset) { this.collapse(node, offset); }
-    extend(node, offset) {
-      if (!this._ranges.length) { this.collapse(node, offset); return; }
-      this.setBaseAndExtent(this.anchorNode, this.anchorOffset, node, offset | 0);
+    setPosition(node, offset = 0) { _selectionArgs('setPosition', arguments, 1); this.collapse(node, offset); }
+    _collapseTo(method, end) {
+      const r = this._range;
+      if (!r) throw new DOMException(`Failed to execute '${method}' on 'Selection': there is no selection.`, 'InvalidStateError');
+      if (end) this._set(r.endContainer, r.endOffset, r.endContainer, r.endOffset);
+      else this._set(r.startContainer, r.startOffset, r.startContainer, r.startOffset);
     }
-    setBaseAndExtent(an, ao, fn, fo) {
-      const r = new Range();
-      const backward = _comparePoints(an, ao | 0, fn, fo | 0) > 0;
-      if (!backward) {
-        r.setStart(an, ao | 0); r.setEnd(fn, fo | 0);
-      } else {
-        r.setStart(fn, fo | 0); r.setEnd(an, ao | 0);
-      }
+    collapseToStart() { this._collapseTo('collapseToStart', false); }
+    collapseToEnd() { this._collapseTo('collapseToEnd', true); }
+    extend(node, offset = 0) {
+      _selectionArgs('extend', arguments, 1);
+      offset = _selectionPoint('extend', node, offset);
+      if (!this._has(node)) return;
+      if (!this._range) throw new DOMException("Failed to execute 'extend' on 'Selection': This Selection object doesn't have any Ranges.", 'InvalidStateError');
+      this._set(...this._end(false).slice(0, 2), node, offset);
+    }
+    setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+      _selectionArgs('setBaseAndExtent', arguments, 4);
+      if (!anchorNode || !focusNode) { this._select(null); return; }
+      this._set(anchorNode, _selectionPoint('setBaseAndExtent', anchorNode, anchorOffset), focusNode, _selectionPoint('setBaseAndExtent', focusNode, focusOffset));
+    }
+    _set(anchor, from, focus, to) {
+      if (!this._has(anchor) || !this._has(focus)) return;
+      const r = new Range(), backward = _comparePoints(anchor, from, focus, to) > 0;
+      if (backward) _rangeSet(r, 2, focus, to, anchor, from);
+      else _rangeSet(r, 2, anchor, from, focus, to);
       this._select(r, backward);
     }
-    selectAllChildren(node) { const r = new Range(); r.selectNodeContents(node); this._select(r); }
-    deleteFromDocument() { if (this._ranges.length) this._ranges[0].deleteContents(); }
-    containsNode(node, partial) {
-      _checkNode(node);
-      return this._ranges.some(r => partial ? r.intersectsNode(node) : (r._isContained(node) || r.startContainer === node || r.endContainer === node));
+    selectAllChildren(node) {
+      _selectionArgs('selectAllChildren', arguments, 1);
+      _selectionNode('selectAllChildren', node);
+      this._set(node, 0, node, node.childNodes.length);
+    }
+    deleteFromDocument() { const r = this._range; if (r) r.deleteContents(); }
+    containsNode(node, allowPartialContainment = false) {
+      _selectionArgs('containsNode', arguments, 1);
+      if (!(node instanceof Node)) throw new TypeError("Failed to execute 'containsNode' on 'Selection': parameter 1 is not of type 'Node'.");
+      const r = this._range;
+      if (!r || !this._has(node)) return false;
+      return allowPartialContainment ? r.intersectsNode(node) : r._isContained(node) || (node.nodeType === 3 && (r.startContainer === node || r.endContainer === node));
+    }
+    getComposedRanges(options) {
+      const r = this._range, roots = options && options.shadowRoots ? Array.from(options.shadowRoots) : [];
+      if (!r) return [];
+      const out = (node, offset, end) => { // of the trees that the caller does not know
+        for (let root; (root = node.getRootNode()) instanceof ShadowRoot && !roots.some((known) => root.contains(known) || root === known); ) { offset = _nodeIndex(root.host) + end; node = root.host.parentNode; }
+        return [node, offset];
+      };
+      const [startContainer, startOffset] = out(r.startContainer, r.startOffset, 0), [endContainer, endOffset] = out(r.endContainer, r.endOffset, 1);
+      return [new StaticRange({ startContainer, startOffset, endContainer, endOffset })];
     }
     toString() {
-      const el = _H.__brwsr_active_element(true), s = _fieldSelection();
-      return s ? (_H.__brwsr_input_type(el) === 'password' ? '' : _value(el).slice(s[0], s[1])) : this._ranges.map(r => r.toString()).join('');
+      const el = _H.__brwsr_active_element(true), s = this._field(), r = this._range;
+      return s ? (_H.__brwsr_input_type(el) === 'password' ? '' : _value(el).slice(s[0], s[1])) : !r ? '' : _H.__brwsr_rendered_text(r.startContainer, r.startOffset, r.endContainer, r.endOffset) ?? r.toString();
     }
   }
-  const _windowSelection = new Selection();
+  const _selectionOf = (doc) => {
+    if (!doc || !doc.defaultView) return null;
+    let s = _selections.get(doc);
+    if (!s) { _selectionFor = doc; s = new Selection(); _selections.set(doc, s); }
+    return s;
+  };
+  // What the user selected, without nodes: nothing any more
+  _H.__brwsr_user_selection = (tell, anchor, from, focus, to) => {
+    const s = anchor ? _selectionOf(anchor.ownerDocument || anchor) : _shownSelection;
+    if (!s) { if (tell) _selectionOf(G.document)._tell(); return; }
+    let r = null, backward = false;
+    if (anchor) {
+      r = new Range();
+      backward = _comparePoints(anchor, from, focus, to) > 0;
+      if (backward) _rangeSet(r, 2, focus, to, anchor, from);
+      else _rangeSet(r, 2, anchor, from, focus, to);
+      _rangeOwner.set(r, s);
+    }
+    if (s._held) _rangeOwner.delete(s._held);
+    s._held = r;
+    s._backward = backward;
+    s._told = s._points();
+    _shownSelection = r && s;
+    if (tell) s._tell();
+  };
   G.AbstractRange = AbstractRange; G.StaticRange = StaticRange; G.Range = Range; G.Selection = Selection;
-  G.getSelection = function() { return _windowSelection; };
+  G.getSelection = function() { return _selectionOf(this && this !== G && this.document || _scriptDocument()); };
   Document.prototype.createRange = function() { const r = new Range(); _rangeSet(r, 2, this, 0, this, 0); return r; };
-  Document.prototype.getSelection = function() { return _windowSelection; };
+  Document.prototype.getSelection = function() { return _selectionOf(this); };
 
   // --- NodeFilter & TreeWalker ---
   const NodeFilter = {
@@ -18677,7 +18785,7 @@ std::string inner_text(JSRuntime* rt, Node* n) {
     DomBridge* br = get_bridge(rt);
     std::string text;
     if (n->is_element() && n->connected && br && br->rendered_text_query && *br->rendered_text_query) {
-        if (with_layout_grace(*rt, *br, [&] { return (*br->rendered_text_query)(n, text); })) return text;
+        if (with_layout_grace(*rt, *br, [&] { return (*br->rendered_text_query)(n, 0, nullptr, 0, text); })) return text;
     }
     return n->text_content();
 }
@@ -20865,6 +20973,28 @@ void init_dom_bindings(DomBridge* b) {
         if (!other.node() || !same_tree(n, other.node()) || compare_points(start.node(), start.offset(), end.node(), end.offset()) > 0) other = set;
         return JS_UNDEF;
     }, "__brwsr_range_set"));
+
+    // (start, offset, end, offset): the text between them as it is rendered
+    set_hook(b, rt, "__brwsr_rendered_text", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        Node *start = argc > 3 ? unwrap_node(r, a[0]) : nullptr, *end = argc > 3 ? unwrap_node(r, a[2]) : nullptr;
+        if (!br || !start || !end || !br->rendered_text_query || !*br->rendered_text_query) return JS_UNDEF;
+        const auto offset = [&](const Node* n, JSVal v) { return n->is_text() ? byte_offset(n->text, static_cast<size_t>(asNum(v))) : static_cast<size_t>(asNum(v)); };
+        std::string text;
+        with_layout_grace(*r, *br, [&] { return (*br->rendered_text_query)(start, offset(start, a[1]), end, offset(end, a[3]), text); });
+        return fromPtr(TAG_STR, r->newString(text));
+    }, "__brwsr_rendered_text"));
+
+    // (anchor, offset, focus, offset): a script selected something, or null
+    set_hook(b, rt, "__brwsr_show_selection", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        if (!br || argc < 4 || !br->selection_handler || !*br->selection_handler) return JS_UNDEF;
+        Node *anchor = unwrap_node(r, a[0]), *focus = unwrap_node(r, a[2]);
+        br->host_selection = anchor != nullptr;
+        const auto offset = [&](const Node* n, JSVal v) { return !n ? 0 : n->is_text() ? byte_offset(n->text, static_cast<size_t>(asNum(v))) : static_cast<size_t>(asNum(v)); };
+        (*br->selection_handler)(anchor, offset(anchor, a[1]), focus, offset(focus, a[3]));
+        return JS_UNDEF;
+    }, "__brwsr_show_selection"));
 
     // (range, 0: start container, 1: start offset, 2: end container, 3: end offset)
     set_hook(b, rt, "__brwsr_range_at", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -25695,6 +25825,7 @@ struct JsEngine::Impl {
     std::string             user_agent;
     JsHttpTransport         http_transport;
     JsEngine::FocusHandler  focus_handler;
+    JsEngine::SelectionHandler selection_handler;
     JsEngine::SubmitHandler submit_handler;
     JsEngine::InvalidHandler invalid_handler;
     JsEngine::LeaveHandler leave_handler;
@@ -26086,6 +26217,8 @@ void JsEngine::set_http_transport(JsHttpTransport t) {
     _impl->http_transport = std::move(t);
 }
 
+void JsEngine::set_selection_handler(SelectionHandler fn) { _impl->selection_handler = std::move(fn); }
+
 void JsEngine::set_focus_handler(FocusHandler fn) {
     _impl->focus_handler = std::move(fn);
 }
@@ -26408,6 +26541,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.http_fetcher = &http_fetcher;
     st->bridge.http_transport = &http_transport;
     st->bridge.focus_handler = &focus_handler;
+    st->bridge.selection_handler = &selection_handler;
     st->bridge.submit_handler = &submit_handler;
     st->bridge.invalid_handler = &invalid_handler;
     st->bridge.leave_handler = &leave_handler;
@@ -27894,26 +28028,17 @@ void JsEngine::set_selection(Node* anchor_node, size_t anchor_offset, Node* focu
     }
     host_call(_impl->of(anchor_node), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
         br.host_selection = true;
-        JSVal get_sel = rt.globals[rt.internGlobal("getSelection")];
-        if (!isTag(get_sel, TAG_FUNC)) return false;
-        JSVal roots[4] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
-        GcFrame gf{rt.gcTop, roots, 4};
+        JSVal args[5] = {fire_selectionchange ? JS_TRUE : JS_FALSE, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt.gcTop, args, 5};
         rt.gcTop = &gf;
-        roots[0] = rt.call(get_sel, rt.globalThisVal, nullptr, 0);
-        if (!isTag(roots[0], TAG_OBJ)) { rt.gcTop = gf.prev; return false; }
-        JSObject* sel_obj = asPtr<JSObject>(roots[0]);
-        roots[1] = rt.getObjProp(sel_obj, rt.internProp("setBaseAndExtent"));
-        if (!isTag(roots[1], TAG_FUNC)) { rt.gcTop = gf.prev; return false; }
-        roots[2] = wrap_node(&br, anchor_node);
-        roots[3] = wrap_node(&br, focus_node);
+        args[1] = wrap_node(&br, anchor_node);
+        args[3] = wrap_node(&br, focus_node);
         size_t ao = anchor_node->is_text() ? utf16_offset(anchor_node->text, anchor_offset) : anchor_offset;
         size_t fo = focus_node->is_text() ? utf16_offset(focus_node->text, focus_offset) : focus_offset;
-        JSVal args[4] = {roots[2], fromNum(static_cast<double>(ao)), roots[3], fromNum(static_cast<double>(fo))};
-        rt.call(roots[1], roots[0], args, 4);
+        args[2] = fromNum(static_cast<double>(ao));
+        args[4] = fromNum(static_cast<double>(fo));
+        rt.call(get_hook(&br, &rt, "__brwsr_user_selection"), JS_UNDEF, args, 5);
         rt.gcTop = gf.prev;
-        if (fire_selectionchange) {
-            fire_event(br, rt, nullptr, "selectionchange", nullptr);
-        }
         return true;
     });
 }
@@ -27922,20 +28047,8 @@ void JsEngine::clear_selection(bool fire_selectionchange) {
     for (const auto& state : _impl->runtimes.all()) host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
         // The scripts of a frame do not hear of a selection elsewhere
         if (!std::exchange(br.host_selection, false) && br.root_document != 0) return false;
-        JSVal get_sel = rt.globals[rt.internGlobal("getSelection")];
-        if (!isTag(get_sel, TAG_FUNC)) return false;
-        JSVal roots[2] = {JS_UNDEF, JS_UNDEF};
-        GcFrame gf{rt.gcTop, roots, 2};
-        rt.gcTop = &gf;
-        roots[0] = rt.call(get_sel, rt.globalThisVal, nullptr, 0);
-        if (isTag(roots[0], TAG_OBJ)) {
-            roots[1] = rt.getObjProp(asPtr<JSObject>(roots[0]), rt.internProp("removeAllRanges"));
-            if (isTag(roots[1], TAG_FUNC)) rt.call(roots[1], roots[0], nullptr, 0);
-        }
-        rt.gcTop = gf.prev;
-        if (fire_selectionchange) {
-            fire_event(br, rt, nullptr, "selectionchange", nullptr);
-        }
+        const JSVal tell = fire_selectionchange ? JS_TRUE : JS_FALSE;
+        rt.call(get_hook(&br, &rt, "__brwsr_user_selection"), JS_UNDEF, &tell, 1);
         return true;
     });
 }
@@ -28671,6 +28784,7 @@ std::shared_ptr<SessionAreas> JsEngine::new_session() { return nullptr; }
 void JsEngine::set_session(std::shared_ptr<SessionAreas>) {}
 void JsEngine::set_http_transport(JsHttpTransport) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
+void JsEngine::set_selection_handler(SelectionHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
 void JsEngine::set_leave_handler(LeaveHandler) {}
 void JsEngine::set_invalid_handler(InvalidHandler) {}

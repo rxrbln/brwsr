@@ -291,6 +291,123 @@ changed true,InvalidStateError,false,4
 invalid true,true,true,false,true,true,true,true,false,true,false
 )_";
 
+// Different: removeRange() of another range throws, and an element that is wholly inside is contained (Selection API)
+constexpr const char* k_selection = R"_(<!doctype html><body><p id=p>one two</p><p id=q>three<b id=b>four</b></p><iframe id=f srcdoc="<p id=x>frame</p>"></iframe><div id=h></div>
+<script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
+<script>onload=async()=>{const $=i=>document.getElementById(i),s=getSelection(),out=[],n=x=>x?x.nodeType===3?'"'+x.data+'"':x.id||x.nodeName:'null',S=()=>[n(s.anchorNode)+s.anchorOffset,n(s.focusNode)+s.focusOffset,s.type,s.rangeCount,s.isCollapsed,s.direction,JSON.stringify(String(s))].join(' '),t=(k,f)=>{let r;try{r=f()}catch(e){r='!'+e.name+': '+e.message}out.push(k+' => '+r)},P=$('p').firstChild,Q=$('q').firstChild,B=$('b').firstChild;
+const R=(a,i,c,j)=>{const r=document.createRange();r.setStart(a,i);r.setEnd(c,j);return r};let evs=[];document.addEventListener('selectionchange',e=>evs.push(e.bubbles+''+e.cancelable+n(e.target)+S()));const wait=()=>new Promise(r=>setTimeout(r,60));
+t('start',S);t('same',()=>[s===document.getSelection(),s===getSelection(),Object.keys(s)]);
+await wait();evs=[];const r1=R(P,1,P,5);t('add',()=>{s.addRange(r1);return S()+(s.getRangeAt(0)===r1)});t('add2',()=>{s.addRange(R(Q,0,Q,2));return S()});await wait();t('events',()=>evs.join('|'));
+t('live',()=>{r1.setEnd(Q,3);return S()});t('remove other',()=>s.removeRange(R(P,0,P,1)));t('remove',()=>{s.removeRange(r1);return S()});
+t('add detached',()=>{const d=document.createElement('div');s.addRange(R(d,0,d,0));return S()});
+t('back',()=>{s.setBaseAndExtent(Q,2,P,1);return S()});t('extend',()=>{s.extend(Q,4);return S()});t('extend2',()=>{s.extend(P);return S()});
+t('base',()=>[n(s.baseNode),s.baseOffset,n(s.extentNode),s.extentOffset]);
+t('collapse',()=>{s.collapse(P,3);return S()});t('collapse null',()=>{s.collapse(null);return S()});t('toStart none',()=>s.collapseToStart());t('toEnd none',()=>s.collapseToEnd());t('extend none',()=>s.extend(P,1));
+t('index',()=>s.getRangeAt(0));t('collapse range',()=>s.collapse(P,99));t('sbe range',()=>s.setBaseAndExtent(P,0,P,99));t('sbe args',()=>s.setBaseAndExtent(P,0));t('collapse type',()=>s.collapse({},0));t('addRange type',()=>s.addRange({}));t('addRange none',()=>s.addRange());t('removeRange type',()=>s.removeRange(null));t('extend type',()=>s.extend(null));
+t('doctype',()=>s.collapse(document.doctype,0));t('doctype2',()=>s.selectAllChildren(document.doctype));
+t('all',()=>{s.selectAllChildren($('q'));return S()});t('contains',()=>[s.containsNode(Q),s.containsNode(B),s.containsNode($('b')),s.containsNode($('q')),s.containsNode($('q'),true),s.containsNode(P,true)]);
+t('partly',()=>{s.setBaseAndExtent(Q,1,B,2);return [s.containsNode(Q),s.containsNode(Q,true),s.containsNode(B),s.containsNode($('b'),true),s.containsNode($('b'))]});
+t('toEnd',()=>{const r=s.getRangeAt(0);s.collapseToEnd();return S()+(s.getRangeAt(0)===r)+r.toString()});
+t('delete',()=>{s.setBaseAndExtent(P,0,P,4);s.deleteFromDocument();return S()+$('p').textContent});
+t('removed node',()=>{s.setBaseAndExtent(Q,1,B,2);$('b').remove();const r=S();$('q').append($('b'));return r});
+t('removed all',()=>{s.collapse(P,1);const p=$('p');p.remove();const r=S();$('q').before(p);return r});
+t('other doc',()=>{s.collapse(P,1);const d=document.implementation.createHTMLDocument('');s.collapse(d.body,0);return S()});
+t('other doc range',()=>{const d=document.implementation.createHTMLDocument('');const r=d.createRange();s.addRange(r);return S()+d.getSelection()+d.defaultView});
+t('detached node',()=>{s.collapse(P,1);s.collapse(document.createElement('i'),0);return S()});
+t('range moved',()=>{s.removeAllRanges();const r=R(P,0,P,1);s.addRange(r);const d=document.createElement('div');r.setStart(d,0);return S()+(r.startContainer===d)});
+t('frame',()=>{const w=$('f').contentWindow,x=w.document.getElementById('x').firstChild,z=w.getSelection();s.collapse(P,2);z.selectAllChildren(w.document.body);return [z===s,w.document.getSelection()===z,z instanceof w.Selection,z+'',S(),z.anchorNode===w.document.body]});
+t('ctor',()=>new Selection);t('tag',()=>Object.prototype.toString.call(s)+Object.getOwnPropertyNames(Selection.prototype).filter(k=>k!=='modify').sort());
+t('lengths',()=>['addRange','collapse','extend','setBaseAndExtent','containsNode','getRangeAt'].map(k=>s[k].length));
+t('shadow',()=>{const r=$('h').attachShadow({mode:'open'});r.innerHTML='<i>shadow</i>';s.collapse(P,0);s.setBaseAndExtent(r.firstChild.firstChild,1,r.firstChild.firstChild,3);return S()+(s.getComposedRanges?s.getComposedRanges({shadowRoots:[r]}).map(c=>n(c.startContainer)+c.startOffset+n(c.endContainer)+c.endOffset):'')});
+t('pos',()=>{s.setPosition(P,1);return S()});evs=[];s.collapse(P,1);await wait();t('no change',()=>evs.length);s.empty();await wait();t('empty',()=>evs.length+S());s.removeAllRanges();await wait();t('empty again',()=>evs.length);
+t('insert',()=>{P.data='one two';s.setBaseAndExtent(P,2,P,5);P.insertData(0,'xx');const a=S();P.splitText(4);const b=S();$('p').normalize();return a+' / '+b+' / '+S()});
+for(const l of out)said(l)}</script>)_";
+constexpr const char* k_selection_lines = R"_(start => null0 null0 None 0 true none ""
+same => true,true,
+add => "one two"1 "one two"5 Range 1 false forward "ne t"true
+add2 => "one two"1 "one two"5 Range 1 false forward "ne t"
+events => falsefalse#document"one two"1 "one two"5 Range 1 false forward "ne t"
+live => "one two"1 "three"3 Range 1 false forward "ne two\n\nthr"
+remove other => !NotFoundError: Failed to execute 'removeRange' on 'Selection': The range is not that of the selection.
+remove => null0 null0 None 0 true none ""
+add detached => null0 null0 None 0 true none ""
+back => "three"2 "one two"1 Range 1 false backward "ne two\n\nth"
+extend => "three"2 "three"4 Range 1 false forward "re"
+extend2 => "three"2 "one two"0 Range 1 false backward "one two\n\nth"
+base => "three",2,"one two",0
+collapse => "one two"3 "one two"3 Caret 1 true forward ""
+collapse null => null0 null0 None 0 true none ""
+toStart none => !InvalidStateError: Failed to execute 'collapseToStart' on 'Selection': there is no selection.
+toEnd none => !InvalidStateError: Failed to execute 'collapseToEnd' on 'Selection': there is no selection.
+extend none => !InvalidStateError: Failed to execute 'extend' on 'Selection': This Selection object doesn't have any Ranges.
+index => !IndexSizeError: Failed to execute 'getRangeAt' on 'Selection': 0 is not a valid index.
+collapse range => !IndexSizeError: Failed to execute 'collapse' on 'Selection': The offset 99 is larger than the node's length (7).
+sbe range => !IndexSizeError: Failed to execute 'setBaseAndExtent' on 'Selection': The offset 99 is larger than the node's length (7).
+sbe args => !TypeError: Failed to execute 'setBaseAndExtent' on 'Selection': 4 arguments required, but only 2 present.
+collapse type => !TypeError: Failed to execute 'collapse' on 'Selection': parameter 1 is not of type 'Node'.
+addRange type => !TypeError: Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.
+addRange none => !TypeError: Failed to execute 'addRange' on 'Selection': 1 argument required, but only 0 present.
+removeRange type => !TypeError: Failed to execute 'removeRange' on 'Selection': parameter 1 is not of type 'Range'.
+extend type => !TypeError: Failed to execute 'extend' on 'Selection': parameter 1 is not of type 'Node'.
+doctype => !InvalidNodeTypeError: Failed to execute 'collapse' on 'Selection': The node provided is of type 'html'.
+doctype2 => !InvalidNodeTypeError: Failed to execute 'selectAllChildren' on 'Selection': The node provided is of type 'html'.
+all => q0 q2 Range 1 false forward "threefour"
+contains => true,true,true,false,true,false
+partly => true,true,true,true,false
+toEnd => "four"2 "four"2 Caret 1 true forward ""falsehreefo
+delete => "two"0 "two"0 Caret 1 true forward ""two
+removed node => "three"1 q1 Range 1 false forward "hree"
+removed all => BODY0 BODY0 Caret 1 true forward ""
+other doc => "two"1 "two"1 Caret 1 true forward ""
+other doc range => "two"1 "two"1 Caret 1 true forward ""nullnull
+detached node => "two"1 "two"1 Caret 1 true forward ""
+range moved => null0 null0 None 0 true none ""true
+frame => false,true,true,frame,"two"2 "two"2 Caret 1 true forward "",true
+ctor => !TypeError: Failed to construct 'Selection': Illegal constructor
+tag => [object Selection]addRange,anchorNode,anchorOffset,baseNode,baseOffset,collapse,collapseToEnd,collapseToStart,constructor,containsNode,deleteFromDocument,direction,empty,extend,extentNode,extentOffset,focusNode,focusOffset,getComposedRanges,getRangeAt,isCollapsed,rangeCount,removeAllRanges,removeRange,selectAllChildren,setBaseAndExtent,setPosition,toString,type
+lengths => 1,1,1,4,1,1
+shadow => "shadow"1 "shadow"3 Range 1 false forward "ha""shadow"1"shadow"3
+pos => "two"1 "two"1 Caret 1 true forward ""
+no change => 1
+empty => 2null0 null0 None 0 true none ""
+empty again => 2
+insert => "xxone two"4 "xxone two"7 Range 1 false forward "e t" / "xxon"4 "e two"3 Range 1 false forward "e t" / "xxone two"4 "xxone two"7 Range 1 false forward "e t"
+)_";
+
+// What scripts select is shown and can be copied, and they hear of what the user selects
+void test_selection_and_browser() {
+    Browser b(400, 300, true);
+    b.load_html("<!doctype html><p id=p>one <b>two</b> six</p><script>var n = 0; document.addEventListener('selectionchange', () => ++n)</script><p id=q>three\n four<br>five</p><table id=t><tr><td>a<td>b<tr><td>c</table><pre id=e>x\n  y</pre>", Url::parse("https://interfaces.test/"));
+    const auto run = [&](const std::string& code) {
+        std::string out;
+        b.js_engine().eval(code, &out);
+        b.tick_frame(true, 0.016f);
+        b.update();
+        return out;
+    };
+    struct Case { const char *code, *text; };
+    static const Case cases[] = {
+        {"s.setBaseAndExtent(p.firstChild, 1, q.firstChild, 2)", "ne two six\n\nth"}, {"s.setBaseAndExtent(q.firstChild, 2, p.firstChild, 4)", "two six\n\nth"},
+        {"s.setBaseAndExtent(p.firstChild, 0, p.firstChild, 4)", "one "}, {"s.setBaseAndExtent(p.firstChild, 3, p.lastChild, 2)", " two s"}, {"s.selectAllChildren(q)", "three four\nfive"},
+        {"s.selectAllChildren(t)", "a\tb\nc"}, {"s.selectAllChildren(e)", "x\n  y"}, {"s.setBaseAndExtent(p, 1, p, 2)", "two"}, {"s.collapse(p, 1)", ""},
+    };
+    for (const Case& c : cases) {
+        const std::string text = run(std::string("var s = getSelection(); ") + c.code + "; String(s)"), shown = b.selected_text();
+        CHECK(text == c.text);
+        CHECK(shown == c.text);
+        if (text != c.text || shown != c.text) std::fprintf(stderr, "  %s: [%s] [%s]\n", c.code, text.c_str(), shown.c_str());
+    }
+    run("s.selectAllChildren(p)");
+    run("s.removeAllRanges(); n = 0");
+    CHECK(b.selected_text().empty());
+    Node* text = b.document()->get_element_by_id("p")->children[0].get();
+    run("n = 0");
+    b.js_engine().set_selection(text, 3, text, 1);
+    CHECK(run("[n, s.direction, s, s.anchorNode === p.firstChild, s.anchorOffset].join()") == "1,backward,ne,true,3");
+    b.js_engine().clear_selection();
+    CHECK(run("[n, s.rangeCount].join()") == "2,0");
+}
+
 void compare_lines(const char* name, const char* page, const std::string& want) {
     Browser b(800, 600, true);
     b.load_html(page, Url::parse("https://interfaces.test/"));
@@ -315,4 +432,6 @@ void compare_lines(const char* name, const char* page, const std::string& want) 
 void run_interface_tests() {
     compare_lines("svg", k_svg, k_svg_lines); // Objects of SVG 2, 4.5, for attributes
     compare_lines("xpath", k_xpath, k_xpath_lines); // XPath 1.0 and DOM 8
+    compare_lines("selection", k_selection, k_selection_lines); // Selection API
+    test_selection_and_browser();
 }

@@ -1670,6 +1670,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                              [this](Document& doc, std::string_view text) { return write_markup(doc, text); },
                              [this](Document& doc) { close_markup(doc); }});
     _js.set_script_policy([this](const Node& script, std::string_view url, std::string_view text) { return script_allowed(script, url, text); });
+    _js.set_selection_handler([this](Node* anchor, size_t from, Node* focus, size_t to) {
+        _selection = {};
+        if (anchor && focus) _selection.anchor = {anchor, from}, _selection.focus = {focus, to}, _selection.active = true;
+        if (_doc) _doc->dirty_paint = true;
+    });
     _js.set_focus_handler([this](Node* target, bool dialog) {
         if (!target) return focus_node(nullptr);
         Node* inside = target->shadow_root && target->shadow_root->shadow_delegates_focus && !can_focus(target) ? focus_delegate(*target->shadow_root, false) : nullptr;
@@ -2500,17 +2505,15 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_computed_style_query([longhand](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         return computed_text(prop, [&](std::string_view part, std::string& text) { return longhand(n, part, pseudo, text); }, out);
     });
-    _js.set_rendered_text_query([this](Node* n, std::string& out) -> bool {
+    _js.set_rendered_text_query([this](Node* n, size_t from, Node* end, size_t to, std::string& out) -> bool {
         if (!_doc || !n->connected) return false;
         if (_doc->needs_style_recompute() || _styles.empty()) {
             recompute_styles();
             _doc->dirty_paint = true;
         }
-        if (!n->owner_doc || n->owner_doc == _doc.get()) return rendered_text(*n, _styles, out);
-        flush_iframe_layout_if_dirty(n, /*styles_only=*/true);
-        for (const auto& [id, frame] : _iframes)
-            if (frame.doc_keepalive.get() == n->owner_doc) return rendered_text(*n, frame.styles, out);
-        return false;
+        if (n->owner_doc && n->owner_doc != _doc.get()) flush_iframe_layout_if_dirty(n, /*styles_only=*/true);
+        const StyleMap* styles = styles_of(*n);
+        return styles && (end ? rendered_text(TextSpan{n, from, end, to}, *styles, out) : rendered_text(*n, *styles, out));
     });
     _js.set_enumerate_devices_handler([this]() -> std::string {
         return _media_session.enumerate_devices_json();
@@ -9358,6 +9361,13 @@ bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const
     return true;
 }
 
+const StyleMap* Browser::styles_of(const Node& n) const {
+    if (!n.owner_doc || n.owner_doc == _doc.get()) return &_styles;
+    for (const auto& [id, frame] : _iframes)
+        if (frame.doc_keepalive.get() == n.owner_doc) return &frame.styles;
+    return nullptr;
+}
+
 std::string Browser::selected_text() const {
     if (!_doc || !_selection.active) return {};
     Node* an = _selection.anchor.node();
@@ -9372,43 +9382,8 @@ std::string Browser::selected_text() const {
     Node* en = (cmp < 0) ? fn : an;
     size_t eo = (cmp < 0) ? fo : ao;
 
-    if (sn == en && sn->is_text()) {
-        size_t s0 = std::min(so, sn->text.size());
-        size_t s1 = std::min(eo, sn->text.size());
-        return (s1 > s0) ? sn->text.substr(s0, s1 - s0) : std::string{};
-    }
-
     std::string out;
-    bool started = false;
-    bool done = false;
-    walk_nodes(_doc->root.get(), false, [&](Node* n) {
-        if (done) return false;
-        if (n->is_element()) {
-            auto sit = _styles.find(n);
-            if (sit != _styles.end() && sit->second.display == Display::None) return false;
-        }
-        if (n->is_text()) {
-            if (!started) {
-                int c_start = compare_points(n, n->text.size(), sn, so);
-                if (c_start < 0) return true;
-                started = true;
-            }
-            size_t b0 = 0;
-            size_t b1 = n->text.size();
-            if (n == sn) b0 = std::min(so, b1);
-            if (n == en) {
-                b1 = std::min(eo, b1);
-                done = true;
-            } else if (compare_points(n, 0, en, eo) >= 0) {
-                done = true;
-                return false;
-            }
-            if (b1 > b0) out.append(n->text.data() + b0, b1 - b0);
-        } else if (n == sn && n->is_element()) {
-            // Element boundary start: handled naturally via compare_points on descendant text nodes
-        }
-        return !done;
-    });
+    if (const StyleMap* styles = styles_of(*sn)) rendered_text(TextSpan{sn, so, en, eo}, *styles, out);
     return out;
 }
 

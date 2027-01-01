@@ -354,6 +354,7 @@ public:
     Node* open_datalist_node() const { return _open_datalist; }
     Node* open_picker_node() const { return _open_picker; }
     std::string selected_text() const;
+    const StyleMap* styles_of(const Node& n) const; // of its document, nullptr if that is not shown
     std::string selected_field_text() const; // of the focused text field, never of a password
     const std::vector<Rect>& selection_highlight_rects() const { return _selection_rects; }
     bool contenteditable_caret_rect(Rect& out) const;
