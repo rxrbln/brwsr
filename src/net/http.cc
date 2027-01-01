@@ -826,12 +826,14 @@ bool response_has_validators(const HttpResponse& r) {
     return false;
 }
 
+size_t max_cached_body() {
+    return std::min<size_t>(8u << 20, std::max<size_t>(1u << 20, active_memory_profile().http_ram_cache_bytes / 2u));
+}
+
 CacheAnalysis analyze_cache_headers(const HttpResponse& r, int64_t now) {
     CacheAnalysis ca;
-    const size_t ram_budget = active_memory_profile().http_ram_cache_bytes;
-    const size_t max_single = std::min<size_t>(8u << 20, std::max<size_t>(1u << 20, ram_budget / 2u));
     const bool redirect = is_redirect_status(r.status) && r.error.empty();
-    ca.cacheable = (r.ok() || redirect) && r.body.size() < max_single;
+    ca.cacheable = (r.ok() || redirect) && r.body.size() < max_cached_body();
     if (!ca.cacheable) return ca;
 
     // RFC 9111 §4.1: a response with Vary: * MUST NOT be served from cache.
@@ -2059,6 +2061,12 @@ struct HttpClient::ConnPool {
     // Look up a live, non-saturated multiplexed H2Session for `origin`.
     // Coalesces concurrent initial TLS+H2 handshakes to the same HTTPS origin so sibling
     // threads immediately multiplex onto the single newly-established H2Session!
+    bool has_h2(const std::string& origin) {
+        std::lock_guard<std::mutex> lk(mu);
+        const auto it = h2_sessions.find(origin);
+        return it != h2_sessions.end() && std::any_of(it->second.begin(), it->second.end(), [](const auto& s) { return s && s->is_usable(); });
+    }
+
     std::shared_ptr<H2Session> acquire_h2_or_lead(const std::string& origin,
                                                   const CancelToken& cancel,
                                                   bool& out_is_leader) {
@@ -2903,16 +2911,19 @@ void HttpClient::save_disk_cache(const std::string& cache_dir, const std::string
 #endif
 }
 
+// Whether the cache has a use for it, its body aside
+static bool worth_caching(const HttpResponse& resp, const CacheAnalysis& ca, int64_t now) {
+    const bool stale = ca.no_cache || ca.expires_epoch <= 0 || ca.expires_epoch <= now;
+    return ca.cacheable && (!stale || ca.swr_until_epoch > now || response_has_validators(resp));
+}
+
 void HttpClient::cache_store_response(const Hop& hop, const std::string& key,
                                       const std::string& cdir, std::shared_ptr<const HttpResponse> resp) {
     if (!resp || hop.url.scheme == "about") return;
     const int64_t now = current_epoch_sec();
     const CacheAnalysis ca = analyze_cache_headers(*resp, now);
-    if (!ca.cacheable) return;
+    if (!worth_caching(*resp, ca, now)) return;
     const bool is_http = is_http_url(hop.url);
-    const bool already_stale = ca.no_cache || ca.expires_epoch <= 0 || ca.expires_epoch <= now;
-    const bool has_swr = ca.swr_until_epoch > now;
-    if (already_stale && !has_swr && !response_has_validators(*resp)) return;
 
     CacheEntry entry;
     entry.response = std::move(resp);
@@ -3054,6 +3065,7 @@ struct HttpClient::FetchState {
         hop.body = req.body;
         hop.xhr = req.xhr;
         hop.priority = req.priority;
+        hop.idle_limit_ms = req.idle_limit_ms;
         hop.mode = policy.mode;
         hop.destination = policy.destination;
         if (policy.origin.empty() && req.xhr && policy.mode == RequestMode::Navigate) {
@@ -3142,12 +3154,21 @@ struct HttpClient::FetchState {
     }
 
     bool needs_preflight() const {
-        return tainting == ResponseType::Cors && !cors_is_simple_request(hop.method, headers);
+        return tainting == ResponseType::Cors && !policy.no_preflight && !cors_is_simple_request(hop.method, headers);
     }
 
     bool cors_ok(const std::unordered_map<std::string, std::string>& response_headers) const {
         return tainting != ResponseType::Cors ||
                cors_check_headers(response_headers, origin, policy.credentials == CredentialsMode::Include);
+    }
+
+    // Why the document may not have this answer, which is no redirect; empty if it may
+    std::string refusal(const HttpResponse& resp) const {
+        if (!cors_ok(resp.headers)) return "CORS blocked: Access-Control-Allow-Origin check failed (status " + std::to_string(resp.status) + ")";
+        if (!is_corp_allowed(resp.headers, policy.origin, hop.url, policy.mode)) return "Blocked by Cross-Origin-Resource-Policy";
+        if (!is_redirect_status(resp.status) && resp.status != 204 && resp.status != 304 && is_nosniff_blocked(resp.headers, hop.destination))
+            return "Blocked by X-Content-Type-Options: nosniff";
+        return {};
     }
 
     // Fetch Standard, TAO check
@@ -3175,7 +3196,7 @@ struct HttpClient::FetchState {
         }
         if (!failed && !opaque && !(policy.mode == RequestMode::Navigate && redirected && cross_origin)) {
             t.status = resp.status;
-            t.encoded_size = encoded_size_of(resp), t.decoded_size = resp.body.size();
+            t.encoded_size = encoded_size_of(resp), t.decoded_size = resp.streamed ? resp.streamed_size : resp.body.size();
         }
         req.report.log->add(std::move(t));
     }
@@ -3775,6 +3796,7 @@ std::shared_ptr<const HttpResponse> HttpClient::run_request(FetchState& st, cons
         if (reused && resp->error.empty() && !st.cors_ok(resp->headers))
             resp = fetch_hop_shared(st.hop, cancel, true, &reused, &st.cache);
         if (resp->error.empty()) st.check_timing(*resp);
+        if (resp->streamed) return resp; // all checks went before the first part
         if (st.tainting == ResponseType::Cors) {
             if (!resp->error.empty()) return failed_response(st.hop.url, resp->error);
             if (!st.cors_ok(resp->headers))
@@ -3875,7 +3897,8 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
             std::shared_ptr<const HttpResponse> result;
             bool cancelled = false;
             bool prefetch = false;
-            ~InflightGuard() {
+            ~InflightGuard() { settle(); }
+            void settle() {
                 if (!inf) return;
                 {
                     std::lock_guard<std::mutex> lk(inf->mu);
@@ -3892,6 +3915,7 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
                     }
                 }
                 inf->cv.notify_all();
+                inf.reset();
             }
         } sf_guard{this, flight_key, my_inflight, nullptr, false, hop.prefetch};
 #endif
@@ -3900,8 +3924,50 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
         if (hit == CacheHit::Revalidate && !reload) {
             for (auto& kv : cache_validators(*cached.response)) req.headers.push_back(std::move(kv));
         }
+        const bool validates = req.headers.size() > hop.headers.size();
+        PartsTaker parts;
+        std::vector<uint8_t> kept; // for the cache, and for those who wait for this answer
+        bool keep = false;
+        const auto keep_no_more = [&] {
+            keep = false;
+            std::vector<uint8_t>().swap(kept);
+#ifndef BRWSR_KRNL
+            sf_guard.cancelled = true; // the others ask themselves
+            sf_guard.settle();
+#endif
+        };
+        if (hop.parts) {
+            parts.on_head = [&](HttpResponse& head) {
+                if (validates && head.status == 304) return PartsTaker::Take::Whole;
+                const auto take = hop.parts->on_head(head);
+                const int64_t now = current_epoch_sec();
+                keep = take == PartsTaker::Take::Parts && worth_caching(head, analyze_cache_headers(head, now), now);
+                if (take != PartsTaker::Take::Whole && !keep) keep_no_more();
+                return take;
+            };
+            parts.on_data = [&](const uint8_t* p, size_t n) {
+                if (keep && n >= max_cached_body() - kept.size()) keep_no_more();
+                if (keep) kept.insert(kept.end(), p, p + n);
+                return hop.parts->on_data(p, n);
+            };
+            req.parts = &parts;
+        }
         auto resp = std::make_shared<const HttpResponse>(exchange(req, cancel));
-        if (resp->status == 304 && resp->error.empty() && req.headers.size() > hop.headers.size()) {
+        if (resp->streamed) {
+            if (!keep || !resp->error.empty()) {
+                keep_no_more();
+                return resp;
+            }
+            auto whole = std::make_shared<HttpResponse>(*resp);
+            whole->body = std::move(kept);
+            whole->streamed = false;
+            cache_store_response(hop, key, cdir, whole);
+#ifndef BRWSR_KRNL
+            sf_guard.result = std::move(whole);
+#endif
+            return resp;
+        }
+        if (resp->status == 304 && resp->error.empty() && validates) {
             resp = merge_not_modified(*cached.response, *resp);
             *reused = true;
             *cache = CacheUse::Validated;
@@ -3943,6 +4009,7 @@ bool HttpClient::preflight(const FetchState& st, const CancelToken& cancel) {
     Hop h = st.hop;
     h.method = "OPTIONS";
     h.body = {};
+    h.parts = nullptr;
     h.credentials = false;
     h.headers = {{"Origin", st.origin}, {"Access-Control-Request-Method", st.hop.method}};
     if (!unsafe.empty()) {
@@ -3962,7 +4029,7 @@ bool HttpClient::preflight(const FetchState& st, const CancelToken& cancel) {
     return true;
 }
 
-HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_redirects, CancelToken cancel) {
+HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_redirects, CancelToken cancel, const HttpBodySink* sink) {
     HttpResponse out;
     HttpRequest req = page_req;
     if (req.policy.origin.empty()) req.policy.origin = "null";
@@ -3979,10 +4046,37 @@ HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_red
     });
 
     FetchState st(req, max_redirects, this);
+    // What the script may see of it
+    const auto filtered = [&](const HttpResponse& resp) {
+        HttpResponse r;
+        if (st.tainting == ResponseType::Opaque) {
+            r.type = ResponseType::Opaque;
+            return r;
+        }
+        r = resp;
+        r.type = st.tainting;
+        r.redirected = st.redirected;
+        r.final_url = st.hop.url;
+        r.set_cookies.clear();
+        if (st.tainting == ResponseType::Cors) cors_filter_headers(r.headers, req.policy.credentials == CredentialsMode::Include);
+        return r;
+    };
+    PartsTaker parts;
+    if (sink) {
+        parts.on_head = [&](HttpResponse& head) {
+            if (has_redirect_location(head)) return PartsTaker::Take::Whole;
+            head.error = st.refusal(head);
+            if (head.error.empty() && !sink->on_head(filtered(head))) head.error = "HTTP request cancelled";
+            return head.error.empty() ? PartsTaker::Take::Parts : PartsTaker::Take::Stop;
+        };
+        parts.on_data = [&](const uint8_t* p, size_t n) { return st.tainting == ResponseType::Opaque || sink->on_data(p, n); };
+        st.hop.parts = &parts;
+    }
     const CancelToken token = effective_cancel(cancel);
     const auto resp = run_request(st, token);
     if (!token.is_cancelled()) st.report(page_req, *resp);
-    if (!resp->error.empty()) {
+    if (!resp->error.empty() || resp->streamed) {
+        out.streamed = resp->streamed;
         out.error = resp->error;
         return out;
     }
@@ -3991,20 +4085,16 @@ HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_red
         out.final_url = st.hop.url;
         return out;
     }
-    out.redirected = st.redirected;
-    if (st.tainting == ResponseType::Opaque) {
-        out.type = ResponseType::Opaque;
-        out.redirected = false;
-        return out;
-    }
-    out = *resp;
-    out.type = st.tainting;
-    out.redirected = st.redirected;
-    out.final_url = st.hop.url;
-    out.set_cookies.clear();
-    if (st.tainting == ResponseType::Cors)
-        cors_filter_headers(out.headers, req.policy.credentials == CredentialsMode::Include);
-    return out;
+    return filtered(*resp);
+}
+
+bool HttpClient::has_h2_session(const Url& url) const {
+#ifndef BRWSR_KRNL
+    return _pool && url.scheme == "https" && _pool->has_h2(url.scheme + "://" + ascii_lower(url.host) + ":" + std::to_string(url.effective_port()));
+#else
+    (void)url;
+    return false;
+#endif
 }
 
 HttpResponse HttpClient::exchange(const Hop& hop, const CancelToken& cancel) {
@@ -5224,19 +5314,10 @@ bool HttpClient::absorb_response_headers(const Hop& hop, const HttpHeaderList& f
     return true;
 }
 
-// The one conversion from a finished exchange to HttpResponse. With `error` set the body is incomplete:
-// an unencoded part is kept for documents, but the response is never ok() and so never cached.
-HttpResponse HttpClient::finish_response(const Hop& hop, int status, const HttpHeaderList& fields,
-                                         std::vector<uint8_t> body, std::string error) {
-    HttpResponse r;
-    r.final_url = hop.url;
-    r.status = status;
+// With `error` set the body is incomplete: an unencoded part is kept for documents, but the response is never ok() and
+// so never cached.
+static void set_body(HttpResponse& r, std::vector<uint8_t> body, std::string error) {
     r.error = std::move(error);
-    if (!absorb_response_headers(hop, fields, r.headers, &r.set_cookies)) {
-        r.error = "Conflicting Location headers";
-        return r;
-    }
-    if (auto ct = r.headers.find("content-type"); ct != r.headers.end()) r.content_type = ct->second;
     r.body = std::move(body);
     if (g_steps) g_steps->encoded_size = r.body.size();
     if (auto ce = r.headers.find("content-encoding"); ce != r.headers.end()) {
@@ -5247,6 +5328,22 @@ HttpResponse HttpClient::finish_response(const Hop& hop, int status, const HttpH
             r.error = "Content decoding failed";
         }
     }
+}
+
+// The one conversion from a finished exchange to HttpResponse
+HttpResponse HttpClient::finish_response(const Hop& hop, int status, const HttpHeaderList& fields,
+                                         std::vector<uint8_t> body, std::string error) {
+    HttpResponse r = response_head(hop, status, fields);
+    if (r.error.empty()) set_body(r, std::move(body), std::move(error));
+    return r;
+}
+
+HttpResponse HttpClient::response_head(const Hop& hop, int status, const HttpHeaderList& fields) {
+    HttpResponse r;
+    r.final_url = hop.url;
+    r.status = status;
+    if (!absorb_response_headers(hop, fields, r.headers, &r.set_cookies)) r.error = "Conflicting Location headers";
+    else if (auto ct = r.headers.find("content-type"); ct != r.headers.end()) r.content_type = ct->second;
     return r;
 }
 
@@ -5277,7 +5374,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         return r;
     }
 
-    constexpr int kIdleStallMs = 10000;
+    const int idle_limit_ms = hop.idle_limit_ms;
     const int64_t total_deadline_ms = g_active_request_deadline_ms; // 0 = no total cap (idle-stall only)
     auto effective_timeout_ms = [&](int cap_ms) -> int {
         int want = cap_ms;
@@ -5299,8 +5396,58 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         return r;
     }
 
+    // The answer as it arrives, and its body if hop.parts does not take it
+    std::optional<HttpResponse> head;
+    std::optional<ContentDecoder> decoder;
+    std::vector<uint8_t> body;
+    uint64_t received = 0;
+    const size_t body_budget = max_buffered_body_bytes();
+    bool too_large = false, damaged = false, refused = false;
+    const HttpChunkCallback give = [&](const uint8_t* p, size_t n) {
+        head->streamed_size += n;
+        refused = !hop.parts->on_data(p, n);
+        return !refused;
+    };
+    auto take_head = [&](int status, const HttpHeaderList& fields) {
+        note_step(&FetchSteps::response_start);
+        head = response_head(hop, status, fields);
+        if (!head->error.empty()) return false;
+        const auto take = hop.parts ? hop.parts->on_head(*head) : PartsTaker::Take::Whole;
+        head->streamed = take == PartsTaker::Take::Parts;
+        if (head->streamed) decoder.emplace(head->headers.count("content-encoding") ? std::string_view(head->headers.at("content-encoding")) : std::string_view());
+        return take != PartsTaker::Take::Stop;
+    };
+    auto take_data = [&](const uint8_t* p, size_t n) {
+        received += n;
+        if (head->streamed) {
+            damaged = !decoder->feed(p, n, give) && !refused;
+            return !damaged && !refused;
+        }
+        too_large = n > body_budget - body.size();
+        if (!too_large) body.insert(body.end(), p, p + n);
+        return !too_large;
+    };
+    auto finish = [&](std::string error) {
+        if (too_large) error = "HTTP response body too large", std::vector<uint8_t>().swap(body);
+        if (!head->error.empty()) return std::move(*head);
+        if (!head->streamed) {
+            set_body(*head, std::move(body), std::move(error));
+        } else {
+            if (g_steps) g_steps->encoded_size = received;
+            if (damaged || (!refused && error.empty() && !decoder->finish(give) && !refused)) error = "Content decoding failed";
+            if (refused) error = "HTTP request cancelled";
+            head->error = std::move(error);
+        }
+        return std::move(*head);
+    };
+
     auto build_h2_headers = [&]() { return to_h2_headers(build_request_headers(hop), hop); };
-    auto finalize_h2_response = [&](H2ExchangeResult& h2res) { return finish_h2_response(hop, h2res); };
+    auto finalize_h2_response = [&](H2ExchangeResult& h2res) {
+        if (!head) return finish_h2_response(hop, h2res);
+        if (g_steps) g_steps->request_start = h2res.sent_ms, g_steps->response_start = h2res.head_ms, g_steps->protocol = "h2";
+        if (h2res.error.empty() && !h2_length_matches(h2res.headers, h2res.status, hop.method, received)) h2res.error = "Truncated HTTP response";
+        return finish(std::move(h2res.error));
+    };
 
 #ifndef BRWSR_KRNL
     // -----------------------------------------------------------------------
@@ -5308,7 +5455,9 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     //    across all concurrent requests to the same https://origin:port!
     // -----------------------------------------------------------------------
     if (use_tls && _pool) {
-        const auto may_repeat = [&](const H2ExchangeResult& e) { return (e.unprocessed || (e.retryable && idempotent)) && !cancel.is_cancelled(); };
+        const auto may_repeat = [&](const H2ExchangeResult& e) { return !head && (e.unprocessed || (e.retryable && idempotent)) && !cancel.is_cancelled(); };
+        const H2StreamHeadersCb on_head = hop.parts ? H2StreamHeadersCb(take_head) : nullptr;
+        const H2StreamDataCb on_data = hop.parts ? H2StreamDataCb(take_data) : nullptr;
         for (int h2_try = 0; h2_try < 2; ++h2_try) {
             bool is_leader = false;
             auto sess = _pool->acquire_h2_or_lead(origin_key, cancel, is_leader);
@@ -5317,7 +5466,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                 H2ExchangeResult h2res = sess->request(
                     h2hdrs,
                     reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
-                    cancel, kIdleStallMs, total_deadline_ms);
+                    cancel, idle_limit_ms, total_deadline_ms, on_head, on_data);
                 if (may_repeat(h2res) && h2_try == 0) {
                     continue;
                 }
@@ -5398,7 +5547,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                         H2ExchangeResult h2res = new_sess->request(
                             h2hdrs,
                             reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
-                            cancel, kIdleStallMs, total_deadline_ms);
+                            cancel, idle_limit_ms, total_deadline_ms, on_head, on_data);
                         if (may_repeat(h2res) && h2_try == 0) continue;
                         return finalize_h2_response(h2res);
                     }
@@ -5546,9 +5695,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
 
     if (g_steps) g_steps->protocol = "http/1.1";
     const std::string req = serialize_h1_request(build_request_headers(hop), hop);
-    const size_t body_budget = max_buffered_body_bytes();
-    std::vector<uint8_t> body;
-    bool cancelled = false, timed_out = false, too_large = false;
+    bool cancelled = false, timed_out = false;
     H1Exchange x;
     bool unclear = false; // no regular end of the connection, which confirms what had arrived before
     const auto confirmed = reused_conn && !idempotent ? confirmed_bytes(fd) : std::nullopt;
@@ -5558,7 +5705,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     };
 
     auto read_some = [&](uint8_t* buf, size_t len, bool* out_cancelled, bool* out_timed_out) -> ssize_t {
-        const int to_ms = effective_timeout_ms(kIdleStallMs);
+        const int to_ms = effective_timeout_ms(idle_limit_ms);
         if (to_ms <= 0) { *out_timed_out = true; return -1; }
         errno = 0;
         const ssize_t n = sock_read_cancelable(fd, use_tls ? tls.get() : nullptr, buf, len, cancel, to_ms,
@@ -5575,7 +5722,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         timed_out = false;
         note_step(&FetchSteps::request_start);
         while (sent < req.size()) {
-            const int to_ms = effective_timeout_ms(kIdleStallMs);
+            const int to_ms = effective_timeout_ms(idle_limit_ms);
             if (to_ms <= 0) { timed_out = true; send_ok = false; break; }
             errno = 0;
             ssize_t w = sock_write_cancelable(
@@ -5598,21 +5745,14 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
             return r;
         }
 
-        body.clear();
-        too_large = false;
         x = read_h1_response(read_some, ascii_ieq(meth, "HEAD"),
             [&](const H1Head& h) {
-                note_step(&FetchSteps::response_start);
-                if (h.length <= 0) return true;
+                if (!take_head(h.status, h.fields)) return false;
+                if (h.length <= 0 || head->streamed) return true;
                 too_large = static_cast<uint64_t>(h.length) > body_budget;
                 if (!too_large) body.reserve(static_cast<size_t>(std::min<int64_t>(h.length, 64 << 20)));
                 return !too_large;
-            },
-            [&](const uint8_t* p, size_t n) {
-                too_large = n > body_budget - body.size();
-                if (!too_large) body.insert(body.end(), p, p + n);
-                return !too_large;
-            });
+            }, take_data);
         if (!x.got_data && !x.cancelled && attempt == 0 && may_repeat(false) && open_fresh(false)) continue;
         break;
     }
@@ -5623,16 +5763,12 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     } else {
         close_conn();
     }
-    if (too_large) {
-        std::vector<uint8_t>().swap(body);
-        x.error = "HTTP response body too large";
-    }
-    if (x.head.status == 0 || x.cancelled) {
+    if (!head || (x.cancelled && !head->streamed)) {
         r.error = std::move(x.error);
         if (!x.cancelled && reused_conn) r.error += kOnUsedConnection;
         return r;
     }
-    return finish_response(hop, x.head.status, x.head.fields, std::move(body), std::move(x.error));
+    return finish(std::move(x.error));
 }
 
 // ---------------------------------------------------------------------------

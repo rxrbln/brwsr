@@ -1848,6 +1848,7 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
                 drained_flow += ch.flow_bytes;
             }
             if (callback_aborted) break;
+            last_activity = h2_monotonic_ms(); // the callback may have waited
             if (!done && drained_flow > 0) {
                 const uint32_t acc = st->stream_consumed_window.fetch_add(drained_flow, std::memory_order_acq_rel) + drained_flow;
                 if (acc >= kH2WindowUpdateThresh) {

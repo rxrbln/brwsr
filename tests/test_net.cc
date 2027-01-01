@@ -57,7 +57,11 @@ class TestServer {
 public:
     using Handler = std::function<std::string(const std::string& request)>;
 
-    explicit TestServer(Handler handler) : _handler(std::move(handler)) {
+    // An answer that takes its time: send() is false once the client has gone; send("") only asks that
+    using Send = std::function<bool(const std::string& bytes)>;
+    using Live = std::function<bool(const std::string& request, const Send& send)>; // false: the handler answers
+
+    explicit TestServer(Handler handler, Live live = {}) : _handler(std::move(handler)), _live(std::move(live)) {
         _fd = sockets::socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in a{};
         a.sin_family = AF_INET;
@@ -138,6 +142,20 @@ private:
                 std::lock_guard<std::mutex> lk(_mu);
                 _log.push_back(req);
             }
+            const Send send = [&](const std::string& bytes) {
+                for (size_t off = 0;;) {
+                    char c1;
+                    auto p = sockets::poll_fd(c, off < bytes.size() ? POLLIN | POLLOUT : POLLIN);
+                    const int ready = sockets::poll(&p, 1, off < bytes.size() ? 20 : 0);
+                    if (_stop || (ready > 0 && (p.revents & POLLIN) && sockets::recv(c, &c1, 1, MSG_PEEK) <= 0)) return false;
+                    if (off == bytes.size()) return true;
+                    if (ready <= 0 || !(p.revents & POLLOUT)) continue;
+                    const ssize_t n = sockets::send(c, bytes.data() + off, std::min<size_t>(bytes.size() - off, 4096), MSG_NOSIGNAL);
+                    if (n <= 0) return false;
+                    off += static_cast<size_t>(n);
+                }
+            };
+            if (_live && _live(req, send)) return false;
             const std::string resp = _handler(req);
             keep = resp.find("X-Keep: 1\r\n") != std::string::npos;
             for (size_t off = 0; off < resp.size();) {
@@ -163,6 +181,7 @@ private:
     }
 
     Handler _handler;
+    Live _live;
     int _fd = -1;
     uint16_t _port = 0;
     std::atomic<bool> _stop{false};
@@ -456,6 +475,20 @@ void test_sloppy_compression() {
     for (const char* bad : {"/gzCut", "/zBadSum", "/zCut"}) CHECK(!c.fetch(srv.url(bad)).ok());
 }
 
+// What a HttpBodySink gets
+struct Parts {
+    std::mutex mu;
+    int heads = 0, status = 0;
+    std::string body;
+    size_t count = 0;
+    std::function<bool()> go_on = [] { return true; };
+    HttpBodySink sink{[this](HttpResponse&& head) { ++heads; status = head.status; return true; },
+                      [this](const uint8_t* p, size_t n) {
+                          { const std::lock_guard held(mu); body.append(reinterpret_cast<const char*>(p), n); ++count; }
+                          return go_on();
+                      }};
+};
+
 // Encoded bodies come out as they arrive, whatever the parts are
 void test_content_decoder() {
     const std::string text = "compressed text, compressed text, compressed text\n";
@@ -486,6 +519,80 @@ void test_content_decoder() {
     // A sink that wants no more ends it
     ContentDecoder stop("gzip");
     CHECK(!stop.feed(reinterpret_cast<const uint8_t*>(kGzipText.data()), kGzipText.size(), [](const uint8_t*, size_t) { return false; }));
+}
+
+// fetch_for_page() passes an answer on as it arrives; the cache and the limits for silence still hold
+void test_answers_in_parts() {
+    std::atomic<int> step{0};
+    std::atomic<bool> gone{false};
+    TestServer srv([](const std::string& req) {
+        if (has(req, "GET /cached ")) return http_ok("for the cache", "Cache-Control: max-age=600\r\n");
+        if (has(req, "GET /to ")) return http_ok("moved", "Location: /cached\r\n", "302 Found");
+        if (has(req, "GET /gz ")) return http_ok(kGzipText, "Content-Encoding: gzip\r\n");
+        if (has(req, "GET /gzCut ")) return http_ok(kGzipText.substr(0, 28), "Content-Encoding: gzip\r\n");
+        if (has(req, "GET /short ")) return std::string("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial");
+        return http_ok("", {}, "404 Not Found");
+    }, [&](const std::string& req, const TestServer::Send& send) {
+        if (has(req, "GET /quiet ")) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            send(http_ok("late"));
+            return true;
+        }
+        if (!has(req, "GET /drip ")) return false;
+        send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        while (step < 1 && send("")) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        send("3\r\none\r\n");
+        while (step < 2 && send("")) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        gone = !send("3\r\ntwo\r\n0\r\n\r\n");
+        return true;
+    });
+    const auto request = [&](const std::string& path) {
+        HttpRequest r;
+        r.url = Url::parse(srv.url(path));
+        r.policy.mode = RequestMode::SameOrigin;
+        r.policy.origin = r.url.origin();
+        return r;
+    };
+    HttpClient c;
+    {
+        Parts p; // the head comes before the first byte of the body, each part before the next one is sent
+        p.sink.on_head = [&](HttpResponse&& head) { p.status = head.status; step = 1; return step == 1; };
+        p.go_on = [&] { step = 2; return true; };
+        const HttpResponse r = c.fetch_for_page(request("/drip"), 20, {}, &p.sink);
+        CHECK(r.streamed && r.error.empty() && p.status == 200 && p.body == "onetwo" && p.count == 2 && step == 2);
+    }
+    for (int i = 0; i < 2; ++i) { // from the network in parts, then whole from the cache; the redirect stays inside
+        Parts p;
+        const HttpResponse r = c.fetch_for_page(request("/to"), 20, {}, &p.sink);
+        CHECK(r.error.empty() && (i == 0 ? r.streamed && p.heads == 1 && p.status == 200 && p.body == "for the cache" : !r.streamed && p.heads == 0 && r.body_text() == "for the cache" && r.redirected));
+    }
+    CHECK(srv.requests("GET /cached ").size() == 1);
+    for (const auto& [path, body, good] : {std::tuple<const char*, const char*, bool>{"/gz", "compressed text, compressed text, compressed text\n", true}, {"/gzCut", nullptr, false}, {"/short", "partial", false}}) {
+        Parts p;
+        const HttpResponse r = c.fetch_for_page(request(path), 20, {}, &p.sink);
+        CHECK(r.streamed && p.heads == 1 && r.error.empty() == good && (!body || p.body == body));
+    }
+    {
+        Parts p; // refused by another origin's server: nothing gets out
+        HttpRequest r = request("/gz");
+        r.policy.mode = RequestMode::Cors;
+        r.policy.origin = "https://elsewhere.example";
+        CHECK(!c.fetch_for_page(r, 20, {}, &p.sink).error.empty() && p.heads == 0 && p.body.empty());
+    }
+    {
+        Parts p; // the sink ends the request
+        step = 0;
+        p.sink.on_head = [&](HttpResponse&&) { step = 1; return true; };
+        p.go_on = [] { return false; };
+        CHECK(!c.fetch_for_page(request("/drip"), 20, {}, &p.sink).error.empty() && p.body == "one");
+        for (int i = 0; i < 5000 && !gone; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(gone);
+    }
+    HttpRequest quiet = request("/quiet");
+    quiet.idle_limit_ms = 200;
+    CHECK(!c.fetch_for_page(quiet).error.empty());
+    quiet.idle_limit_ms = kNoIdleLimit;
+    CHECK(c.fetch_for_page(quiet).body_text() == "late");
 }
 
 #ifdef BRWSR_HAS_OPENSSL
@@ -565,6 +672,7 @@ std::string h2_data(uint32_t stream, const std::string& body, bool end = true) {
 class H2TestServer {
 public:
     static constexpr std::string_view kClose = "(close)"; // at the end of an answer: the server closes then
+    static constexpr std::string_view kPause = "(pause)"; // within an answer: the rest comes 200 ms later
 
     using Handler = std::function<std::string(const HttpHeaderList& request, uint32_t stream)>;
 
@@ -603,6 +711,7 @@ public:
 
     Url url(const std::string& path) const { return Url::parse("https://localhost:" + std::to_string(_port) + path); }
     int connections() const { return _handshakes; }
+    uint64_t window_given() const { return _window; } // by WINDOW_UPDATE for single streams
     size_t requests(const std::string& path) {
         std::lock_guard<std::mutex> lk(_mu);
         return static_cast<size_t>(std::count(_paths.begin(), _paths.end(), path));
@@ -678,6 +787,10 @@ private:
         for (;;) {
             const bool close = reply.ends_with(kClose);
             if (close) reply.resize(reply.size() - kClose.size());
+            for (size_t at; (at = reply.find(kPause)) != std::string::npos; reply.erase(0, at + kPause.size())) {
+                if (SSL_write(ssl, reply.data(), static_cast<int>(at)) <= 0) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
             if (!reply.empty() && SSL_write(ssl, reply.data(), static_cast<int>(reply.size())) <= 0) return;
             if (close) return;
             reply.clear();
@@ -689,6 +802,8 @@ private:
             if (len > 0 && !read_exact(ssl, in, len)) return;
             if (type == H2FrameType::Settings && !(flags & h2_flags::kAck)) {
                 reply = h2_frame(H2FrameType::Settings, h2_flags::kAck, 0, "");
+            } else if (type == H2FrameType::WindowUpdate && stream != 0 && len == 4) {
+                _window += u8(0) << 24 | u8(1) << 16 | u8(2) << 8 | u8(3);
             } else if (type == H2FrameType::Headers) {
                 HttpHeaderList fields;
                 const size_t skip = flags & h2_flags::kPriority ? 5 : 0;
@@ -709,6 +824,7 @@ private:
     uint16_t _port = 0;
     std::atomic<bool> _stop{false};
     std::atomic<int> _handshakes{0};
+    std::atomic<uint64_t> _window{0};
     std::thread _thread;
     std::vector<std::thread> _conns;
     std::mutex _mu;
@@ -747,6 +863,16 @@ std::string h2_test_reply(const HttpHeaderList& req, uint32_t id) {
         return h2_head(id, {ok, type, {"cache-control", "no-cache"}, {"etag", "\"v1\""}}) + h2_data(id, "body v1");
     }
     if (path == "/gz") return h2_head(id, {ok, type, {"content-encoding", "gzip"}}) + h2_data(id, kGzipText);
+    if (path == "/gzParts") {
+        const std::string pause(H2TestServer::kPause);
+        return h2_head(id, {ok, type, cc, {"content-encoding", "gzip"}}) + h2_data(id, kGzipText.substr(0, 20), false) + pause +
+               h2_data(id, kGzipText.substr(20, 9), false) + pause + h2_data(id, kGzipText.substr(29));
+    }
+    if (path == "/big") {
+        std::string all = h2_head(id, {ok, type});
+        for (int i = 0; i < 100; ++i) all += h2_data(id, std::string(16000, 'x'), i == 99);
+        return all;
+    }
     if (path == "/gzCut")
         return h2_head(id, {ok, type, cc, {"content-encoding", "gzip"}}) + h2_data(id, kGzipText.substr(0, 28));
     return h2_head(id, {{":status", "404"}}, true);
@@ -834,6 +960,43 @@ void test_http2_responses() {
         CHECK(r.headers["vary"] == "Origin, Accept" && r.headers["etag"] == "\"1\"" && r.set_cookies.size() == 2);
         CHECK(c.cookie_count() == 2 && !r.headers.count("set-cookie"));
         CHECK(c.fetch(srv.url("/gz")).body_text() == "compressed text, compressed text, compressed text\n");
+
+        // In parts
+        const auto in_parts = [&](const char* path, Parts& p) {
+            HttpRequest q;
+            q.url = srv.url(path);
+            q.policy.mode = RequestMode::SameOrigin;
+            q.policy.origin = q.url.origin();
+            return c.fetch_for_page(q, 20, {}, &p.sink);
+        };
+        CHECK(c.has_h2_session(srv.url("/")) && !c.has_h2_session(untrusted.url("/")));
+        for (int i = 0; i < 2; ++i) { // the second one comes out of the cache
+            Parts p;
+            const HttpResponse got = in_parts("/gzParts", p);
+            CHECK(got.error.empty() && got.streamed == (i == 0) && (i == 0 ? p.body : got.body_text()) == "compressed text, compressed text, compressed text\n");
+            CHECK(i != 0 || (p.status == 200 && p.count > 1));
+        }
+        for (const char* path : {"/short", "/long", "/reset"}) {
+            Parts p;
+            CHECK(!in_parts(path, p).error.empty() && p.heads == 1);
+        }
+        for (const char* path : {"/interimOnly", "/twoLocations"}) {
+            Parts p;
+            CHECK(!in_parts(path, p).error.empty() && p.heads == 0);
+        }
+        {
+            Parts p; // the window of the stream opens only as far as the data is taken
+            std::atomic<bool> take{false};
+            p.go_on = [&] { while (!take) std::this_thread::sleep_for(std::chrono::milliseconds(1)); return true; };
+            const uint64_t before = srv.window_given();
+            HttpResponse got;
+            std::thread reader([&] { got = in_parts("/big", p); });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(srv.window_given() == before);
+            take = true;
+            reader.join();
+            CHECK(got.error.empty() && p.body.size() == 1600000);
+        }
 
         // Batch: 304 gives the stored body, incomplete responses fail and were never cached
         std::vector<Url> urls;
@@ -4890,6 +5053,7 @@ void run_net_tests() {
     test_response_framing();
     test_sloppy_compression();
     test_content_decoder();
+    test_answers_in_parts();
 #ifdef BRWSR_HAS_OPENSSL
     test_http2_responses();
 #endif
