@@ -393,6 +393,33 @@ void test_text_indent_units() {
     CHECK(p.is("a.style.textIndent = 'auto'; getComputedStyle(a).textIndent", "40px"));
 }
 
+// Boxes of a page as "id:left,top,width", in Chromium's layout of the same markup
+std::string boxes_of(const std::string& html, const char* what) {
+    Browser b(1200, 800, true);
+    b.load_html("<!doctype html>" + html, Url::parse("https://boxes.test/"));
+    b.update();
+    std::string out, err;
+    if (!b.js_engine().eval("[...document.querySelectorAll('[id]')].map(x => { const y = (x.closest('.k') || document.body).getBoundingClientRect().top; return x.id + ':' + [...x.getClientRects()].map(r => (" + std::string(what) + ").map(v => +v.toFixed(1)).join()).join('/') }).join(' ')", &out, &err)) out = "error: " + err;
+    return out;
+}
+bool same_boxes(const std::string& got, const std::string& want) {
+    if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
+    return got == want;
+}
+
+// CSS UI 4.1: padding and border do not go below the width of a box with box-sizing: border-box
+void test_least_widths() {
+    CHECK(same_boxes(boxes_of("<style>body { margin: 0; width: 600px } * { box-sizing: border-box } [id] { padding: 0 50px; height: 5px }</style><div id=a style='width: 40px'></div><div id=b style='max-width: 40px'></div>"
+                              "<i id=c style='display: inline-block; width: 40px'></i><div id=d style='position: absolute; width: 40px'></div><div id=e style='position: absolute; max-width: 40px'></div>"
+                              "<div style='display: grid; grid-template-columns: 30px 40px'><i id=f></i><i id=g style='max-width: 60px'></i></div><div style='display: flex'><i id=h style='max-width: 60px; flex: 1'></i></div>"
+                              "<div id=j style='float: left; max-width: 20px'></div><img id=k style='width: 30px'>", "[r.width]"),
+                     "a:100 b:100 c:100 d:100 e:100 f:100 g:100 h:100 j:100 k:100"));
+    CHECK(same_boxes(boxes_of("<style>body { margin: 0; width: 600px } * { box-sizing: border-box } i { padding: 0 50px; height: 5px; display: block } [id] { float: left; clear: both }</style>"
+                              "<div id=a><i style='width: 40px'></i></div><div id=b><i style='max-width: 40px'></i></div><div id=c><i style='display: inline-block; width: 40px'></i></div><div id=d style='display: flex'><i style='width: 40px'></i></div>"
+                              "<div id=e style='display: grid'><i style='width: 40px'></i></div><div id=f><i style='float: left; max-width: 10px'></i><i style='float: left; width: 10px'></i></div><div id=h style='min-width: 30px; max-width: 10px; padding: 0 20px'></div>", "[r.width]"),
+                     "a:100 b:100 c:100 d:100 e:100 f:200 h:40"));
+}
+
 // CSS Flexbox 4: text nodes next to each other are one item, and stay nodes of their own; sizes by those of one node
 void test_joined_texts() {
     for (const char* css : {"display:flex", "display:inline-flex;gap:10px", "display:grid;gap:10px", "display:flex;flex-direction:column;gap:5px"}) {
@@ -429,5 +456,6 @@ void run_computed_style_tests() {
     test_grid_areas();
     test_text_indent_units();
     test_joined_texts();
+    test_least_widths();
     test_textarea_scroll_height();
 }

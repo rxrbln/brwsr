@@ -2736,7 +2736,7 @@ struct LayoutCtx {
         else if (st.max_width.is_intrinsic()) w = std::min(w, width_by_content(node, st.max_width, max_w));
         if (!st.min_width.is_auto() && !st.min_width.is_intrinsic()) w = std::max(w, len(st.min_width, of_nothing && is_pct_len(st.min_width) ? 0.0f : max_w, st.font_size) + sides);
         else if (st.min_width.is_intrinsic()) w = std::max(w, width_by_content(node, st.min_width, max_w));
-        return unconstrained ? std::max(0.0f, w) : std::clamp(w, 0.0f, std::max(0.0f, max_w));
+        return std::max(pad, unconstrained ? w : std::min(w, max_w));
     }
 
     // CSS Sizing 3 5: what min-content, max-content and fit-content are as a limit, for the border box: the width by the
@@ -6467,6 +6467,7 @@ struct LayoutCtx {
             child_ch = within_min_max_h(st, child_ch, containing_h, st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f);
         }
         // CSS Sizing 4, 5.1: the height by the ratio is definite, but the box still grows with its content
+        border_w = std::max(border_w, horiz_pb);
         const bool grid = st.display == Display::Grid || st.display == Display::InlineGrid, flex = st.display == Display::Flex || st.display == Display::InlineFlex;
         const bool by_ratio = child_ch < 0.0f && !is_replaced && (st.display == Display::Block || st.display == Display::ListItem || st.display == Display::InlineBlock ||
                                                                  grid || (flex && !grows_over_ratio(st)));
