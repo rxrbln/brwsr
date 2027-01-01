@@ -58,6 +58,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `:root` never matches in XML documents: crates.io shows no posts.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute.
 - [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
+- [ ] [checked] `crypto.subtle` has no HKDF: outlook.com stops with "NotSupportedError: Unrecognized name: HKDF".
 - [ ] [checked] `Image.prototype` is not `HTMLImageElement.prototype`.
 - [ ] [checked] `indexedDB.open()` with an older version succeeds, a `VersionError` is right.
 - [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
@@ -93,7 +94,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] No input methods (IME) for Chinese, Japanese and others.
 
 ### Single sites
-- [ ] Solved on own pages, not seen on the site yet: pattern of telegram.org, messages of vimeo.com, glass of threads, ring of immoscout24.
+- [ ] Solved on own pages, not seen on the site yet: pattern of telegram.org, messages of vimeo.com, glass of threads, ring of immoscout24, line breaks of flickr.com and espn.com, text of the consent dialog of dropbox.com.
+- [ ] disneyplus.com was empty in one of two runs (1,408 elements, no text), cause open.
+- [ ] Only the first screen of the sites was compared with Chromium; there are no reference pictures of what is further down.
 - [ ] telegram.org: "LOG IN BY PASSKEY" is missing, cause open.
 - [ ] gsmarena.com: no consent dialog, it comes with Google's advertising script, which we block.
 - [ ] vercel.com: a WebGL canvas stays transparent. windy.com: black map, the state of vertex array objects is lost (`webgl.cc`).
