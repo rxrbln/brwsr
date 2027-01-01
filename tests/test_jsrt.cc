@@ -361,6 +361,41 @@ void test_inline_handler_gc() {
     CHECK(p.expect("dead.deref() === undefined", "true"));
 }
 
+// What is not in the page lives as long as a script can get to any part of it, whatever it listens to
+void test_detached_trees_are_collected() {
+    Page p("<html><body><div id=box></div><template id=t><i></i></template></body></html>");
+    auto collect = [&] { p.js.runtimes_are_separate(); return p.js.runtimes_are_separate(); };
+    p.eval("var refs = {}, hits = [], keep = {}, box = document.getElementById('box');"
+           "var tree = (name, use) => { const top = document.createElement('div'); top.innerHTML = '<p><b></b></p><template><u></u></template>'; top.attachShadow({ mode: 'open' }).innerHTML = '<s></s>';"
+           "  for (const n of [top, top.querySelector('b'), top.shadowRoot, top.shadowRoot.firstChild, top.lastChild.content, top.lastChild.content.firstChild]) {"
+           "    n.mine = { n, top }; n.addEventListener('ping', () => hits.push(name + n.nodeName)); n.onclick = () => top; }"
+           "  refs[name] = new WeakRef(top); use(top); };"
+           "var alive = () => Object.keys(refs).filter(k => refs[k].deref()).join(); 0");
+    p.eval("tree('never', () => {}); tree('removed', t => { box.append(t); t.remove(); }); tree('wiped', t => { box.append(t); box.innerHTML = ''; }); tree('shown', t => box.append(t));"
+           "tree('child', t => keep.child = t.querySelector('b')); tree('shadow', t => keep.shadow = t.shadowRoot.firstChild); tree('content', t => keep.content = t.lastChild.content.firstChild);"
+           "tree('listener', t => document.addEventListener('ask', () => hits.push(t.mine.top === t))); tree('map', t => (keep.map = new WeakMap()).set(box, t)); 0");
+    p.eval("tree('last', () => {}); 0"); // the engine keeps the last closure of each function
+    CHECK(collect());
+    CHECK(p.expect("alive().replace(',last', '')", "shown,child,shadow,content,listener,map"));
+    CHECK(p.expect("keep.child.parentNode.parentNode.dispatchEvent(new Event('ping')); keep.shadow.getRootNode().host.querySelector('b').dispatchEvent(new Event('ping'));"
+                   "keep.content.dispatchEvent(new Event('ping')); document.dispatchEvent(new Event('ask')); const h = hits.join(); hits = []; h",
+                   "childDIV,shadowB,contentU,true"));
+    CHECK(p.expect("keep.child.mine.top === refs.child.deref() && keep.child.onclick() === keep.child.mine.top && keep.shadow.getRootNode().mine.top.mine.n === refs.shadow.deref()", "true"));
+    // The content of a <template> in the page belongs to the page
+    p.eval("document.getElementById('t').content.firstChild.mine = 5; 0");
+    CHECK(collect());
+    CHECK(p.expect("document.getElementById('t').content.firstChild.mine", "5"));
+    p.eval("keep = {}; box.textContent = ''; 0");
+    CHECK(collect());
+    CHECK(p.expect("alive().replace(',last', '')", "listener"));
+    // Minor collections: old trees that get young parts
+    p.eval("var old = document.createElement('div'); old.append(document.createElement('p')); 0");
+    CHECK(collect());
+    p.eval("old.firstChild.addEventListener('ping', () => hits.push('young')); old.firstChild.mine = { v: 6 }; old = new Proxy({ n: old }, {}); 0");
+    p.eval("for (let i = 0; i < 400; i++) { for (let j = 0; j < 20000; j++) hits.junk = [{ j }, [j]]; } hits.junk = null; 0");
+    CHECK(p.expect("old.n.firstChild.dispatchEvent(new Event('ping')); hits.join() + old.n.firstChild.mine.v", "young6"));
+}
+
 void test_insertion_errors() {
     Page p("<html><body><div id=a><b id=b></b></div><div id=c><i id=i></i></div></body></html>");
     p.eval("var $ = s => document.getElementById(s), a = $('a'), b = $('b'), c = $('c'), i = $('i'), d = document.createElement('u');"
@@ -1337,6 +1372,7 @@ void run_jsrt_tests() {
     test_no_mse_toggle();
     test_event_dispatch();
     test_dom_writes();
+    test_detached_trees_are_collected();
     test_inline_handler_gc();
     test_insertion_errors();
     test_timers_and_frames();

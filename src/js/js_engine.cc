@@ -3651,6 +3651,11 @@ void drop_listener(DomBridge* br, uint32_t nid, uint64_t seq) {
     if (mit->second.empty()) br->listeners_by_node.erase(mit);
 }
 
+void forget_listeners(DomBridge& b, uint32_t nid) {
+    for (auto it = b.listeners_by_node.find(nid); it != b.listeners_by_node.end(); it = b.listeners_by_node.find(nid))
+        drop_listener(&b, nid, it->second.begin()->first);
+}
+
 // Registers `on_abort` with options.signal. Returns false if the signal is already aborted.
 bool bind_listener_signal(JSRuntime* r, JSVal opts, JSClosure* on_abort) {
     JSVal roots[4] = { fromPtr(TAG_FUNC, on_abort), JS_UNDEF, JS_UNDEF, JS_UNDEF }; // cb, signal, args[2]
@@ -25529,11 +25534,7 @@ void cleanup_reclaimed_subtree(DomBridge* b, Node* top) {
             if (b->doc && b->doc->focused_node == n) b->doc->focused_node = nullptr;
             b->node_ptrs.erase(id);
             b->node_wrappers.erase(id);
-            while (true) {
-                const auto lit = b->listeners_by_node.find(id);
-                if (lit == b->listeners_by_node.end()) break;
-                drop_listener(b, id, lit->second.begin()->first);
-            }
+            forget_listeners(*b, id);
             b->scroll_handler_nodes.erase(id);
             b->crypto_nonces.erase(id);
             b->canvases.erase(id);
@@ -26411,6 +26412,7 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
 static void forget_node(DomBridge& b, const Node* n, uint32_t id) {
     b.other_ns.erase(id);
     if (b.detached) return;
+    forget_listeners(b, id);
     b.node_ptrs.erase(id);
     make_loose(b, id);
     b.node_wrappers.erase(id);
