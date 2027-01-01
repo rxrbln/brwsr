@@ -54,7 +54,7 @@ void set_state(Node* n, StyleState state, bool on) {
 bool is_resource_node(const Node* n) {
     if (!n || !n->is_element()) return false;
     const std::string& t = n->tag;
-    return t == "img" || t == "use" || t == "image" || t == "picture" || t == "source" || t == "video" || t == "audio" || t == "iframe";
+    return t == "img" || t == "use" || t == "image" || t == "feimage" || t == "picture" || t == "source" || t == "video" || t == "audio" || t == "iframe";
 }
 
 // HTML 4.8.4.3: an <img> loads when it gets a source, in the document or not
@@ -430,7 +430,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     }
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (key == "src" || key == "srcdoc" || key == "srcset" || key == "poster" || ((tag == "use" || tag == "image") && (key == "href" || key == "xlink:href")) ||
+        if (key == "src" || key == "srcdoc" || key == "srcset" || key == "poster" || ((tag == "use" || tag == "image" || tag == "feimage") && (key == "href" || key == "xlink:href")) ||
             (key == "style" && (value.find("url(") != std::string_view::npos ||
                                 value.find("URL(") != std::string_view::npos))) {
             owner_doc->resources_dirty = true;
@@ -489,7 +489,7 @@ void Node::remove_attr(std::string_view name) {
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster") || tag == "use" || tag == "image")
+        if (ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster") || tag == "use" || tag == "image" || tag == "feimage")
             owner_doc->resources_dirty = true;
     }
     if (owner_doc && ascii_ieq(name, "preload") && is_media(this)) owner_doc->inserted_media.emplace_back(this);

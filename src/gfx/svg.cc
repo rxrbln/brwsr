@@ -15,6 +15,7 @@
 #include "gfx/image_sampler.h"
 #include "gfx/path_raster.h"
 #include "gfx/pixel_ops.h"
+#include "gfx/svg_file.h"
 #include "gfx/svg_filter.h"
 #include "html/parser.h"
 
@@ -1858,15 +1859,31 @@ void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContex
     composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
 }
 
+void draw_picture(const Node* n, const Rect& box, const Mat2D& m, float opacity, SvgContext& ctx, uint8_t* rgba, int w, int h);
+
 void render_filtered(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
                      bool is_ref_root, const Node& filter, const Mat2D& m, Color current_color) {
     const Rect box = object_bbox(n, m, ctx);
     SvgFilterFrame frame{m, box.x, box.y, box.w, box.h, ctx.vb_w, ctx.vb_h, current_color};
+    int layer_w = 0, layer_h = 0;
+    frame.picture = [&](const Node& image, const Rect& at, std::vector<uint8_t>& to) {
+        const std::string_view href = trim_view(svg_href(&image));
+        if (href.empty() || href.front() != '#') { draw_picture(&image, at, frame.to_px, 1.0f, ctx, to.data(), layer_w, layer_h); return; }
+        const Node* target = ctx.find_by_id(extract_ref_id(href));
+        if (!target) return;
+        const ActiveRef ref(ctx, target, &image);
+        if (!ref.ok) return;
+        SvgStyle own;
+        own.current_color = current_color;
+        own.vars = ctx.vars;
+        render_svg_rec(target, frame.to_px.mul(Mat2D{1, 0, 0, 1, at.x, at.y}), own, ctx, to.data(), layer_w, layer_h, true);
+    };
     // What lies a little outside the picture can still be blurred or moved into it.
     const int gx = w / 4 + 1, gy = h / 4 + 1;
     const PixelRect b = svg_filter_area(filter, frame).intersect({-gx, -gy, w + gx, h + gy});
     if (b.empty()) return;
     const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+    layer_w = bw, layer_h = bh;
     const LayerScope scope(ctx, bw, bh, 2 + 4 * static_cast<int>(std::min<size_t>(filter.children.size(), 1000)));
     if (!scope.ok) return;
     const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
@@ -2052,6 +2069,11 @@ void draw_markers(const Node* n, const Mat2D& m, const SvgStyle& st, SvgContext&
 
 // Draws an <image>: of a data: URL, or what the page has loaded for it
 void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, uint8_t* rgba, int w, int h) {
+    draw_picture(n, {svg_length(n, "x", ctx), svg_length(n, "y", ctx), svg_length(n, "width", ctx), svg_length(n, "height", ctx)}, m, opacity, ctx, rgba, w, h);
+}
+
+// Into a box, where a size of 0 is that of the picture
+void draw_picture(const Node* n, const Rect& box, const Mat2D& m, float opacity, SvgContext& ctx, uint8_t* rgba, int w, int h) {
     const std::string_view href = trim_view(n->has_attr("href") ? n->attr("href") : n->attr("xlink:href"));
     auto& cached = ctx.images[n];
     if (!ascii_istarts_with(href, "data:")) {
@@ -2066,8 +2088,8 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
     }
     if (!cached->valid()) return;
     float iw = static_cast<float>(cached->width), ih = static_cast<float>(cached->height);
-    const float x = svg_length(n, "x", ctx), y = svg_length(n, "y", ctx);
-    float bw = svg_length(n, "width", ctx), bh = svg_length(n, "height", ctx);
+    const float x = box.x, y = box.y;
+    float bw = box.w, bh = box.h;
     const bool has_w = bw > 0.0f, has_h = bh > 0.0f;
     if (!has_w) bw = has_h ? bh * iw / ih : iw;
     if (!has_h) bh = has_w ? bw * ih / iw : ih;

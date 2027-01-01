@@ -60,6 +60,8 @@ std::shared_ptr<Image> svg_own_page() {
     return out;
 }
 
+bool takes_svg_picture(const Node* n) { return n->tag == "image" || n->tag == "feimage"; }
+
 bool is_own_page(const Node* use) { return use->tag == "use" && use->media_image && use->media_image->svg_doc && !use->media_image->svg_doc->tree; }
 
 const Node* svg_file_target(const SvgDocument& file, std::string_view id) {

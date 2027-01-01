@@ -17,6 +17,7 @@ bool is_svg_file_type(std::string_view content_type);
 // The file that a <use> refers to: in the page, or in `in` if that is its own file. Null if there is none, or not yet.
 std::shared_ptr<const Image> svg_file_of(const Node* use, const SvgDocument* in);
 std::string_view svg_href(const Node* n);
+bool takes_svg_picture(const Node* n); // <image> and <feImage>
 // For a <use> whose reference has the address of its own page before the fragment
 std::shared_ptr<Image> svg_own_page();
 bool is_own_page(const Node* use);

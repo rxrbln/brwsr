@@ -777,6 +777,57 @@ void test_svg_pattern() {
     CHECK(p.is(270, 20, 255, 255, 255));
 }
 
+// Chromium's values over #406040
+void test_svg_filter_primitives() {
+    struct Case { const char *region, *filter; float scale; std::vector<std::array<int, 5>> at; };
+    const std::vector<Case> cases{
+        {"color-interpolation-filters=sRGB", "<feTurbulence baseFrequency='.05' numOctaves=3 />", 1.0f, {{40, 40, 62, 93, 63}, {50, 50, 62, 95, 70}}},
+        {"color-interpolation-filters=sRGB", "<feTurbulence type=fractalNoise baseFrequency='.05 .1' numOctaves=2 seed=5 />", 1.0f, {{20, 20, 99, 109, 90}, {50, 50, 85, 115, 92}}},
+        {"", "<feTurbulence type=fractalNoise baseFrequency='.8' numOctaves=3 stitchTiles=stitch />", 1.0f, {{40, 40, 106, 132, 124}, {50, 50, 143, 130, 134}}},
+        {"color-interpolation-filters=sRGB x=0 y=0 width=1 height=1", "<feTurbulence type=fractalNoise baseFrequency='.033' stitchTiles=stitch x=10 y=10 width=50 height=50 result=t /><feTile/>", 1.0f, {{20, 20, 84, 96, 89}, {40, 40, 86, 132, 95}}},
+        {"color-interpolation-filters=sRGB", "<feFlood flood-color=red x=10 y=10 width=10 height=10 /><feOffset x=5 y=5 width=20 height=20 /><feTile/>", 1.0f, {{50, 50, 255, 0, 0}, {40, 40, 64, 96, 64}}},
+        {"color-interpolation-filters=sRGB", "<feConvolveMatrix order=3 kernelMatrix='1 2 1 0 0 0 -1 -2 -1' preserveAlpha=true />", 1.0f, {{20, 20, 0, 0, 0}, {60, 37, 0, 0, 0}}},
+        {"color-interpolation-filters=sRGB", "<feConvolveMatrix order='5 1' kernelMatrix='1 1 1 1 1' edgeMode=none />", 1.0f, {{20, 20, 192, 48, 16}, {66, 45, 52, 86, 163}}},
+        {"color-interpolation-filters=sRGB", "<feConvolveMatrix order=3 kernelMatrix='1 0 0 0 0 0 0 0 1' divisor=1 bias='.2' targetX=0 targetY=2 edgeMode=wrap />", 1.0f, {{20, 20, 255, 147, 83}, {66, 45, 155, 223, 255}}},
+        {"", "<feConvolveMatrix order=3 kernelMatrix='0 -1 0 -1 5 -1 0 -1 0'/>", 1.0f, {{20, 20, 192, 50, 13}, {50, 50, 53, 86, 163}}},
+        {"color-interpolation-filters=sRGB", "<feConvolveMatrix order=3 kernelMatrix='1 2'/>", 1.0f, {{20, 20, 64, 96, 64}}},
+        {"color-interpolation-filters=sRGB", "<feTurbulence baseFrequency='.03' numOctaves=2 result=n /><feDisplacementMap in=SourceGraphic in2=n scale=30 xChannelSelector=R yChannelSelector=G />", 1.0f, {{20, 20, 64, 96, 64}, {40, 40, 192, 48, 16}}},
+        {"", "<feFlood flood-color='rgb(255,128,0)' result=n /><feDisplacementMap in=SourceGraphic in2=n scale=20 xChannelSelector=R yChannelSelector=B />", 1.0f, {{40, 40, 192, 50, 13}, {66, 45, 64, 96, 64}}},
+        {"color-interpolation-filters=sRGB", "<feGaussianBlur in=SourceAlpha stdDeviation=3 /><feDiffuseLighting surfaceScale=5 lighting-color='#ffcc88'><feDistantLight azimuth=225 elevation=45 /></feDiffuseLighting>", 1.0f, {{20, 20, 182, 145, 97}, {40, 40, 180, 144, 96}}},
+        {"color-interpolation-filters=sRGB", "<feGaussianBlur in=SourceAlpha stdDeviation=3 /><feSpecularLighting surfaceScale=5 specularConstant=1 specularExponent=20 lighting-color='#fff'><fePointLight x=-20 y=-20 z=60 /></feSpecularLighting>", 1.0f, {{20, 20, 102, 127, 102}, {50, 50, 73, 104, 73}}},
+        {"color-interpolation-filters=sRGB", "<feDiffuseLighting in=SourceAlpha surfaceScale=2 diffuseConstant=1.5><feSpotLight x=50 y=50 z=40 pointsAtX=50 pointsAtY=50 pointsAtZ=0 specularExponent=4 limitingConeAngle=35 /></feDiffuseLighting>", 1.0f, {{40, 40, 255, 255, 255}, {66, 45, 241, 241, 241}}},
+        {"", "<feSpecularLighting in=SourceAlpha surfaceScale=3 specularExponent=8 lighting-color=yellow><feDistantLight azimuth=45 elevation=30 /></feSpecularLighting>", 1.0f, {{20, 20, 125, 147, 44}}},
+        {"color-interpolation-filters=sRGB", "<feDiffuseLighting in=SourceAlpha surfaceScale=2 />", 1.0f, {{20, 20, 64, 96, 64}}},
+        {"color-interpolation-filters=sRGB", "<feGaussianBlur in=SourceAlpha stdDeviation=3 /><feDiffuseLighting surfaceScale=5><fePointLight x=10 y=10 z=20 /></feDiffuseLighting>", 0.5f, {{20, 20, 83, 83, 83}}},
+        {"color-interpolation-filters=sRGB", "<feConvolveMatrix order=0 kernelMatrix='1'/>", 1.0f, {{20, 20, 64, 96, 64}}},
+        {"color-interpolation-filters=sRGB", "<feTurbulence baseFrequency='-1' />", 1.0f, {{20, 20, 64, 96, 64}}},
+        {"color-interpolation-filters=sRGB", "<feTurbulence baseFrequency='0' type=fractalNoise />", 1.0f, {{20, 20, 96, 112, 96}}},
+    };
+    const std::string shapes = "<rect x=10 y=10 width=60 height=60 rx=12 fill='#c03010'/><circle cx=60 cy=60 r=25 fill='#1060c8' fill-opacity='.8'/>";
+    for (const Case& c : cases) {
+        // The noise has a surface without a margin
+        const std::string shape = std::string_view(c.filter).starts_with("<feTurb") && std::string_view(c.filter).find("Displace") == std::string_view::npos ? "<rect width=100 height=100 />" : shapes;
+        Page p(std::string("<div style='background:#406040'><svg width=100 height=100 style='display:block'><filter id=f ") + c.region + ">" + c.filter +
+               "</filter><g transform='scale(" + std::to_string(c.scale) + ")'><g filter='url(#f)'>" + shape + "</g></g></svg></div>", 120, 120);
+        for (const auto& [x, y, r, g, b] : c.at) CHECK(p.is(x, y, r, g, b, 4));
+    }
+}
+
+void test_svg_filter_image() {
+    const std::string picture = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='40' height='20'%3E%3Crect width='40' height='20' fill='%23f80'/%3E%3Crect width='20' height='10' fill='%2308f'/%3E%3C/svg%3E";
+    const auto page = [&](const std::string& attrs, const std::string& more = {}) {
+        return Page("<svg width=100 height=100 style='display:block'><defs><g id=e><rect x=5 y=5 width=30 height=20 fill=lime /></g></defs><filter id=f x=0 y=0 width=1 height=1 color-interpolation-filters=sRGB><feImage " +
+                    attrs + "/>" + more + "</filter><rect width=100 height=100 fill=red filter='url(#f)'/></svg>", 120, 120);
+    };
+    Page fit = page("href=\"" + picture + "\""), part = page("href=\"" + picture + "\" x=20 y=20 width=30 height=30 preserveAspectRatio=none");
+    CHECK(fit.is(50, 20, 255, 255, 255) && fit.is(20, 35, 0, 136, 255) && fit.is(80, 35, 255, 136, 0) && fit.is(50, 80, 255, 255, 255));
+    CHECK(part.is(25, 25, 0, 136, 255) && part.is(45, 45, 255, 136, 0) && part.is(55, 45, 255, 255, 255) && part.is(15, 15, 255, 255, 255));
+    // An element, from the corner of the subregion on
+    Page own = page("href='#e' x=20 y=20 width=30 height=30"), none = page("href='#x'"), loop = page("href='#e'", "</filter><filter id=g><feImage href='#h'/></filter><g id=h filter='url(#g)'><rect width=9 height=9 /></g><filter>");
+    CHECK(own.is(30, 30, 0, 255, 0) && own.is(49, 44, 0, 255, 0) && own.is(51, 30, 255, 255, 255) && own.is(22, 22, 255, 255, 255));
+    CHECK(none.is(50, 50, 255, 255, 255) && loop.is(10, 10, 0, 255, 0));
+}
+
 void test_svg_marker() {
     Page p = svg_page("<defs><marker id=a markerWidth=6 markerHeight=6 refX=3 refY=3><rect width=6 height=6 fill=red /></marker>"
                       "<marker id=t markerWidth=20 markerHeight=20 refX=0 refY=5 orient=auto markerUnits=userSpaceOnUse>"
@@ -797,7 +848,7 @@ void test_svg_filter() {
                       "<filter id=s x=-1 y=-1 width=3 height=3><feOffset in=SourceAlpha dx=20 dy=10 result=o /><feFlood flood-color=lime />"
                       "<feComposite in2=o operator=in /><feMerge><feMergeNode /><feMergeNode in=SourceGraphic /></feMerge></filter>"
                       "<filter id=m color-interpolation-filters=sRGB><feColorMatrix values=\"0 1 0 0 0  1 0 0 0 0  0 0 1 0 0  0 0 0 1 0\"/></filter>"
-                      "<filter id=x><feFlood flood-color=red /><feTurbulence /></filter></defs>"
+                      "<filter id=x><feFlood flood-color=red /><feNothing /></filter></defs>"
                       "<rect x=30 y=30 width=40 height=40 fill=black filter=\"url(#b)\"/>"
                       "<rect x=110 y=30 width=30 height=30 fill=blue filter=\"url(#s)\"/>"
                       "<rect x=200 y=20 width=30 height=30 fill=red filter=\"url(#m)\"/>"
@@ -808,7 +859,7 @@ void test_svg_filter() {
     }
     CHECK(p.is(115, 35, 0, 0, 255) && p.is(150, 60, 0, 255, 0) && p.is(150, 32, 255, 255, 255));
     CHECK(p.is(215, 35, 0, 255, 0));
-    CHECK(p.is(265, 35, 0, 0, 255)); // a filter with an unknown primitive is left out completely
+    CHECK(p.is(265, 35, 255, 0, 0)); // without the unknown primitive
     // Opacity applies to the filtered result.
     Page o = svg_page("<filter id=s x=-1 y=-1 width=3 height=3><feDropShadow dx=10 dy=0 stdDeviation=0 flood-color=red /></filter>"
                       "<rect x=30 y=30 width=40 height=40 fill=blue opacity=0.5 filter=\"url(#s)\"/>");
@@ -3349,6 +3400,8 @@ void run_gfx_tests() {
     test_svg_mask();
     test_svg_pattern();
     test_svg_marker();
+    test_svg_filter_primitives();
+    test_svg_filter_image();
     test_svg_filter();
     test_svg_default_fill();
     test_svg_fill_change();

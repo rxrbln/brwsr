@@ -4520,7 +4520,7 @@ bool Browser::image_request(const ResourceScope& scope, std::string_view raw, co
 void Browser::attach_images(const ResourceScope& scope) {
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
         if (!node->is_element()) return true;
-        if (node->tag == "image" && in_svg(node)) {
+        if (takes_svg_picture(node) && in_svg(node)) {
             const auto it = scope.images->find(std::string(svg_href(node)));
             auto image = it != scope.images->end() && it->second && it->second->has_content() ? it->second : nullptr;
             if (image != node->media_image) scope.doc->dirty_layout = true;
@@ -4874,7 +4874,7 @@ void Browser::collect_images(const ResourceScope& scope) {
                         queue_img(pick.url, node);
                     }
                 }
-            } else if (node->tag == "image" && in_svg(node)) {
+            } else if (takes_svg_picture(node) && in_svg(node)) {
                 if (const std::string_view href = svg_href(node); !href.starts_with("#") && !ascii_istarts_with(href, "data:")) queue_img(std::string(href), node);
             } else if (node->tag == "video" && node->has_attr("poster")) {
                 queue_img(std::string(node->attr("poster")));
@@ -5318,7 +5318,7 @@ bool Browser::drain_async_fetches() {
                         if (!need_relayout && key_is_new(node->attr("src")) && !has_explicit_layout_size(node)) {
                             need_relayout = true;
                         }
-                    } else if (node->tag == "image" && in_svg(node)) {
+                    } else if (takes_svg_picture(node) && in_svg(node)) {
                         if (!key_is_new(svg_href(node))) return true;
                         node->media_image = _images[std::string(svg_href(node))];
                         need_relayout = true;

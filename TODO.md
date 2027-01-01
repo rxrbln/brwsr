@@ -87,7 +87,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ### Drawing, SVG and forms
 - [ ] `backdrop-filter`: no `url()`, `drop-shadow()` draws nothing; at the outer edge of a blur Chromium fades into the page, ours repeats the last pixels.
 - [ ] [checked] Canvas 2D has no `filter`, `letterSpacing`, `direction`, `fontKerning`.
-- [ ] Missing SVG filters: turbulence, image, tile, lighting, displacement, convolution.
 - [ ] `<foreignObject>` is drawn above the whole SVG, and not inside `<use>` or SVG files of `<img>`.
 - [ ] The blue part of a slider with `::before` goes up to the knob, in Chromium it ends before it.
 - [ ] No input methods (IME) for Chinese, Japanese and others.
