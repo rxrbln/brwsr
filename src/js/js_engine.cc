@@ -12868,35 +12868,36 @@ R"JS(
     Document.prototype.adoptNode = function(n) { return n; };
     Document.prototype.importNode = function(n, deep) { return (n && typeof n.cloneNode === 'function') ? n.cloneNode(!!deep) : n; };
     Document.prototype.hasFocus = function() { return true; };
-    let _docWriteScript = null;
-    let _docWriteCursor = null;
+    const _written = new WeakMap(); // script -> the last node that it wrote
     Document.prototype.write = function() {
       let html = '';
       for (let i = 0; i < arguments.length; i++) html += String(arguments[i]);
       if (!html || _H.__brwsr_write_markup(this, html)) return;
-      const cur = this.currentScript;
+      const cur = _H.__brwsr_current_script(this, true);
+      if (cur === false) return;
+      if (cur === null && this !== doc) return _H.__brwsr_iframe_write(this, html);
       const frag = _H.__brwsr_parse_fragment(cur && cur.parentNode, html), lastNode = frag.lastChild;
       if (!lastNode) return;
       _H.__brwsr_scripts_run(frag, true);
       if (cur && cur.parentNode) {
-        if (_docWriteScript !== cur || !_docWriteCursor || _docWriteCursor.parentNode !== cur.parentNode) {
-          _docWriteScript = cur;
-          _docWriteCursor = cur;
-        }
-        _doRawInsertBefore(cur.parentNode, frag, _docWriteCursor.nextSibling);
-        _docWriteCursor = lastNode;
+        let after = _written.get(cur);
+        if (!after || after.parentNode !== cur.parentNode) after = cur;
+        _written.set(cur, lastNode);
+        _doRawInsertBefore(cur.parentNode, frag, after.nextSibling);
       } else if (this.body) {
         _doRawAppend(this.body, frag);
       } else if (this.head) {
         _doRawAppend(this.head, frag);
       }
     };
+    _H.__brwsr_doc_write = Document.prototype.write;
     Document.prototype.writeln = function() {
       const args = [];
       for (let i = 0; i < arguments.length; i++) args.push(arguments[i]);
       args.push('\n');
-      return this.write.apply(this, args);
+      return Document.prototype.write.apply(this, args);
     };
+    _H.__brwsr_doc_writeln = Document.prototype.writeln;
     Document.prototype.open = function() { return this; };
     Document.prototype.close = function() {};
 
@@ -20383,23 +20384,8 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         std::string ns = (aa[0] == JS_NULL || aa[0] == JS_UNDEF) ? std::string() : rr->toString(aa[0]);
         return live_list(b2, root, LiveList::Kind::TagNS, ascii_lower(rr->toString(aa[1])), false, ns);
     }, "getElementsByTagNameNS"));
-    r->setObjProp(dobj, r->internProp("write"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        JSVal wfn = get_hook(get_bridge(rr), rr, "__brwsr_iframe_write");
-        if (isTag(wfn, TAG_FUNC) && ac >= 1) {
-            JSVal args[2] = { th, aa[0] };
-            rr->call(wfn, rr->globalThisVal, args, 2);
-        }
-        return JS_UNDEF;
-    }, "write"));
-    r->setObjProp(dobj, r->internProp("writeln"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        JSVal wfn = get_hook(get_bridge(rr), rr, "__brwsr_iframe_write");
-        if (isTag(wfn, TAG_FUNC) && ac >= 1) {
-            std::string s = rr->toString(aa[0]) + "\n";
-            JSVal args[2] = { th, fromPtr(TAG_STR, rr->newString(s)) };
-            rr->call(wfn, rr->globalThisVal, args, 2);
-        }
-        return JS_UNDEF;
-    }, "writeln"));
+    r->setObjProp(dobj, r->internProp("write"), get_hook(br, r, "__brwsr_doc_write"));
+    r->setObjProp(dobj, r->internProp("writeln"), get_hook(br, r, "__brwsr_doc_writeln"));
     r->setObjProp(dobj, r->internProp("hasFocus"), make_native_fn(r, [](JSRuntime*, JSVal, const JSVal*, u32) -> JSVal {
         return JS_TRUE;
     }, "hasFocus"));
@@ -21236,16 +21222,22 @@ void init_dom_bindings(DomBridge* b) {
         if (!n) return wrap_html_collection(br, {});
         return argc > 1 ? live_list(br, n, LiveList::Kind::ChildTags, r->toString(a[1])) : live_list(br, n, LiveList::Kind::TableRows);
     }, "__brwsr_table_list"));
-    // document.write() and createContextualFragment() parse like innerHTML, but their scripts run
+    // (document[, to write]): the script of this document that runs; to write, false for one that comes too late for that,
+    // and undefined for a document that scripts made
     set_hook(b, rt, "__brwsr_current_script", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        return br && argc ? script_running_in(br, unwrap_node(r, a[0])) : JS_NULL;
+        const Node* root = argc ? unwrap_node(r, a[0]) : nullptr;
+        if (root && root->owner_doc && root != root->owner_doc->root.get()) return argc > 1 ? JS_UNDEF : JS_NULL; // lives in the tree of the page
+        const JSVal running = br ? script_running_in(br, root) : JS_NULL;
+        const Node* n = argc > 1 && running != JS_NULL ? br->engine->current_script.get() : nullptr;
+        return n && n->has_attr("src") && (!n->parser_inserted || n->has_attr("async") || n->has_attr("defer")) ? JS_FALSE : running;
     }, "__brwsr_current_script"));
     set_hook(b, rt, "__brwsr_referrer", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const Node* root = argc ? unwrap_node(r, a[0]) : nullptr;
         const auto* doc = root ? static_cast<const Document*>(root->owner_doc) : nullptr;
         return doc ? fromPtr(TAG_STR, r->newString(doc->referrer)) : fromPtr(TAG_STR, r->emptyStr);
     }, "__brwsr_referrer"));
+    // document.write() and createContextualFragment() parse like innerHTML, but their scripts run
     set_hook(b, rt, "__brwsr_write_markup", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         const Node* root = br && argc > 1 ? unwrap_node(r, a[0]) : nullptr;

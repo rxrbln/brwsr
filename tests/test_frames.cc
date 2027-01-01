@@ -1092,6 +1092,27 @@ void test_nested_frames() {
     }
 }
 
+// HTML 8.4.3: what a script writes comes right after it, and written scripts run before the rest of the markup
+void test_document_write() {
+    const std::string code = R"HTML(<p>1</p><script id=s1>const say = t => top.postMessage(t, '*'); const shown = () => [...document.body.querySelectorAll('p, b')].map(e => e.textContent).join('');
+        document.write('<b>2</b><script>var early = document.currentScript.parentNode.localName; document.write("<b>3</b>")</scr' + 'ipt><b>4</b>');
+        say('inline ' + early + ' ' + document.currentScript.id);
+        document.write('<script src="data:text/javascript,say(%22external %22 %2B typeof late %2B typeof after); document.write(%22%3Cb%3E6%3C/b%3E%22)"></scr' + 'ipt><script>var late = 1</scr' + 'ipt><b>', '7</b>');
+        document.writeln('<b>8</b>'); say('late ' + typeof late);</script><p>9</p><script>var after = 1; say('rest ' + typeof late + ' ' + shown())</script>
+        <script async src="data:text/javascript,document.write('<b>async</b>')"></script><script>onload = () => say('loaded ' + shown())</script>)HTML";
+    const std::string want = "inline body s1|late undefined|external undefinedundefined|rest number 12346789|loaded 12346789";
+    for (const char* kind : {"page", "same", "sandboxed", "own"}) {
+        const std::string head = "<script>var got = []; onmessage = e => got.push(e.data)</script>";
+        const std::string_view k = kind;
+        Framed p(head + (k == "page" ? code : k == "same" ? Framed::box("f", "", code) : k == "own" ? Framed::data_box("f", code) : Framed::box("f", "sandbox=allow-scripts", code)));
+        p.settle(20);
+        std::string got = p.eval("got.join('|')");
+        got.erase(std::remove(got.begin(), got.end(), '\n'), got.end());
+        if (got != want) std::fprintf(stderr, "  %s\n", kind);
+        CHECK(p.expect(got, want));
+    }
+}
+
 void test_frame_window_proxy() {
     Framed p("<iframe name=plain id=plain></iframe>" + Framed::box("x", "name=boxed sandbox=allow-scripts", "<iframe name=kid></iframe><script>var secret = 1</script>") +
              Framed::box("y", "name=other sandbox=allow-scripts", "<script>var second = 1</script>"));
@@ -1684,6 +1705,7 @@ void run_frame_tests() {
     test_frame_windows();
     test_ancestor_origins();
     test_nested_frames();
+    test_document_write();
     test_filled_blank_frames();
     test_frame_messages();
     test_frame_drag();

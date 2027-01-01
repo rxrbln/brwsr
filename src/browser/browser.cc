@@ -5097,15 +5097,12 @@ bool Browser::run_inline_script(Node* script) {
     if (trim_view(code).empty()) return true;
     if (!script_allowed(*script, {}, code)) return true;
     std::string err;
-    bool ok;
+    const std::string url = frame ? shown->url.str() : std::string(); // the script can remove the frame
     const NodeRef around = _js.current_script();
     const LoadingNodes outer(*this);
     if (around) _loading_nodes.push_back(around->id);
     _js.set_current_script(script);
-    if (frame) {
-        const std::string url = shown->url.str(); // the script can remove the frame
-        ok = _js.eval_in_iframe(frame, code, url, &err);
-    } else ok = _js.eval(code, nullptr, &err, "<inline>");
+    const bool ok = frame ? _js.eval_in_iframe(frame, code, url, &err) : _js.eval(code, nullptr, &err, "<inline>");
     _js.set_current_script(around);
     if (!ok && !err.empty()) {
         if (!frame) script_failed("<inline>", err, false);
