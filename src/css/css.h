@@ -323,6 +323,7 @@ enum class PseudoElement : uint8_t {
     Before,
     After,
     Placeholder,
+    FirstLetter,
     Scrollbar, // ::-webkit-scrollbar
     Slotted,
     Other,

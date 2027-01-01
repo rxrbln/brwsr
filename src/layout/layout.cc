@@ -483,8 +483,6 @@ struct DeferredOof {
 struct PendingOof {
     LayoutBox*           parent_box = nullptr;
     const Node*          node = nullptr;
-    const ComputedStyle* pseudo_style = nullptr;
-    uint32_t             pseudo_ord = 0;
     float                static_dx = 0.0f;
     float                static_dy = 0.0f;
 };
@@ -679,7 +677,7 @@ struct LayoutCtx {
     }
 
     uint32_t order_of(const Node* n) const {
-        if (const StandIn* s = stand_in(n)) return s->after ? end_order_of(s->owner) : order_of(s->owner);
+        if (const StandIn* s = stand_in(n)) return s->which == StandIn::After ? end_order_of(s->owner) : order_of(s->owner);
         return n ? dom_order.get(n->id) : 0u;
     }
 
@@ -704,15 +702,15 @@ struct LayoutCtx {
         return s ? s->style : kDefault;
     }
 
-    // ::before and ::after of a flex or grid container are items: nodes that stand for them during layout
+    // Nodes that stand for the boxes of ::before and ::after during layout
     struct StandIn {
         std::unique_ptr<Node> node{}; // empty if it is inside of another one
         ComputedStyle style{};
         const Node* owner = nullptr;
-        bool after = false;
+        enum Which : uint8_t { Before, After, Letter } which = Before;
     };
     mutable std::unordered_map<const Node*, StandIn> stand_ins{};
-    mutable std::unordered_map<const Node*, const Node*> stand_in_of[2]{}; // [after]
+    mutable std::unordered_map<const Node*, const Node*> stand_in_of[3]{}; // [which]
 
     const StandIn* stand_in(const Node* n) const {
         if (stand_ins.empty() || !n) return nullptr;
@@ -720,13 +718,14 @@ struct LayoutCtx {
         return it != stand_ins.end() ? &it->second : nullptr;
     }
 
-    const Node* make_stand_in(const Node* owner, const ComputedStyle& pst, bool after) const {
-        const Node*& made = stand_in_of[after][owner];
+    // `item`: of a flex or grid container
+    const Node* stand_in_for(const Node* owner, const ComputedStyle& pst, StandIn::Which which, bool item, std::string_view content) const {
+        const Node*& made = stand_in_of[which][owner];
         if (made) return made;
         StandIn s;
         s.node = std::make_unique<Node>();
         s.node->type = NodeType::Element;
-        s.node->tag = after ? "::after" : "::before";
+        s.node->tag = which == StandIn::After ? "::after" : which == StandIn::Before ? "::before" : "::first-letter";
         s.node->parent = const_cast<Node*>(owner);
         auto add = [&](NodeType type) -> Node& {
             auto n = std::make_unique<Node>();
@@ -735,8 +734,8 @@ struct LayoutCtx {
             s.node->children.push_back(std::move(n));
             return *s.node->children.back();
         };
-        if (!pst.content_parts) {
-            if (!pst.content.empty()) add(NodeType::Text).text = pst.content;
+        if (!pst.content_parts || which == StandIn::Letter) {
+            if (!content.empty()) add(NodeType::Text).text = content;
         } else for (const auto& part : *pst.content_parts) {
             if (part.url.empty()) {
                 add(NodeType::Text).text = part.text;
@@ -749,23 +748,27 @@ struct LayoutCtx {
                 in.style.visible = pst.visible;
                 in.style.color = pst.color;
                 in.owner = owner;
-                in.after = after;
+                in.which = which;
                 stand_ins.emplace(&img, std::move(in));
             }
         }
         s.style = pst;
-        s.style.display = block_display(pst.display);
+        if (item) s.style.float_mode = FloatMode::None;
+        if (item || is_out_of_flow(pst) || pst.float_mode != FloatMode::None) s.style.display = block_display(pst.display);
         s.owner = owner;
-        s.after = after;
+        s.which = which;
         made = s.node.get();
         stand_ins.emplace(made, std::move(s));
         return made;
+    }
+    const Node* stand_in_for(const Node* owner, const ComputedStyle& pst, bool after, bool item) const {
+        return stand_in_for(owner, pst, after ? StandIn::After : StandIn::Before, item, pst.content);
     }
 
     bool is_after(const Node* owner, const ComputedStyle& pst) const { return style_of(owner).after_style.get() == &pst; }
 
     void add_stand_in(const Node* owner, const ComputedStyle* pst, bool after, std::vector<const Node*>& out) const {
-        if (pst && pst->has_content && !is_out_of_flow(*pst)) out.push_back(make_stand_in(owner, *pst, after));
+        if (pst && pst->has_content && !is_out_of_flow(*pst)) out.push_back(stand_in_for(owner, *pst, after, true));
     }
 
     static Display block_display(Display d) {
@@ -802,6 +805,7 @@ struct LayoutCtx {
     const TextLines& lines_of(const Node* n, const ComputedStyle* pseudo) {
         const void* key = pseudo ? static_cast<const void*>(pseudo) : n;
         if (auto it = text_lines_of.find(key); it != text_lines_of.end()) return it->second;
+        if (const StandIn* s = pseudo ? nullptr : stand_in(n)) return text_lines_of.emplace(key, text_lines(styles, s->owner, &s->style)).first->second;
         return text_lines_of.emplace(key, text_lines(styles, n, pseudo)).first->second;
     }
 
@@ -1345,16 +1349,15 @@ struct LayoutCtx {
     }
 
     bool is_inline_content(const std::shared_ptr<ComputedStyle>& pst) const {
-        return pst && pst->has_content && pst->display != Display::None && !is_out_of_flow(*pst) && !is_floating(*pst) && !is_block_level(pst->display);
+        return pst && pst->has_content && pst->display != Display::None && !is_out_of_flow(*pst) && pst->float_mode == FloatMode::None && !is_block_level(pst->display);
     }
 
     bool is_block_content(const std::shared_ptr<ComputedStyle>& pst) const {
-        return pst && !is_out_of_flow(*pst) && !is_floating(*pst) && is_block_level(pst->display);
+        return pst && pst->has_content && !is_out_of_flow(*pst) && pst->float_mode == FloatMode::None && is_block_level(pst->display);
     }
 
-    static bool is_floating(const ComputedStyle& st) { return st.float_mode != FloatMode::None; }
     bool is_float_content(const std::shared_ptr<ComputedStyle>& pst) const {
-        return pst && pst->has_content && pst->display != Display::None && !is_out_of_flow(*pst) && is_floating(*pst);
+        return pst && pst->has_content && pst->display != Display::None && !is_out_of_flow(*pst) && pst->float_mode != FloatMode::None;
     }
 
     bool is_oof_content(const std::shared_ptr<ComputedStyle>& pst) const {
@@ -1381,13 +1384,13 @@ struct LayoutCtx {
             add(InlinePiece::Kind::Oof);
             return;
         }
-        if (is_floating(pst) && float_sink && &float_sink->pieces == &out) {
-            float_sink->place_float(make_stand_in(owner, pst, after));
+        if (pst.float_mode != FloatMode::None) {
+            if (float_sink && &float_sink->pieces == &out) float_sink->place_float(stand_in_for(owner, pst, after, false));
             return;
         }
         if (pst.vertical_align == VerticalAlign::Top || pst.vertical_align == VerticalAlign::Bottom) valign = pst.vertical_align;
         if (pst.display != Display::Inline) {
-            if (auto pb = layout_pseudo_box(owner, pst, avail_w, containing_h, 0.0f, 0.0f, after ? end_order_of(owner) : order_of(owner))) {
+            if (auto pb = layout_pseudo_box(owner, pst, avail_w, containing_h, 0.0f, 0.0f)) {
                 const float above = box_baseline(*pb, true);
                 shift += baseline_shift(pst, parent, above, pb->border_box.h + pb->mar_t + pb->mar_b - above);
                 InlinePiece& p = add(InlinePiece::Kind::Box);
@@ -1406,7 +1409,7 @@ struct LayoutCtx {
             if (std::string txt = inline_text(text, pst, out); !txt.empty()) add(InlinePiece::Kind::Text).text = std::move(txt);
         };
         if (!pst.content_parts) add_text(pst.content);
-        else for (const auto& part : make_stand_in(owner, pst, after)->children) {
+        else for (const auto& part : stand_in_for(owner, pst, after, false)->children) {
             if (part->is_text()) {
                 add_text(part->text);
             } else if (auto img = layout_element(part.get(), avail_w, containing_h, 0.0f, 0.0f, true)) {
@@ -1416,6 +1419,21 @@ struct LayoutCtx {
             }
         }
         if (edges) add(InlinePiece::Kind::Close).w = right;
+    }
+
+    // CSS Pseudo 4 2.2: ::first-letter for the next text, and the element that it belongs to
+    const ComputedStyle* first_letter = nullptr;
+    const Node* first_letter_of = nullptr;
+
+    // With the punctuation before and after it
+    static size_t end_of_first_letter(std::string_view text, size_t at) {
+        for (bool found = false; at < text.size();) {
+            const auto word = word_at(text, at);
+            if (is_ascii_space(text[at]) || (word.letters && found)) break;
+            found = found || word.letters;
+            at = word.letters ? next_grapheme(text, at) : word.to;
+        }
+        return at;
     }
 
     // Places the floats that are found in inline elements while the pieces of their block are collected
@@ -1444,7 +1462,26 @@ struct LayoutCtx {
             const Node* pnode = node->parent ? node->parent : node;
             const auto& pst = style_of(pnode);
             if (pst.display == Display::None || node->text.empty()) return;
-            if (std::string txt = inline_text(node->text, pst, out); !txt.empty()) add(InlinePiece::Kind::Text, pnode, pst).text = std::move(txt);
+            std::string txt = inline_text(node->text, pst, out);
+            if (first_letter && !trim_view(txt).empty()) {
+                const ComputedStyle& letter = *std::exchange(first_letter, nullptr);
+                const size_t from = txt.find_first_not_of(" \t\n\f\r"), to = end_of_first_letter(txt, from);
+                if (letter.float_mode != FloatMode::None && float_sink && &float_sink->pieces == &out) {
+                    float_sink->place_float(stand_in_for(first_letter_of, letter, StandIn::Letter, false, txt.substr(from, to - from)));
+                } else {
+                    const float left = inline_edge(letter, true, avail_w), right = inline_edge(letter, false, avail_w);
+                    const bool edges = needs_inline_box(letter) || left != 0.0f || right != 0.0f;
+                    float up = 0.0f, down = 0.0f;
+                    text_extent(letter, up, down);
+                    const size_t begin = out.size();
+                    if (edges) add(InlinePiece::Kind::Open, pnode, letter).w = left;
+                    add(InlinePiece::Kind::Text, pnode, letter).text = txt.substr(from, to - from);
+                    if (edges) add(InlinePiece::Kind::Close, pnode, letter).w = right;
+                    for (size_t i = begin; i < out.size(); ++i) out[i].shift += baseline_shift(letter, pst, up, down);
+                }
+                txt.erase(0, to);
+            }
+            if (!txt.empty()) add(InlinePiece::Kind::Text, pnode, pst).text = std::move(txt);
             return;
         }
         if (!node->is_element()) return;
@@ -2113,7 +2150,7 @@ struct LayoutCtx {
                         for (size_t i = open.size(); i-- > 0;) if (open[i].piece->pending) { list = open[i].piece->pending.get(); break; }
                     // A block starts below the line that it interrupts
                     const bool block = is_block_level(p.style->display), below = block && bl.has_content() && x > bl.lx;
-                    if (list) list->push_back({&into, p.pseudo ? nullptr : p.node, p.pseudo, p.after ? end_order_of(p.node) : order_of(p.node),
+                    if (list) list->push_back({&into, p.pseudo ? stand_in_for(p.node, *p.pseudo, p.after, false) : p.node,
                                                (block ? bl.lx : x) - into.content_box.x, (below ? y + line_h : y) - into.content_box.y});
                 } else if (it.is_text() && indent > -500.0f) {
                     it.run.rect = {x, top, it.w, it.above + it.below};
@@ -2685,9 +2722,9 @@ struct LayoutCtx {
         auto measure_pseudo = [&](const Node* owner, const ComputedStyle& pst) {
             if (pst.display == Display::Inline) {
                 cur_line_w += inline_edge(pst, true, inner_max) + inline_edge(pst, false, inner_max) + measure_words(pst.content, pst);
-                if (pst.content_parts) for (const auto& part : make_stand_in(owner, pst, is_after(owner, pst))->children)
+                if (pst.content_parts) for (const auto& part : stand_in_for(owner, pst, is_after(owner, pst), false)->children)
                     if (!part->is_text()) cur_line_w += compute_intrinsic_width(part.get(), inner_max);
-            } else if (auto pb = layout_pseudo_box(owner, pst, inner_max, -1.0f, 0.0f, 0.0f, 0)) {
+            } else if (auto pb = layout_pseudo_box(owner, pst, inner_max, -1.0f, 0.0f, 0.0f)) {
                 cur_line_w += pb->border_box.w + pb->mar_l + pb->mar_r;
             }
             end_space_w = -1.0f;
@@ -2696,7 +2733,7 @@ struct LayoutCtx {
         std::function<void(const Node*, int)> measure_rec;
         auto measure_generated = [&](const Node* owner, const std::shared_ptr<ComputedStyle>& pst) {
             if (is_inline_content(pst)) measure_pseudo(owner, *pst);
-            else if (pst && pst->has_content && (is_block_content(pst) || is_float_content(pst))) measure_rec(make_stand_in(owner, *pst, is_after(owner, *pst)), 1);
+            else if (pst && pst->has_content && (is_block_content(pst) || is_float_content(pst))) measure_rec(stand_in_for(owner, *pst, is_after(owner, *pst), false), 1);
         };
         measure_rec = [&](const Node* n, int d) {
             if (!n || d > 32) return;
@@ -4952,7 +4989,7 @@ struct LayoutCtx {
         return h;
     }
     __attribute__((noinline)) void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
-        if (is_inline_content(pst) || is_oof_content(pst) || is_float_content(pst)) batch.push_back({node, pst.get()});
+        if (is_inline_content(pst) || is_oof_content(pst)) batch.push_back({node, pst.get()});
     }
     // A control has its content in the middle of its height
     __attribute__((noinline)) void center_content(LayoutBox& box, float natural_h, std::vector<DeferredOof>& deferred) const {
@@ -5076,6 +5113,7 @@ struct LayoutCtx {
         // CSS 2.1 8.3.1: at the top of an open box all margins belong to the box, later ones wait for what follows
         MarginSet mar;
         bool at_top;
+        const ComputedStyle* outer_letter = nullptr;
 
         BlockFlow(LayoutCtx& c, LayoutBox& b, FloatList* shared, float ch)
             : ctx(c), box(b), child_ch(ch), floats(shared ? *shared : own_floats), cur_y(b.content_box.y),
@@ -5189,15 +5227,26 @@ struct LayoutCtx {
             at.cleared = at.top > hypo;
             return at;
         }
-        __attribute__((noinline)) void add_generated(const std::shared_ptr<ComputedStyle>& pst, uint32_t order) {
+        __attribute__((noinline)) void add_generated(const std::shared_ptr<ComputedStyle>& pst, bool after) {
+            if (ctx.is_float_content(pst)) return place_float(ctx.stand_in_for(box.node, *pst, after, false));
+            if (!ctx.is_block_content(pst)) return;
+            flush();
             const BlockPlace at = place(*pst, nullptr);
-            if (auto b = ctx.layout_pseudo_box(box.node, *pst, at.w, child_ch, at.x, at.top - at.own, order)) add_block(std::move(b), at);
+            if (auto b = ctx.layout_pseudo_box(box.node, *pst, at.w, child_ch, at.x, at.top - at.own)) add_block(std::move(b), at);
         }
 
         // Up to the first child: markers and ::before
         __attribute__((noinline)) void begin() {
             const Node* node = box.node;
             const ComputedStyle& st = style();
+            const bool block = st.display == Display::Block || st.display == Display::ListItem;
+            outer_letter = ctx.first_letter;
+            if (st.first_letter_style && st.display != Display::Inline) {
+                ctx.first_letter = st.first_letter_style.get();
+                ctx.first_letter_of = node;
+            } else if (!block || st.float_mode != FloatMode::None || ctx.is_out_of_flow(st)) {
+                ctx.first_letter = nullptr;
+            }
             if (st.list_style_inside) {
                 if (const ComputedStyle* marker = ctx.inside_marker(node)) batch.push_back({node, marker});
             } else if (st.display == Display::ListItem && st.list_style != ListStyle::None && st.float_mode == FloatMode::None) {
@@ -5213,7 +5262,7 @@ struct LayoutCtx {
                 bullet.visible = st.visible;
                 box.inline_runs.push_back(std::move(bullet));
             }
-            if (ctx.is_block_content(st.before_style)) add_generated(st.before_style, box.dom_order);
+            add_generated(st.before_style, false);
             ctx.push_generated(batch, node, st.before_style);
         }
 
@@ -5257,9 +5306,13 @@ struct LayoutCtx {
         // ::after, and the margins at the end; `open`: nothing keeps them inside
         __attribute__((noinline)) void end(bool open) {
             const ComputedStyle& st = style();
+            const bool floats_beside = ctx.is_float_content(st.after_style);
+            if (floats_beside) add_generated(st.after_style, true);
             ctx.push_generated(batch, box.node, st.after_style);
             flush();
-            if (ctx.is_block_content(st.after_style)) add_generated(st.after_style, ctx.end_order_of(box.node));
+            if (!floats_beside) add_generated(st.after_style, true);
+            if (st.first_letter_style) ctx.first_letter = nullptr;
+            else if (st.float_mode != FloatMode::None) ctx.first_letter = outer_letter;
             if (at_top) {
                 box.top_mar.add(mar);
                 box.collapses = open;
@@ -5290,128 +5343,93 @@ struct LayoutCtx {
             const float static_y = item.parent_box->content_box.y + item.static_dy;
 
             std::unique_ptr<LayoutBox> ob;
-            if (item.pseudo_style) {
-                const ComputedStyle& pst = *item.pseudo_style;
-                float tw = ref_w;
-                if (!pst.left.is_auto() && !pst.right.is_auto() && pst.width.is_auto())
-                    tw = std::max(0.0f, ref_w - len(pst.left, ref_w, pst.font_size) - len(pst.right, ref_w, pst.font_size));
-                ob = layout_pseudo_box(item.parent_box->node, pst, tw, ref_h, ref_x, ref_y, item.pseudo_ord);
-                if (!ob) continue;
-                if (!pst.top.is_auto() && !pst.bottom.is_auto() && pst.height.is_auto()) {
-                    float th = std::max(0.0f, ref_h - len(pst.top, ref_h, pst.font_size) - len(pst.bottom, ref_h, pst.font_size));
-                    float vpb = ob->pad_t + ob->pad_b + pst.border_top + pst.border_bottom;
-                    ob->border_box.h = th;
-                    ob->content_box.h = std::max(0.0f, th - vpb);
-                }
-                float nx = static_x + ob->mar_l, ny = static_y + ob->mar_t;
-                if (!pst.left.is_auto() && !pst.right.is_auto() && pst.margin.left.is_auto() && pst.margin.right.is_auto()) {
-                    float lpx = len(pst.left, ref_w, pst.font_size);
-                    float rpx = len(pst.right, ref_w, pst.font_size);
-                    nx = ref_x + lpx + std::max(0.0f, (ref_w - lpx - rpx - ob->border_box.w) * 0.5f);
-                } else if (!pst.left.is_auto()) {
-                    nx = ref_x + len(pst.left, ref_w, pst.font_size) + ob->mar_l;
-                } else if (!pst.right.is_auto()) {
-                    nx = ref_x + ref_w - len(pst.right, ref_w, pst.font_size) - ob->border_box.w - ob->mar_r;
-                }
-                if (!pst.top.is_auto() && !pst.bottom.is_auto() && pst.margin.top.is_auto() && pst.margin.bottom.is_auto()) {
-                    float tpx = len(pst.top, ref_h, pst.font_size);
-                    float bpx = len(pst.bottom, ref_h, pst.font_size);
-                    ny = ref_y + tpx + std::max(0.0f, (ref_h - tpx - bpx - ob->border_box.h) * 0.5f);
-                } else if (!pst.top.is_auto()) {
-                    ny = ref_y + len(pst.top, ref_h, pst.font_size) + ob->mar_t;
-                } else if (!pst.bottom.is_auto()) {
-                    ny = ref_y + ref_h - len(pst.bottom, ref_h, pst.font_size) - ob->border_box.h - ob->mar_b;
-                }
-                offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
-            } else {
-                const auto& ost = style_of(item.node);
-                // A replaced element keeps its own size between the insets (CSS 2.1 10.3.8 and 10.6.5)
-                const std::string& tag = item.node->tag;
-                const bool replaced = tag == "img" || tag == "video" || tag == "canvas" || tag == "iframe" || tag == "svg";
-                bool has_lr = !replaced && !ost.left.is_auto() && !ost.right.is_auto() && ost.width.is_auto();
-                bool has_tb = !replaced && !ost.top.is_auto() && !ost.bottom.is_auto() && ost.height.is_auto();
-                float target_w = ref_w;
-                if (has_lr) target_w = std::max(0.0f, ref_w - len(ost.left, ref_w, ost.font_size) - len(ost.right, ref_w, ost.font_size));
-                float target_h = ref_h;
-                if (has_tb) target_h = std::max(0.0f, ref_h - len(ost.top, ref_h, ost.font_size) - len(ost.bottom, ref_h, ost.font_size));
-                ob = layout_element_impl(item.node, ref_w, has_tb ? target_h : ref_h,
-                                         ref_x, ref_y, !has_lr && ost.width.is_auto(),
-                                         has_lr ? target_w : -1.0f,
-                                         has_tb ? target_h : -1.0f);
-                if (!ob) continue;
-                // CSS 2.1 §10.3.7 & §10.6.4 / CSS Position 3: when both insets on an axis are `auto`,
-                // both `position: absolute` and `position: fixed` use the box's static position.
-                float nx = static_x + ob->mar_l, ny = static_y + ob->mar_t;
+            const auto& ost = style_of(item.node);
+            // A replaced element keeps its own size between the insets (CSS 2.1 10.3.8 and 10.6.5)
+            const std::string& tag = item.node->tag;
+            const bool replaced = tag == "img" || tag == "video" || tag == "canvas" || tag == "iframe" || tag == "svg";
+            bool has_lr = !replaced && !ost.left.is_auto() && !ost.right.is_auto() && ost.width.is_auto();
+            bool has_tb = !replaced && !ost.top.is_auto() && !ost.bottom.is_auto() && ost.height.is_auto();
+            float target_w = ref_w;
+            if (has_lr) target_w = std::max(0.0f, ref_w - len(ost.left, ref_w, ost.font_size) - len(ost.right, ref_w, ost.font_size));
+            float target_h = ref_h;
+            if (has_tb) target_h = std::max(0.0f, ref_h - len(ost.top, ref_h, ost.font_size) - len(ost.bottom, ref_h, ost.font_size));
+            ob = layout_element_impl(item.node, ref_w, has_tb ? target_h : ref_h,
+                                     ref_x, ref_y, !has_lr && ost.width.is_auto(),
+                                     has_lr ? target_w : -1.0f,
+                                     has_tb ? target_h : -1.0f);
+            if (!ob) continue;
+            // CSS 2.1 §10.3.7 & §10.6.4 / CSS Position 3: when both insets on an axis are `auto`,
+            // both `position: absolute` and `position: fixed` use the box's static position.
+            float nx = static_x + ob->mar_l, ny = static_y + ob->mar_t;
 
-                // CSS Flexbox L1 §4.1: Static position of an out-of-flow child of a flex container
-                // respects justify-content (main axis) and align-items / align-self (cross axis) when insets are auto.
-                const LayoutBox& pbox = *item.parent_box;
-                const bool is_flex_parent = (pbox.style.display == Display::Flex || pbox.style.display == Display::InlineFlex);
-                const bool auto_x = ost.left.is_auto() && ost.right.is_auto();
-                const bool auto_y = ost.top.is_auto() && ost.bottom.is_auto();
-                if (is_flex_parent && (auto_x || auto_y)) {
-                    const bool is_row = (pbox.style.flex_dir == FlexDir::Row || pbox.style.flex_dir == FlexDir::RowReverse);
-                    const bool reversed = (pbox.style.flex_dir == FlexDir::RowReverse || pbox.style.flex_dir == FlexDir::ColumnReverse);
-                    const float ow = ob->border_box.w + ob->mar_l + ob->mar_r;
-                    const float oh = ob->border_box.h + ob->mar_t + ob->mar_b;
-                    const float main_avail = is_row ? pbox.content_box.w : pbox.content_box.h;
-                    const float cross_avail = is_row ? pbox.content_box.h : pbox.content_box.w;
-                    const float main_size = is_row ? ow : oh;
-                    const float cross_size = is_row ? oh : ow;
+            // CSS Flexbox L1 §4.1: Static position of an out-of-flow child of a flex container
+            // respects justify-content (main axis) and align-items / align-self (cross axis) when insets are auto.
+            const LayoutBox& pbox = *item.parent_box;
+            const bool is_flex_parent = (pbox.style.display == Display::Flex || pbox.style.display == Display::InlineFlex);
+            const bool auto_x = ost.left.is_auto() && ost.right.is_auto();
+            const bool auto_y = ost.top.is_auto() && ost.bottom.is_auto();
+            if (is_flex_parent && (auto_x || auto_y)) {
+                const bool is_row = (pbox.style.flex_dir == FlexDir::Row || pbox.style.flex_dir == FlexDir::RowReverse);
+                const bool reversed = (pbox.style.flex_dir == FlexDir::RowReverse || pbox.style.flex_dir == FlexDir::ColumnReverse);
+                const float ow = ob->border_box.w + ob->mar_l + ob->mar_r;
+                const float oh = ob->border_box.h + ob->mar_t + ob->mar_b;
+                const float main_avail = is_row ? pbox.content_box.w : pbox.content_box.h;
+                const float cross_avail = is_row ? pbox.content_box.h : pbox.content_box.w;
+                const float main_size = is_row ? ow : oh;
+                const float cross_size = is_row ? oh : ow;
 
-                    JustifyContent jc = pbox.style.justify_content == JustifyContent::Stretch ? JustifyContent::FlexStart : pbox.style.justify_content;
-                    if (reversed) {
-                        if (jc == JustifyContent::FlexStart || jc == JustifyContent::SpaceBetween) jc = JustifyContent::FlexEnd;
-                        else if (jc == JustifyContent::FlexEnd) jc = JustifyContent::FlexStart;
-                    }
-                    float main_off = 0.0f;
-                    if (jc == JustifyContent::Center || jc == JustifyContent::SpaceAround || jc == JustifyContent::SpaceEvenly)
-                        main_off = (main_avail - main_size) * 0.5f;
-                    else if (jc == JustifyContent::FlexEnd)
-                        main_off = main_avail - main_size;
-
-                    AlignItems al = (ost.align_self != AlignItems::Auto) ? ost.align_self : pbox.style.align_items;
-                    float cross_off = 0.0f;
-                    if (al == AlignItems::Center) cross_off = (cross_avail - cross_size) * 0.5f;
-                    else if (al == AlignItems::FlexEnd) cross_off = cross_avail - cross_size;
-
-                    if (auto_x) nx = pbox.content_box.x + (is_row ? main_off : cross_off) + ob->mar_l;
-                    if (auto_y) ny = pbox.content_box.y + (is_row ? cross_off : main_off) + ob->mar_t;
+                JustifyContent jc = pbox.style.justify_content == JustifyContent::Stretch ? JustifyContent::FlexStart : pbox.style.justify_content;
+                if (reversed) {
+                    if (jc == JustifyContent::FlexStart || jc == JustifyContent::SpaceBetween) jc = JustifyContent::FlexEnd;
+                    else if (jc == JustifyContent::FlexEnd) jc = JustifyContent::FlexStart;
                 }
+                float main_off = 0.0f;
+                if (jc == JustifyContent::Center || jc == JustifyContent::SpaceAround || jc == JustifyContent::SpaceEvenly)
+                    main_off = (main_avail - main_size) * 0.5f;
+                else if (jc == JustifyContent::FlexEnd)
+                    main_off = main_avail - main_size;
 
-                // CSS Grid 9: in a grid box as if it were the only item
-                if (pbox.style.display == Display::Grid || pbox.style.display == Display::InlineGrid) {
-                    auto shift = [](AlignItems self, AlignItems items, float space) {
-                        const AlignItems al = self != AlignItems::Auto ? self : items;
-                        return al == AlignItems::Center ? space * 0.5f : al == AlignItems::FlexEnd ? space : 0.0f;
-                    };
-                    Rect area = pbox.content_box;
-                    if (pbox.style.position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
-                        area = {area.x - pbox.pad_l, area.y - pbox.pad_t, area.w + pbox.pad_l + pbox.pad_r, area.h + pbox.pad_t + pbox.pad_b};
-                    if (auto_x) nx = area.x + ob->mar_l + shift(ost.justify_self, pbox.style.justify_items, area.w - ob->border_box.w - ob->mar_l - ob->mar_r);
-                    if (auto_y) ny = area.y + ob->mar_t + shift(ost.align_self, pbox.style.align_items, area.h - ob->border_box.h - ob->mar_t - ob->mar_b);
-                }
+                AlignItems al = (ost.align_self != AlignItems::Auto) ? ost.align_self : pbox.style.align_items;
+                float cross_off = 0.0f;
+                if (al == AlignItems::Center) cross_off = (cross_avail - cross_size) * 0.5f;
+                else if (al == AlignItems::FlexEnd) cross_off = cross_avail - cross_size;
 
-                if (!ost.left.is_auto() && !ost.right.is_auto() && ost.margin.left.is_auto() && ost.margin.right.is_auto()) {
-                    float lpx = len(ost.left, ref_w, ost.font_size);
-                    float rpx = len(ost.right, ref_w, ost.font_size);
-                    nx = ref_x + lpx + std::max(0.0f, (ref_w - lpx - rpx - ob->border_box.w) * 0.5f);
-                } else if (!ost.left.is_auto()) {
-                    nx = ref_x + len(ost.left, ref_w, ost.font_size) + ob->mar_l;
-                } else if (!ost.right.is_auto()) {
-                    nx = ref_x + ref_w - len(ost.right, ref_w, ost.font_size) - ob->border_box.w - ob->mar_r;
-                }
-                if (!ost.top.is_auto() && !ost.bottom.is_auto() && ost.margin.top.is_auto() && ost.margin.bottom.is_auto()) {
-                    float tpx = len(ost.top, ref_h, ost.font_size);
-                    float bpx = len(ost.bottom, ref_h, ost.font_size);
-                    ny = ref_y + tpx + std::max(0.0f, (ref_h - tpx - bpx - ob->border_box.h) * 0.5f);
-                } else if (!ost.top.is_auto()) {
-                    ny = ref_y + len(ost.top, ref_h, ost.font_size) + ob->mar_t;
-                } else if (!ost.bottom.is_auto()) {
-                    ny = ref_y + ref_h - len(ost.bottom, ref_h, ost.font_size) - ob->border_box.h - ob->mar_b;
-                }
-                offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
+                if (auto_x) nx = pbox.content_box.x + (is_row ? main_off : cross_off) + ob->mar_l;
+                if (auto_y) ny = pbox.content_box.y + (is_row ? cross_off : main_off) + ob->mar_t;
             }
+
+            // CSS Grid 9: in a grid box as if it were the only item
+            if (pbox.style.display == Display::Grid || pbox.style.display == Display::InlineGrid) {
+                auto shift = [](AlignItems self, AlignItems items, float space) {
+                    const AlignItems al = self != AlignItems::Auto ? self : items;
+                    return al == AlignItems::Center ? space * 0.5f : al == AlignItems::FlexEnd ? space : 0.0f;
+                };
+                Rect area = pbox.content_box;
+                if (pbox.style.position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
+                    area = {area.x - pbox.pad_l, area.y - pbox.pad_t, area.w + pbox.pad_l + pbox.pad_r, area.h + pbox.pad_t + pbox.pad_b};
+                if (auto_x) nx = area.x + ob->mar_l + shift(ost.justify_self, pbox.style.justify_items, area.w - ob->border_box.w - ob->mar_l - ob->mar_r);
+                if (auto_y) ny = area.y + ob->mar_t + shift(ost.align_self, pbox.style.align_items, area.h - ob->border_box.h - ob->mar_t - ob->mar_b);
+            }
+
+            if (!ost.left.is_auto() && !ost.right.is_auto() && ost.margin.left.is_auto() && ost.margin.right.is_auto()) {
+                float lpx = len(ost.left, ref_w, ost.font_size);
+                float rpx = len(ost.right, ref_w, ost.font_size);
+                nx = ref_x + lpx + std::max(0.0f, (ref_w - lpx - rpx - ob->border_box.w) * 0.5f);
+            } else if (!ost.left.is_auto()) {
+                nx = ref_x + len(ost.left, ref_w, ost.font_size) + ob->mar_l;
+            } else if (!ost.right.is_auto()) {
+                nx = ref_x + ref_w - len(ost.right, ref_w, ost.font_size) - ob->border_box.w - ob->mar_r;
+            }
+            if (!ost.top.is_auto() && !ost.bottom.is_auto() && ost.margin.top.is_auto() && ost.margin.bottom.is_auto()) {
+                float tpx = len(ost.top, ref_h, ost.font_size);
+                float bpx = len(ost.bottom, ref_h, ost.font_size);
+                ny = ref_y + tpx + std::max(0.0f, (ref_h - tpx - bpx - ob->border_box.h) * 0.5f);
+            } else if (!ost.top.is_auto()) {
+                ny = ref_y + len(ost.top, ref_h, ost.font_size) + ob->mar_t;
+            } else if (!ost.bottom.is_auto()) {
+                ny = ref_y + ref_h - len(ost.bottom, ref_h, ost.font_size) - ob->border_box.h - ob->mar_b;
+            }
+            offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
 
             item.parent_box->children.push_back(std::move(ob));
             if (std::find(touched.begin(), touched.end(), item.parent_box) == touched.end())
@@ -5435,52 +5453,10 @@ struct LayoutCtx {
         return layout_element_impl(node, containing_w, containing_h, x, y, shrink_to_fit, -1.0f);
     }
 
-    std::unique_ptr<LayoutBox> layout_pseudo_box(const Node* owner, const ComputedStyle& pst,
-                                                 float containing_w, float containing_h,
-                                                 float x, float y, uint32_t ord) {
+    std::unique_ptr<LayoutBox> layout_pseudo_box(const Node* owner, const ComputedStyle& pst, float containing_w, float containing_h, float x, float y) {
         if (pst.display == Display::None || !pst.has_content) return nullptr;
-        const bool stretched = is_out_of_flow(pst) && !pst.left.is_auto() && !pst.right.is_auto();
-        const bool fill = stretched || (is_block_level(pst.display) && !is_out_of_flow(pst) && pst.float_mode == FloatMode::None);
-        if (pst.content_parts || !pst.content.empty()) {
-            auto b = layout_element(make_stand_in(owner, pst, is_after(owner, pst)), containing_w, containing_h, x, y, !fill);
-            if (b) b->dom_order = ord;
-            return b;
-        }
-        auto pb = std::make_unique<LayoutBox>();
-        pb->node = owner;
-        pb->style = pst;
-        pb->dom_order = ord;
-        resolve_edges(*pb, containing_w);
-        const float hpb = pb->pad_l + pb->pad_r + pst.border_left + pst.border_right;
-        const float vpb = pb->pad_t + pb->pad_b + pst.border_top + pst.border_bottom;
-
-        float bw = 0.0f;
-        if (!pst.width.is_auto() && !pst.width.is_intrinsic()) {
-            float w = len(pst.width, containing_w, pst.font_size);
-            bw = (pst.box_sizing == BoxSizing::BorderBox) ? w : (w + hpb);
-        } else {
-            bw = fill ? std::max(0.0f, containing_w - pb->mar_l - pb->mar_r) : hpb;
-        }
-        float cw = std::max(0.0f, bw - hpb);
-        float bx = x + pb->mar_l;
-        float by = y + pb->mar_t;
-        float cx = bx + pst.border_left + pb->pad_l;
-        float cy = by + pst.border_top + pb->pad_t;
-
-        float ch = 0.0f;
-        if (has_definite_h(pst.height, containing_h)) {
-            float h = len(pst.height, std::max(0.0f, containing_h), pst.font_size);
-            ch = (pst.box_sizing == BoxSizing::BorderBox) ? std::max(0.0f, h - vpb) : h;
-        }
-        if (has_definite_h(pst.min_height, containing_h)) {
-            float mh = len(pst.min_height, std::max(0.0f, containing_h), pst.font_size);
-            if (pst.box_sizing == BoxSizing::BorderBox) mh = std::max(0.0f, mh - vpb);
-            ch = std::max(ch, mh);
-        }
-        pb->border_box = {bx, by, bw, ch + vpb};
-        pb->content_box = {cx, cy, cw, ch};
-        pb->collapses = pst.display == Display::Block && ch + vpb == 0.0f;
-        return pb;
+        const bool after = style_of(owner).after_style.get() == &pst;
+        return layout_element(stand_in_for(owner, pst, after, false), containing_w, containing_h, x, y, !is_block_level(pst.display));
     }
 
     std::unique_ptr<LayoutBox> layout_element_impl(const Node* node, float containing_w, float containing_h, float x, float y,
@@ -6253,16 +6229,16 @@ struct LayoutCtx {
         // true containing block's pending list (this box if positioned, else nearest positioned ancestor).
         for (const DeferredOof& oof : deferred_out_of_flow) {
             const auto& ost = style_of(oof.node);
-            PendingOof entry{box.get(), oof.node, nullptr, 0u, oof.static_dx, oof.static_dy};
+            PendingOof entry{box.get(), oof.node, oof.static_dx, oof.static_dy};
             if (ost.position == Position::Fixed) {
                 if (cur_pending_fixed) cur_pending_fixed->push_back(entry);
             } else {
                 if (cur_pending_abs) cur_pending_abs->push_back(entry);
             }
         }
-        auto enqueue_oof_pseudo = [&](const std::shared_ptr<ComputedStyle>& pst, uint32_t ord) NOINLINE_LAMBDA {
+        auto enqueue_oof_pseudo = [&](const std::shared_ptr<ComputedStyle>& pst, bool after) NOINLINE_LAMBDA {
             if (!pst || !is_out_of_flow(*pst) || !pst->has_content) return;
-            PendingOof entry{box.get(), nullptr, pst.get(), ord, 0.0f, 0.0f};
+            PendingOof entry{box.get(), stand_in_for(node, *pst, after, false), 0.0f, 0.0f};
             if (pst->position == Position::Fixed) {
                 if (cur_pending_fixed) cur_pending_fixed->push_back(entry);
             } else {
@@ -6270,8 +6246,8 @@ struct LayoutCtx {
             }
         };
         if (!pseudos_placed) {
-            enqueue_oof_pseudo(st.before_style, box->dom_order);
-            enqueue_oof_pseudo(st.after_style, end_order_of(node));
+            enqueue_oof_pseudo(st.before_style, false);
+            enqueue_oof_pseudo(st.after_style, true);
         }
 
         cur_pending_abs = saved_pending_abs;

@@ -698,7 +698,7 @@ struct ComputedStyle {
     // Generated pseudo-element styles (::before / ::after when content is set)
     std::shared_ptr<ComputedStyle> before_style;
     std::shared_ptr<ComputedStyle> after_style;
-    std::shared_ptr<ComputedStyle> placeholder_style; // when a rule is for it
+    std::shared_ptr<ComputedStyle> placeholder_style, first_letter_style; // when a rule is for it
 
     ScrollbarWidth scrollbar_width = ScrollbarWidth::Auto;
     bool scrollbar_hidden = false; // by ::-webkit-scrollbar

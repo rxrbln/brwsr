@@ -3420,6 +3420,58 @@ void test_placeholder_and_scrollbars() {
     CHECK(b.js_engine().eval("[...document.querySelectorAll('div')].map(d => getComputedStyle(d).scrollbarWidth).join() + CSS.supports('scrollbar-width: wide') + CSS.supports('selector(::-webkit-scrollbar)')", &r, &e) && r == "none,auto,auto,thin,autofalsetrue");
 }
 
+// CSS Pseudo 4 2.2: numbers of the reference engine
+void test_first_letter() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/20px monospace}p,div{margin:0;width:200px}.a::first-letter{font-size:40px;line-height:40px}.b::first-letter{float:left;font-size:60px;line-height:40px;padding-right:8px}
+        .c::first-letter{color:red;margin-left:12px}.d:first-letter{text-transform:uppercase}</style>
+        <p class=a>Once <b>x</b></p><p class=b>It was <b>x</b> a b c d e f g h</p><div class=c><p>
+ “Who”<b>x</b></p>yy</div><p class=d><i>so</i><b>x</b></p><div class=a><p><b></b></p></div><p>Or <b>x</b></p>)_", Url::parse("https://letter.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval("[...document.querySelectorAll('p,b')].map(e=>{const r=e.getBoundingClientRect();return e.tagName+[r.x,r.y,r.height].map(Math.round)}).join(' ')", &r, &e);
+    const char* const want = "P0,0,40 B72,15,24 P0,40,40 B116,38,24 P0,80,20 B72,78,24 P0,120,20 B24,118,24 P0,140,0 B0,140,0 P0,140,20 B36,138,24";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", r.c_str(), want);
+    std::string red;
+    const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+        for (const auto& run : box.inline_runs) if (run.color == Color::rgb(255, 0, 0)) red += run.text + "|";
+        for (const auto& ch : box.children) walk(*ch);
+    };
+    walk(*b.layout_root());
+    CHECK(red == "\xe2\x80\x9cW|");
+}
+
+// ::before and ::after have every kind of layout that elements have; numbers of the reference engine
+void test_generated_layout() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/20px monospace}div{position:relative;width:200px;overflow:hidden}
+.a::before{background:red;content:"";position:absolute;width:100%;height:10px;max-width:50%}.b::before{background:red;content:"";display:block;width:100%;max-width:40px;height:30px;max-height:12px}
+.c::before{background:red;content:"ab";display:inline-block;width:100px;text-align:center}.d::before{background:red;content:"ab";display:flex;width:100px;height:40px;align-items:center;justify-content:center}
+.e::before{background:red;content:"";float:left;width:30px;height:30px}.f::after{background:red;content:"";float:right;width:30px;height:15px}.g::before,.g::after{background:red;content:" ";display:table}.g::after{clear:both}
+.h::before{background:red;content:"aa bb cc dd ee ff gg hh";display:block}.i::after{background:red;content:"";display:inline-block;width:10px;height:10px;position:relative;left:5px;top:3px}
+.j::before{background:red;content:"";display:block;aspect-ratio:2;width:50%}.k::after{background:red;content:"a b";position:absolute;right:0;top:0;padding:0 5px}.l{display:flex;justify-content:center;height:40px;align-items:center}.l::before{background:red;content:"";position:absolute;width:20px;height:20px}
+.m::before{background:red;content:"x";position:absolute;inset:0;display:grid;place-items:center}.m{height:60px}.n::before{background:red;content:"a\A b";white-space:pre;display:inline-block}.o::before{background:red;content:"";display:inline-block;height:100%;vertical-align:middle}.o{height:60px}</style>
+<div class=a>x</div><div class=b>x</div><div class=c>x<b>x</b></div><div class=d>x</div><div class=e>x<b>x</b></div><div class=f>x</div><div class=g><b style="float:left">x</b></div><div class=h>x</div><div class=i>x<b>x</b></div><div class=j>x</div><div class=k>x</div><div class=l><b>x</b></div><div class=m>x</div><div class=n><b>x</b></div><div class=o><b>x</b></div>)_", Url::parse("https://generated.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval("[...document.querySelectorAll('div,b')].map(e=>{const r=e.getBoundingClientRect(),p=(e.closest('div')).getBoundingClientRect();return e.tagName=='DIV'?e.className+r.height:[r.x-p.x,r.y-p.y].map(Math.round)}).join(' ')", &r, &e);
+    const char* const want = "a20 b32 c20 112,-2 d60 e30 42,-2 f20 g20 0,0 h60 i20 12,-2 j70 k20 l40 94,10 m60 n40 12,18 o60 0,17";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", r.c_str(), want);
+    // Those out of flow: max-width, centred by the flex container, stretched between the insets
+    std::string red;
+    const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+        const Rect& at = box.border_box;
+        if (box.style.position == Position::Absolute && box.style.background == Color::rgb(255, 0, 0))
+            for (const float v : {at.x, at.w, at.h}) red += std::to_string(std::lround(v)) + " ";
+        for (const auto& ch : box.children) walk(*ch);
+    };
+    walk(*b.layout_root());
+    CHECK(red == "0 100 10 154 46 20 90 20 20 0 200 60 ");
+    if (red.find("90 20 20") == std::string::npos) std::fprintf(stderr, "  %s\n", red.c_str());
+}
+
 // CSS 2.1 9.4.3: position: relative moves a box from its place in every kind of layout; numbers of the reference engine
 void test_relative_places() {
     Browser b(1280, 744, true);
@@ -3898,6 +3950,8 @@ void run_css_tests() {
     test_element_from_point();
     test_hidden_computed_styles();
     test_placeholder_and_scrollbars();
+    test_first_letter();
+    test_generated_layout();
     test_relative_places();
     test_column_stretch();
     test_static_positions_and_svg();

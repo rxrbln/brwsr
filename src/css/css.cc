@@ -520,6 +520,8 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                 out.pseudo_element = PseudoElement::After;
             } else if (dbl && (pname == "placeholder" || pname == "-webkit-input-placeholder")) {
                 out.pseudo_element = PseudoElement::Placeholder;
+            } else if (pname == "first-letter") {
+                out.pseudo_element = PseudoElement::FirstLetter;
             } else if (dbl && pname == "-webkit-scrollbar") {
                 out.pseudo_element = PseudoElement::Scrollbar;
             } else if (dbl && pname.rfind("slotted(", 0) == 0) {
@@ -527,7 +529,7 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                 ParsedPseudo pp = parse_pseudo_entry(pname);
                 out.parsed_pseudos.push_back(std::move(pp));
                 out.pseudos.push_back(std::move(pname));
-            } else if (dbl || pname == "first-line" || pname == "first-letter") {
+            } else if (dbl || pname == "first-line") {
                 if (!is_pseudo_element_name(pname)) return false;
                 out.pseudo_element = PseudoElement::Other;
             } else {

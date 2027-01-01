@@ -5397,9 +5397,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (!inherit) s.min_width = s.min_height = Length::auto_len();
             s.custom_props = std::move(custom);
             s.direction = direction;
-            s.before_style = s.after_style = s.placeholder_style = nullptr;
+            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = nullptr;
             s.has_content = false;
             s.content.clear();
+            s.content_parts.reset();
         };
         const std::string_view all_reset = undo_reverted(matched);
         start_over(st, parent, all_reset);
@@ -5782,6 +5783,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 return ps;
             };
             if (node->tag == "input" || node->tag == "textarea") st.placeholder_style = build_pseudo(PseudoElement::Placeholder);
+            st.first_letter_style = build_pseudo(PseudoElement::FirstLetter);
             if (const auto bar = build_pseudo(PseudoElement::Scrollbar)) {
                 const auto none = [](const Length& l) { return !l.is_auto() && l.value == 0.0f; };
                 st.scrollbar_hidden = bar->display == Display::None || none(bar->width) || none(bar->height);
@@ -6668,6 +6670,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     if (same(a.before_style, b.before_style)) t.before_style = b.before_style;
     if (same(a.after_style, b.after_style)) t.after_style = b.after_style;
     if (same(a.placeholder_style, b.placeholder_style)) t.placeholder_style = b.placeholder_style;
+    if (same(a.first_letter_style, b.first_letter_style)) t.first_letter_style = b.first_letter_style;
     t.scrollbar_width = b.scrollbar_width;
     t.scrollbar_hidden = b.scrollbar_hidden;
     if (t == b) return StyleChange::None;
