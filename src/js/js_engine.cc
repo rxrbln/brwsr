@@ -9991,55 +9991,12 @@ R"JS(
     return new MediaQueryList(qs, m);
   };
 
-  // --- performance & PerformanceObserver ---
+  // --- performance: User Timing 3, Performance Timeline and Navigation Timing 2 ---
   const _perf = G.performance || { now() { return Date.now(); } };
   const _timeOrigin = Date.now() - _perf.now();
-  const _perfEntries = [];
-  _perf.timeOrigin = _timeOrigin;
-  _perf.mark = function(name, opts) {
-    const e = { name: String(name), entryType: 'mark', startTime: _perf.now(), duration: 0, detail: (opts && opts.detail !== undefined) ? opts.detail : null };
-    _perfEntries.push(e);
-    return e;
-  };
-  _perf.measure = function(name, startOrOpts, endMark) {
-    let start = 0, end = _perf.now();
-    if (typeof startOrOpts === 'string') {
-      for (let i = _perfEntries.length - 1; i >= 0; i--) {
-        if (_perfEntries[i].name === startOrOpts) { start = _perfEntries[i].startTime; break; }
-      }
-    } else if (startOrOpts && typeof startOrOpts === 'object') {
-      if (typeof startOrOpts.start === 'number') start = startOrOpts.start;
-      if (typeof startOrOpts.end === 'number') end = startOrOpts.end;
-    }
-    if (typeof endMark === 'string') {
-      for (let i = _perfEntries.length - 1; i >= 0; i--) {
-        if (_perfEntries[i].name === endMark) { end = _perfEntries[i].startTime; break; }
-      }
-    }
-    const e = { name: String(name), entryType: 'measure', startTime: start, duration: Math.max(0, end - start), detail: null };
-    _perfEntries.push(e);
-    return e;
-  };
-  _perf.clearMarks = function(name) {
-    for (let i = _perfEntries.length - 1; i >= 0; i--)
-      if (_perfEntries[i].entryType === 'mark' && (name === undefined || _perfEntries[i].name === name)) _perfEntries.splice(i, 1);
-  };
-  _perf.clearMeasures = function(name) {
-    for (let i = _perfEntries.length - 1; i >= 0; i--)
-      if (_perfEntries[i].entryType === 'measure' && (name === undefined || _perfEntries[i].name === name)) _perfEntries.splice(i, 1);
-  };
-  _perf.getEntries = function() { return _perfEntries.slice(); };
-  _perf.getEntriesByType = function(t) { return _perfEntries.filter(e => e.entryType === t); };
-  _perf.getEntriesByName = function(n, t) { return _perfEntries.filter(e => e.name === n && (t === undefined || e.entryType === t)); };
-  const _navStart = Math.floor(_timeOrigin);
-  _perf.timing = {
-    navigationStart: _navStart, fetchStart: _navStart, domainLookupStart: _navStart, domainLookupEnd: _navStart,
-    connectStart: _navStart, connectEnd: _navStart, requestStart: _navStart, responseStart: _navStart,
-    responseEnd: _navStart, domLoading: _navStart, domInteractive: _navStart,
-    domContentLoadedEventStart: _navStart, domContentLoadedEventEnd: _navStart, domComplete: _navStart,
-    loadEventStart: _navStart, loadEventEnd: _navStart
-  };
-  _perf.navigation = { type: 0, redirectCount: 0 };
+  const _perfNow = _perf.now.bind(_perf);
+  const _perfEntries = [], _perfObservers = new Set();
+  const _perfError = (name, text) => new G.DOMException(text, name);
   class PerformanceEntry {
     constructor(name, entryType, startTime, duration) {
       this.name = String(name || '');
@@ -10047,46 +10004,189 @@ R"JS(
       this.startTime = Number(startTime) || 0;
       this.duration = Number(duration) || 0;
     }
-    toJSON() {
-      return { name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration };
+    toJSON() { return Object.assign({}, this); }
+  }
+  // When a step of the load happened, in ms from the time origin; 0: not yet
+  const _pageSteps = { domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0, loadEventStart: 0, loadEventEnd: 0 };
+  const _beforePage = ['fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd'];
+  const _navTypes = ['navigate', 'reload', 'back_forward'];
+  let _navType = 0;
+  class PerformanceTiming {
+    toJSON() { const o = {}; for (const k in this) if (k !== 'toJSON') o[k] = this[k]; return o; }
+  }
+  const _atStep = (name, get) => Object.defineProperty(PerformanceTiming.prototype, name, { get, enumerable: true, configurable: true });
+  const _navStart = Math.floor(_timeOrigin);
+  for (const k of ['navigationStart', ..._beforePage, 'domLoading']) _atStep(k, () => _navStart);
+  for (const k of ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'secureConnectionStart']) _atStep(k, () => 0);
+  for (const k in _pageSteps) _atStep(k, () => _pageSteps[k] && Math.floor(_timeOrigin + _pageSteps[k]));
+  class PerformanceNavigation {
+    get type() { return _navType; }
+    get redirectCount() { return 0; }
+    toJSON() { return { type: _navType, redirectCount: 0 }; }
+  }
+  Object.assign(PerformanceNavigation, { TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 });
+
+  // A mark by its name, a step of PerformanceTiming, or a time
+  const _markTime = (mark) => {
+    if (typeof mark !== 'string') {
+      const t = Number(mark);
+      if (!isFinite(t)) throw new TypeError('The time is not a finite number.');
+      if (t < 0) throw new TypeError("'" + t + "' is a negative time.");
+      return t;
+    }
+    if (mark in PerformanceTiming.prototype && mark !== 'toJSON' && mark !== 'constructor') {
+      if (mark === 'navigationStart') return 0;
+      const t = _perf.timing[mark];
+      if (!t) throw _perfError('InvalidAccessError', "'" + mark + "' has not happened yet.");
+      return t - _navStart;
+    }
+    for (let i = _perfEntries.length - 1; i >= 0; i--) if (_perfEntries[i].entryType === 'mark' && _perfEntries[i].name === mark) return _perfEntries[i].startTime;
+    throw _perfError('SyntaxError', "The mark '" + mark + "' does not exist.");
+  };
+  const _detail = (o) => o && o.detail !== undefined && o.detail !== null ? G.structuredClone(o.detail) : null;
+  class PerformanceMark extends PerformanceEntry {
+    constructor(name, options) {
+      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
+      name = String(name);
+      if (name in PerformanceTiming.prototype && name !== 'toJSON' && name !== 'constructor') throw _perfError('SyntaxError', "'" + name + "' is a name of PerformanceTiming.");
+      super(name, 'mark', options && options.startTime !== undefined ? _markTime(Number(options.startTime)) : _perfNow(), 0);
+      this.detail = _detail(options);
     }
   }
-  class PerformanceMark extends PerformanceEntry {}
   class PerformanceMeasure extends PerformanceEntry {}
   class PerformanceResourceTiming extends PerformanceEntry {}
-  class PerformanceNavigationTiming extends PerformanceResourceTiming {}
-  class PerformanceObserverEntryList {
-    constructor(entries) { this._entries = Array.isArray(entries) ? entries.slice() : []; }
-    getEntries() { return this._entries.slice(); }
-    getEntriesByType(t) { return this._entries.filter(e => e && e.entryType === t); }
-    getEntriesByName(n, t) { return this._entries.filter(e => e && e.name === n && (t === undefined || e.entryType === t)); }
+  class PerformanceNavigationTiming extends PerformanceResourceTiming {
+    constructor() {
+      super(G.location ? String(G.location.href) : '', 'navigation', 0, 0);
+      Object.assign(this, { initiatorType: 'navigation', nextHopProtocol: '', workerStart: 0, redirectStart: 0, redirectEnd: 0, secureConnectionStart: 0, transferSize: 0,
+        encodedBodySize: 0, decodedBodySize: 0, serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[_navType], redirectCount: 0 });
+      for (const k of _beforePage) this[k] = 0; // all of it was over when the clock of the page started
+      Object.assign(this, _pageSteps);
+    }
   }
-  G.PerformanceEntry = PerformanceEntry;
-  G.PerformanceMark = PerformanceMark;
-  G.PerformanceMeasure = PerformanceMeasure;
-  G.PerformanceResourceTiming = PerformanceResourceTiming;
-  G.PerformanceNavigationTiming = PerformanceNavigationTiming;
-  G.PerformanceObserverEntryList = PerformanceObserverEntryList;
-
+  const _queueEntry = (entry) => {
+    for (const obs of _perfObservers) if (obs._types.has(entry.entryType)) obs._record(entry);
+  };
+  const _addEntry = (entry) => {
+    _perfEntries.push(entry);
+    _queueEntry(entry);
+    return entry;
+  };
+  let _navEntry = null;
+  const _navigation = () => {
+    if (!_navEntry) _perfEntries.unshift(_navEntry = new PerformanceNavigationTiming());
+    return _navEntry;
+  };
+  _H.__brwsr_page_step = function(name) {
+    const type = _navTypes.indexOf(name);
+    if (type >= 0) {
+      _navType = type;
+      return;
+    }
+    const entry = _navigation();
+    _pageSteps[name] = entry[name] = Math.max(_perfNow(), Number.MIN_VALUE);
+    if (name !== 'loadEventEnd') return;
+    entry.duration = entry.loadEventEnd;
+    _queueEntry(entry);
+  };
+  const _timeline = (fits) => {
+    _navigation();
+    return _perfEntries.filter(fits).sort((a, b) => a.startTime - b.startTime);
+  };
+  const _clearEntries = (type, name) => {
+    name = name === undefined ? undefined : String(name);
+    const keep = _perfEntries.filter((e) => e.entryType !== type || (name !== undefined && e.name !== name));
+    _perfEntries.length = 0;
+    for (const e of keep) _perfEntries.push(e);
+  };
   class Performance extends G.EventTarget {
-    getEntries() { return _perfEntries.slice(); }
-    getEntriesByType(t) { return _perfEntries.filter(e => e.entryType === t); }
-    getEntriesByName(n, t) { return _perfEntries.filter(e => e.name === n && (t === undefined || e.entryType === t)); }
+    get timing() { return _perfTiming; }
+    get navigation() { return _perfNavigation; }
+    getEntries() { return _timeline(() => true); }
+    getEntriesByType(t) { t = String(t); return _timeline((e) => e.entryType === t); }
+    getEntriesByName(n, t) { n = String(n); return _timeline((e) => e.name === n && (t === undefined || e.entryType === String(t))); }
+    mark(name, options) {
+      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
+      return _addEntry(new PerformanceMark(name, options));
+    }
+    measure(name, start, end) {
+      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
+      const o = start !== null && typeof start === 'object' ? start : null, has = (k) => o && o[k] !== undefined;
+      const options = has('start') || has('end') || has('duration') || has('detail');
+      if (options) {
+        if (end !== undefined) throw new TypeError('An end mark goes with a start mark only.');
+        if (!has('start') && !has('end')) throw new TypeError('A start or an end is needed.');
+        if (has('start') && has('end') && has('duration')) throw new TypeError('A start, an end and a duration do not go together.');
+      }
+      const to = end !== undefined ? _markTime(end) : options && has('end') ? _markTime(o.end)
+        : options && has('start') && has('duration') ? _markTime(o.start) + _markTime(Number(o.duration)) : _perfNow();
+      const from = options ? (has('start') ? _markTime(o.start) : has('duration') ? to - _markTime(Number(o.duration)) : 0)
+        : start !== undefined && start !== null && !o ? _markTime(start) : 0;
+      const entry = new PerformanceMeasure(name, 'measure', from, to - from);
+      entry.detail = options ? _detail(o) : null;
+      return _addEntry(entry);
+    }
+    clearMarks(name) { _clearEntries('mark', name); }
+    clearMeasures(name) { _clearEntries('measure', name); }
     setResourceTimingBufferSize() {}
     clearResourceTimings() {}
+    toJSON() { return { timeOrigin: this.timeOrigin, timing: _perfTiming.toJSON(), navigation: _perfNavigation.toJSON() }; }
   }
-  G.Performance = Performance;
+  const _perfTiming = new PerformanceTiming(), _perfNavigation = new PerformanceNavigation();
+  _perf.timeOrigin = _timeOrigin;
   Object.setPrototypeOf(_perf, Performance.prototype);
-  G.performance = _perf;
-
-  class PerformanceObserver {
-    constructor(cb) { this._cb = cb; }
-    observe() {}
-    disconnect() {}
-    takeRecords() { return []; }
+  class PerformanceObserverEntryList {
+    #entries;
+    constructor(entries) { this.#entries = entries; }
+    getEntries() { return this.#entries.slice(); }
+    getEntriesByType(t) { return this.#entries.filter((e) => e.entryType === String(t)); }
+    getEntriesByName(n, t) { return this.#entries.filter((e) => e.name === String(n) && (t === undefined || e.entryType === String(t))); }
   }
-  PerformanceObserver.supportedEntryTypes = ['mark', 'measure', 'resource', 'navigation'];
-  G.PerformanceObserver = PerformanceObserver;
+  const _observable = Object.freeze(['mark', 'measure', 'navigation']);
+  class PerformanceObserver {
+    #cb;
+    #records = [];
+    #waits = false;
+    #mode = '';
+    constructor(cb) {
+      if (typeof cb !== 'function') throw new TypeError('PerformanceObserver needs a callback function');
+      this.#cb = _bindContext(cb);
+      this._types = new Set();
+    }
+    static get supportedEntryTypes() { return _observable; }
+    _record(entry) {
+      this.#records.push(entry);
+      if (this.#waits) return;
+      this.#waits = true;
+      _sys.setTimeout(() => {
+        this.#waits = false;
+        const records = this.takeRecords();
+        if (records.length) this.#cb(new PerformanceObserverEntryList(records.sort((a, b) => a.startTime - b.startTime)), this, { droppedEntriesCount: 0 });
+      }, 0);
+    }
+    observe(options) {
+      const o = options || {}, many = o.entryTypes !== undefined, one = o.type !== undefined;
+      if (!many && !one) throw new TypeError("An observe() call needs 'entryTypes' or 'type'.");
+      if (many && (one || o.buffered !== undefined)) throw new TypeError("'entryTypes' does not go with other options.");
+      const mode = many ? 'many' : 'one';
+      if (this.#mode && this.#mode !== mode) throw _perfError('InvalidModificationError', "This observer was used with '" + (many ? 'type' : 'entryTypes') + "' before.");
+      this.#mode = mode;
+      const types = (many ? Array.from(o.entryTypes, String) : [String(o.type)]).filter((t) => _observable.includes(t));
+      if (types.length === 0) return;
+      if (many) this._types = new Set(types);
+      else this._types.add(types[0]);
+      _perfObservers.add(this);
+      if (one && o.buffered) for (const e of _timeline((e) => e.entryType === types[0] && (e !== _navEntry || e.loadEventEnd > 0))) this._record(e);
+    }
+    disconnect() {
+      _perfObservers.delete(this);
+      this._types.clear();
+      this.#records = [];
+    }
+    takeRecords() { return this.#records.splice(0); }
+  }
+  Object.assign(G, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceTiming, PerformanceNavigation,
+    PerformanceObserverEntryList, PerformanceObserver, Performance, performance: _perf });
 
   // Materialize & bind Web platform globals onto window/globalThis
   try {
@@ -27348,6 +27448,18 @@ bool JsEngine::dispatch_touch_event(std::string_view event_type, const DomTouchE
     });
 }
 
+void JsEngine::page_step(std::string_view step) {
+    host_call(_impl->runtimes.page(), 1000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_page_step"), JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 2};
+        rt.gcTop = &gf;
+        roots[1] = fromPtr(TAG_STR, rt.newString(step));
+        if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 1);
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
 bool JsEngine::dispatch_window_event(std::string_view event_type) {
     return host_call(_impl->runtimes.page(), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
         return fire_window_event(br, rt, event_type);
@@ -28159,6 +28271,7 @@ void JsEngine::begin_drag_session(const Node*, std::string_view, std::string_vie
 bool JsEngine::dispatch_drag_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
 void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
+void JsEngine::page_step(std::string_view) {}
 void JsEngine::tick_timers(double, int64_t, bool) {}
 void JsEngine::set_virtual_time(bool) {}
 void JsEngine::set_start_script(std::string) {}

@@ -348,6 +348,41 @@ void test_attribute_and_text_nodes() {
     CHECK(p.expect("try { t.splitText(9) } catch (e) { e.name }", "IndexSizeError"));
 }
 
+// The wanted values are those of Chromium
+void test_performance() {
+    static const char* const kCode = R"JS(var err = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } }, P = performance;
+var R = [
+ (() => { const m = P.mark('a', { startTime: 5, detail: { x: 1 } }); return [m instanceof PerformanceMark, m instanceof PerformanceEntry, m.name, m.entryType, m.startTime, m.duration, m.detail.x, P.mark('b').detail].join(); })(),
+ (() => { const m = P.measure('m', { start: 'a', end: 12, detail: 7 }); return [m instanceof PerformanceMeasure, m.startTime, m.duration, m.detail].join(); })(),
+ (() => { P.mark('a', { startTime: 20 }); return [P.measure('n', 'a').startTime, P.measure('o', { start: 3, duration: 4 }).duration, P.measure('q', { end: 9, duration: 4 }).startTime, P.measure('r').startTime].join(); })(),
+ [err(() => P.measure('m', 'none')), err(() => P.mark('x', { startTime: -1 })), err(() => P.mark('loadEventEnd')), err(() => P.measure('m', 'loadEventEnd')), err(() => P.measure('m', { detail: 1 })), err(() => P.measure('m', { start: 1 }, 'a')), err(() => P.measure('m', { start: 1, end: 2, duration: 1 })), err(() => P.mark())].join(),
+ P.getEntriesByType('mark').slice(0, 2).map((e) => e.name + e.startTime).join() + '|' + P.getEntriesByName('a').length + '|' + P.getEntriesByName('a', 'measure').length,
+ (() => { P.clearMarks('a'); P.clearMeasures(); return P.getEntriesByType('mark').map((e) => e.name).join() + P.getEntriesByType('measure').length; })(),
+ (() => { const n = P.getEntriesByType('navigation'); return [n.length, n[0] instanceof PerformanceNavigationTiming, n[0].type, n[0].initiatorType, n[0].startTime, n[0].duration, n[0].loadEventEnd, n[0].name === location.href, P.timing.loadEventEnd, P.navigation.type].join(); })(),
+ [err(() => new PerformanceObserver()), err(() => new PerformanceObserver(() => 0).observe()), err(() => new PerformanceObserver(() => 0).observe({ entryTypes: ['mark'], type: 'mark' })), err(() => new PerformanceObserver(() => 0).observe({ entryTypes: ['none'] })), err(() => { const o = new PerformanceObserver(() => 0); o.observe({ type: 'mark' }); o.observe({ entryTypes: ['mark'] }); })].join(),
+];
+var seen = [], ob = new PerformanceObserver((l, o) => { seen.push(l.getEntries().map((e) => e.name).join('+') + (o === ob) + l.getEntriesByType('mark').length); });
+ob.observe({ type: 'mark', buffered: true }); P.mark('c'); P.measure('no'); ob.observe({ type: 'measure' }); P.measure('yes'); R.push(seen.length); R.join(' ; '))JS";
+    brwsr::Browser b(400, 300, true);
+    b.load_html(std::string("<!doctype html><body><script>") + kCode + "</script></body>", brwsr::Url::parse("https://example.com/app/"));
+    const auto eval = [&](const char* code) {
+        std::string res, err;
+        return b.js_engine().eval(code, &res, &err) ? res : "error: " + err;
+    };
+    const auto same = [](const std::string& got, const char* want) {
+        if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want);
+        return got == want;
+    };
+    CHECK(same(eval("R.join(' ; ')"),
+               "true,true,a,mark,5,0,1, ; true,5,7,7 ; 20,4,5,0 ; SyntaxError,TypeError,SyntaxError,InvalidAccessError,TypeError,TypeError,TypeError,TypeError ; a5,a20|2|0 ; b0 ; "
+               "1,true,navigate,navigation,0,0,0,true,0,0 ; TypeError,TypeError,TypeError,none,InvalidModificationError ; 0"));
+    for (int i = 0; i < 4; ++i) b.tick_frame(false, 0.02f);
+    CHECK(same(eval("seen.join()"), "yes+b+ctrue2"));
+    CHECK(same(eval("var n = performance.getEntriesByType('navigation')[0], t = performance.timing; [n.domInteractive > 0, n.domInteractive <= n.domContentLoadedEventStart, n.domContentLoadedEventStart <= n.domContentLoadedEventEnd,"
+                    "n.domContentLoadedEventEnd <= n.domComplete, n.domComplete <= n.loadEventStart, n.loadEventStart <= n.loadEventEnd, n.duration === n.loadEventEnd, t.loadEventEnd >= t.navigationStart, t.domComplete > 1e12].join()"),
+               "true,true,true,true,true,true,true,true,true"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -369,4 +404,5 @@ void run_web_api_tests() {
     test_interface_tags();
     test_select();
     test_attribute_and_text_nodes();
+    test_performance();
 }

@@ -2475,6 +2475,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device(), _fonts_holder);
+    _js.page_step(std::exchange(_nav_kind, "navigate"));
     // The initial paint could not notify the newly attached runtime.
     _layout_notified = false;
     sync_js_visual_viewport();
@@ -2502,7 +2503,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     load_iframes(false); // a frame loads in a task of its own, after the scripts above it
     drain_async_fetches();
     if (try_flush_initial_nav()) return true;
+    _js.page_step("domInteractive");
+    _js.page_step("domContentLoadedEventStart");
     _js.dispatch_event(_doc->root.get(), "DOMContentLoaded");
+    _js.page_step("domContentLoadedEventEnd");
     if (try_flush_initial_nav()) return true;
     {
         const int64_t dcl_deadline = mono_ms() + 2000;
@@ -2683,8 +2687,12 @@ void Browser::finish_document_load() {
     if (fire_image_events() && (load_event_delayed() || has_pending_navigation())) return; // the pictures tell first
     _load_event_pending = false;
     _js.eval("if (document) document.readyState = 'complete';");
+    _js.page_step("domComplete");
     _js.dispatch_event(_doc->root.get(), "readystatechange");
-    if (!has_pending_navigation()) _js.dispatch_window_event("load");
+    if (has_pending_navigation()) return;
+    _js.page_step("loadEventStart");
+    _js.dispatch_window_event("load");
+    _js.page_step("loadEventEnd");
 }
 
 void Browser::collect_resources(Node* root) {
@@ -5075,7 +5083,9 @@ void Browser::traverse_history(int delta, bool from_page) {
     const SessionEntry entry = _history[static_cast<size_t>(to)];
     if (leaves) {
         if (from_page && _on_begin_navigation) _on_begin_navigation(entry.url.str());
+        _nav_kind = "back_forward";
         navigate(entry.url.str(), false);
+        _nav_kind = "navigate";
         return;
     }
     if (_doc->url_hash != entry.url.fragment) {
@@ -5098,7 +5108,9 @@ void Browser::reload() {
         _http.clear_cache();
         sheet_cache_clear();
         cross_nav_img_clear();
+        _nav_kind = "reload";
         navigate(_current_url.str(), false);
+        _nav_kind = "navigate";
     }
 }
 

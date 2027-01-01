@@ -1007,6 +1007,7 @@ private:
     };
     PendingNavigation _pending_nav;
     int _pending_nav_depth = 0;
+    const char* _nav_kind = "navigate"; // of the load that begins, as performance names it
     ProgressCallback _on_progress;
     BeginNavigationCallback _on_begin_navigation;
     CancelCheck      _is_cancelled;

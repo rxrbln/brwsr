@@ -323,6 +323,8 @@ public:
         return !t || dispatch_input_event(t.get(), type, info);
     }
     bool dispatch_window_event(std::string_view event_type);
+    // For performance.timing: a step of the load now, or before them "reload" or "back_forward"
+    void page_step(std::string_view step);
     // Call after the host itself inserted or removed nodes: updates the live collections scripts hold
     void tree_changed_by_host();
     // Virtual time (default, headless): a tick moves the page clock by advance_ms without waiting. Timers and
