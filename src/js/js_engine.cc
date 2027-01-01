@@ -18203,7 +18203,7 @@ bool resolve_esm_specifier(DomBridge* b, std::string_view spec, std::string_view
     Url base = Url::parse(base_url.empty() ? std::string_view(b->url) : base_url);
     Url as_url;
     if (is_valid_esm_specifier(spec)) {
-        as_url = Url::resolve(base, spec);
+        as_url = spec[0] == '/' || spec[0] == '.' ? Url::resolve(base, spec) : Url::parse(spec);
     }
     std::string norm_spec = as_url.valid ? as_url.str() : std::string(spec);
     std::string base_str = base.valid ? base.str() : std::string(base_url);
