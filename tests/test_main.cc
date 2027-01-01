@@ -773,7 +773,7 @@ void test_tiled_scroll_and_blending() {
     CHECK(b.load_html(html, brwsr::Url::parse("about:scroll-test")));
     const uint64_t gen0 = b.display_list().generation;
     CHECK(gen0 > 0);
-    CHECK(!b.display_list().fixed_cmds.empty());
+    CHECK(b.display_list().layers.size() == 1 && b.display_list().layers[0].fixed);
 
     // 1. Initial tiled render at scroll_y = 0 must match direct SoftwareRenderer::render pixel-for-pixel
     b.render_software();
@@ -2424,7 +2424,7 @@ void test_cssom_grid_typography_clip_and_sticky() {
               std::fabs(bar->sticky.orig - 100.0f) < 0.5f && std::fabs(bar->sticky.max - 460.0f) < 0.5f);
         DisplayList dl;
         build_display_list(layout.get(), dl);
-        CHECK(dl.sticky_layers.size() == 1);
+        CHECK(dl.layers.size() == 1 && dl.layers[0].y.sticks());
         SoftwareRenderer sw;
         TileCache tiles;
         sw.resize(200, 200);
@@ -10038,6 +10038,7 @@ void run_shadow_tests();
 int print_random_numbers();
 void run_css_tests();
 void run_animation_tests();
+void run_layer_tests();
 void run_computed_style_tests();
 void run_transform3d_tests();
 void run_growth_tests();
@@ -11269,6 +11270,7 @@ int main(int argc, char** argv) {
     g_fail += g_font_fail;
     part(run_css_tests);
     part(run_animation_tests);
+    part(run_layer_tests);
     part(run_computed_style_tests);
     part(run_transform3d_tests);
     part(run_growth_tests);

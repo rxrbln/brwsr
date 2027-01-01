@@ -1308,6 +1308,8 @@ private:
         case DrawOp::PopTransform:
         case DrawOp::PushLayer:
         case DrawOp::PopLayer:
+        case DrawOp::PushMove:
+        case DrawOp::PopMove:
             break;
         }
     }
@@ -1410,7 +1412,7 @@ void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts, float sc
     clear_rows(_fb.data(), _w, 0, _h, dl.clear_color);
     const IClip full{0, 0, _w, _h};
     render_cmds(dl.cmds, fonts, _fb.data(), _w, _h, -scroll_y, full);
-    const auto draw_layer = [&](const StickyLayer& sl) {
+    const auto draw_layer = [&](const MovingLayer& sl) {
         IClip sclip = full;
         if (sl.has_clip) {
             sclip = full.intersect({static_cast<int>(std::floor(sl.clip_rect.x)),
@@ -1421,9 +1423,7 @@ void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts, float sc
         }
         render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, sl.shift(scroll_y), sclip);
     };
-    for (const auto& sl : dl.sticky_layers) draw_layer(sl);
-    render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
-    for (const auto& sl : dl.top_layers) draw_layer(sl);
+    for (const auto& sl : dl.layers) draw_layer(sl);
     render_cmds(dl.chrome_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
 }
 
@@ -1536,7 +1536,7 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
             }
         }
 
-        const auto draw_layer = [&](const StickyLayer& sl) {
+        const auto draw_layer = [&](const MovingLayer& sl) {
             IClip sclip{0, page_y0, _w, _h};
             if (sl.has_clip) {
                 float sx0 = sl.clip_rect.x * zoom - vt.scroll_x * zoom + vt.overscroll_x;
@@ -1551,11 +1551,7 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
             render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, sticky_shift_y,
                         sclip, zoom, -vt.scroll_x * zoom + vt.overscroll_x);
         };
-        for (const auto& sl : dl.sticky_layers) draw_layer(sl);
-
-        render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, vt.chrome_y + vt.overscroll_y,
-                    {0, page_y0, _w, _h}, zoom, -vt.scroll_x * zoom + vt.overscroll_x);
-        for (const auto& sl : dl.top_layers) draw_layer(sl);
+        for (const auto& sl : dl.layers) draw_layer(sl);
     }
 
     const std::vector<DrawCmd>& chrome_list = chrome_override ? *chrome_override : dl.chrome_cmds;

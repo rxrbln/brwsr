@@ -9,8 +9,8 @@
 
 namespace brwsr {
 
-// Builds document-space scrollable commands (`out.cmds`) and viewport-space
-// fixed overlays (`out.fixed_cmds`) once per layout/style change (independent of scroll).
+// Builds document-space scrollable commands (`out.cmds`) and what moves in another way above
+// them (`out.layers`) once per layout/style change (independent of scroll).
 // When `transparent_canvas` is true (nested browsing contexts such as <iframe>),
 // transparent root/body backgrounds preserve a transparent canvas per HTML §15.3.2
 // and CSS Backgrounds & Borders L3 §2.11.2 instead of defaulting to opaque white.

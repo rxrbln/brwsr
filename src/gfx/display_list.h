@@ -41,6 +41,8 @@ enum class DrawOp : uint8_t {
     PopTransform,
     PushLayer,
     PopLayer,
+    PushMove, // around a box that does not scroll along, only until split_moving_layers()
+    PopMove,
 };
 
 static constexpr int kMaxGpuGradientStops = 16; // more of them are drawn from an image
@@ -163,12 +165,13 @@ struct StickyRange {
     float orig = 0.0f;                  // in the flow
     float near = -kNone, far = kNone;   // least and greatest distance from the start of the view, by top and bottom
     float min = 0.0f, max = 0.0f;       // in the containing block
+    bool  operator==(const StickyRange&) const = default;
     bool  sticks() const { return near > -kNone || far < kNone; }
     float at(float scroll) const { return std::min(std::max(std::max(std::min(orig, scroll + far), min), scroll + near), max); }
 };
 
-// What moves in its own way when the page scrolls
-struct StickyLayer {
+// A part of the page above its first commands: a fixed or sticky box, or what scrolls and covers one
+struct MovingLayer {
     StickyRange y;           // document space
     bool  has_clip = false;  // true if enclosed by an ancestor overflow clip
     Rect  clip_rect;         // enclosing overflow clip in document coordinates
@@ -183,16 +186,12 @@ struct DisplayList {
     uint64_t generation = 0;       // bumped whenever document content changes (not on scroll)
     float content_height = 0.0f;   // total scrollable document height in px
     std::vector<DrawCmd> cmds;       // scrollable document commands (document-space Y)
-    std::vector<StickyLayer> sticky_layers; // position:sticky layers clamped at composite time
-    std::vector<DrawCmd> fixed_cmds; // position:fixed overlay commands (viewport-space Y)
-    std::vector<StickyLayer> top_layers; // above the fixed overlay: modal dialogs, popovers and their backdrops
+    std::vector<MovingLayer> layers; // above them, in the order of painting
     std::vector<DrawCmd> chrome_cmds; // browser UI chrome commands (window-space Y)
 
     void clear() {
         cmds.clear();
-        sticky_layers.clear();
-        fixed_cmds.clear();
-        top_layers.clear();
+        layers.clear();
         chrome_cmds.clear();
     }
     void fill_rect(Rect r, Color c, float radius = 0.0f, float opacity = 1.0f) {

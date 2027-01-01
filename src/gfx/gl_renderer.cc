@@ -1524,6 +1524,8 @@ struct GlRenderer::Impl {
             const DrawCmd& cmd = cmds[ci];
             switch (cmd.op) {
             case DrawOp::PopLayer:
+            case DrawOp::PushMove:
+            case DrawOp::PopMove:
                 break;
             case DrawOp::PushLayer: {
                 const GroupInfo& g = *index.group_at(ci);
@@ -1991,7 +1993,7 @@ void GlRenderer::render(const DisplayList& dl, FontEngine& fonts, int vw, int vh
     _impl->begin_frame(dl.clear_color, vw, vh);
     const Rect full_clip{0.0f, 0.0f, static_cast<float>(vw), static_cast<float>(vh)};
     _impl->render_cmds(dl.cmds, fonts, 0.0f, full_clip, vw, vh);
-    const auto draw_layer = [&](const StickyLayer& sl) {
+    const auto draw_layer = [&](const MovingLayer& sl) {
         Rect sclip = full_clip;
         if (sl.has_clip) {
             float x0 = std::max(sclip.x, sl.clip_rect.x);
@@ -2003,9 +2005,7 @@ void GlRenderer::render(const DisplayList& dl, FontEngine& fonts, int vw, int vh
         }
         _impl->render_cmds(sl.cmds, fonts, sl.shift(0.0f), sclip, vw, vh);
     };
-    for (const auto& sl : dl.sticky_layers) draw_layer(sl);
-    _impl->render_cmds(dl.fixed_cmds, fonts, 0.0f, full_clip, vw, vh);
-    for (const auto& sl : dl.top_layers) draw_layer(sl);
+    for (const auto& sl : dl.layers) draw_layer(sl);
     _impl->render_cmds(dl.chrome_cmds, fonts, 0.0f, full_clip, vw, vh);
     _impl->end_frame();
 #else
@@ -2136,7 +2136,7 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
         view_xform.v[0] = view_xform.v[3] = zoom;
         view_xform.v[4] = vt.overscroll_x - vt.scroll_x * zoom;
         view_xform.v[5] = vt.chrome_y + vt.overscroll_y;
-        const auto draw_layer = [&](const StickyLayer& sl) {
+        const auto draw_layer = [&](const MovingLayer& sl) {
             Rect sclip = page_clip;
             if (sl.has_clip) {
                 float sx0 = sl.clip_rect.x * zoom - vt.scroll_x * zoom + vt.overscroll_x;
@@ -2150,11 +2150,9 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
             }
             _impl->render_cmds(sl.cmds, fonts, sl.shift(vt.scroll_y), sclip, vw, vh, view_xform);
         };
-        for (const auto& sl : dl.sticky_layers) draw_layer(sl);
-        _impl->render_cmds(dl.fixed_cmds, fonts, 0.0f, page_clip, vw, vh, view_xform);
-        for (const auto& sl : dl.top_layers) draw_layer(sl);
+        for (const auto& sl : dl.layers) draw_layer(sl);
     } else {
-        const auto draw_layer = [&](const StickyLayer& sl) {
+        const auto draw_layer = [&](const MovingLayer& sl) {
             Rect sclip = page_clip;
             if (sl.has_clip) {
                 float sx0 = sl.clip_rect.x;
@@ -2168,9 +2166,7 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
             }
             _impl->render_cmds(sl.cmds, fonts, vt.chrome_y + sl.shift(vt.scroll_y), sclip, vw, vh);
         };
-        for (const auto& sl : dl.sticky_layers) draw_layer(sl);
-        _impl->render_cmds(dl.fixed_cmds, fonts, vt.chrome_y, page_clip, vw, vh);
-        for (const auto& sl : dl.top_layers) draw_layer(sl);
+        for (const auto& sl : dl.layers) draw_layer(sl);
     }
 
     // 6. Render browser chrome shifted by 0 clipped to full viewport

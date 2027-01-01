@@ -7258,7 +7258,7 @@ struct HitLayer {
 };
 
 void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, float sy,
-                        bool in_fixed, bool parent_is_root_sc,
+                        bool in_fixed, bool holds_fixed, // the view is not the containing block of fixed boxes
                         std::vector<HitClip>& active_clips, uint32_t& seq,
                         std::vector<HitLayer>& neg_sc, std::vector<HitLayer>& zero_pos,
                         std::vector<HitLayer>& pos_sc) {
@@ -7270,7 +7270,7 @@ void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, f
 
         const auto& cst = ch->style;
         const uint32_t cur_seq = seq++;
-        const bool is_root_fixed = (!in_fixed && parent_is_root_sc && cst.position == Position::Fixed);
+        const bool is_root_fixed = (!in_fixed && !holds_fixed && cst.position == Position::Fixed);
         const float test_x = is_root_fixed ? (px - sx) : px;
         const float test_y = is_root_fixed ? (py - sy) : py;
 
@@ -7315,7 +7315,7 @@ void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, f
         const bool ch_clips = hit_box_clip(*ch, self_clip, ch_pos);
         if (ch_clips) active_clips.push_back(self_clip);
 
-        collect_hit_layers(*ch, px, py, sx, sy, in_fixed, parent_is_root_sc,
+        collect_hit_layers(*ch, px, py, sx, sy, in_fixed, holds_fixed,
                            active_clips, seq, neg_sc, zero_pos, pos_sc);
 
         if (ch_clips) active_clips.pop_back();
@@ -7376,7 +7376,7 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
 }
 
 const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, float sy,
-                        bool in_fixed, bool is_root, HitList* all, PlanePart part = PlanePart::None) {
+                        bool in_fixed, bool holds_fixed, bool is_root, HitList* all, PlanePart part = PlanePart::None) {
     const bool as_plane = part != PlanePart::None;
     if (box.style.visually_hidden || stack_low()) return nullptr;
     const bool enter_fixed = (!in_fixed && is_root && box.style.position == Position::Fixed);
@@ -7392,7 +7392,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             Planar back;
             float x = px, y = py;
             if (!Planar(planes[i].m).invert(back) || !back.map(x, y)) continue;
-            if (const Node* hit = hit_test_sc(*planes[i].box, x, y, sx, sy, in_fixed, is_root && planes[i].box == &box, all, planes[i].part)) return hit;
+            if (const Node* hit = hit_test_sc(*planes[i].box, x, y, sx, sy, in_fixed, holds_fixed, is_root && planes[i].box == &box, all, planes[i].part)) return hit;
         }
         return nullptr;
     }
@@ -7413,10 +7413,10 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
     const bool has_self_clip = hit_box_clip(box, self_clip, box.style.position != Position::Static);
     const bool self_clipped = has_self_clip && hit_clipped_by(self_clip, px, py);
 
-    // If clipped and not root SC (where fixed descendants escape non-transform clips), stop early.
-    const bool is_fixed_cb = has_3d_context(box) || box.style.backdrop_blur > 0.0f ||
-                             box.style.filters || box.style.isolate;
-    if (self_clipped && (!is_root || is_fixed_cb)) return nullptr;
+    // Fixed descendants escape the clip unless they belong to this box
+    const bool is_fixed_cb = box.node && contains_fixed(box.node, box.style);
+    if (self_clipped && is_fixed_cb) return nullptr;
+    holds_fixed |= is_fixed_cb;
 
     if (part == PlanePart::Background) return self_clipped ? nullptr : hit_test_self_box(box, px, py, all);
     if (!box.children.empty()) {
@@ -7424,7 +7424,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
         if (has_self_clip) active_clips.push_back(self_clip);
         std::vector<HitLayer> neg_sc, zero_pos, pos_sc;
         uint32_t seq = 0;
-        collect_hit_layers(box, px, py, sx, sy, in_fixed, is_root && !is_fixed_cb,
+        collect_hit_layers(box, px, py, sx, sy, in_fixed, holds_fixed,
                            active_clips, seq, neg_sc, zero_pos, pos_sc);
         if (as_plane && box.style.shares_3d_space())
             for (auto* list : {&neg_sc, &zero_pos, &pos_sc})
@@ -7439,7 +7439,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             const float ly = l.enter_fixed ? (py - sy) : py;
             const bool lfixed = in_fixed || l.enter_fixed;
             if (l.is_sc) {
-                return hit_test_sc(*l.box, lx, ly, sx, sy, lfixed, false, all);
+                return hit_test_sc(*l.box, lx, ly, sx, sy, lfixed, holds_fixed, false, all);
             }
             // Non-stacking-context positioned element (e.g. position: relative/absolute; z-index: auto):
             // its stacking-context descendants were already hoisted into this SC; test normal flow + self.
@@ -7499,10 +7499,10 @@ const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll
     for (size_t i = top.size(); i-- > 0;) {
         if (modal && !inside(top[i]->node)) continue;
         const bool fixed = top[i]->style.position == Position::Fixed;
-        if (const Node* hit = hit_test_sc(*top[i], fixed ? px - scroll_x : px, fixed ? py - scroll_y : py, scroll_x, scroll_y, true, false, all)) return hit;
+        if (const Node* hit = hit_test_sc(*top[i], fixed ? px - scroll_x : px, fixed ? py - scroll_y : py, scroll_x, scroll_y, true, false, false, all)) return hit;
     }
     if (modal) return take_hit(node, all);
-    return hit_test_sc(*this, px, py, scroll_x, scroll_y, false, true, all);
+    return hit_test_sc(*this, px, py, scroll_x, scroll_y, false, false, true, all);
 }
 
 // An inline element that shows or contains more than its text gets a box on each of its lines

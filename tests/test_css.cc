@@ -1666,8 +1666,7 @@ std::string display_text(const LayoutBox& root) {
     };
     color(dl.clear_color);
     dump(dl.cmds);
-    for (const StickyLayer& s : dl.sticky_layers) dump(s.cmds);
-    dump(dl.fixed_cmds);
+    for (const MovingLayer& l : dl.layers) dump(l.cmds);
     return out;
 }
 

@@ -410,12 +410,17 @@ bool ensure_dir_recursive(const std::string& path) {
 } // namespace
 
 void scrolled_by(const LayoutBox& root, const StyleMap& styles, const Node* node, float& sx, float& sy) {
-    for (const Node* n = node; n; n = n->parent ? n->parent : n->shadow_host) {
+    const Node* next = nullptr;
+    for (const Node* n = node; n; n = next) {
+        next = n->parent ? n->parent : n->shadow_host;
         const auto it = styles.find(n);
         if (it == styles.end()) continue;
         const LayoutBox* b = nullptr;
-        if (it->second.position == Position::Fixed) sx = sy = 0.0f;
-        else if (it->second.position == Position::Sticky && (b = root.find_box(n)) && b->is_sticky) sy -= b->sticky.at(sy) - b->sticky.orig;
+        if (it->second.position == Position::Fixed) {
+            for (b = root.find_box(n), b = b ? b->parent : nullptr; b && !(b->node && contains_fixed(b->node, b->style));) b = b->parent;
+            if (b) { next = b->node; continue; } // moves with this one
+            sx = sy = 0.0f;
+        } else if (it->second.position == Position::Sticky && (b = root.find_box(n)) && b->is_sticky) sy -= b->sticky.at(sy) - b->sticky.orig;
         else continue;
         return;
     }

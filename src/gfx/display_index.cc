@@ -59,6 +59,8 @@ Rect cmd_ink_bounds(const DrawCmd& cmd) {
     case DrawOp::PopTransform:
     case DrawOp::PushLayer:
     case DrawOp::PopLayer:
+    case DrawOp::PushMove:
+    case DrawOp::PopMove:
         break;
     }
     return {};

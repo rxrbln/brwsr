@@ -8,6 +8,7 @@
 #include "core/str.h"
 #include "core/url.h"
 #include "gfx/display_index.h"
+#include "gfx/moving_layers.h"
 #include "gfx/gl_tex_retire.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
@@ -385,19 +386,6 @@ void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float
             const float thumb_x = tx + (track_w - thumb_w) * frac;
             DisplayList::fill_rect_into(out, {thumb_x, ty, thumb_w, kBar}, thumb_col, kBar * 0.5f, op);
         }
-    }
-}
-
-void intersect_clip_rect(bool& has_clip, Rect& clip_rect, const Rect& r) {
-    if (!has_clip) {
-        has_clip = true;
-        clip_rect = r;
-    } else {
-        float x0 = std::max(clip_rect.x, r.x);
-        float y0 = std::max(clip_rect.y, r.y);
-        float x1 = std::min(clip_rect.x + clip_rect.w, r.x + r.w);
-        float y1 = std::min(clip_rect.y + clip_rect.h, r.y + r.h);
-        clip_rect = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
     }
 }
 
@@ -1121,16 +1109,12 @@ struct ScScratchFrame {
     std::vector<ScLayer>   neg_sc;
     std::vector<ScLayer>   zero_pos;
     std::vector<ScLayer>   pos_sc;
-    std::vector<ScLayer>   sticky_sc;
-    std::vector<ScLayer>   fixed_sc;
     std::vector<ClipEntry> root_clips;
 
     void clear() {
         neg_sc.clear();
         zero_pos.clear();
         pos_sc.clear();
-        sticky_sc.clear();
-        fixed_sc.clear();
         root_clips.clear();
     }
 };
@@ -1146,19 +1130,19 @@ struct PaintScratch {
     }
 };
 
-void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
-                            std::vector<StickyLayer>& sticky_out,
-                            std::vector<DrawCmd>& fixed_out, float inherited_opacity,
-                            bool in_fixed_layer, bool in_sticky_layer, bool is_root,
-                            PaintScratch& scratch, std::vector<LayerPtr>& effects, size_t sc_depth = 0,
-                            bool has_clip = false, Rect clip_rect = {}, PlanePart part = PlanePart::None);
+// What a box is in that moves in its own way
+struct Around {
+    bool fixed = false, sticky = false;
+    bool holds_fixed = false; // the containing block of fixed boxes is not the view
+};
 
-void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in_fixed_layer,
-                       bool in_sticky_layer, bool parent_is_root_sc,
+void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& out, float inherited_opacity, Around around, bool is_root,
+                            PaintScratch& scratch, size_t sc_depth, PlanePart part = PlanePart::None);
+
+void collect_sc_layers(const LayoutBox& parent, float inherited_opacity,
                        std::vector<ClipEntry>& active_clips, uint32_t& visit_seq,
                        std::vector<ScLayer>& neg_sc, std::vector<ScLayer>& zero_pos,
-                       std::vector<ScLayer>& pos_sc, std::vector<ScLayer>& sticky_sc,
-                       std::vector<ScLayer>& fixed_sc) {
+                       std::vector<ScLayer>& pos_sc) {
     if (stack_low()) return;
     const bool pfg = is_flex_or_grid_container(parent);
     for_each_paint_child(parent, [&](const LayoutBox* ch) {
@@ -1168,20 +1152,6 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
         if (op <= 0.0f) return;
 
         const uint32_t seq = visit_seq++;
-        if (!in_fixed_layer && parent_is_root_sc && cst.position == Position::Fixed) {
-            int z = cst.z_index_auto ? 0 : cst.z_index;
-            if (z < 0) {
-                neg_sc.push_back({ch, inherited_opacity, z, seq, true, {}});
-            } else {
-                fixed_sc.push_back({ch, inherited_opacity, z, seq, true, {}});
-            }
-            return;
-        }
-        if (!in_fixed_layer && !in_sticky_layer && ch->is_sticky) {
-            sticky_sc.push_back({ch, inherited_opacity, cst.z_index_auto ? 0 : cst.z_index, seq, true,
-                                 filter_clips_for(Position::Sticky, active_clips)});
-            return;
-        }
         if (establishes_stacking_context(*ch, false, pfg)) {
             int z = cst.z_index_auto ? 0 : cst.z_index;
             ScLayer item{ch, inherited_opacity, z, seq, true, filter_clips_for(cst.position, active_clips)};
@@ -1213,8 +1183,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
         }
         if (ch_clips) active_clips.push_back({cpb, cradii, ch_pos});
 
-        collect_sc_layers(*ch, op, in_fixed_layer, in_sticky_layer, parent_is_root_sc,
-                          active_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
+        collect_sc_layers(*ch, op, active_clips, visit_seq, neg_sc, zero_pos, pos_sc);
 
         if (ch_clips) active_clips.pop_back();
         if (cleared_abs_mask != 0) {
@@ -1268,29 +1237,20 @@ void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& o
     });
 }
 
-void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
-                            std::vector<StickyLayer>& sticky_out,
-                            std::vector<DrawCmd>& fixed_out, float inherited_opacity,
-                            bool in_fixed_layer, bool in_sticky_layer, bool is_root,
-                            PaintScratch& scratch, std::vector<LayerPtr>& effects, size_t sc_depth,
-                            bool has_clip, Rect clip_rect, PlanePart part) {
+void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, float inherited_opacity, Around around, bool is_root,
+                           PaintScratch& scratch, size_t sc_depth, PlanePart part) {
     const bool as_plane = part != PlanePart::None;
     const auto& st = box.style;
     if (st.visually_hidden || stack_low()) return;
     if (inherited_opacity * st.opacity <= 0.0f) return;
     const float op = inherited_opacity; // the context's own opacity applies to its layer
 
-    const bool enter_fixed = (!in_fixed_layer && is_root && st.position == Position::Fixed);
-    std::vector<DrawCmd>& out = enter_fixed ? fixed_out : target;
-    const bool now_fixed = in_fixed_layer || enter_fixed;
-
     if (!as_plane && st.shares_3d_space()) {
         for (const Plane3d& p : planes_of(box)) {
             const Planar to(p.m);
             const bool moved = to != Planar();
             if (moved) DisplayList::push_transform_into(out, to, p.box->border_box);
-            paint_stacking_context(*p.box, out, sticky_out, fixed_out, op, now_fixed, in_sticky_layer, is_root && p.box == &box, scratch, effects,
-                                   sc_depth + 1, has_clip, clip_rect, p.part);
+            paint_stacking_context(*p.box, out, op, around, is_root && p.box == &box, scratch, sc_depth + 1, p.part);
             if (moved) DisplayList::pop_transform_into(out);
         }
         return;
@@ -1339,131 +1299,22 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         return;
     }
 
-    bool child_has_clip = has_clip;
-    Rect child_clip = clip_rect;
     Rect self_clip_pb{};
     CornerRadii self_clip_radii{};
-    if (clip) {
-        if (box_clip_rect(box, self_clip_pb, self_clip_radii)) {
-            intersect_clip_rect(child_has_clip, child_clip, self_clip_pb);
-        } else {
-            self_clip_pb = box.border_box;
-            intersect_clip_rect(child_has_clip, child_clip, box.border_box);
-        }
-    }
-    const bool is_fixed_cb = has_3d_context(box) || st.backdrop_blur > 0.0f ||
-                             st.filters ||
-                             st.isolate;
+    if (clip && !box_clip_rect(box, self_clip_pb, self_clip_radii)) self_clip_pb = box.border_box;
+    const bool is_fixed_cb = box.node && contains_fixed(box.node, st);
+    around.holds_fixed |= is_fixed_cb;
 
     ScScratchFrame& sf = scratch.acquire(sc_depth);
     auto& neg_sc     = sf.neg_sc;
     auto& zero_pos   = sf.zero_pos;
     auto& pos_sc     = sf.pos_sc;
-    auto& sticky_sc  = sf.sticky_sc;
-    auto& fixed_sc   = sf.fixed_sc;
     auto& root_clips = sf.root_clips;
     uint32_t visit_seq = 0;
-    collect_sc_layers(box, op, now_fixed, in_sticky_layer, is_root,
-                      root_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
+    collect_sc_layers(box, op, root_clips, visit_seq, neg_sc, zero_pos, pos_sc);
     if (as_plane && st.shares_3d_space()) // painted in the order of their depth
         for (auto* list : {&neg_sc, &zero_pos, &pos_sc})
             list->erase(std::remove_if(list->begin(), list->end(), [](const ScLayer& sc) { return is_plane(*sc.box); }), list->end());
-
-    // CSS 2.1 Appendix E: if a root-level position:fixed layer is overlapped by a non-fixed
-    // layer that paints after it (higher z-index, or equal z-index with later paint order),
-    // paint it in its true z-order slot rather than hoisting it into fixed_out above that content.
-    // Compute subtree bounds lazily only for layers that could actually cover a fixed layer.
-    if (!fixed_sc.empty() && (!pos_sc.empty() || !zero_pos.empty())) {
-        auto rects_overlap = [](const Rect& a, const Rect& b) {
-            return a.w > 0.0f && a.h > 0.0f && b.w > 0.0f && b.h > 0.0f &&
-                   a.x < b.x + b.w && a.x + a.w > b.x &&
-                   a.y < b.y + b.h && a.y + a.h > b.y;
-        };
-        std::vector<Rect> fixed_bounds(fixed_sc.size());
-        std::vector<uint8_t> fixed_computed(fixed_sc.size(), 0);
-        std::vector<Rect> pos_bounds(pos_sc.size());
-        std::vector<uint8_t> pos_computed(pos_sc.size(), 0);
-        std::vector<Rect> zero_bounds(zero_pos.size());
-        std::vector<uint8_t> zero_computed(zero_pos.size(), 0);
-
-        auto get_fixed_bounds = [&](size_t i) -> const Rect& {
-            if (!fixed_computed[i]) {
-                fixed_bounds[i] = compute_subtree_bounds(*fixed_sc[i].box, false);
-                fixed_computed[i] = 1;
-            }
-            return fixed_bounds[i];
-        };
-        auto get_pos_bounds = [&](size_t j) -> const Rect& {
-            if (!pos_computed[j]) {
-                pos_bounds[j] = compute_subtree_bounds(*pos_sc[j].box, !pos_sc[j].is_sc);
-                pos_computed[j] = 1;
-            }
-            return pos_bounds[j];
-        };
-        auto get_zero_bounds = [&](size_t j) -> const Rect& {
-            if (!zero_computed[j]) {
-                zero_bounds[j] = compute_subtree_bounds(*zero_pos[j].box, !zero_pos[j].is_sc);
-                zero_computed[j] = 1;
-            }
-            return zero_bounds[j];
-        };
-
-        std::vector<bool> demoted(fixed_sc.size(), false);
-        bool changed = true;
-        while (changed) {
-            changed = false;
-            for (size_t i = 0; i < fixed_sc.size(); ++i) {
-                if (demoted[i]) continue;
-                const auto& fsc = fixed_sc[i];
-                bool covered = false;
-                for (size_t j = 0; j < pos_sc.size(); ++j) {
-                    const auto& psc = pos_sc[j];
-                    if (psc.z_index > fsc.z_index ||
-                        (psc.z_index == fsc.z_index && psc.paint_order > fsc.paint_order)) {
-                        const Rect& fr = get_fixed_bounds(i);
-                        if (fr.empty()) break;
-                        if (rects_overlap(fr, get_pos_bounds(j))) {
-                            covered = true;
-                            break;
-                        }
-                    }
-                }
-                if (!covered && fsc.z_index == 0) {
-                    for (size_t j = 0; j < zero_pos.size(); ++j) {
-                        const auto& zsc = zero_pos[j];
-                        if (zsc.paint_order > fsc.paint_order) {
-                            const Rect& fr = get_fixed_bounds(i);
-                            if (fr.empty()) break;
-                            if (rects_overlap(fr, get_zero_bounds(j))) {
-                                covered = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (covered) {
-                    demoted[i] = true;
-                    changed = true;
-                    const Rect fr = get_fixed_bounds(i);
-                    if (fsc.z_index == 0) {
-                        zero_pos.push_back(fsc);
-                        zero_bounds.push_back(fr);
-                        zero_computed.push_back(1);
-                    } else {
-                        pos_sc.push_back(fsc);
-                        pos_bounds.push_back(fr);
-                        pos_computed.push_back(1);
-                    }
-                }
-            }
-        }
-        std::vector<ScLayer> kept_fixed;
-        kept_fixed.reserve(fixed_sc.size());
-        for (size_t i = 0; i < fixed_sc.size(); ++i) {
-            if (!demoted[i]) kept_fixed.push_back(std::move(fixed_sc[i]));
-        }
-        fixed_sc = std::move(kept_fixed);
-    }
 
     auto by_z_and_order = [](const ScLayer& a, const ScLayer& b) {
         if (a.z_index != b.z_index) return a.z_index < b.z_index;
@@ -1474,8 +1325,6 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         return a.paint_order < b.paint_order;
     });
     std::stable_sort(pos_sc.begin(), pos_sc.end(), by_z_and_order);
-    std::stable_sort(sticky_sc.begin(), sticky_sc.end(), by_z_and_order);
-    std::stable_sort(fixed_sc.begin(), fixed_sc.end(), by_z_and_order);
 
     // A stacking context isolates the blending of its descendants from what is below it.
     if (!layer && !is_root) {
@@ -1489,7 +1338,6 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             out.insert(out.begin() + static_cast<ptrdiff_t>(layer_at), DisplayList::push_layer_cmd(layer));
         }
     }
-    if (layer) effects.push_back(layer);
 
     auto paint_sc_item = [&](const ScLayer& sc) {
         // CSS 2.1 §11.1.1 / CSS Transforms L1: overflow clips only apply to descendants whose
@@ -1500,16 +1348,9 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             (sc_pos == Position::Fixed || (sc_pos == Position::Absolute && st.position == Position::Static));
         if (bypass_self_clip) DisplayList::pop_clip_into(out);
 
-        bool eff_has_clip = (sc_pos == Position::Fixed && !is_fixed_cb) ? false
-                          : (bypass_self_clip ? has_clip : child_has_clip);
-        Rect eff_clip = (sc_pos == Position::Fixed && !is_fixed_cb) ? Rect{}
-                      : (bypass_self_clip ? clip_rect : child_clip);
-        for (const auto& ce : sc.clips) {
-            DisplayList::push_clip_into(out, ce.rect, ce.radii);
-            intersect_clip_rect(eff_has_clip, eff_clip, ce.rect);
-        }
+        for (const auto& ce : sc.clips) DisplayList::push_clip_into(out, ce.rect, ce.radii);
         if (sc.is_sc) {
-            paint_stacking_context(*sc.box, out, sticky_out, fixed_out, sc.opacity, now_fixed, in_sticky_layer, false, scratch, effects, sc_depth + 1, eff_has_clip, eff_clip);
+            paint_stacking_context(*sc.box, out, sc.opacity, around, false, scratch, sc_depth + 1);
         } else {
             const float iop = sc.opacity * sc.box->style.opacity;
             bool iclip = false;
@@ -1544,36 +1385,19 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     if (layer) close_box_layer(out, layer_at, box);
     if (pushed_clip_path) DisplayList::pop_clip_into(out);
     if (pushed_transform) DisplayList::pop_transform_into(out);
+}
 
-    // Content that leaves this list takes the effects of its ancestors along.
-    auto paint_routed = [&](const LayoutBox& b, std::vector<DrawCmd>& dst, float opacity, bool fixed, bool sticky,
-                            bool with_clip, Rect clip_to) {
-        const size_t first = dst.size();
-        for (const LayerPtr& e : effects) dst.push_back(DisplayList::push_layer_cmd(e));
-        std::vector<LayerPtr> inner = effects;
-        paint_stacking_context(b, dst, sticky_out, fixed_out, opacity, fixed, sticky, false, scratch, inner,
-                               sc_depth + 1, with_clip, clip_to);
-        for (size_t i = effects.size(); i-- > 0;) close_layer(dst, first + i);
-    };
-
-    // Sticky layers route into sticky_out (composited & clamped against scroll_y without tile invalidation)
-    for (const auto& ssc : sticky_sc) {
-        bool eff_has_clip = child_has_clip;
-        Rect eff_clip = child_clip;
-        for (const auto& ce : ssc.clips) intersect_clip_rect(eff_has_clip, eff_clip, ce.rect);
-        if (eff_has_clip && eff_clip.empty()) continue;
-        StickyLayer sl;
-        sl.y = ssc.box->sticky;
-        sl.has_clip = eff_has_clip;
-        sl.clip_rect = eff_clip;
-        paint_routed(*ssc.box, sl.cmds, ssc.opacity, false, true, eff_has_clip, eff_clip);
-        if (!sl.cmds.empty()) sticky_out.push_back(std::move(sl));
-    }
-
-    // Viewport-anchored fixed layers route into fixed_out (outside scrollable clip)
-    for (const auto& fsc : fixed_sc)
-        paint_routed(*fsc.box, fixed_out, fsc.opacity, true, in_sticky_layer, false, {});
-    if (layer) effects.pop_back();
+void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& out, float inherited_opacity, Around around, bool is_root,
+                            PaintScratch& scratch, size_t sc_depth, PlanePart part) {
+    const bool whole = part == PlanePart::None && !around.fixed;
+    const bool fixed = whole && !around.holds_fixed && box.style.position == Position::Fixed;
+    const bool sticky = whole && !fixed && !around.sticky && box.is_sticky;
+    if (fixed) out.push_back(push_move_cmd(true));
+    else if (sticky) out.push_back(push_move_cmd(false, box.sticky));
+    around.fixed |= fixed;
+    around.sticky |= sticky;
+    paint_context_content(box, out, inherited_opacity, around, is_root, scratch, sc_depth, part);
+    if (fixed || sticky) out.push_back(pop_move_cmd());
 }
 
 } // namespace
@@ -1596,9 +1420,7 @@ bool visible_part(const LayoutBox& box, Rect& out) {
 
 void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas, const FontEngine* fonts) {
     out.cmds.clear();
-    out.sticky_layers.clear();
-    out.fixed_cmds.clear();
-    out.top_layers.clear();
+    out.layers.clear();
     ++out.generation;
     if (!root) {
         out.content_height = 0.0f;
@@ -1640,19 +1462,13 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     }
 
     PaintScratch scratch;
-    std::vector<LayerPtr> effects;
-    paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true, scratch, effects, 0);
-    for (const LayoutBox* b : root->top_layer_boxes()) {
-        StickyLayer layer;
-        layer.fixed = b->style.position == Position::Fixed;
-        paint_stacking_context(*b, layer.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, layer.fixed, !layer.fixed, false, scratch, effects, 0);
-        if (!layer.cmds.empty()) out.top_layers.push_back(std::move(layer));
-    }
+    paint_stacking_context(*root, out.cmds, 1.0f, {}, true, scratch, 0);
+    for (const LayoutBox* b : root->top_layer_boxes()) paint_stacking_context(*b, out.cmds, 1.0f, {}, false, scratch, 0);
+    split_moving_layers(std::move(out.cmds), out);
     canvas_background = nullptr;
     if (!fonts) return;
     note_fonts(out.cmds, *fonts);
-    note_fonts(out.fixed_cmds, *fonts);
-    for (StickyLayer& l : out.sticky_layers) note_fonts(l.cmds, *fonts);
+    for (MovingLayer& l : out.layers) note_fonts(l.cmds, *fonts);
 }
 
 } // namespace brwsr
