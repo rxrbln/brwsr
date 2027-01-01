@@ -907,7 +907,7 @@ struct LayoutCtx {
         StyleRef style{};
         const Node* owner = nullptr;
         enum Which : uint8_t { Before, After, Letter, Backdrop, Text, Picture, FileButton, FileName, Marker } which = Before;
-        std::vector<const Node*> parts{}; // text nodes of the page that are one item
+        std::vector<const Node*> parts{}; // text, and inline elements, of the page that are one item
     };
     mutable std::unordered_map<const Node*, StandIn> stand_ins{};
     mutable std::unordered_map<const Node*, const Node*> stand_in_of[9]{}; // [which]
@@ -1059,14 +1059,21 @@ struct LayoutCtx {
         if (pst && pst->has_content && !(item && is_out_of_flow(*pst))) out.push_back(stand_in_for(owner, *pst, after, item));
     }
 
-    // CSS Flexbox 4: text without a box in between is one anonymous item
+    // CSS Flexbox 4: text without a box in between is one anonymous item. In the boxes of 2009 inline elements are in it too
     void join_texts(const Node* owner, std::vector<const Node*>& out, size_t from) const {
-        auto blank = [](const Node* n) { return trim_view(n->text).empty(); };
+        auto blank = [](const Node* n) { return n->is_text() && trim_view(n->text).empty(); };
+        const bool old = style_of(owner).is_old_flex_box();
+        auto joins = [&](const Node* n, bool first) {
+            if (n->is_text() || !old) return n->is_text();
+            const ComputedStyle& st = style_of(n);
+            if (is_out_of_flow(st)) return !first;
+            return st.float_mode == FloatMode::None && block_display(st.display) != st.display;
+        };
         size_t to = from;
         for (size_t i = from; i < out.size();) {
             size_t end = i;
-            while (end < out.size() && out[end]->is_text()) ++end;
-            if (std::count_if(out.begin() + static_cast<ptrdiff_t>(i), out.begin() + static_cast<ptrdiff_t>(end), [&](const Node* n) { return !blank(n); }) > 1) {
+            while (end < out.size() && joins(out[end], end == i)) ++end;
+            if (std::count_if(out.begin() + static_cast<ptrdiff_t>(i), out.begin() + static_cast<ptrdiff_t>(end), [&](const Node* n) { return !blank(n); }) > (old ? 0 : 1)) {
                 const Node*& made = stand_in_of[StandIn::Text][out[i]];
                 if (!made) {
                     StandIn s;
@@ -1076,9 +1083,11 @@ struct LayoutCtx {
                     s.node->parent = const_cast<Node*>(owner);
                     s.owner = owner;
                     s.which = StandIn::Text;
-                    s.parts.assign(out.begin() + static_cast<ptrdiff_t>(i), out.begin() + static_cast<ptrdiff_t>(end));
-                    inherit_style(s.style.edit(), style_of(owner));
-                    s.style.edit().display = Display::Block;
+                    for (size_t k = i; k < end; ++k) if (!old || !blank(out[k])) s.parts.push_back(out[k]);
+                    ComputedStyle& st = s.style.edit();
+                    inherit_style(st, style_of(owner));
+                    st.display = Display::Block;
+                    if (old) st.order = 1;
                     made = s.node.get();
                     stand_ins.emplace(made, std::move(s));
                 }
@@ -1448,7 +1457,7 @@ struct LayoutCtx {
         const ComputedStyle* pst = parent->is_element() ? &style_of(parent) : nullptr;
         const bool items = pst && is_flex_or_grid(pst->display);
         if (pst && !items && pst->display != Display::Table && pst->display != Display::TableRow && pst->display != Display::TableRowGroup) pst = nullptr;
-        if (pst) add_stand_in(parent, pst->before_style.get(), false, items, out);
+        if (pst) add_stand_in(parent, pst->before_style.get(), false, items && !pst->is_old_flex_box(), out);
         if (parent->shows_alt && shows_missing_icon(style_of(parent))) out.push_back(missing_picture(parent));
         const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
         const bool closed = parent->is_element() && parent->tag == "details" && !parent->has_attr("open"); // shows the summary only
@@ -1472,7 +1481,7 @@ struct LayoutCtx {
             }
             out.push_back(ch.get());
         }
-        if (pst) add_stand_in(parent, pst->after_style.get(), true, items, out);
+        if (pst) add_stand_in(parent, pst->after_style.get(), true, items && !pst->is_old_flex_box(), out);
         if (items) join_texts(parent, out, from);
     }
 
@@ -1703,6 +1712,7 @@ struct LayoutCtx {
         VerticalAlign valign = VerticalAlign::Baseline; // Top and Bottom only: aligned to the line
         float opacity = 1.0f;
         bool wrap = true;     // Box: lines may break around it
+        bool slotted = false; // as in InlineRun
         bool after = false;   // pseudo is ::after
         size_t floats = SIZE_MAX; // Br: those before it
         bool boxes = false;   // Open: with a box on each line
@@ -2048,7 +2058,11 @@ struct LayoutCtx {
                 }
                 txt.erase(0, to);
             }
-            if (!txt.empty()) add(InlinePiece::Kind::Text, pnode, pst).text = std::move(txt);
+            if (!txt.empty()) {
+                InlinePiece& p = add(InlinePiece::Kind::Text, pnode, pst);
+                p.text = std::move(txt);
+                p.slotted = pnode->shadow_root != nullptr;
+            }
             return;
         }
         if (!node->is_element()) return;
@@ -2836,6 +2850,7 @@ struct LayoutCtx {
             InlineRun& run = it.run;
             const FontMetrics m = metrics_of(st);
             run.node = p.node;
+            run.slotted = p.slotted;
             run.text.assign(word);
             run.text_h = std::round(m.ascent) + std::round(m.descent);
             run.color = st.color;
@@ -6625,7 +6640,8 @@ struct LayoutCtx {
             if (lx > in.x || rx < in.x + in.w) {
                 const float from = std::max(lx, in.x + ml), room = std::max(0.0f, std::min(rx, in.x + in.w - mr) - from);
                 const float below = floats.next_bottom(top, true, h);
-                if (room < need - 0.5f && below != kNone) {
+                const bool crossed = rx < lx && rx < in.x + in.w; // floats of both sides, one below the other
+                if ((crossed || room < need - 0.5f) && below != kNone) {
                     top = below;
                     continue;
                 }
@@ -8878,8 +8894,9 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
     if (!block) return false;
     // The cells are in the box of the table, not in those of its rows
     while (block->parent && (block->style->display == Display::TableRow || block->style->display == Display::TableRowGroup)) block = block->parent;
+    const bool flat = target->tree_root()->shadow_host != nullptr; // what is in a slot of it has another parent
     auto inside = [&](const Node* n) {
-        while (n && n != target && n != block->node) n = n->parent ? n->parent : n->shadow_host;
+        while (n && n != target && n != block->node) n = flat ? flat_parent(n) : n->parent ? n->parent : n->shadow_host;
         return n == target;
     };
     bool found = false;
@@ -8910,7 +8927,12 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         const LayoutBox* b = todo.back();
         todo.pop_back();
         if (!own) for (const InlineRun& run : b->inline_runs) {
-            if (!inside(run.node)) continue;
+            const Node* from = run.node;
+            if (flat && run.slotted) {
+                const auto text = std::find_if(from->children.begin(), from->children.end(), [](const auto& ch) { return ch->is_text(); });
+                if (text != from->children.end()) from = flat_parent(text->get());
+            }
+            if (!inside(from)) continue;
             add(run.text_rect());
         }
         const size_t next = todo.size();

@@ -839,6 +839,11 @@ struct ComputedStyle {
     bool   flat_group = false; // isolation and containment, which end a 3D context
 
     int used_line_clamp() const { return clamps_lines ? line_clamp : 0; }
+    // -webkit-box and -webkit-inline-box, as far as they are flex boxes
+    bool is_old_flex_box() const {
+        const std::string* shown = display == Display::Flex || display == Display::InlineFlex ? svg.find("display") : nullptr;
+        return shown && shown->starts_with("-webkit-");
+    }
 
     bool has_any_transform() const {
         return !transforms.empty() || !own_translate.empty() || !own_rotate.empty() || !own_scale.empty();

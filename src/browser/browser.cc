@@ -2165,7 +2165,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (pseudo.empty())
                 for (const StyleMap* styles : {shown, not_shown})
                     if (auto it = styles->find(n->parent); it != styles->end()) up = &it->second;
-            return up && (up->display == Display::Flex || up->display == Display::InlineFlex || up->display == Display::Grid || up->display == Display::InlineGrid);
+            return up && !up->is_old_flex_box() && (up->display == Display::Flex || up->display == Display::InlineFlex || up->display == Display::Grid || up->display == Display::InlineGrid);
         };
         auto overflow_str = [](Overflow ov) -> const char* {
             switch (ov) {

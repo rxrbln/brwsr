@@ -4029,6 +4029,423 @@ void test_host_in_lists() {
 77 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none)_");
 }
 
+// The boxes of 2009; the answers are those of Chromium
+void test_old_boxes_with_lines() {
+    check_answers(__LINE__, R"_(<!doctype html><style>.t{zoom:.5}.g::before{content:"<"}.g::after{content:">"}.p::before{content:"<";display:block}body{margin:0;font:16px/20px Arial;width:600px}.v,.h{display:-webkit-box;width:200px;margin-bottom:5px;border:1px solid}.v{-webkit-box-orient:vertical}a{display:inline-block}b{display:block}i{display:inline-block;width:30px;height:30px}</style>
+<div class=v>some text <a>an inline block</a></div>
+<div class=v>some text <u>inline</u> and <a>ib</a> more</div>
+<div class=v>some text <b>block</b> after <u>inline</u></div>
+<div class=v><u>one</u><u>two</u></div>
+<div class=v><i></i><i></i></div>
+<div class=v><i></i><b>b</b><i></i><i></i></div>
+<div class=h>some text <a>an inline block</a></div>
+<div class=h>some <u>inline</u> and <a>ib</a> more</div>
+<div class=h>some text <b>block</b> after <u>inline</u></div>
+<div class=h><u>one</u><u>two</u></div>
+<div class=h><i></i><i></i></div>
+<div class=h><i></i><b>b</b><i></i><i></i></div>
+<div class=h style="display:-webkit-inline-box"><u>one</u><u>two</u> x</div>
+<div class=v style="-webkit-line-clamp:2">some text <a>an inline block</a></div>
+<div class=v style="-webkit-line-clamp:none">some text <a>an inline block</a></div>
+<div class=h style="-webkit-box-align:center;height:60px"><u>one</u><u>two</u> x</div>
+<div class=h style="-webkit-box-pack:center"><u>one</u><u>two</u> x</div>
+<div class=h><u style="-webkit-box-flex:1">one</u><u>two</u> x</div>
+<div class=h><u style="position:absolute">one</u><u>two</u><u style="float:left">x</u></div>
+<div class=v style="-webkit-box-align:center"><img width=20 height=20>ab cd<img width=20 height=20></div>
+<div style="display:flex;width:200px"><u>one</u><u>two</u> x</div>
+<div class=h><u style="display:flex">one</u><u>two</u> x</div>
+<div class=h><u>one</u> <u>two</u></div>
+<div class=v>a<div>b</div>c</div>
+<div class="v g">a <u>b</u></div>
+<div class="h g"><u>b</u> c</div>
+<div class="v p">a <u>b</u></div>
+<div class=h><u style="-webkit-box-ordinal-group:2">one</u><b>two</b><b style="-webkit-box-ordinal-group:3">three</b>x</div>
+<div class=v style="width:min-content">ab <a>cd</a></div>
+<div class=h><input size=3> <button>x</button> t</div>)_",
+        R"_((()=>{const o=[];const at=(e,r)=>{const p=e.closest('body>*').getBoundingClientRect();return [r.x-p.x,r.y-p.y,r.width,r.height].map(v=>Math.round(v+.01)).join(' ')};for(const d of document.querySelectorAll('body>div')){o.push(at(d,d.getBoundingClientRect())+' '+getComputedStyle(d).display);const w=document.createTreeWalker(d,5);let n;while(n=w.nextNode()){if(n.nodeType==1)o.push(' '+n.tagName+' '+at(n,n.getBoundingClientRect())+' '+getComputedStyle(n).display+(n.tagName=='U'&&n.textContent&&n.getBoundingClientRect().y<700?' '+(document.elementFromPoint(n.getBoundingClientRect().x+3,n.getBoundingClientRect().y+8)==n):''));else if(n.data.trim()){const r=document.createRange();r.selectNodeContents(n);o.push(' "'+n.data.trim().slice(0,9)+'" '+at(n.parentElement,r.getBoundingClientRect()))}}}return o.map((l,i)=>i+l.replace(/^(?! )/,' ')).join('\n')})())_", R"_(0 0 0 202 22 -webkit-box
+1 "some text" 1 2 74 17
+2 A 75 1 101 20 inline-block
+3 "an inline" 75 2 101 17
+4 0 0 202 42 -webkit-box
+5 "some text" 1 2 74 17
+6 U 75 2 37 17 inline true
+7 "inline" 75 2 37 17
+8 "and" 112 2 36 17
+9 A 148 1 12 20 inline-block
+10 "ib" 148 2 12 17
+11 "more" 1 22 36 17
+12 0 0 202 62 -webkit-box
+13 "some text" 1 2 69 17
+14 B 1 21 200 20 block
+15 "block" 1 22 42 17
+16 "after" 1 42 36 17
+17 U 37 42 37 17 inline true
+18 "inline" 37 42 37 17
+19 0 0 202 22 -webkit-box
+20 U 1 2 27 17 inline true
+21 "one" 1 2 27 17
+22 U 28 2 25 17 inline true
+23 "two" 28 2 25 17
+24 0 0 202 37 -webkit-box
+25 I 1 1 30 30 inline-block
+26 I 31 1 30 30 inline-block
+27 0 0 202 92 -webkit-box
+28 I 1 1 30 30 inline-block
+29 B 1 36 200 20 block
+30 "b" 1 37 10 17
+31 I 1 56 30 30 inline-block
+32 I 31 56 30 30 inline-block
+33 0 0 202 22 -webkit-box
+34 "some text" 1 2 74 17
+35 A 75 1 101 20 inline-block
+36 "an inline" 75 2 101 17
+37 0 0 202 22 -webkit-box
+38 "some" 1 2 44 17
+39 U 45 2 37 17 inline true
+40 "inline" 45 2 37 17
+41 "and" 82 2 36 17
+42 A 118 1 12 20 inline-block
+43 "ib" 118 2 12 17
+44 "more" 130 2 41 17
+45 0 0 202 22 -webkit-box
+46 "some text" 1 2 69 17
+47 B 70 1 42 20 block
+48 "block" 70 2 42 17
+49 "after" 112 2 36 17
+50 U 149 2 37 17 inline true
+51 "inline" 149 2 37 17
+52 0 0 202 22 -webkit-box
+53 U 1 2 27 17 inline true
+54 "one" 1 2 27 17
+55 U 28 2 25 17 inline true
+56 "two" 28 2 25 17
+57 0 0 202 37 -webkit-box
+58 I 1 1 30 30 inline-block
+59 I 31 1 30 30 inline-block
+60 0 0 202 37 -webkit-box
+61 I 1 1 30 30 inline-block
+62 B 31 1 10 35 block
+63 "b" 31 2 10 17
+64 I 41 1 30 30 inline-block
+65 I 71 1 30 30 inline-block
+66 0 0 202 22 -webkit-inline-box
+67 U 1 2 27 17 inline true
+68 "one" 1 2 27 17
+69 U 28 2 25 17 inline true
+70 "two" 28 2 25 17
+71 "x" 53 2 12 17
+72 0 0 202 22 flow-root
+73 "some text" 1 2 74 17
+74 A 75 1 101 20 inline-block
+75 "an inline" 75 2 101 17
+76 0 0 202 22 -webkit-box
+77 "some text" 1 2 74 17
+78 A 75 1 101 20 inline-block
+79 "an inline" 75 2 101 17
+80 0 0 202 62 -webkit-box
+81 U 1 22 27 17 inline true
+82 "one" 1 22 27 17
+83 U 28 22 25 17 inline true
+84 "two" 28 22 25 17
+85 "x" 53 22 12 17
+86 0 0 202 22 -webkit-box
+87 U 69 2 27 17 inline true
+88 "one" 69 2 27 17
+89 U 96 2 25 17 inline true
+90 "two" 96 2 25 17
+91 "x" 121 2 12 17
+92 0 0 202 22 -webkit-box
+93 U 1 2 27 17 inline true
+94 "one" 1 2 27 17
+95 U 28 2 25 17 inline true
+96 "two" 28 2 25 17
+97 "x" 53 2 12 17
+98 0 0 202 22 -webkit-box
+99 U 1 1 27 20 block
+100 "one" 1 2 27 17
+101 U 1 2 25 17 inline
+102 "two" 1 2 25 17
+103 U 26 1 8 20 block
+104 "x" 26 2 8 17
+105 0 0 202 27 -webkit-box
+106 IMG 61 1 20 20 inline
+107 "ab cd" 81 7 39 17
+108 IMG 121 1 20 20 inline
+109 0 0 200 20 flex
+110 U 0 0 27 20 block
+111 "one" 0 1 27 17
+112 U 27 0 25 20 block
+113 "two" 27 1 25 17
+114 "x" 52 1 8 17
+115 0 0 202 22 -webkit-box
+116 U 1 1 27 20 flex
+117 "one" 1 2 27 17
+118 U 28 2 25 17 inline
+119 "two" 28 2 25 17
+120 "x" 53 2 12 17
+121 0 0 202 22 -webkit-box
+122 U 1 2 27 17 inline
+123 "one" 1 2 27 17
+124 U 28 2 25 17 inline
+125 "two" 28 2 25 17
+126 0 0 202 62 -webkit-box
+127 "a" 1 2 9 17
+128 DIV 1 21 200 20 block
+129 "b" 1 22 9 17
+130 "c" 1 42 8 17
+131 0 0 202 22 -webkit-box
+132 "a" 10 2 13 17
+133 U 24 2 9 17 inline
+134 "b" 24 2 9 17
+135 0 0 202 22 -webkit-box
+136 U 10 2 9 17 inline
+137 "b" 10 2 9 17
+138 "c" 19 2 12 17
+139 0 0 202 42 -webkit-box
+140 "a" 1 22 13 17
+141 U 14 22 9 17 inline
+142 "b" 14 22 9 17
+143 0 0 202 22 -webkit-box
+144 U 1 2 27 17 inline
+145 "one" 1 2 27 17
+146 B 28 1 28 20 block
+147 "two" 28 2 28 17
+148 B 63 1 39 20 block
+149 "three" 63 2 39 17
+150 "x" 55 2 8 17
+151 0 0 20 42 -webkit-box
+152 "ab" 1 2 18 17
+153 A 1 21 17 20 inline-block
+154 "cd" 1 22 17 17
+155 0 0 202 23 -webkit-box
+156 INPUT 1 1 49 21 inline-block
+157 BUTTON 50 1 23 21 inline-block
+158 "x" 58 4 7 15
+159 "t" 73 2 9 17)_");
+}
+
+// CSSOM View 6; the answers are those of Chromium
+void test_rects_of_slots() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial;width:600px}</style><div id=a>some slotted text that wraps to the next line</div><div id=b>text <b>bold</b></div><div id=c>slotted</div><div id=d>slotted text</div>
+<script>
+a.attachShadow({mode:'open'}).innerHTML='<style>slot{display:inline}p{margin:0;width:200px;display:-webkit-box;-webkit-box-orient:vertical}</style><p><slot></slot></p>';
+b.attachShadow({mode:'open'}).innerHTML='<style>slot{display:inline}p{margin:0;width:200px;display:-webkit-box;-webkit-box-orient:vertical}</style><p><slot></slot></p>';
+c.attachShadow({mode:'open'}).innerHTML='<style>slot{display:inline}p{margin:0;width:200px}</style><p><slot></slot></p>';
+d.attachShadow({mode:'open'}).innerHTML='<style>slot{display:inline}p{margin:0;width:200px;text-align:center}</style><p>a <slot></slot> b <slot name=x>fallback</slot></p>';
+</script>)_",
+        R"_([a,b,c,d].map((e,i)=>i+' '+[...e.shadowRoot.querySelectorAll('p,slot')].map(s=>{const r=s.getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(v=>Math.round(v)).join(' ')+' '+(s.offsetWidth|0)}).join(' | ')).join('\n'))_", R"_(0 0 0 200 40 200 | 0 1 199 37 199
+1 0 40 200 20 200 | 0 41 64 17 64
+2 0 60 200 20 200 | 0 61 47 17 47
+3 0 80 200 20 200 | 32 81 77 17 77 | 127 81 54 17 54)_");
+}
+
+// CSS 2.1 9.5; the answers are those of Chromium
+void test_floats_without_room() {
+    check_answers(__LINE__, R"_(<!doctype html><body style="margin:0"><div style="width:400px"><style>.f { float: left; width: 100px; height: 20px } .r { float: right } .t { height: 50px } .b { overflow: hidden; height: 10px }</style><div class='f t'></div><div class='f r'></div><div class='f'></div><div class=f></div><div class='f' style='width: 250px'></div><div class='f r' style='clear: left'></div><div class=b></div><div style='margin-top: 100px'><div class=f></div><div class=b style='clear: both'></div></div></div>
+<div style="width:300px;position:relative;top:50px"><div class=f></div><div class=f style="width:200px"></div><div class=b style="height:15px"></div></div>
+<div style="width:300px;position:relative;top:150px"><div class=f></div><div class='f r' style="width:200px"></div><div class=b style="height:15px"></div></div>
+<div style="width:300px;position:relative;top:250px"><div class='f r' style="width:300px"></div><div class=b style="height:15px"></div></div>
+<div style="width:300px;position:relative;top:350px"><div class='f r' style="width:200px"></div><div class=b style="height:15px;width:0"></div></div>
+<div style="width:300px;position:relative;top:450px"><div class='f r' style="width:300px"></div><div class=b style="height:15px;width:0"></div></div>)_",
+        R"_([...document.querySelectorAll('.f,.b')].map((e,i)=>{const r=e.getBoundingClientRect();return i+' '+[r.x,r.y,r.width,r.height].join()}).join('\n'))_", R"_(0 0,0,100,50
+1 300,0,100,20
+2 100,0,100,20
+3 200,0,100,20
+4 100,20,250,20
+5 300,50,100,20
+6 300,0,0,10
+7 0,110,100,20
+8 0,130,400,10
+9 0,190,100,20
+10 100,190,200,20
+11 300,190,0,15
+12 0,310,100,20
+13 100,310,200,20
+14 100,310,0,15
+15 0,430,300,20
+16 0,430,0,15
+17 100,550,200,20
+18 0,545,0,15
+19 0,670,300,20
+20 0,660,0,15)_");
+    check_answers(__LINE__, R"_(<!doctype html><body style="margin:0"><style>.c{width:300px;margin-bottom:60px;display:flow-root;background:#eee}.f{float:left;width:100px;height:20px}.g{width:200px}.r{float:right}.b{overflow:hidden;height:15px;background:red}</style>
+<div class=c><div><div class=f></div><div class="f g"></div><div class=b></div></div><div><div class=b></div></div></div>
+<div class=c><div><div class=f></div><div class="f g"></div><div class=b></div></div><div class=b></div></div>
+<div class=c><div><div class=f></div><div class="f g"></div><div class=b></div></div><div><div class=f></div><div class=b></div></div></div>
+<div class=c><div><div class=f></div><div class="f g"></div><div class=b></div></div><div class=f></div><div class=b></div></div>
+<div class=c><div><div class=f></div><div class=f></div><div class=b></div></div><div><div class=f style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div><div class=f></div><div class=f></div><div class=b></div></div><div class=f style="width:150px"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=b></div><div class=f style="width:150px"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=b></div><div class=f style="width:150px"></div><div class=b style="width:100px"></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=b></div><div class=f style="width:150px;clear:left"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=f style="width:150px;clear:left"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=f style="width:150px"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class="f r" style="width:150px"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div><div class="f" style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div class=f style="width:200px"></div><div style="padding-top:1px"><div class="f" style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div class=f style="width:200px"></div>text<div><div class="f" style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div class=f style="width:200px"></div><p style="margin:5px 0;height:1px"></p><div><div class="f" style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div class=f style="width:200px"></div><p style="margin:5px 0;height:1px"></p><div><div class="f" style="width:150px"></div><div style="height:15px"></div></div></div>
+<div class=c><div class=f style="width:200px"></div><p style="margin:5px 0;height:1px"></p><div><div class="f" style="width:150px"></div>text</div></div>
+<div class=c><div class=f></div><div class="f g"></div><div class=b></div><div class=f></div><div class="f r g"></div><div class=b></div></div>
+<div class=c><div class=f></div><div class="f g"></div><div class=b></div><div class="f r" style="width:300px"></div><div class=b></div></div>
+<div class=c><div class=f></div><div class="f g"></div><div class=b></div><div class=f style="width:150px"></div><div class="f r" style="width:100px;height:30px"></div><div class=b style="height:60px"></div></div>
+<div class=c><div class="f g"></div><div class="f r g"></div><div class=b style="height:60px"></div></div>
+<div class=c><div class="f g"></div><div class="f r g"></div><div class=b style="height:60px;width:50px"></div></div>
+<div class=c><div class="f g"></div><div class="f r g"></div><div class=b style="height:20px;width:50px"></div></div>)_",
+        R"_([...document.querySelectorAll('.f,.b')].map((e,i)=>{const r=e.getBoundingClientRect(),p=e.closest('.c'),q=p.getBoundingClientRect();return i+' '+[[...document.querySelectorAll('.c')].indexOf(p),e.className.replace(' ',''),r.x,r.y-q.y,r.width,r.height,'of',q.height].join(' ')}).join('\n'))_", R"_(0 0 f 0 0 100 20 of 30
+1 0 fg 100 0 200 20 of 30
+2 0 b 300 0 0 15 of 30
+3 0 b 300 15 0 15 of 30
+4 1 f 0 0 100 20 of 30
+5 1 fg 100 0 200 20 of 30
+6 1 b 300 0 0 15 of 30
+7 1 b 300 15 0 15 of 30
+8 2 f 0 0 100 20 of 40
+9 2 fg 100 0 200 20 of 40
+10 2 b 300 0 0 15 of 40
+11 2 f 0 20 100 20 of 40
+12 2 b 300 15 0 15 of 40
+13 3 f 0 0 100 20 of 40
+14 3 fg 100 0 200 20 of 40
+15 3 b 300 0 0 15 of 40
+16 3 f 0 20 100 20 of 40
+17 3 b 300 15 0 15 of 40
+18 4 f 0 0 100 20 of 40
+19 4 f 100 0 100 20 of 40
+20 4 b 200 0 100 15 of 40
+21 4 f 0 20 150 20 of 40
+22 4 b 200 15 100 15 of 40
+23 5 f 0 0 100 20 of 40
+24 5 f 100 0 100 20 of 40
+25 5 b 200 0 100 15 of 40
+26 5 f 0 20 150 20 of 40
+27 5 b 200 15 100 15 of 40
+28 6 f 0 0 200 20 of 40
+29 6 b 200 0 100 15 of 40
+30 6 f 0 20 150 20 of 40
+31 6 b 200 15 100 15 of 40
+32 7 f 0 0 200 20 of 40
+33 7 b 200 0 100 15 of 40
+34 7 f 0 20 150 20 of 40
+35 7 b 200 15 100 15 of 40
+36 8 f 0 0 200 20 of 40
+37 8 b 200 0 100 15 of 40
+38 8 f 0 20 150 20 of 40
+39 8 b 200 15 100 15 of 40
+40 9 f 0 0 200 20 of 40
+41 9 f 0 20 150 20 of 40
+42 9 b 200 0 100 15 of 40
+43 10 f 0 0 200 20 of 40
+44 10 f 0 20 150 20 of 40
+45 10 b 200 0 100 15 of 40
+46 11 f 0 0 200 20 of 40
+47 11 fr 150 20 150 20 of 40
+48 11 b 200 0 100 15 of 40
+49 12 f 0 0 200 20 of 40
+50 12 f 0 20 150 20 of 40
+51 12 b 200 0 100 15 of 40
+52 13 f 0 0 200 20 of 40
+53 13 f 0 20 150 20 of 40
+54 13 b 200 1 100 15 of 40
+55 14 f 0 0 200 20 of 40
+56 14 f 0 20 150 20 of 40
+57 14 b 200 19 100 15 of 40
+58 15 f 0 0 200 20 of 40
+59 15 f 0 20 150 20 of 40
+60 15 b 200 11 100 15 of 40
+61 16 f 0 0 200 20 of 40
+62 16 f 0 20 150 20 of 40
+63 17 f 0 0 200 20 of 40
+64 17 f 0 20 150 20 of 40
+65 18 f 0 0 100 20 of 40
+66 18 fg 100 0 200 20 of 40
+67 18 b 300 0 0 15 of 40
+68 18 f 0 20 100 20 of 40
+69 18 fr g 100 20 200 20 of 40
+70 18 b 100 20 0 15 of 40
+71 19 f 0 0 100 20 of 40
+72 19 fg 100 0 200 20 of 40
+73 19 b 300 0 0 15 of 40
+74 19 fr 0 20 300 20 of 40
+75 19 b 0 20 0 15 of 40
+76 20 f 0 0 100 20 of 80
+77 20 fg 100 0 200 20 of 80
+78 20 b 300 0 0 15 of 80
+79 20 f 0 20 150 20 of 80
+80 20 fr 200 20 100 30 of 80
+81 20 b 150 20 50 60 of 80
+82 21 fg 0 0 200 20 of 80
+83 21 fr g 100 20 200 20 of 80
+84 21 b 0 20 100 60 of 80
+85 22 fg 0 0 200 20 of 80
+86 22 fr g 100 20 200 20 of 80
+87 22 b 0 20 50 60 of 80
+88 23 fg 0 0 200 20 of 40
+89 23 fr g 100 20 200 20 of 40
+90 23 b 200 0 50 20 of 40)_");
+}
+
+// CSS Scoping 1 3.1; the answers are those of Chromium
+void test_host_context() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}</style><div id=z class=q><div class=t></div><section class=k><div class=t></div></section><div class=t id=o></div><div class="t k"></div></div><script>
+const S=[':host-context(.k) p{margin:3px}',':host-context(body) p{margin:3px}',':host-context(.q .k) p{margin:3px}',':host-context(.k){padding:1px}',':host-context(#y) p{margin:3px}',':host-context(.w) p{margin:3px}',':is(:host-context(.k)) p{margin:3px}',':host-context(.k) ::slotted(b){color:red}',':host-context(.k) p{color:red}:host p{color:blue}',':host(.k) p{color:red}:host-context(.k) p{color:blue}',':host-context(.k,.q) p{margin:3px}',':host-context(.k):hover p{margin:3px}',':host-context(slot) p{margin:3px}'];
+const all=[];document.querySelectorAll('.t').forEach((h,i)=>S.forEach(c=>{const e=document.createElement('div');e.className=h.className;e.innerHTML='<b>b</b>';e.attachShadow({mode:'open'}).innerHTML='<style>'+c+'</style><p>a</p><slot></slot>';all.push(e);if(h.id=='o'){if(!h.shadowRoot)h.attachShadow({mode:'open'}).innerHTML='<div class="w"><slot></slot></div>';(all.length%2?h:h.shadowRoot.firstChild).append(e)}else h.append(e)}));
+</script>)_",
+        R"_((()=>{const z=document.querySelector('body>div'),o=document.querySelectorAll('.t')[0].ownerDocument.getElementById('o');const g=()=>all.map(e=>{const p=getComputedStyle(e.shadowRoot.querySelector('p'));return [getComputedStyle(e).paddingTop,p.marginTop,p.color,getComputedStyle(e.firstChild).color].join(' ')});const a=g();z.classList.add('k');const b=g();z.classList.remove('k');z.id='y';const c=g();z.id='z';o.shadowRoot.firstChild.className='';const d=g();return a.map((x,i)=>i+' '+[x,b[i],c[i],d[i]].join(' | ')).join('\n')})())_", R"_(0 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+1 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+2 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+3 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+4 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+5 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+6 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+7 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+8 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0)
+9 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+10 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+11 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+12 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+13 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+14 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+15 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+16 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+17 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+18 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+19 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+20 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0)
+21 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0)
+22 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0)
+23 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+24 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+25 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+26 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+27 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+28 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+29 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+30 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+31 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+32 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+33 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+34 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0)
+35 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+36 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+37 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+38 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+39 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+40 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+41 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+42 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+43 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+44 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+45 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+46 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0)
+47 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0)
+48 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0)
+49 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+50 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+51 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0))_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -12057,6 +12474,10 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_host_context();
+    test_floats_without_room();
+    test_rects_of_slots();
+    test_old_boxes_with_lines();
     test_host_in_lists();
     test_slots_in_slots();
     test_offsets_by_percentages();

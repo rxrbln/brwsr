@@ -131,7 +131,7 @@ bool is_unmatched_pseudo_class(std::string_view p) {
         "autofill", "-webkit-autofill",
         "fullscreen", "-webkit-full-screen", "open", "picture-in-picture", "playing", "paused",
         "seeking", "buffering", "stalled", "muted", "volume-locked", "current", "past", "future", "target-current",
-        "target-within", "local-link", "active-view-transition", "host-context(", "active-view-transition-type(",
+        "target-within", "local-link", "active-view-transition", "active-view-transition-type(",
         // Parts of ::-webkit-scrollbar
         "horizontal", "vertical", "increment", "decrement", "start", "end", "double-button", "single-button", "no-button", "corner-present",
         "window-inactive"};
@@ -250,6 +250,8 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
         pp.kind = ParsedPseudo::Kind::Has;
     } else if (p.rfind("host(", 0) == 0) {
         pp.kind = ParsedPseudo::Kind::HostFn;
+    } else if (p.rfind("host-context(", 0) == 0) {
+        pp.kind = ParsedPseudo::Kind::HostContextFn;
     } else if (p.rfind("slotted(", 0) == 0) {
         pp.kind = ParsedPseudo::Kind::SlottedFn;
     } else if (p.rfind("nth-child(", 0) == 0) {
@@ -564,7 +566,7 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                 if (pp.kind >= ParsedPseudo::Kind::NthChild && pp.kind <= ParsedPseudo::Kind::NthLastOfType && !pp.nth_valid)
                     return false;
                 if (pp.kind == ParsedPseudo::Kind::Scope) out.has_scope_pseudo = true;
-                else if (pp.kind == ParsedPseudo::Kind::Host || pp.kind == ParsedPseudo::Kind::HostFn)
+                else if (pp.kind == ParsedPseudo::Kind::Host || pp.kind == ParsedPseudo::Kind::HostFn || pp.kind == ParsedPseudo::Kind::HostContextFn)
                     out.has_host_pseudo = out.host_only = true;
                 else if (pp.kind == ParsedPseudo::Kind::FirstOfType ||
                          pp.kind == ParsedPseudo::Kind::LastOfType ||
@@ -707,7 +709,7 @@ bool fits_part(const SimpleSelector& ss) {
     for (size_t i = 0; i < ss.parsed_pseudos.size(); ++i) {
         const K kind = ss.parsed_pseudos[i].kind;
         if (one_of_kinds(kind, {K::Root, K::FirstChild, K::LastChild, K::OnlyChild, K::Empty, K::FirstOfType, K::LastOfType, K::OnlyOfType, K::NthChild,
-                                K::NthLastChild, K::NthOfType, K::NthLastOfType, K::Has, K::Host, K::HostFn, K::Scope, K::SlottedFn})) return false;
+                                K::NthLastChild, K::NthOfType, K::NthLastOfType, K::Has, K::Host, K::HostFn, K::HostContextFn, K::Scope, K::SlottedFn})) return false;
         if (kind != K::Not && kind != K::IsOrWhere) continue;
         if (!ss.pseudo_selectors[i]) return false;
         for (const ComplexSelector& inner : *ss.pseudo_selectors[i])
@@ -785,9 +787,10 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
                 spec.add({0, 0, 1});
                 continue;
             }
-            if (p.rfind("host(", 0) == 0 && p.back() == ')') {
+            if ((p.rfind("host(", 0) == 0 || p.rfind("host-context(", 0) == 0) && p.back() == ')') {
                 // CSS Scoping L1 §3.1: :host(S) has specificity of pseudo-class (0,1,0) + S
-                auto inner = parse_selector_list_cached(std::string_view(p).substr(5, p.size() - 6), depth + 1, nest);
+                const size_t open = p.find('(');
+                auto inner = parse_selector_list_cached(std::string_view(p).substr(open + 1, p.size() - open - 2), depth + 1, nest);
                 if (!inner || inner->size() != 1 || inner->front().parts.size() != 1) return {};
                 spec.add(inner->front().specificity);
                 ss.pseudo_selectors[pi] = std::move(inner);
@@ -2471,6 +2474,13 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::HostFn: {
             if (!shadow_host || node != shadow_host) return false;
             if (!inner || !matches_selector_list(node, *inner, doc_hash)) return false;
+            break;
+        }
+        case ParsedPseudo::Kind::HostContextFn: {
+            if (!shadow_host || node != shadow_host || !inner) return false;
+            const Node* a = node;
+            while (a && !(a->is_element() && matches_selector_list(a, *inner, doc_hash))) a = a->parent ? a->parent : a->shadow_host;
+            if (!a) return false;
             break;
         }
         case ParsedPseudo::Kind::SlottedFn: {

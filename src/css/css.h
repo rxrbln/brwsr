@@ -516,6 +516,7 @@ struct ParsedPseudo {
         Scope,
         Host,
         HostFn,
+        HostContextFn,
         SlottedFn,
         DirLtr,
         DirRtl,
