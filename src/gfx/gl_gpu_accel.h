@@ -7,10 +7,12 @@
 #include "core/color.h"
 #include "gfx/display_list.h"
 #include "gfx/gpu.h"
+#include "gfx/sw_raster.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace brwsr {
 
@@ -92,6 +94,13 @@ public:
     void invalidate_tex0();
     void flush();
     void end_frame();
+
+    // What is drawn until pop_round_clip() is cut by the shaders; false if there are as many around it as they take.
+    bool push_round_clip(const Rect& r, const CornerRadii& radii);
+    void pop_round_clip();
+    // For other shapes: what is under `runs` of window pixels comes back by pop_clip(), whatever was drawn meanwhile. Only `drawn` can change.
+    bool push_clip(const std::vector<ClipRun>& runs, int mid_x, int mid_y, const std::vector<Rect>& drawn);
+    void pop_clip();
 
     // 2. Streaming VBO Quad/Batch Renderer
     void draw_solid_quad(Rect r, Color c, float opacity = 1.0f);

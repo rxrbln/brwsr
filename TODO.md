@@ -44,6 +44,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] An animated `drop-shadow()` of 1000x600 takes 25 ms a frame with llvmpipe by shaders, 19 ms in C++ (0.6 and 8.2 ms of the thread that draws). Joining shade, blur and composite into fewer passes is open, a card is not measured.
 - [ ] [checked] Boxes whose opacity, transform, filters, place or size change have a layer of their own while OpenGL draws the window, but not in a group with opacity, blending or another filter, not as planes of a 3D space around them, and not in frames. Where hundreds of boxes stand, most of a frame with a changing `left` or `top` is the layout (dot over 3000 words: 3.9 of 5.8 ms): an absolutely positioned box whose size stays could be moved like one with a transform (`move_boxes()`). In llvmpipe boxes that only move or grow take up to a quarter longer, although all CPU work outside of it is less: to be measured on a card.
 - [ ] [checked] A fading box that slid to a place between two pixels may show its text up to one pixel off until it has rested for 0.25 s.
+- [ ] [checked] OpenGL paints the content of a layer with opacity or filters for whole pixels: under a transform with a fraction (fixed or changing content) its edges can be one pixel beside those of the tiles.
+- [ ] Clips with a shape (`clip-path`), and round ones beyond four in each other, copy the pixels at their edges in OpenGL (`GlGpuAccel::push_clip()`): to be measured on a card.
 - [ ] [checked] A script that sets `style.transform` on an `<svg>` makes it draw all of its content again (20 ms a frame for 1,000 shapes); by `@keyframes` or on an element around it under 2 ms. `hash_svg_tree()` takes in the whole attribute.
 - [ ] Arabic text takes three times as long as Latin text to load: 0.23 s against 0.08 s for 40,000 words (new code, [fix written] for the joined letters themselves).
 - [ ] A backdrop blur that reaches more than 512 px can leave old pixels at the edges of tiles after a change.
@@ -191,6 +193,6 @@ From 31 December and the night after it. Some of them are probably solved.
 - [ ] A Worker's POST fails now and then under load (3 of 48 runs of `test_net.cc`), cause unknown.
 - [ ] `history.state` is lost when its document was left; the address of `pushState()` in a frame is lost at the next script.
 - [ ] Touch: a second finger on an element that blocks stops nothing if the first is not on one; an element that only listens to `touchend` does not stop the zoom by a double tap.
-- [ ] No focus ring in frames. OpenGL: rounded clips in and around fixed or changing content have rough edges, rotated fixed content differs from the software drawing.
+- [ ] No focus ring in frames. OpenGL: clips with round corners or other shapes have rough edges in and around content that is rotated or skewed, rotated fixed content differs from the software drawing.
 - [ ] rivr speed: `a[i] < b[i]` in a loop 15 % slower since `0ed740df`, richards 11 % slower than `6bc50d53`.
 - [ ] `IDBTransaction.commit()` only checks the state.

@@ -1221,6 +1221,7 @@ struct GlRenderer::Impl {
             Rect rect;
             CornerRadii radii{};
             std::shared_ptr<const ClipGeo> geo;
+            enum { Stencil, Shader, Copy } by = Stencil; // the last two have smooth edges
         };
         std::vector<Rect> clips;
         std::vector<bool> clip_is_rounded;
@@ -1279,7 +1280,47 @@ struct GlRenderer::Impl {
             }
             if (geo) sync_xform();
         };
-        auto push_stencil = [&](StencilShape shape) {
+        // What is drawn from command `i` on until its clip ends
+        const auto drawn_after = [&](size_t i) {
+            std::vector<Rect> out;
+            if (cmds[i].op != DrawOp::PushClip) return std::vector<Rect>{clips.back()}; // one command, by itself
+            for (int depth = 1; ++i < cmds.size();) {
+                const DrawCmd& c = cmds[i];
+                if (c.op == DrawOp::PushClip) ++depth;
+                else if (c.op == DrawOp::PopClip && --depth == 0) break;
+                else if (c.op == DrawOp::PushTransform || c.op == DrawOp::PushLayer) return std::vector<Rect>{clips.back()};
+                if (const Rect r = cmd_ink_bounds(c); !r.empty()) out.push_back(view.map(r));
+            }
+            return out;
+        };
+        // True if the clip has to be popped
+        auto push_shape = [&](StencilShape shape, size_t from) {
+            if (use_gpu && view.direct && !shape.geo) { // nothing to do if no corner is in sight
+                const Rect &b = shape.rect, &c = clips.back();
+                const CornerRadii& cr = shape.radii;
+                const auto seen = [&](float x, float y, float w, float h) { return w > 0.0f && h > 0.0f && !rect_intersect({x, y, w, h}, c).empty(); };
+                if (!seen(b.x, b.y, cr.tl, cr.tl_y) && !seen(b.x + b.w - cr.tr, b.y, cr.tr, cr.tr_y) && !seen(b.x, b.y + b.h - cr.bl_y, cr.bl, cr.bl_y) &&
+                    !seen(b.x + b.w - cr.br, b.y + b.h - cr.br_y, cr.br, cr.br_y)) return false;
+            }
+            if (use_gpu && view.direct && !shape.geo && gpu_accel.push_round_clip(shape.rect, shape.radii)) {
+                shape.by = StencilShape::Shader;
+                rclip_shapes.push_back(std::move(shape));
+                return true;
+            }
+            if (use_gpu && view.direct) {
+                const Rect& c = clips.back();
+                const PixelRect area{std::max(0, static_cast<int>(std::floor(c.x))), std::max(0, static_cast<int>(std::floor(c.y))),
+                                     std::min(vw, static_cast<int>(std::ceil(c.x + c.w))), std::min(vh, static_cast<int>(std::ceil(c.y + c.h)))};
+                std::vector<ClipRun> runs;
+                if (area.x0 < area.x1 && area.y0 < area.y1) runs = clip_runs(shape.rect, shape.radii, shape.geo.get(), view.scale, view.m.v[4], shift_y * view.scale + view.m.v[5], area);
+                if (runs.empty()) return false;
+                if (gpu_accel.push_clip(runs, static_cast<int>(shape.rect.x + shape.rect.w * 0.5f), static_cast<int>(shape.rect.y + shape.rect.h * 0.5f), drawn_after(from))) {
+                    shape.by = StencilShape::Copy;
+                    rclip_shapes.push_back(std::move(shape));
+                    return true;
+                }
+            }
+            if (stencil_bits <= 0 || stencil_depth >= 250) return false;
             if (use_gpu) gpu_accel.flush();
             else batch.flush();
             if (stencil_depth == 0) {
@@ -1299,12 +1340,15 @@ struct GlRenderer::Impl {
             glStencilFunc(GL_EQUAL, stencil_depth, 0xFF);
             glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
             rclip_shapes.push_back(std::move(shape));
+            return true;
         };
-        auto pop_stencil = [&]() {
-            if (use_gpu) gpu_accel.flush();
-            else batch.flush();
+        auto pop_shape = [&]() {
             const StencilShape shape = std::move(rclip_shapes.back());
             rclip_shapes.pop_back();
+            if (shape.by == StencilShape::Shader) return gpu_accel.pop_round_clip();
+            if (shape.by == StencilShape::Copy) return gpu_accel.pop_clip();
+            if (use_gpu) gpu_accel.flush();
+            else batch.flush();
             --stencil_depth;
             if (stencil_depth == 0) {
                 glDisable(GL_STENCIL_TEST);
@@ -1394,15 +1438,12 @@ struct GlRenderer::Impl {
                 clips.push_back(rect_intersect(clips.back(), view.bounds(r)));
                 apply_scissor(clips.back(), vw, vh);
                 const CornerRadii cr = cmd.effective_radii().scaled(view.scale).fitted(r.w, r.h);
-                const bool use_stencil = stencil_bits > 0 && !clips.back().empty() && stencil_depth < 250 &&
-                                         (cmd.clip_geo || cr.max_radius() >= 0.5f);
-                if (use_stencil) push_stencil({r, cr, cmd.clip_geo});
-                clip_is_rounded.push_back(use_stencil);
+                clip_is_rounded.push_back(!clips.back().empty() && (cmd.clip_geo || cr.max_radius() >= 0.5f) && push_shape({r, cr, cmd.clip_geo}, ci));
                 break;
             }
             case DrawOp::PopClip:
                 if (clips.size() > 1) {
-                    if (clip_is_rounded.back()) pop_stencil();
+                    if (clip_is_rounded.back()) pop_shape();
                     clip_is_rounded.pop_back();
                     clips.pop_back();
                     apply_scissor(clips.back(), vw, vh);
@@ -1548,8 +1589,7 @@ struct GlRenderer::Impl {
                     }
                     break;
                 }
-                const bool rounded = cr.max_radius() >= 0.5f && stencil_bits > 0 && stencil_depth < 250;
-                if (rounded) push_stencil({r, cr, nullptr});
+                const bool rounded = cr.max_radius() >= 0.5f && push_shape({r, cr, nullptr}, ci);
                 auto draw_edge = [&](Rect er, Color ec, bool horiz, float bw) {
                     if (bw <= 0.0f || ec.transparent()) return;
                     const float seg = dotted ? std::max(1.5f, bw) : std::max(4.0f, bw * 3.0f);
@@ -1575,7 +1615,7 @@ struct GlRenderer::Impl {
                 draw_edge({r.x, r.y + r.h - bb, r.w, bb}, cmd.cb, true, bb);
                 draw_edge({r.x, r.y, bl, r.h}, cmd.cl, false, bl);
                 draw_edge({r.x + r.w - br, r.y, br, r.h}, cmd.cr, false, br);
-                if (rounded) pop_stencil();
+                if (rounded) pop_shape();
                 break;
             }
             case DrawOp::Text: {
@@ -1727,6 +1767,7 @@ struct GlRenderer::Impl {
             }
             }
         }
+        for (const bool shaped : clip_is_rounded) if (shaped) pop_shape(); // left open
         if (use_gpu) {
             gpu_accel.flush();
             gpu_accel.clear_transform();

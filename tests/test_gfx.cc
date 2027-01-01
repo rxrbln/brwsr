@@ -1916,6 +1916,58 @@ void test_gl_backdrop(Both& t) {
 }
 
 // What moves, fades or turns in a layer of its own keeps its picture, and looks as in the page where it stands still
+// Clips have the edges of the software drawing, in the window and in the picture of a layer
+void test_gl_smooth_clips(Both& t) {
+    const auto star = [] {
+        auto g = std::make_shared<ClipGeo>();
+        g->shape = ClipShape::Polygon;
+        g->poly = {{420, 210}, {470, 390}, {330, 280}, {510, 280}, {370, 390}};
+        return g;
+    };
+    const auto oval = [](float cx, float cy, float rx, float ry) {
+        auto g = std::make_shared<ClipGeo>();
+        g->shape = rx == ry ? ClipShape::Circle : ClipShape::Ellipse;
+        g->cx = cx, g->cy = cy, g->rx = rx, g->ry = ry;
+        return g;
+    };
+    for (const float opacity : {1.0f, 0.6f})
+        for (const float scale : {1.0f, 1.37f}) {
+            DisplayList dl;
+            dl.fill_rect({0, 0, 640, 420}, Color::rgb(250, 240, 90));
+            for (int i = 0; i < 20; ++i) dl.fill_rect({static_cast<float>(i) * 32.0f, 0, 16, 420}, Color::rgb(90, 140, 250));
+            const float part = opacity < 1.0f ? 0.0f : 0.25f; // the picture of a layer goes to whole pixels
+            const float m[6] = {scale, 0, 0, scale, 3.0f + part, 7.0f + 2.0f * part};
+            DisplayList::push_transform_into(dl.cmds, m, {0, 0, 640, 420});
+            if (opacity < 1.0f) dl.cmds.push_back(layer_cmd(opacity, BlendMode::Normal, {}));
+            const Rect all{0, 0, 640, 420};
+            dl.push_clip({20, 20, 180, 120}, 30.0f);
+            dl.fill_rect(all, Color::rgb(10, 20, 30));
+            DisplayList::push_clip_into(dl.cmds, {60, 10, 100, 90}, CornerRadii(8, 40, 20, 3)); // in another one, cut by it
+            dl.fill_rect(all, Color::rgb(250, 60, 60));
+            dl.pop_clip();
+            dl.pop_clip();
+            for (int i = 0; i < 6; ++i) { // more than the shaders take
+                const float in = static_cast<float>(i) * 8.0f;
+                dl.push_clip({430 + in, 20 + in, 200 - in * 2.0f, 150 - in * 2.0f}, 40.0f - in);
+                dl.fill_rect(all, i & 1 ? Color::rgb(250, 250, 250) : Color::rgb(40, 40, 160));
+            }
+            for (int i = 0; i < 6; ++i) dl.pop_clip();
+            DisplayList::push_clip_geo_into(dl.cmds, {330, 210, 180, 180}, star());
+            dl.fill_rect(all, Color::rgb(20, 110, 20));
+            dl.pop_clip();
+            DisplayList::push_clip_geo_into(dl.cmds, {250, 20, 160, 160}, oval(330, 100, 80, 80));
+            dl.fill_rect(all, Color::rgb(0, 0, 0));
+            dl.pop_clip();
+            DisplayList::push_clip_geo_into(dl.cmds, {20, 200, 260, 90}, oval(150, 245, 130, 45));
+            dl.fill_rect(all, Color::rgb(255, 255, 255));
+            dl.pop_clip();
+            if (opacity < 1.0f) DisplayList::pop_layer_into(dl.cmds);
+            DisplayList::pop_transform_into(dl.cmds);
+            t.draw(dl);
+            CHECK(t.same(0, 0, kGlW, kGlH, 4));
+        }
+}
+
 void test_gl_changing_layers(Both& t) {
     struct Look { float x = 0.0f, y = 0.0f, opacity = 1.0f, scale = 1.0f; OwnKind own = OwnKind::Plain; };
     const auto list = [](const Look& l) {
@@ -2117,14 +2169,14 @@ void test_gl_per_corner_radii(Both& t) {
     CHECK(t.is(229, 10, 200, 40, 40));
     CHECK(t.is(229, 59, 255, 255, 255));
     CHECK(t.is(130, 59, 200, 40, 40));
-    // PushClip: only TL rounded (GL uses binary stencil vs SW AA on the arc edge)
+    // PushClip: only TL rounded
     CHECK(t.is(10, 80, 255, 255, 255));
     CHECK(t.is(12, 82, 255, 255, 255));
     CHECK(t.is(26, 96, 40, 80, 200));
     CHECK(t.is(109, 80, 40, 80, 200));
     CHECK(t.is(10, 129, 40, 80, 200));
     CHECK(t.is(109, 129, 40, 80, 200));
-    CHECK(t.same(0, 0, 240, 75, 4));
+    CHECK(t.same(0, 0, 240, 140, 4));
 }
 
 // Regression test for Crates.io UnoCSS/Iconify CSS `mask` / `-webkit-mask` SVG data-URI icons.
@@ -3612,6 +3664,7 @@ void run_gfx_tests() {
         test_gl_elliptical_radii(t);
         test_gl_same_shapes(t);
         test_gl_backdrop(t);
+        test_gl_smooth_clips(t);
         test_gl_changing_layers(t);
         test_gl_filtered_layers(t);
         test_gl_partial_upload(t);
