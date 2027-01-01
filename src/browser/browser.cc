@@ -1689,6 +1689,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (op == "load") {
             mp->failed_sources.clear(), mp->sources_told = 0;
             mp->play_waiting = false;
+            if (mp->network_state == 3) mp->clear(); // tries the same address again
             load_media_element(n, arg);
             return "1";
         }
