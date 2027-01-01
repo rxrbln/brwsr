@@ -2479,7 +2479,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::HostContextFn: {
             if (!shadow_host || node != shadow_host || !inner) return false;
             const Node* a = node;
-            while (a && !(a->is_element() && matches_selector_list(a, *inner, doc_hash))) a = a->parent ? a->parent : a->shadow_host;
+            while (a && !(a->is_element() && matches_selector_list(a, *inner, doc_hash))) a = flat_parent(a);
             if (!a) return false;
             break;
         }
