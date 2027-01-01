@@ -1944,7 +1944,7 @@ void test_touch_in_window() {
     {
         Host p("far.addEventListener('touchmove', function(e) { document.title = 'seen' })");
         p.drag(250, 200);
-        CHECK(p.wait([&] { return p.h.scroll_y() == 50.0f; }) && p.title() == "seen"); // nothing of the way is lost
+        CHECK(p.wait([&] { return p.h.scroll_y() == 50.0f && p.title() == "seen"; })); // nothing of the way is lost; the title comes with the next picture
     }
     for (const bool stop : {false, true}) {
         // A double tap zooms, but not where a script wants it
