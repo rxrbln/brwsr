@@ -531,6 +531,8 @@ std::string h2_data(uint32_t stream, const std::string& body, bool end = true) {
 // HTTP/2 over TLS on localhost: `handler` maps the request fields to the frames of the response.
 class H2TestServer {
 public:
+    static constexpr std::string_view kClose = "(close)"; // at the end of an answer: the server closes then
+
     using Handler = std::function<std::string(const HttpHeaderList& request, uint32_t stream)>;
 
     H2TestServer(const TestCert& cert, Handler handler) : _handler(std::move(handler)) {
@@ -641,7 +643,10 @@ private:
             return;
         }
         for (;;) {
+            const bool close = reply.ends_with(kClose);
+            if (close) reply.resize(reply.size() - kClose.size());
             if (!reply.empty() && SSL_write(ssl, reply.data(), static_cast<int>(reply.size())) <= 0) return;
+            if (close) return;
             reply.clear();
             if (!read_exact(ssl, in, 9)) return;
             auto u8 = [&](size_t i) { return static_cast<uint32_t>(static_cast<uint8_t>(in[i])); };
@@ -726,6 +731,38 @@ void test_http2_responses() {
     auto prev = std::signal(SIGPIPE, SIG_IGN); // the server side writes through OpenSSL
 #endif
     {
+        // RFC 9113 8.7: what the server surely did not work on goes out again, whatever the method, and only once
+        std::atomic<int> tries{0};
+        H2TestServer busy(cert, [&](const HttpHeaderList& req, uint32_t id) {
+            const auto path = std::find_if(req.begin(), req.end(), [](const auto& kv) { return kv.first == ":path"; })->second;
+            const auto end = [&](uint32_t last) { return h2_frame(H2FrameType::GoAway, 0, 0, std::string{'\0', '\0', '\0', static_cast<char>(last), '\0', '\0', '\0', '\0'}); };
+            const std::string refused = h2_frame(H2FrameType::RstStream, 0, id, std::string("\0\0\0\7", 4));
+            const bool again = tries++ > 0;
+            if (path == "/always") return refused;
+            if (path == "/refused" && !again) return refused;
+            if (path == "/above" && !again) return end(id - 1);
+            if (path == "/below" && !again) return end(id) + std::string(H2TestServer::kClose);
+            if (path == "/cancelled" && !again) return h2_frame(H2FrameType::RstStream, 0, id, std::string("\0\0\0\10", 4));
+            return h2_head(id, {{":status", "200"}}) + h2_data(id, "done");
+        });
+        struct Case { const char *method, *path; bool ok; size_t sent; };
+        for (const bool used : {false, true}) // the first request of a session, and a later one
+            for (const Case& k : {Case{"GET", "/refused", true, 2}, {"POST", "/refused", true, 2}, {"GET", "/above", true, 2}, {"POST", "/above", true, 2},
+                                  {"POST", "/below", false, 1}, {"POST", "/cancelled", false, 1}, {"POST", "/always", false, 2}}) {
+                HttpClient c;
+                if (used) CHECK(c.fetch(busy.url("/before")).ok());
+                tries = 0;
+                HttpRequest r;
+                r.url = busy.url(k.path);
+                r.method = k.method;
+                if (r.method == "POST") r.body = "body";
+                const size_t before = busy.requests(k.path);
+                const HttpResponse got = c.send(r);
+                const size_t sent = busy.requests(k.path) - before;
+                if (got.ok() != k.ok || sent != k.sent) std::fprintf(stderr, "  %s %s, used %d: status %d '%s', sent %zu times\n", k.method, k.path, used, got.status, got.error.c_str(), sent);
+                CHECK(got.ok() == k.ok && sent == k.sent);
+            }
+
         H2TestServer srv(cert, h2_test_reply), untrusted(stranger, h2_test_reply);
         HttpClient c;
         const auto first = c.fetch(srv.url("/ok"));

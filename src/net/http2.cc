@@ -863,6 +863,7 @@ struct H2Session::Impl {
         std::atomic<bool> ended_atomic{false};
         bool cancelled = false;
         bool retryable = false;
+        bool unprocessed = false;
         std::string error;
     };
 
@@ -995,7 +996,7 @@ struct H2Session::Impl {
                     {
                         std::lock_guard<std::mutex> slk(st->mu);
                         st->error = "HTTP/2 session draining";
-                        st->retryable = true;
+                        st->retryable = st->unprocessed = true;
                         st->ended = true;
                         st->ended_atomic.store(true, std::memory_order_release);
                     }
@@ -1139,7 +1140,7 @@ struct H2Session::Impl {
                         {
                             std::lock_guard<std::mutex> slk(st->mu);
                             st->error = "HTTP/2 GOAWAY";
-                            st->retryable = (st->status == 0);
+                            st->retryable = st->unprocessed = (st->status == 0);
                             st->ended = true;
                             st->ended_atomic.store(true, std::memory_order_release);
                         }
@@ -1159,6 +1160,8 @@ struct H2Session::Impl {
                     {
                         std::lock_guard<std::mutex> slk(st->mu);
                         st->error = "HTTP/2 RST_STREAM";
+                        constexpr uint32_t kRefusedStream = 7;
+                        st->retryable = st->unprocessed = plen >= 4 && abi::rd_be32(pl) == kRefusedStream && st->status == 0;
                         st->ended = true;
                         st->ended_atomic.store(true, std::memory_order_release);
                     }
@@ -1333,7 +1336,7 @@ struct H2Session::Impl {
                 std::lock_guard<std::mutex> slk(st->mu);
                 if (!st->ended) {
                     st->error = err_msg;
-                    st->retryable = true;
+                    st->retryable = st->unprocessed = true;
                     st->ended = true;
                     st->ended_atomic.store(true, std::memory_order_release);
                 }
@@ -1639,7 +1642,7 @@ H2ExchangeResult H2StreamHandle::wait(const CancelToken& cancel,
     H2ExchangeResult res;
     if (!_state || !_state->stream) {
         res.error = "HTTP/2 invalid stream handle";
-        res.retryable = true;
+        res.retryable = res.unprocessed = true;
         return res;
     }
     _state->waited = true;
@@ -1699,6 +1702,7 @@ H2ExchangeResult H2StreamHandle::wait(const CancelToken& cancel,
         res.body = std::move(st->body);
         if (res.error.empty()) res.error = std::move(st->error);
         res.retryable = st->retryable;
+        res.unprocessed = st->unprocessed;
     }
     return res;
 }
@@ -1746,7 +1750,7 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
     H2ExchangeResult res;
     if (!_impl || !is_usable()) {
         res.error = "HTTP/2 session closed";
-        res.retryable = true;
+        res.retryable = res.unprocessed = true;
         return res;
     }
     if (cancel.is_cancelled()) {
@@ -1769,7 +1773,7 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
             _impl->goaway.load(std::memory_order_acquire) ||
             _impl->stop.load(std::memory_order_acquire)) {
             res.error = "HTTP/2 session closed";
-            res.retryable = true;
+            res.retryable = res.unprocessed = true;
             return res;
         }
         _impl->submit_queue.push_back(st);
@@ -1876,6 +1880,7 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
         if (!streaming) res.body = std::move(st->body);
         if (res.error.empty()) res.error = std::move(st->error);
         res.retryable = st->retryable;
+        res.unprocessed = st->unprocessed;
     }
     return res;
 }

@@ -5598,6 +5598,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     //    across all concurrent requests to the same https://origin:port!
     // -----------------------------------------------------------------------
     if (use_tls && _pool) {
+        const auto may_repeat = [&](const H2ExchangeResult& e) { return (e.unprocessed || (e.retryable && idempotent)) && !cancel.is_cancelled(); };
         for (int h2_try = 0; h2_try < 2; ++h2_try) {
             bool is_leader = false;
             auto sess = _pool->acquire_h2_or_lead(origin_key, cancel, is_leader);
@@ -5607,7 +5608,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                     h2hdrs,
                     reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
                     cancel, kIdleStallMs, total_deadline_ms);
-                if (h2res.retryable && idempotent && h2_try == 0 && !cancel.is_cancelled()) {
+                if (may_repeat(h2res) && h2_try == 0) {
                     continue;
                 }
                 return finalize_h2_response(h2res);
@@ -5684,6 +5685,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                             h2hdrs,
                             reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
                             cancel, kIdleStallMs, total_deadline_ms);
+                        if (may_repeat(h2res) && h2_try == 0) continue;
                         return finalize_h2_response(h2res);
                     }
                     sockets::close(cfd);
@@ -6150,7 +6152,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const FetchState& st, const HttpH
                 cancel, idle_timeout_ms, 0, accept_head, accept_body);
 
             if (!location.empty()) return sr;
-            if (h2res.retryable && idempotent && sr.status == 0 && !sr.aborted && h2_try == 0 && !cancel.is_cancelled())
+            if ((h2res.unprocessed || (h2res.retryable && idempotent)) && sr.status == 0 && !sr.aborted && h2_try == 0 && !cancel.is_cancelled())
                 continue;
             if (sr.aborted || !sr.error.empty()) return sr;
             sr.aborted = h2res.aborted;

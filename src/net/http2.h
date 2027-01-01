@@ -93,6 +93,7 @@ struct H2ExchangeResult {
     std::vector<uint8_t> body;
     std::string error;
     bool retryable = false;
+    bool unprocessed = false; // the server did nothing with the request (RFC 9113 8.7)
     bool aborted = false;
 };
 
