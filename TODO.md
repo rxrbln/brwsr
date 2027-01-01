@@ -67,6 +67,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `document.lastModified` and `clientInformation` are missing; `el.onclick = { handleEvent() {} }` reads back as something else.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lacks the classes that are made with their first use (`ReadableStream`, `SVGLength` and others).
 - [ ] `document.open()` does not take the address of its caller; a frame that changes its own `window.name` is still found by the `name` of its element.
+- [ ] miro.com: React error 421, an update reaches a part of the page before it is hydrated; Chromium has none. Cause not known, perhaps timing.
+- [ ] gsmarena.com: wrap.js of confiant ends with "Cannot read properties of undefined (reading 'bind')" at a method of `navigator`; which one is not known.
+- [ ] [checked] `PerformanceResourceTiming` has no `renderBlockingStatus`, `firstInterimResponseStart` and `finalResponseHeadersStart` (linkedin.com asks for the first two).
 - [ ] [checked] `MutationObserver.observe()` without options or with a target that is no node gives no error; `VTTCue` is missing.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lists `__rv_defGetter` and `__rv_exportStar`, which nothing uses any more (rivr, reported).
 - [ ] What a module script of the page imports statically is loaded while the page stands still, and 45 s after the start not at all (`kInitialLoadScriptBudgetMs`).

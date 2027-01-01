@@ -7286,9 +7286,12 @@ R"JS(
     else list = list.filter(a => !a._effect._pseudo);
     return _animStyled(this, !!(options && options.subtree)).concat(_animSorted(list));
   };
-  Document.prototype.getAnimations = function() {
-    return _animStyled(this, true).concat(_animSorted([...this.querySelectorAll('*')].flatMap(el => [...(_animOf.get(el) || [])])));
-  };
+  for (const C of [Document, ShadowRoot]) { // Web Animations 1, 4.9 DocumentOrShadowRoot
+    C.prototype.getAnimations = function getAnimations() {
+      if (!(this instanceof C)) throw new TypeError('Illegal invocation');
+      return _animStyled(this, true).concat(_animSorted([...this.querySelectorAll('*')].flatMap(el => [...(_animOf.get(el) || [])])));
+    };
+  }
 
   // WebGL 1.0 & 2.0 lazy-loaded on first access via kLazyWebGL
   HTMLCanvasElement.prototype.getContext = function(type, attrs) {

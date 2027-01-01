@@ -504,6 +504,19 @@ void test_animations_in_foreign_frames() {
     CHECK(red(10, 10) && !red(30, 10) && red(90, 30));
 }
 
+// getAnimations() of a shadow root: its own elements only; the document has those outside (answers of Chromium 140)
+void test_animations_of_shadow_roots() {
+    Animated p("<style>@keyframes o { from { opacity: 0 } } #l, #h { animation: o 9s }</style><p id=l>l</p><div id=h></div>");
+    const auto is = [&](const std::string& js, const std::string& want) { return p.expect(p.eval(js), want); };
+    p.eval("var h = document.getElementById('h'), s = h.attachShadow({ mode: 'open' }); s.innerHTML = '<style>@keyframes o { from { opacity: 0 } } p { animation: o 9s } p::before { content: \"b\"; animation: o 9s }</style><p id=p></p><div id=n></div>';"
+           "var i = s.getElementById('n').attachShadow({ mode: 'closed' }); i.innerHTML = '<b id=b>x</b>'; var b = i.firstChild, w = s.getElementById('p').animate({ opacity: [0, 1] }, 9000), y = b.animate({ opacity: [0, 1] }, 9000);"
+           "var N = (r) => r.getAnimations().map((a) => a.effect.target.id + (a.effect.pseudoElement || '')).join()");
+    CHECK(is("[N(s), N(i), N(document), s.getAnimations().includes(w)].join(' ')", "p,p::before,p b l,h true"));
+    CHECK(is("y.cancel(); w.finish(); [N(s), N(i), N(document)].join(' ')", "p,p::before  l,h"));
+    CHECK(is("h.remove(); [N(s), N(document)].join(' ')", " l"));
+    CHECK(is("[[document, ShadowRoot], [s, Document], [document.createDocumentFragment(), ShadowRoot]].map(([o, C]) => { try { return String(C.prototype.getAnimations.call(o)); } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError"));
+}
+
 // Scripts see the animations and transitions that styles start, and steer them (CSS Animations 2, CSS Transitions 2)
 void test_style_animations_in_scripts() {
     Animated p("<style>@keyframes w { from { width: 0px; animation-timing-function: ease-in } 50% { width: 20px } to { width: 100px } } @keyframes o { to { opacity: 0 } }"
@@ -556,4 +569,5 @@ void run_animation_tests() {
     test_animations_in_nested_frames();
     test_animations_in_foreign_frames();
     test_style_animations_in_scripts();
+    test_animations_of_shadow_roots();
 }

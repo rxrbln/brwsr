@@ -752,8 +752,9 @@ void Browser::list_style_animations(Node& root, bool subtree, std::vector<JsEngi
     if (root.owner_doc == _doc.get()) flush_layout();
     else flush_iframe_layout_if_dirty(&root);
     std::vector<Node*> nodes;
-    if (subtree && _transitions.size() + _animations.size() > 0) walk_nodes(&root, true, [&](Node* n) { if (_transitions.count(n) || _animations.count(n)) nodes.push_back(n); });
-    else nodes.push_back(&root);
+    // The same tree only: a shadow root has a getAnimations() of its own
+    if (!subtree) nodes.push_back(&root);
+    else if (_transitions.size() + _animations.size() > 0) walk_nodes(&root, false, [&](Node* n) { if (n->connected && (_transitions.count(n) || _animations.count(n))) nodes.push_back(n); });
     const auto known = [&](uint64_t& number) { return number ? number : number = ++_script_animation_id; };
     for (Node* n : nodes) {
         const auto it = _transitions.find(n);
