@@ -7018,11 +7018,18 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     return 0;
   }
+  // In a tree with display: none nothing has a size
+  function _isHidden(el) {
+    for (let e = el; e && e.nodeType === 1; e = e.assignedSlot || e.parentElement || (e.getRootNode().host || null))
+      if (_H.__brwsr_computed_style(e, 'display', '') === 'none') return true;
+    return false;
+  }
   function _elemWidth(el) {
     if (el && typeof _H.__brwsr_layout_rect === 'function') {
       const r = _H.__brwsr_layout_rect(el);
       if (r && r[2] > 0) return Math.round(r[2]);
       if (!r || (el.localName && el.localName.indexOf('-') >= 0)) {
+        if (!r && _isHidden(el)) return 0;
         const fb = _computedPxFallback(el, 'width');
         if (fb > 0) return fb;
       }
@@ -7042,6 +7049,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       const r = _H.__brwsr_layout_rect(el);
       if (r && r[3] > 0) return Math.round(r[3]);
       if (!r || (el.localName && el.localName.indexOf('-') >= 0)) {
+        if (!r && _isHidden(el)) return 0;
         const fb = _computedPxFallback(el, 'height');
         if (fb > 0) return fb;
       }
@@ -7104,7 +7112,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       const root = doc ? doc.documentElement : null;
       if (this === body || this === root) return null;
       const selfDisp = _compPropFast(this, 'display');
-      if (selfDisp === 'none') return null;
+      if (selfDisp === 'none' || selfDisp === 'contents') return null;
       const selfPos = _compPropFast(this, 'position');
       if (selfPos === 'fixed') return null;
       const selfStatic = (!selfPos || selfPos === 'static');

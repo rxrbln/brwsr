@@ -5635,6 +5635,38 @@ void test_replaced_in_flex() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Without a box there are no sizes, whatever the attributes say
+void test_no_size_hidden() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px Arial}</style><div id=a style="display:none"><p style="width:30px;height:20px">x</p><img width=12 height=12><svg width=12 height=12><rect width=5 height=5 /></svg><input><button>b</button><canvas width=9 height=8></canvas><iframe width=50 height=40></iframe><video width=20 height=10></video><select><option>a</select><textarea></textarea><span>t</span><b style="position:fixed;width:5px;height:5px"></b></div><div style="display:contents"><img width=12 height=12></div><div hidden><img width=7 height=7></div><div style="visibility:hidden"><img width=7 height=7></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('body *')].map(e=>{const r=e.getBoundingClientRect();return [e.tagName,r.width>0,r.height>0,e.getClientRects().length,e.offsetWidth>0,e.clientWidth>0,e.offsetParent&&e.offsetParent.tagName].join(' ')}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(DIV false false 0 false false 
+P false false 0 false false 
+IMG false false 0 false false 
+svg false false 0 false false 
+rect false false 0 false false 
+INPUT false false 0 false false 
+BUTTON false false 0 false false 
+CANVAS false false 0 false false 
+IFRAME false false 0 false false 
+VIDEO false false 0 false false 
+SELECT false false 0 false false 
+OPTION false false 0 false false 
+TEXTAREA false false 0 false false 
+SPAN false false 0 false false 
+B false false 0 false false 
+DIV false false 0 false false 
+IMG true true 1 true true BODY
+DIV false false 0 false false 
+IMG false false 0 false false 
+DIV true true 1 true true BODY
+IMG true true 1 true true BODY)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Pseudo-elements inherit every inherited property, and their lengths are of themselves
 void test_pseudo_inheritance() {
     Browser b(1280, 744, true);
@@ -6017,6 +6049,7 @@ void run_css_tests() {
     test_nowrap_ends();
     test_indent_by_content();
     test_pseudo_inheritance();
+    test_no_size_hidden();
     test_replaced_in_flex();
     test_ratio_in_boxes();
     test_open_svg();
