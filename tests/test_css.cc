@@ -7360,6 +7360,150 @@ void test_inherited_text_indent() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// min-content, max-content and fit-content as limits of width and height, as Chromium has them
+void test_limits_by_content() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;width:400px;font:16px/20px Arial}.f{display:flex}.c{display:flex;flex-direction:column}.g{display:grid}i{display:inline-block;width:50px;height:10px}</style><div id=r></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[],r=document.getElementById('r');const kinds={block:'',flex:'f',col:'c',grid:'g'},decl=[];for(const k of ['min-content','max-content','fit-content'])for(const p of ['max-width:K','min-width:K;width:10px','max-width:K;flex:1 1 0','min-width:K;flex:0 1 0','max-width:K;width:390px','max-height:K;height:200px','min-height:K;height:1px','max-width:K;float:left','max-width:K;position:absolute;left:0;right:0','max-width:K;display:flex','max-width:K;padding:0 5px;box-sizing:border-box'])decl.push(p.replace('K',k));
+for(const [n,c] of Object.entries(kinds))for(const d of decl){r.innerHTML=`<div class="${c}"><div style="${d}"><i></i> <i></i></div></div>`;const b=r.firstChild.firstChild.getBoundingClientRect();const t=n+' '+d+' = '+Math.round(b.width)+'x'+Math.round(b.height);o.push(t)}r.innerHTML='';return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(block max-width:min-content = 50x40
+block min-width:min-content;width:10px = 50x40
+block max-width:min-content;flex:1 1 0 = 50x40
+block min-width:min-content;flex:0 1 0 = 400x20
+block max-width:min-content;width:390px = 50x40
+block max-height:min-content;height:200px = 400x20
+block min-height:min-content;height:1px = 400x20
+block max-width:min-content;float:left = 50x40
+block max-width:min-content;position:absolute;left:0;right:0 = 50x40
+block max-width:min-content;display:flex = 100x10
+block max-width:min-content;padding:0 5px;box-sizing:border-box = 60x40
+block max-width:max-content = 104x20
+block min-width:max-content;width:10px = 104x20
+block max-width:max-content;flex:1 1 0 = 104x20
+block min-width:max-content;flex:0 1 0 = 400x20
+block max-width:max-content;width:390px = 104x20
+block max-height:max-content;height:200px = 400x20
+block min-height:max-content;height:1px = 400x20
+block max-width:max-content;float:left = 104x20
+block max-width:max-content;position:absolute;left:0;right:0 = 104x20
+block max-width:max-content;display:flex = 100x10
+block max-width:max-content;padding:0 5px;box-sizing:border-box = 114x20
+block max-width:fit-content = 104x20
+block min-width:fit-content;width:10px = 104x20
+block max-width:fit-content;flex:1 1 0 = 104x20
+block min-width:fit-content;flex:0 1 0 = 400x20
+block max-width:fit-content;width:390px = 104x20
+block max-height:fit-content;height:200px = 400x20
+block min-height:fit-content;height:1px = 400x20
+block max-width:fit-content;float:left = 104x20
+block max-width:fit-content;position:absolute;left:0;right:0 = 104x20
+block max-width:fit-content;display:flex = 100x10
+block max-width:fit-content;padding:0 5px;box-sizing:border-box = 114x20
+flex max-width:min-content = 50x40
+flex min-width:min-content;width:10px = 50x40
+flex max-width:min-content;flex:1 1 0 = 50x40
+flex min-width:min-content;flex:0 1 0 = 50x40
+flex max-width:min-content;width:390px = 50x40
+flex max-height:min-content;height:200px = 104x20
+flex min-height:min-content;height:1px = 104x20
+flex max-width:min-content;float:left = 50x40
+flex max-width:min-content;position:absolute;left:0;right:0 = 50x40
+flex max-width:min-content;display:flex = 100x10
+flex max-width:min-content;padding:0 5px;box-sizing:border-box = 60x40
+flex max-width:max-content = 104x20
+flex min-width:max-content;width:10px = 104x20
+flex max-width:max-content;flex:1 1 0 = 104x20
+flex min-width:max-content;flex:0 1 0 = 104x20
+flex max-width:max-content;width:390px = 104x20
+flex max-height:max-content;height:200px = 104x20
+flex min-height:max-content;height:1px = 104x20
+flex max-width:max-content;float:left = 104x20
+flex max-width:max-content;position:absolute;left:0;right:0 = 104x20
+flex max-width:max-content;display:flex = 100x10
+flex max-width:max-content;padding:0 5px;box-sizing:border-box = 114x20
+flex max-width:fit-content = 104x20
+flex min-width:fit-content;width:10px = 104x20
+flex max-width:fit-content;flex:1 1 0 = 104x20
+flex min-width:fit-content;flex:0 1 0 = 104x20
+flex max-width:fit-content;width:390px = 104x20
+flex max-height:fit-content;height:200px = 104x20
+flex min-height:fit-content;height:1px = 104x20
+flex max-width:fit-content;float:left = 104x20
+flex max-width:fit-content;position:absolute;left:0;right:0 = 104x20
+flex max-width:fit-content;display:flex = 100x10
+flex max-width:fit-content;padding:0 5px;box-sizing:border-box = 114x20
+col max-width:min-content = 50x40
+col min-width:min-content;width:10px = 50x40
+col max-width:min-content;flex:1 1 0 = 50x40
+col min-width:min-content;flex:0 1 0 = 400x20
+col max-width:min-content;width:390px = 50x40
+col max-height:min-content;height:200px = 400x20
+col min-height:min-content;height:1px = 400x20
+col max-width:min-content;float:left = 50x40
+col max-width:min-content;position:absolute;left:0;right:0 = 50x40
+col max-width:min-content;display:flex = 100x10
+col max-width:min-content;padding:0 5px;box-sizing:border-box = 60x40
+col max-width:max-content = 104x20
+col min-width:max-content;width:10px = 104x20
+col max-width:max-content;flex:1 1 0 = 104x20
+col min-width:max-content;flex:0 1 0 = 400x20
+col max-width:max-content;width:390px = 104x20
+col max-height:max-content;height:200px = 400x20
+col min-height:max-content;height:1px = 400x20
+col max-width:max-content;float:left = 104x20
+col max-width:max-content;position:absolute;left:0;right:0 = 104x20
+col max-width:max-content;display:flex = 100x10
+col max-width:max-content;padding:0 5px;box-sizing:border-box = 114x20
+col max-width:fit-content = 104x20
+col min-width:fit-content;width:10px = 104x20
+col max-width:fit-content;flex:1 1 0 = 104x20
+col min-width:fit-content;flex:0 1 0 = 400x20
+col max-width:fit-content;width:390px = 104x20
+col max-height:fit-content;height:200px = 400x20
+col min-height:fit-content;height:1px = 400x20
+col max-width:fit-content;float:left = 104x20
+col max-width:fit-content;position:absolute;left:0;right:0 = 104x20
+col max-width:fit-content;display:flex = 100x10
+col max-width:fit-content;padding:0 5px;box-sizing:border-box = 114x20
+grid max-width:min-content = 50x40
+grid min-width:min-content;width:10px = 50x40
+grid max-width:min-content;flex:1 1 0 = 50x40
+grid min-width:min-content;flex:0 1 0 = 400x20
+grid max-width:min-content;width:390px = 50x40
+grid max-height:min-content;height:200px = 400x20
+grid min-height:min-content;height:1px = 400x20
+grid max-width:min-content;float:left = 50x40
+grid max-width:min-content;position:absolute;left:0;right:0 = 50x40
+grid max-width:min-content;display:flex = 100x10
+grid max-width:min-content;padding:0 5px;box-sizing:border-box = 60x40
+grid max-width:max-content = 104x20
+grid min-width:max-content;width:10px = 104x20
+grid max-width:max-content;flex:1 1 0 = 104x20
+grid min-width:max-content;flex:0 1 0 = 400x20
+grid max-width:max-content;width:390px = 104x20
+grid max-height:max-content;height:200px = 400x20
+grid min-height:max-content;height:1px = 400x20
+grid max-width:max-content;float:left = 104x20
+grid max-width:max-content;position:absolute;left:0;right:0 = 104x20
+grid max-width:max-content;display:flex = 100x10
+grid max-width:max-content;padding:0 5px;box-sizing:border-box = 114x20
+grid max-width:fit-content = 104x20
+grid min-width:fit-content;width:10px = 104x20
+grid max-width:fit-content;flex:1 1 0 = 104x20
+grid min-width:fit-content;flex:0 1 0 = 400x20
+grid max-width:fit-content;width:390px = 104x20
+grid max-height:fit-content;height:200px = 400x20
+grid min-height:fit-content;height:1px = 400x20
+grid max-width:fit-content;float:left = 104x20
+grid max-width:fit-content;position:absolute;left:0;right:0 = 104x20
+grid max-width:fit-content;display:flex = 100x10
+grid max-width:fit-content;padding:0 5px;box-sizing:border-box = 114x20)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7676,6 +7820,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_limits_by_content();
     test_inherited_text_indent();
     test_keyframes_by_tree_of_rule();
     test_scoped_keyframes();
