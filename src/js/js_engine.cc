@@ -24,6 +24,7 @@
 #include "html/parser.h"
 #include "media/media_types.h"
 #include "media/player.h"
+#include "platform/display_geometry.h"
 #include "media/web_audio.h"
 #ifndef RIVR_JS_WASM
 #include "js/wasm.h"
@@ -10230,15 +10231,21 @@ R"JS(
     lock() { return Promise.reject(new G.DOMException('screen.orientation.lock() is not available on this device.', 'NotSupportedError')); }
     unlock() {}
   }
-  _members(ScreenOrientation, 'type angle');
+  _members(ScreenOrientation, 'angle');
+  Object.defineProperty(ScreenOrientation.prototype, 'type', { enumerable: true, configurable: true,
+    get() { return _H.__brwsr_display('width') >= _H.__brwsr_display('height') ? 'landscape-primary' : 'portrait-primary'; }
+  });
   _handlers(ScreenOrientation, 'change');
-  _members(Screen, 'width height availWidth availHeight availLeft availTop colorDepth pixelDepth orientation');
+  _members(Screen, 'colorDepth pixelDepth orientation');
+  for (const name of ['width', 'height', 'availWidth', 'availHeight', 'availLeft', 'availTop'])
+    Object.defineProperty(Screen.prototype, name, { enumerable: true, configurable: true, get() { return _H.__brwsr_display(name); } });
+  for (const name of ['outerWidth', 'outerHeight', 'screenX', 'screenY', 'screenLeft', 'screenTop'])
+    Object.defineProperty(G, name, { enumerable: true, configurable: true, get() { return _H.__brwsr_display(name); } });
   G.ScreenOrientation = ScreenOrientation;
   G.screen = Object.create(Screen.prototype);
   {
     const orientation = new ScreenOrientation(), s = G.screen;
-    orientation._type = _vw >= _vh ? 'landscape-primary' : 'portrait-primary'; orientation._angle = 0;
-    s._width = s._availWidth = _vw; s._height = s._availHeight = _vh; s._availLeft = s._availTop = 0;
+    orientation._angle = 0;
     s._colorDepth = s._pixelDepth = 24; s._orientation = orientation;
   }
   G.devicePixelRatio = _dpr;
@@ -10272,7 +10279,6 @@ R"JS(
   _members(Touch, 'identifier target clientX clientY pageX pageY screenX screenY radiusX radiusY rotationAngle force');
   G.Touch = Touch;
   G.scrollX = 0; G.scrollY = 0; G.pageXOffset = 0; G.pageYOffset = 0;
-  G.screenX = 0; G.screenY = 0; G.screenLeft = 0; G.screenTop = 0;
   G.top = G; G.parent = G; G.frames = G; G.frameElement = null; G.opener = null; G.name = '';
   G.isSecureContext = locationObj.protocol === 'https:';
 )JS"
@@ -21829,8 +21835,28 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("event")] = JS_UNDEF;
     rt->globals[rt->internGlobal("innerWidth")] = fromNum(static_cast<double>(b->vw));
     rt->globals[rt->internGlobal("innerHeight")] = fromNum(static_cast<double>(b->vh));
-    rt->globals[rt->internGlobal("outerWidth")] = fromNum(static_cast<double>(b->vw));
-    rt->globals[rt->internGlobal("outerHeight")] = fromNum(static_cast<double>(b->vh));
+    set_hook(b, rt, "__brwsr_display", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* args, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !argc) return JS_UNDEF;
+        const auto key = r->toString(args[0]);
+        auto g = br->coarse_pointer ? DisplayGeometry{} : display_geometry();
+        // Headless documents and emulated devices use a virtual screen.
+        if (!g.width || !g.height) {
+            g.width = g.avail_width = g.outer_width = br->vw;
+            g.height = g.avail_height = g.outer_height = br->vh;
+        }
+        if (key == "width") return fromNum(g.width);
+        if (key == "height") return fromNum(g.height);
+        if (key == "availWidth") return fromNum(g.avail_width);
+        if (key == "availHeight") return fromNum(g.avail_height);
+        if (key == "availLeft") return fromNum(g.avail_left);
+        if (key == "availTop") return fromNum(g.avail_top);
+        if (key == "outerWidth") return fromNum(g.outer_width);
+        if (key == "outerHeight") return fromNum(g.outer_height);
+        if (key == "screenX" || key == "screenLeft") return fromNum(g.x);
+        if (key == "screenY" || key == "screenTop") return fromNum(g.y);
+        return JS_UNDEF;
+    }, "__brwsr_display"));
 
     // (xml, markup): a document without a window
     set_hook(b, rt, "__brwsr_new_document", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -28462,8 +28488,8 @@ void JsEngine::page_resized(int vw, int vh) {
     host_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
         br.vw = vw;
         br.vh = vh;
-        for (const char* name : {"innerWidth", "outerWidth"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(vw));
-        for (const char* name : {"innerHeight", "outerHeight"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(vh));
+        storeGlobalSlot(&rt, rt.internGlobal("innerWidth"), fromNum(vw));
+        storeGlobalSlot(&rt, rt.internGlobal("innerHeight"), fromNum(vh));
         return true;
     });
 }

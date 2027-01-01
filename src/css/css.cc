@@ -9,6 +9,7 @@
 #include "core/str.h"
 #include "core/url.h"
 #include "html/form_values.h"
+#include "platform/display_geometry.h"
 
 #include <algorithm>
 #include <atomic>
@@ -974,6 +975,13 @@ constexpr float kMediaPxEps = 1.0f / 64.0f;
 
 Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
     const float vw = env.vw, vh = env.vh;
+    // Only the legacy device features use the screen. Ordinary media queries
+    // and viewport units still measure the document's own viewport.
+    const auto device = [&] {
+        return env.coarse_pointer ? DisplayGeometry{} : display_geometry();
+    };
+    const auto device_width = [&] { const auto g = device(); return g.width > 0 ? float(g.width) : vw; };
+    const auto device_height = [&] { const auto g = device(); return g.height > 0 ? float(g.height) : vh; };
     if (cond.empty()) return Condition::Unknown;
     auto is = [](bool b) { return b ? Condition::True : Condition::False; };
 
@@ -1021,9 +1029,16 @@ Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
             if (name == "device-pixel-ratio") return range(parse_dppx(val, want), env.dpr, want, 0.005f);
             return feat == "-webkit-transform-3d" ? is(val != "0") : Condition::Unknown;
         }
-        if (name == "width" || name == "inline-size" || name == "device-width") return range(parse_mq_px(val, want), vw, want, kMediaPxEps);
-        if (name == "height" || name == "block-size" || name == "device-height") return range(parse_mq_px(val, want), vh, want, kMediaPxEps);
-        if (name == "aspect-ratio" || name == "device-aspect-ratio") return range(parse_ratio(val, want), vw / std::max(1.0f, vh), want, 1e-5f);
+        if (name == "width" || name == "inline-size") return range(parse_mq_px(val, want), vw, want, kMediaPxEps);
+        if (name == "device-width") return range(parse_mq_px(val, want), device_width(), want, kMediaPxEps);
+        if (name == "height" || name == "block-size") return range(parse_mq_px(val, want), vh, want, kMediaPxEps);
+        if (name == "device-height") return range(parse_mq_px(val, want), device_height(), want, kMediaPxEps);
+        if (name == "device-aspect-ratio") {
+            const auto g = device();
+            const float ratio = g.height > 0 ? float(g.width) / g.height : vw / std::max(1.0f, vh);
+            return range(parse_ratio(val, want), ratio, want, 1e-5f);
+        }
+        if (name == "aspect-ratio") return range(parse_ratio(val, want), vw / std::max(1.0f, vh), want, 1e-5f);
         if (name == "resolution") return range(parse_dppx(val, want), env.dpr, want, 0.005f);
         if (name == "color") return range(parse_float(val, want), 8.0f, want, 0.0f);
         if (name == "monochrome" || name == "color-index") return range(parse_float(val, want), 0.0f, want, 0.0f);
@@ -1071,8 +1086,10 @@ Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
     }
     auto eval_cmp = [&](std::string_view lhs, std::string_view op, std::string_view rhs) -> Condition {
         auto resolve_dim = [&](std::string_view t, float& out) -> bool {
-            if (t == "width" || t == "inline-size" || t == "device-width") { out = vw; return true; }
-            if (t == "height" || t == "block-size" || t == "device-height") { out = vh; return true; }
+            if (t == "width" || t == "inline-size") { out = vw; return true; }
+            if (t == "device-width") { out = device_width(); return true; }
+            if (t == "height" || t == "block-size") { out = vh; return true; }
+            if (t == "device-height") { out = device_height(); return true; }
             if (t == "resolution") { out = env.dpr; return true; }
             if (t.find("dppx") != std::string_view::npos || t.find("dpi") != std::string_view::npos ||
                 t.find("dpcm") != std::string_view::npos || (!t.empty() && t.back() == 'x'))
