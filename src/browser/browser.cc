@@ -2433,7 +2433,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "flex-shrink") { out = fmt_num(st.flex_shrink); return true; }
         if (prop == "content" && st.content_parts && !shows_missing_icon(st)) {
             out.clear();
-            for (const auto& p : *st.content_parts) out += (out.empty() ? "" : " ") + (p.url.empty() ? "\"" + p.text + "\"" : "url(\"" + p.url + "\")");
+            for (const auto& p : *st.content_parts) out += (out.empty() ? "" : " ") + (p.nested ? "counters(list-item, " + css_string_text(p.text) + ")" : p.list_item ? std::string("counter(list-item)") : p.url.empty() ? "\"" + p.text + "\"" : "url(\"" + p.url + "\")");
             return true;
         }
         if (prop == "content") { out = st.has_content ? "\"" + st.content + "\"" : pseudo.empty() ? "normal" : "none"; return true; }

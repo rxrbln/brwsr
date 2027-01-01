@@ -80,6 +80,8 @@ enum class PropId : uint16_t {
     ZIndex,
     CounterReset,
     CounterIncrement,
+    CounterSet,
+    Quotes,
     Content,
     Width,
     Height,
@@ -718,6 +720,7 @@ std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_un
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);
 bool is_valid_selector(std::string_view input, bool nested = false); // nested: in a style rule or @scope, may begin with a combinator
 
+std::string_view language_of(const Node* node); // by the lang attributes
 bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash = {});
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe, std::string_view doc_hash = {});
 bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, const Node* shadow_host,

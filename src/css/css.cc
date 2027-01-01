@@ -2503,15 +2503,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         }
         case ParsedPseudo::Kind::Lang: {
-            std::string_view doc_lang = "en";
-            for (const Node* cur = node; cur; cur = cur->parent) {
-                if (cur->is_element()) {
-                    if (const std::string* lv = cur->find_attr_lower("lang")) {
-                        std::string_view tv = trim_view(*lv);
-                        if (!tv.empty()) { doc_lang = tv; break; }
-                    }
-                }
-            }
+            const std::string_view doc_lang = language_of(node);
             const std::string_view target = pp.arg;
             bool ok = ascii_ieq(doc_lang, target) ||
                       (doc_lang.size() > target.size() &&
@@ -2990,6 +2982,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "contain-intrinsic-height" || p == "contain-intrinsic-block-size") return PropId::ContainIntrinsicHeight;
         if (p == "counter-reset") return PropId::CounterReset;
         if (p == "counter-increment") return PropId::CounterIncrement;
+        if (p == "counter-set") return PropId::CounterSet;
         return PropId::Unknown;
     case 'd':
         if (p == "display") return PropId::Display;
@@ -3127,6 +3120,8 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "place-content") return PropId::PlaceContent;
         if (p == "place-self") return PropId::PlaceSelf;
         return PropId::Unknown;
+    case 'q':
+        return p == "quotes" ? PropId::Quotes : PropId::Unknown;
     case 'r':
         if (p == "right") return PropId::Right;
         if (p == "row-gap") return PropId::RowGap;
@@ -3405,6 +3400,12 @@ void put_into_layer(Stylesheet& sheet, const std::string& layer) {
 
 Stylesheet parse_css(std::string_view css, float viewport_w, float viewport_h, std::string_view base_url) {
     return parse_css(css, MediaEnv{viewport_w, viewport_h, 1.0f, false}, base_url);
+}
+
+std::string_view language_of(const Node* node) {
+    for (const Node* n = node; n; n = n->parent)
+        if (const std::string* lang = n->is_element() ? n->find_attr_lower("lang") : nullptr; lang && !trim_view(*lang).empty()) return trim_view(*lang);
+    return "en";
 }
 
 bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash) {

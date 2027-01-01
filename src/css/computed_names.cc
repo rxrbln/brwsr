@@ -408,7 +408,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "border-spacing", "border-start-end-radius", "border-start-start-radius", "border-top-color", "border-top-left-radius", "border-top-right-radius", "border-top-style",
             "border-top-width", "bottom", "box-shadow", "box-sizing", "break-inside", "caption-side", "clear", "clip", "clip-path", "color", "color-scheme", "column-count", "column-gap",
             "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "contain", "contain-intrinsic-block-size", "contain-intrinsic-height", "contain-intrinsic-inline-size", "contain-intrinsic-width", "container-name", "container-type", "content", "content-visibility",
-            "counter-increment", "counter-reset", "direction", "display", "fill", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float",
+            "counter-increment", "counter-reset", "counter-set", "direction", "display", "fill", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float",
             "font-family", "font-feature-settings", "font-optical-sizing", "font-size", "font-stretch", "font-style", "font-synthesis-small-caps", "font-synthesis-style", "font-synthesis-weight", "font-variant-ligatures", "font-variation-settings", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
             "grid-column-end", "grid-column-start", "grid-row-end", "grid-row-start", "grid-template-areas", "grid-template-columns", "grid-template-rows", "height",
             "inline-size", "inset-block-end", "inset-block-start", "inset-inline-end", "inset-inline-start", "isolation", "justify-content", "justify-items", "justify-self",

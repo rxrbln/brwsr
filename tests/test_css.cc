@@ -1642,6 +1642,75 @@ void test_skipped_contents() {
     CHECK(size("k") == "1265,30" && size("l") == "1265,30" && size("m") == "1265,30");
 }
 
+// CSS Lists 3 and Generated Content 3: the texts that Chromium shows
+void test_counter_scopes_and_quotes() {
+    const auto texts = [](const std::string& page, const char* of, bool after = false) {
+        Browser b(800, 600, true);
+        b.load_html("<!doctype html>" + page, Url::parse("https://builtin.test/"));
+        b.update();
+        std::string out;
+        walk_nodes(b.document()->root.get(), false, [&](const Node* n) {
+            if (!n->is_element() || n->tag != of) return;
+            const LayoutBox* box = b.layout_root() ? b.layout_root()->find_box(n) : nullptr;
+            const auto& st = box ? (after ? box->style.after_style : box->style.before_style) : nullptr;
+            out += (out.empty() ? "" : "|") + (st ? st->content : std::string("-"));
+        });
+        return out;
+    };
+    const std::string nested = "<ol><li>x<li>y<ol><li>x<li>y<ol><li>z</ol></ol><li>z</ol>";
+    const struct { std::string page; const char* tag; const char* expect; } cases[] = {
+        {"<style>ol{counter-reset:n}li::before{counter-increment:n;content:counters(n,'.')}</style>" + nested, "li", "1|2|2.1|2.2|2.2.1|3"},
+        {"<style>li::before{counter-increment:n;content:counter(n)}</style><ol><li>x<li>y<li>z</ol>", "li", "1|1|1"},
+        {"<style>p{counter-increment:n}p::before{content:counter(n)}</style><div><p>x<p>y</div><div><p>x<p>y</div>", "p", "1|2|1|2"},
+        {"<style>p{counter-increment:n}.s{counter-set:n 7}p::before{content:counter(n)}</style><p>x<p>y<p class=s>s<p>t", "p", "1|2|7|8"},
+        {"<style>ol{counter-reset:n}li{counter-increment:n}li::before{content:counters(n,'-',upper-roman)}</style><ol><li>x<li>y<ol><li>x<li>y</ol></li><li>z</ol>", "li", "I|II|II-I|II-II|III"},
+        {"<style>p{counter-reset:n}b{counter-increment:n}b::before{content:counters(n,'.')}</style><p><b>x</b><b>y</b><p><b>x</b>", "b", "1|2|1"},
+        {"<style>p::before{content:counter(zz) counters(zz,'.')}</style><p>x", "p", "00"},
+        {"<style>q{quotes:'<' '>' '[' ']'}</style><q>a <q>b <q>c</q></q></q><q>d</q>", "q", "<|[|[|<"},
+        {"<q style='quotes:none'>a <q>b</q></q>", "q", ""},
+        {"<q>a <q>b</q></q><q lang=de>a <q>b</q></q><q lang=fr-CA>a <q>b</q></q><q lang=pt-PT>a</q><q lang=zh-Hant-TW>a</q><q lang=frx>a</q>", "q", "“|‘|„|‚|«|”|«|「|“"},
+    };
+    for (const auto& c : cases) {
+        const std::string got = texts(c.page, c.tag);
+        if (got != c.expect) std::fprintf(stderr, "counters: %s\n  '%s' instead of '%s'\n", c.page.c_str(), got.c_str(), c.expect);
+        CHECK(got == c.expect);
+    }
+    CHECK(texts("<div lang=de><q>a <q>b</q></q></div>", "q", true) == "“|‘");
+
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><style>ol{list-style:none}li::before{content:counters(list-item,'.') ' '}</style><ol><li id=a>x<li>y<ol><li>x<li id=c>y</ol></li></ol>"
+                "<p><q>a <q id=q>b</q></q>", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto first = [&](const char* id) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(id));
+        return box && !box->inline_runs.empty() ? box->inline_runs[0].text : std::string();
+    };
+    CHECK(first("a").rfind("1", 0) == 0 && first("c").rfind("2.2", 0) == 0);
+    // A new style of the inner one alone leaves its level as it is
+    b.js_engine().eval("document.getElementById('q').style.color = 'red'");
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("getComputedStyle(document.getElementById('q'), '::before').content", &out, &err));
+    CHECK(out == "\"‘\"");
+    // Neither does one of an element with counters, and its boxes stay
+    Browser k(800, 600, true);
+    k.load_html("<!doctype html><style>p{counter-increment:n}b::before{content:url(a.png) counter(n)}</style><p>x<p>y <b id=e>z</b>", Url::parse("https://builtin.test/"));
+    k.update();
+    const LayoutBox* const was = k.layout_root();
+    for (const char* change : {"e.style.setProperty('--other', 1)", "e.title = 'x'"}) {
+        k.js_engine().eval(change);
+        k.update();
+        CHECK(k.layout_root() == was);
+    }
+    CHECK(k.js_engine().eval("getComputedStyle(e, '::before').content", &out, &err));
+    CHECK(out.find("\"2\"") != std::string::npos);
+    k.js_engine().eval("document.querySelector('p').style.counterSet = 'n 6'");
+    CHECK(k.js_engine().eval("getComputedStyle(e, '::before').content", &out, &err));
+    CHECK(out.find("\"7\"") != std::string::npos);
+    CHECK(b.js_engine().eval("(s=>{s.quotes='\"a\" \"b\"';s.counterSet='n 3';const c=getComputedStyle(document.body);return c.quotes+c.counterSet})(document.body.style)", &out, &err));
+    CHECK(out == "\"a\" \"b\"n 3");
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9297,6 +9366,7 @@ void run_css_tests() {
     test_list_styles();
     test_list_markers();
     test_skipped_contents();
+    test_counter_scopes_and_quotes();
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();
     test_controls_and_stretching();

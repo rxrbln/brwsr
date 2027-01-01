@@ -943,7 +943,7 @@ struct LayoutCtx {
             if (!content.empty()) add(NodeType::Text).text = content;
         } else for (const auto& part : *pst.content_parts) {
             if (part.url.empty()) {
-                add(NodeType::Text).text = part.list_item ? format_counter(list_item_number(owner), part.number) : part.text;
+                add(NodeType::Text).text = part.list_item ? list_item_text(owner, part) : part.text;
             } else if (const auto it = images.find(part.url); it != images.end() && it->second && it->second->has_content()) {
                 Node& img = add(NodeType::Element);
                 img.tag = "img";
@@ -1159,10 +1159,16 @@ struct LayoutCtx {
     }
     float symbol_offset(const ComputedStyle& st) const { return std::floor(std::round(metrics_of(st).ascent) * 2.0f / 3.0f); }
 
-    // Of the list item that the element is, or is in
-    int list_item_number(const Node* n) const {
-        while (n && !(n->is_element() && style_of(n).display == Display::ListItem)) n = n->parent;
-        return n ? list_ordinal(n) : 0;
+    // Numbers of the list item that the element is or is in, and of those around it
+    std::string list_item_text(const Node* n, const ComputedStyle::ContentPart& part) const {
+        std::string out;
+        for (; n; n = n->parent) {
+            if (!n->is_element() || style_of(n).display != Display::ListItem) continue;
+            const std::string one = format_counter(list_ordinal(n), part.number);
+            out = out.empty() ? one : one + part.text + out;
+            if (!part.nested) break;
+        }
+        return out.empty() ? format_counter(0, part.number) : out;
     }
 
     // HTML ordinal value of a list item; the first request numbers its whole list.

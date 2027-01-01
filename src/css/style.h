@@ -640,12 +640,13 @@ struct ComputedStyle {
     std::string content; // its text
     struct ContentPart {
         std::string text, url;
-        bool list_item = false; // counter(list-item) in `number`, known to the layout
+        bool list_item = false, nested = false; // counter(list-item) or counters(list-item, text) in `number`, known to the layout
         ListStyle number = ListStyle::Decimal;
         bool operator==(const ContentPart&) const = default;
     };
     std::shared_ptr<const std::vector<ContentPart>> content_parts; // if there are pictures or numbers of list items in it
-    const std::string* content_image() const { return content_parts && content_parts->size() == 1 ? &content_parts->front().url : nullptr; }
+    std::shared_ptr<const std::string> counted_content; // as written, if it depends on what is before the element
+    const std::string* content_image() const { return content_parts && content_parts->size() == 1 && !content_parts->front().list_item ? &content_parts->front().url : nullptr; }
 
     Length width = Length::auto_len();
     Length height = Length::auto_len();
@@ -852,6 +853,8 @@ struct ComputedStyle {
     // CSS Counters (Lists & Counters L3)
     std::vector<std::pair<std::string, int>> counter_reset;
     std::vector<std::pair<std::string, int>> counter_increment;
+    std::vector<std::pair<std::string, int>> counter_set;
+    std::shared_ptr<const std::vector<std::string>> quotes; // open and close for each level; empty: none, null: those of the language
 
     // Custom properties (copy-on-write shared across inherited descendants & LayoutBox copies)
     std::shared_ptr<const CustomPropMap> custom_props;

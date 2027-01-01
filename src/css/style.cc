@@ -1039,14 +1039,55 @@ void set_custom_prop(ComputedStyle& st, std::string_view prop, std::string_view 
 
 struct CounterSave {
     std::string name;
-    bool existed = false;
-    int prev_value = 0;
 };
 
 struct CounterEnv {
-    std::unordered_map<std::string, int> values;
+    std::unordered_map<std::string, std::vector<int>> values; // of the scopes around, the innermost is the last
     int quotes = 0; // open ones
+    bool asked = false; // some content depends on what is before it
 };
+
+// Quotes of CLDR for languages that do not have the English ones
+struct LanguageQuotes { std::string_view lang; std::array<std::string_view, 4> marks; };
+constexpr std::array<std::string_view, 4> kQuotes = {"\u201C", "\u201D", "\u2018", "\u2019"}, kLow = {"\u201E", "\u201C", "\u201A", "\u2018"},
+    kLowTwice = {"\u201E", "\u201C", "\u201E", "\u201C"}, kAngleQuote = {"\u00AB", "\u00BB", "\u201C", "\u201D"}, kAngleLow = {"\u00AB", "\u00BB", "\u201E", "\u201C"},
+    kAngles = {"\u00AB", "\u00BB", "\u2039", "\u203A"}, kAngleTwice = {"\u00AB", "\u00BB", "\u00AB", "\u00BB"}, kAngleSingle = {"\u00AB", "\u00BB", "\u2018", "\u2019"},
+    kLowAngle = {"\u201E", "\u201D", "\u00AB", "\u00BB"}, kRight = {"\u201D", "\u201D", "\u2019", "\u2019"}, kTurned = {"\u201D", "\u201C", "\u2019", "\u2018"},
+    kCorners = {"\u300C", "\u300D", "\u300E", "\u300F"};
+constexpr LanguageQuotes kLanguageQuotes[] = {
+    {"am", kAngles}, {"ar", kTurned}, {"be", kAngleLow}, {"bg", kLowTwice}, {"br", kAngleQuote}, {"bs", {"\u201E", "\u201D", "\u2018", "\u2019"}}, {"ca", kAngleQuote},
+    {"cs", kLow}, {"de", kLow}, {"el", kAngleQuote}, {"eo", {"\u201C", "\u201D", "\u00AB", "\u00BB"}}, {"et", kLow}, {"eu", kAngleQuote}, {"fa", kAngles}, {"fi", kRight},
+    {"fr", kAngleTwice}, {"fr-ca", {"\u00AB", "\u00BB", "\u201D", "\u201C"}}, {"fr-ch", kAngles}, {"he", kRight}, {"hr", kLow}, {"hu", {"\u201E", "\u201D", "\u00BB", "\u00AB"}},
+    {"hy", kAngleTwice}, {"is", kLow}, {"it", kAngleQuote}, {"ja", kCorners}, {"ka", {"\u201E", "\u201C", "\u00AB", "\u00BB"}}, {"kk", kAngleQuote}, {"ky", kAngleLow}, {"lb", kLow},
+    {"lt", kLowTwice}, {"mk", kLow}, {"nb", kAngleSingle}, {"nl", {"\u2018", "\u2019", "\u2018", "\u2019"}}, {"nn", kAngleSingle}, {"no", kAngleSingle}, {"pl", kLowAngle},
+    {"pt-pt", kAngleQuote}, {"rm", kAngles}, {"ro", kLowAngle}, {"ru", kAngleLow}, {"sk", kLow}, {"sl", kLow}, {"sr", {"\u201E", "\u201D", "\u2019", "\u2019"}}, {"sv", kRight},
+    {"tk", {"\u201C", "\u201D", "\u201C", "\u201D"}}, {"uk", kAngleLow}, {"ur", kTurned}, {"uz", {"\u201C", "\u201D", "\u2019", "\u2018"}}, {"yue", kCorners}, {"zh-hant", kCorners}};
+
+// The mark of a level, 0 is the outermost
+std::string_view quote_mark(const ComputedStyle& st, const Node* node, int level, bool close) {
+    const size_t at = static_cast<size_t>(std::max(0, level));
+    if (st.quotes) return st.quotes->empty() ? std::string_view() : std::string_view((*st.quotes)[std::min(at, st.quotes->size() / 2 - 1) * 2 + close]);
+    const std::string_view lang = node ? language_of(node) : std::string_view();
+    const std::array<std::string_view, 4>* marks = &kQuotes;
+    size_t best = 0;
+    for (const LanguageQuotes& q : kLanguageQuotes)
+        if (q.lang.size() > best && lang.size() >= q.lang.size() && ascii_ieq(lang.substr(0, q.lang.size()), q.lang) && (lang.size() == q.lang.size() || lang[q.lang.size()] == '-'))
+            marks = &q.marks, best = q.lang.size();
+    return (*marks)[std::min<size_t>(at, 1) * 2 + close];
+}
+
+void parse_quotes(ComputedStyle& st, std::string_view val) {
+    if (ascii_ieq(val, "auto") || ascii_ieq(val, "initial")) { st.quotes = nullptr; return; }
+    std::vector<std::string> marks;
+    if (!ascii_ieq(val, "none")) {
+        for (const std::string_view t : split_css_tokens(val)) {
+            if (t.size() < 2 || (t[0] != '"' && t[0] != '\'')) return;
+            marks.push_back(unescape_css_string(t.substr(1, t.size() - 2)));
+        }
+        if (marks.empty() || marks.size() % 2) return;
+    }
+    st.quotes = std::make_shared<const std::vector<std::string>>(std::move(marks));
+}
 
 void parse_counter_list(std::string_view val, int default_num,
                         std::vector<std::pair<std::string, int>>& out) {
@@ -1203,18 +1244,19 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
             }
             if (!args.empty() && !args[0].empty()) {
                 std::string cname(args[0]);
-                auto it = env.values.find(cname);
-                int cval = (it != env.values.end()) ? it->second : 0;
-                std::string_view cstyle;
-                if (!is_plural && args.size() >= 2) cstyle = args[1];
-                else if (is_plural && args.size() >= 3) cstyle = args[2];
+                const auto it = env.values.find(cname);
+                env.asked |= cname != "list-item"; // that one is known to the layout
+                const std::string_view cstyle = args.size() > (is_plural ? 2u : 1u) ? args[is_plural ? 2 : 1] : std::string_view();
                 const ListStyle number = cstyle.empty() ? ListStyle::Decimal : parse_list_style(trim_view(cstyle));
-                if (it == env.values.end() && cname == "list-item") {
+                const std::string between = is_plural && args.size() > 1 && args[1].size() > 1 ? unescape_css_string(args[1].substr(1, args[1].size() - 2)) : std::string();
+                if (cname == "list-item") {
                     end_text();
-                    parts.push_back({{}, {}, true, number});
+                    parts.push_back({between, {}, true, is_plural, number});
                     numbered = true;
+                } else if (it == env.values.end()) {
+                    res += format_counter(0, number);
                 } else {
-                    res += format_counter(cval, number);
+                    for (size_t k = is_plural ? 0 : it->second.size() - 1; k < it->second.size(); ++k) res += (k && is_plural ? between : "") + format_counter(it->second[k], number);
                 }
                 any = true;
             }
@@ -1230,13 +1272,16 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
             i = std::min(n, i + 6 + std::min(rest.size(), rest.find(')')));
             any = true;
         } else if (const std::string_view word = v.substr(i, v.find_first_of(" \t\n\"'", i) - i); ascii_ieq(word, "open-quote") || ascii_ieq(word, "no-open-quote")) {
-            if (word.size() == 10) res += env.quotes % 2 ? "\u2018" : "\u201C";
+            env.asked = true;
+            if (word.size() == 10) res += quote_mark(st, node, env.quotes, false);
             ++env.quotes;
             i += word.size();
             any = true;
         } else if (ascii_ieq(word, "close-quote") || ascii_ieq(word, "no-close-quote")) {
-            if (env.quotes > 0) --env.quotes;
-            if (word.size() == 11) res += env.quotes % 2 ? "\u2019" : "\u201D";
+            env.asked = true;
+            const bool open = env.quotes > 0;
+            if (open) --env.quotes;
+            if (word.size() == 11 && open) res += quote_mark(st, node, env.quotes, true);
             i += word.size();
             any = true;
         } else if (const size_t len = ascii_istarts_with(v.substr(i), "url(") || ascii_istarts_with(v.substr(i), "image-set(") || ascii_istarts_with(v.substr(i), "-webkit-image-set(")
@@ -1262,28 +1307,33 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
     }
 }
 
+// CSS Lists 3 4: a counter is for the element, what follows it beside it, and everything in them
 void apply_counters(const ComputedStyle& st, CounterEnv& env, std::vector<CounterSave>& saves) {
-    for (const auto& [name, init_val] : st.counter_reset) {
-        bool already_saved = false;
-        for (const auto& s : saves) {
-            if (s.name == name) { already_saved = true; break; }
+    const auto made_here = [&](const std::string& name) { return std::any_of(saves.begin(), saves.end(), [&](const CounterSave& s) { return s.name == name; }); };
+    const auto make = [&](const std::string& name, int value) {
+        std::vector<int>& levels = env.values[name];
+        if (made_here(name)) {
+            levels.back() = value;
+        } else {
+            levels.push_back(value);
+            saves.push_back({name});
         }
-        if (!already_saved) {
-            auto it = env.values.find(name);
-            saves.push_back({name, it != env.values.end(), it != env.values.end() ? it->second : 0});
+    };
+    for (const auto& [name, value] : st.counter_reset) make(name, value);
+    for (const auto* list : {&st.counter_increment, &st.counter_set})
+        for (const auto& [name, value] : *list) {
+            if (!env.values.count(name)) make(name, 0);
+            int& now = env.values[name].back();
+            now = list == &st.counter_set ? value : static_cast<int>(static_cast<unsigned>(now) + static_cast<unsigned>(value));
         }
-        env.values[name] = init_val;
-    }
-    for (const auto& [name, delta] : st.counter_increment) {
-        env.values[name] += delta;
-    }
 }
 
 void restore_counters(CounterEnv& env, const std::vector<CounterSave>& saves) {
-    for (size_t i = saves.size(); i > 0; --i) {
-        const auto& s = saves[i - 1];
-        if (s.existed) env.values[s.name] = s.prev_value;
-        else env.values.erase(s.name);
+    for (const CounterSave& s : saves) {
+        const auto it = env.values.find(s.name);
+        if (it == env.values.end()) continue;
+        it->second.pop_back();
+        if (it->second.empty()) env.values.erase(it);
     }
 }
 
@@ -1792,6 +1842,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ListStyleType: inherit(&S::list_style, &S::list_string); break;
     case PropId::ListStyleImage: inherit(&S::list_image); break;
     case PropId::ListStylePosition: inherit(&S::list_style_inside); break;
+    case PropId::Quotes: inherit(&S::quotes); break;
     case PropId::Appearance: reset(&S::appearance_none); break;
     case PropId::BoxSizing: reset(&S::box_sizing); break;
     case PropId::Overflow: reset(&S::overflow, &S::overflow_x, &S::overflow_y); break;
@@ -1820,6 +1871,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
     case PropId::CounterReset: reset(&S::counter_reset); break;
     case PropId::CounterIncrement: reset(&S::counter_increment); break;
+    case PropId::CounterSet: reset(&S::counter_set); break;
     case PropId::Content: reset(&S::has_content, &S::content, &S::content_parts); break;
     case PropId::Width: reset(&S::width); break;
     case PropId::Height: reset(&S::height); break;
@@ -3774,6 +3826,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::CounterIncrement:
         parse_counter_list(val, 1, st.counter_increment);
         break;
+    case PropId::CounterSet: parse_counter_list(val, 0, st.counter_set); break;
+    case PropId::Quotes: parse_quotes(st, trim_view(val)); break;
     case PropId::Content: {
         std::string_view v = trim_view(val);
         if (out_content_expr) *out_content_expr = std::string(v);
@@ -5372,7 +5426,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
             const auto& rule = rules[r_idx];
             if (!idx.has_counters) {
                 for (const auto& d : rule.declarations) {
-                    if (d.prop_id == PropId::CounterReset || d.prop_id == PropId::CounterIncrement) {
+                    if (d.prop_id == PropId::CounterReset || d.prop_id == PropId::CounterIncrement || d.prop_id == PropId::CounterSet) {
                         idx.has_counters = true;
                         break;
                     }
@@ -5537,6 +5591,28 @@ struct StyleWalker {
     std::vector<WalkFrame> stack;
     ExpansionBudget budget;
     const StyleObserver* before_replace = nullptr;
+    // Content with counters or quotes. A restyle of a part of the page does not know them, but what has the same text as before is the same
+    void set_content(std::string_view raw, const Node* node, ComputedStyle& st, std::shared_ptr<ComputedStyle> ComputedStyle::*pseudo) {
+        const bool asked = std::exchange(counters.asked, false);
+        eval_content_value(raw, counters, node, st);
+        if (std::exchange(counters.asked, asked) && !sprites) {
+            std::string text(raw);
+            if (text.find("quote") != std::string::npos) {
+                if (st.quotes) for (const std::string& q : *st.quotes) text.append(1, '\n').append(q);
+                else for (const int level : {0, 1}) text.append(1, '\n').append(quote_mark(st, node, level, false)).append(quote_mark(st, node, level, true));
+            }
+            const auto it = out.find(node);
+            const ComputedStyle* was = it == out.end() ? nullptr : pseudo ? (it->second.*pseudo).get() : &it->second;
+            if (was && was->counted_content && *was->counted_content == text && text.find("attr(") == std::string::npos) {
+                st.content = was->content;
+                st.content_parts = was->content_parts;
+            } else {
+                counters.asked = true;
+            }
+            st.counted_content = std::make_shared<const std::string>(std::move(text));
+        }
+    }
+
     bool counters_touched = false; // counters of an element (or its old style) reach past its subtree
     bool sprites = false;          // styles only what <use> may refer to
     bool hidden_too = false;       // goes on below display: none
@@ -6383,10 +6459,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         set_animation_tree(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
         if ((st.display != Display::None || boxless_too) && !sprites) {
-            if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
+            if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty() || !st.counter_set.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
-                eval_content_value(content_expr, counters, node, st);
+                set_content(content_expr, node, st, nullptr);
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
             if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
             node->shows_alt = show_missing_picture(*node, st, parent);
@@ -6454,19 +6530,20 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (ps->display == Display::Inline && node->tag == "input" && ascii_ieq(node->attr("type"), "range")) ps->display = Display::InlineBlock; // beside the track
                 if (pe == PseudoElement::FileButton) ps->native_frame = system_frame(*ps, pdecls, true);
                 if (pe == PseudoElement::Marker) {
-                    eval_content_value(pcontent_expr, counters, node, *ps);
+                    set_content(pcontent_expr, node, *ps, &ComputedStyle::marker_style);
                     ps->display = ascii_ieq(trim_view(pcontent_expr), "none") ? Display::None : Display::Inline;
                 }
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
                 if (ps->display == Display::None && !keep) return nullptr;
-                if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
+                const auto place = pe == PseudoElement::Before ? &ComputedStyle::before_style : &ComputedStyle::after_style;
+                if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty() || !ps->counter_set.empty()) {
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
                     if (!pcontent_expr.empty())
-                        eval_content_value(pcontent_expr, counters, node, *ps);
+                        set_content(pcontent_expr, node, *ps, place);
                     if (!pseudo_saves.empty()) restore_counters(counters, pseudo_saves);
                 } else if (!pcontent_expr.empty()) {
-                    eval_content_value(pcontent_expr, counters, node, *ps);
+                    set_content(pcontent_expr, node, *ps, place);
                 }
                 return ps->has_content || keep ? ps : nullptr;
             };
@@ -6503,7 +6580,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &it->second, &st);
     if (rule_index.has_counters && !counters_touched) {
         auto uses = [](const ComputedStyle& s) {
-            auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty()); };
+            auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty() && c->counter_set.empty()); };
             return own(&s) || own(s.before_style.get()) || own(s.after_style.get());
         };
         counters_touched = uses(st) || uses(it->second);
@@ -6729,6 +6806,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.list_style_inside = from.list_style_inside;
     st.list_string = from.list_string;
     st.list_image = from.list_image;
+    st.quotes = from.quotes;
 }
 
 std::string color_scheme_text(std::string_view val) {
@@ -6966,8 +7044,6 @@ constexpr std::string_view kUaCss = R"CSS(
         :link { color: -webkit-link; cursor: pointer; }
         area { cursor: pointer; }
         mark { background-color: yellow; color: black; }
-        q::before { content: "\201C"; }
-        q::after { content: "\201D"; }
         :focus-visible { outline: 2px auto -webkit-focus-ring-color; }
 
         li { display: list-item; }
@@ -7331,7 +7407,7 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
             continue;
         }
         walker.run(root, &pit->second, root_font, rules, above, nullptr);
-        if (walker.counters_touched) return false;
+        if (walker.counters_touched || walker.counters.asked) return false;
     }
     return true;
 }
@@ -7613,6 +7689,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     t.animation = b.animation;
     t.transition = b.transition;
     t.scroll = b.scroll;
+    t.counted_content = b.counted_content;
     if (font_family_lists_equal(a.font_families, b.font_families)) t.font_families = b.font_families;
     // Each restyle makes these anew: what they point to counts
     const auto by_value = [](auto& x, const auto& y) { if (x && y && *x == *y) x = y; };
@@ -7624,6 +7701,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     by_value(t.content_parts, b.content_parts);
     by_value(t.list_string, b.list_string);
     by_value(t.list_image, b.list_image);
+    by_value(t.quotes, b.quotes);
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {
         return x == y || (x && y && compare_styles(*x, *y) == StyleChange::None);
     };
