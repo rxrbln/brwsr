@@ -7182,6 +7182,7 @@ struct LayoutCtx {
                     r.font_size = shown.font_size;
                     r.font_weight = shown.font_weight;
                     r.font_italic = shown.font_italic;
+                    r.flow = field.flow();
                     r.letter_spacing = shown.letter_spacing;
                     r.word_spacing = shown.word_spacing;
                     r.font_family = shown.font_family;

@@ -1573,7 +1573,7 @@ static void draw_outline(DrawCmd& c, FontEngine& fonts) {
     constexpr size_t kMaxKept = 256;
     char numbers[192];
     const float pen = c.rect.x - x, base = std::round(c.rect.y + std::floor((c.rect.h - fm.ascent - fm.descent) * 0.5f) + fm.ascent) - y;
-    std::snprintf(numbers, sizeof numbers, "%llx %d %d %d %d %d %g %g %g %g %g %g %02x%02x%02x%02x ", static_cast<unsigned long long>(c.font_key), c.font_weight, c.font_italic ? 1 : 0, static_cast<int>(c.flow.direction) | (c.flow.joins_before ? 4 : 0) | (c.flow.joins_after ? 8 : 0), w, h,
+    std::snprintf(numbers, sizeof numbers, "%llx %d %d %d %d %d %g %g %g %g %g %g %02x%02x%02x%02x ", static_cast<unsigned long long>(c.font_key), c.font_weight, c.font_italic ? 1 : 0, static_cast<int>(c.flow.direction) | (c.flow.joins_before ? 8 : 0) | (c.flow.joins_after ? 16 : 0), w, h,
                   static_cast<double>(c.font_size), static_cast<double>(c.stroke), static_cast<double>(c.letter_spacing), static_cast<double>(c.word_spacing), static_cast<double>(pen), static_cast<double>(base), c.color.r, c.color.g, c.color.b, c.color.a);
     if (made->size() > kMaxKept) made->clear();
     std::shared_ptr<Image>& picture = (*made)[numbers + c.text];

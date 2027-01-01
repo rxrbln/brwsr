@@ -803,8 +803,7 @@ Canvas2D::TextRun Canvas2D::layout(std::string_view text, FontEngine& fonts) con
     TextRun run;
     const float size = std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx);
     run.unit = _state.font_size / size;
-    run.glyphs = _state.run ? fonts.shape_text(text, _state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get(), _state.flow)
-                            : fonts.layout_text(text, _state.font_family, size, _state.font_weight, _state.font_italic, TextDirection::Ltr, _state.font_families.get());
+    run.glyphs = fonts.shape_text(text, _state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get(), _state.flow);
     space_glyphs(run.glyphs, text, _state.spacing, 1.0f / run.unit);
     for (const ShapedGlyph& g : run.glyphs) run.width = std::max(run.width, (g.x + g.advance) * run.unit);
     run.fm = fonts.metrics(_state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get());

@@ -6,6 +6,7 @@
 #include "core/str.h"
 #include "css/css.h"
 #include "gfx/font.h"
+#include "layout/field_text.h"
 #include "gfx/font_file.h"
 #include "gfx/image.h"
 #include "gfx/svg.h"
@@ -492,6 +493,38 @@ void test_runs() {
     // Brackets are mirrored with their widths
     const auto run = e.shape_text("\u05D0(", FontFamily::Sans, 100.0f, 400, false, list.get(), right);
     CHECK(run.size() == 2 && run[0].codepoint == ')' && near(run[1].x, 35) && run[0].at == 2);
+}
+
+// Places of letters in mixed text on a page: a range, a field, a click
+void test_runs_on_page() {
+    // A beh beh A: 20 | 18.4 8.2 | 20 pixels
+    const Bytes font = make_font({{' ', 250, 0, 0}, {'A', 1000, 800, 800}, {0x628, 900, 100, 800}, {0xFE8F, 910, 100, 800}, {0xFE90, 920, 100, 800}, {0xFE91, 410, 100, 800}, {0xFE92, 420, 100, 800}});
+    Browser b(300, 200, true);
+    b.load_html("<!doctype html><meta charset=utf-8><style>@font-face{font-family:R;src:url(" + data_url(font) + ")}body{margin:0;font:20px/30px R}input{display:block;border:0;padding:0;width:200px;font:inherit}</style>"
+                "<p id=p style='margin:0;white-space:pre'>A\u0628\u0628A</p><input id=f value='A\u0628\u0628A'><input id=r dir=rtl value='A\u0628\u0628'>", Url::parse("https://runs.test/"));
+    for (int i = 0; i < 5; ++i) b.update();
+    std::string out, err;
+    b.js_engine().eval(R"JS((() => { const t = p.firstChild, r = document.createRange(), rects = (a, b) => { r.setStart(t, a); r.setEnd(t, b); return [...r.getClientRects()].map(q => q.left.toFixed(1) + '+' + q.width.toFixed(1)).join('|') };
+        return [rects(0, 4), rects(0, 2), rects(1, 2), rects(2, 3), rects(2, 4)].join(' ') })())JS", &out, &err);
+    const std::string want = "0.0+66.6 0.0+20.0|38.4+8.2 38.4+8.2 20.0+18.4 20.0+18.4|46.6+20.0";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", out.c_str(), err.c_str(), want.c_str());
+
+    const Node* f = b.document()->get_element_by_id("f");
+    const LayoutBox* box = b.layout_root()->find_box(f);
+    CHECK(box != nullptr);
+    if (!box) return;
+    FontEngine fonts;
+    CHECK(fonts.register_web_font("r", 400, false, font.data(), font.size()));
+    const FieldText text(*f, box->style, fonts, 200);
+    for (const auto& [at, x] : {std::pair<size_t, float>{0, 0}, {1, 46.6f}, {3, 38.4f}, {5, 46.6f}, {6, 66.6f}}) CHECK(near(text.x_of(at), x, 0.1f));
+    CHECK(text.position_in(0, 22) == 5 && text.position_in(0, 36) == 3 && text.position_in(0, 45) == 1 && text.position_in(0, 64) == 6 && text.position_in(0, 150) == 6 && text.position_in(0, 2) == 0);
+    const auto marks = text.marks(0, 3);
+    CHECK(marks.size() == 2 && near(marks[0].w, 20, 0.1f) && near(marks[1].x, 38.4f, 0.1f) && near(marks[1].w, 8.2f, 0.1f));
+    ComputedStyle right = box->style;
+    right.direction = Direction::Rtl;
+    const FieldText turned(*b.document()->get_element_by_id("r"), right, fonts, 200);
+    CHECK(turned.flow().direction == TextDirection::FromRight && near(turned.x_of(5) - turned.lines[0].x, 0, 0.1f) && near(turned.x_of(1) - turned.lines[0].x, 26.6f, 0.1f));
 }
 
 void test_fonts_on_page() {
@@ -1492,6 +1525,7 @@ void run_font_tests() {
     test_font_loading();
     test_fallback_fonts();
     test_runs();
+    test_runs_on_page();
     test_fonts_on_page();
     test_font_overrides();
     test_standard_font();

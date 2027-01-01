@@ -9176,10 +9176,12 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
                             else break;
                         }
                         if (r1 > r0) {
-                            std::string_view matched_sv = std::string_view(run.text).substr(r0, r1 - r0);
-                            float slice_w = (r0 == 0 && r1 == run.text.size())
-                                                ? std::max(1.0f, run.rect.w - run.pad_x * 2.0f)
-                                                : std::max(1.0f, measure_run(matched_sv, run, _fonts));
+                            float slice_w = std::max(1.0f, run.rect.w - run.pad_x * 2.0f);
+                            if (r0 > 0 || r1 < run.text.size()) {
+                                const auto parts = _fonts.text_parts(run.text, r0, r1, text_font(run));
+                                if (!parts.empty()) slice_x = run.rect.x + run.pad_x + parts.front().first;
+                                slice_w = parts.empty() ? 1.0f : std::max(1.0f, parts.back().second - parts.front().first);
+                            }
                             MappedTextRun mr;
                             mr.run = &run;
                             mr.box = box;
@@ -9191,7 +9193,6 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
                             mr.rect = {slice_x, run.rect.y, slice_w, run.rect.h};
                             out.push_back(mr);
                             ++emitted;
-                            slice_x += slice_w;
                             run_pos = r1;
                             cur.child_idx = scan_ci;
                             cur.byte_off = t1;
@@ -9218,6 +9219,12 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
     }
 }
 
+// The place in the run for one in the text
+size_t Browser::run_byte(const MappedTextRun& m, size_t at) {
+    return m.run_byte_start + map_text_byte_to_run_byte(m.text_node->text, m.text_byte_start, m.text_byte_end,
+                                                        std::string_view(m.run->text).substr(m.run_byte_start, m.run_byte_end - m.run_byte_start), at);
+}
+
 void Browser::text_rects(const LayoutBox& layout, const Node& text, size_t from, size_t to, std::vector<Rect>& out) const {
     const LayoutBox* block = nullptr;
     for (const Node* up = text.parent; up; up = up->parent ? up->parent : up->shadow_host)
@@ -9229,14 +9236,13 @@ void Browser::text_rects(const LayoutBox& layout, const Node& text, size_t from,
         if (m.text_node != &text || to < m.text_byte_start || from > m.text_byte_end) continue;
         const size_t a = std::max(from, m.text_byte_start), b = std::min(to, m.text_byte_end);
         if (a == b && from != to) continue;
-        const std::string_view slice = std::string_view(m.run->text).substr(m.run_byte_start, m.run_byte_end - m.run_byte_start);
-        const auto x_of = [&](size_t at) {
-            const size_t in_run = map_text_byte_to_run_byte(text.text, m.text_byte_start, m.text_byte_end, slice, at);
-            return in_run >= slice.size() ? m.rect.w : in_run ? measure_run(slice.substr(0, in_run), *m.run, _fonts) : 0.0f;
-        };
-        const Rect r = m.run->text_rect();
-        const float x = x_of(a);
-        out.push_back({m.rect.x + x, r.y, x_of(b) - x, r.h});
+        const InlineRun& run = *m.run;
+        const Rect r = run.text_rect();
+        const float left = run.rect.x + run.pad_x;
+        const size_t first = run_byte(m, a), last = run_byte(m, b);
+        if (a == b) out.push_back({left + _fonts.text_x(run.text, first, text_font(run)), r.y, 0.0f, r.h});
+        else if (first == 0 && last == run.text.size()) out.push_back({m.rect.x, r.y, m.rect.w, r.h});
+        else for (const auto& [x0, x1] : _fonts.text_parts(run.text, first, last, text_font(run))) out.push_back({left + x0, r.y, x1 - x0, r.h});
         if (from == to) break;
     }
 }
@@ -9267,34 +9273,10 @@ bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const
     if (!best) return false;
 
     out.node = best->text_node;
-    if (doc_x <= best->rect.x) {
-        out.offset = best->text_byte_start;
-        return true;
-    }
-    if (doc_x >= best->rect.x + best->rect.w) {
-        out.offset = best->text_byte_end;
-        return true;
-    }
-
     const InlineRun& r = *best->run;
-    const std::string slice = r.text.substr(best->run_byte_start, best->run_byte_end - best->run_byte_start);
-    const float rel_x = doc_x - best->rect.x;
-    size_t best_rb = 0;
-    float best_dist = rel_x;
-    size_t cur = 0;
-    while (cur < slice.size()) {
-        size_t next = next_grapheme(slice, cur);
-        float w = _fonts.measure_text(std::string_view(slice).substr(0, next),
-                                      r.font_family, r.font_size, r.font_weight, r.font_italic, r.font_families.get());
-        float d = std::fabs(w - rel_x);
-        if (d <= best_dist) {
-            best_dist = d;
-            best_rb = next;
-        }
-        cur = next;
-    }
+    const size_t at = std::clamp(_fonts.text_at(r.text, doc_x - r.rect.x - r.pad_x, text_font(r)), best->run_byte_start, best->run_byte_end);
     out.offset = map_run_byte_to_text_byte(best->text_node->text, best->text_byte_start, best->text_byte_end,
-                                           slice, best_rb);
+                                           std::string_view(r.text).substr(best->run_byte_start, best->run_byte_end - best->run_byte_start), at - best->run_byte_start);
     return true;
 }
 
@@ -9405,20 +9387,10 @@ void Browser::recompute_selection_visuals() {
         if (sel_e <= sel_s) continue;
 
         const InlineRun& r = *m.run;
-        std::string_view slice = std::string_view(r.text).substr(m.run_byte_start, m.run_byte_end - m.run_byte_start);
-        size_t rb0 = map_text_byte_to_run_byte(m.text_node->text, m.text_byte_start, m.text_byte_end, slice, sel_s);
-        size_t rb1 = map_text_byte_to_run_byte(m.text_node->text, m.text_byte_start, m.text_byte_end, slice, sel_e);
-        float x0 = m.rect.x;
-        if (rb0 > 0) {
-            x0 += _fonts.measure_text(slice.substr(0, rb0), r.font_family, r.font_size,
-                                      r.font_weight, r.font_italic, r.font_families.get());
-        }
-        float x1 = (rb1 >= slice.size())
-                       ? (m.rect.x + m.rect.w)
-                       : (m.rect.x + _fonts.measure_text(slice.substr(0, rb1), r.font_family, r.font_size,
-                                                         r.font_weight, r.font_italic, r.font_families.get()));
-        float w = std::max(2.0f, x1 - x0);
-        _selection_rects.push_back({x0, m.rect.y, w, m.rect.h});
+        const size_t first = run_byte(m, sel_s), last = run_byte(m, sel_e);
+        if (first == 0 && last == r.text.size()) _selection_rects.push_back({m.rect.x, m.rect.y, std::max(2.0f, m.rect.w), m.rect.h});
+        else for (const auto& [x0, x1] : _fonts.text_parts(r.text, first, last, text_font(r)))
+            _selection_rects.push_back({r.rect.x + r.pad_x + x0, m.rect.y, std::max(2.0f, x1 - x0), m.rect.h});
     }
 }
 
@@ -9449,14 +9421,7 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
         }
         if (matched && matched->run) {
             const InlineRun& r = *matched->run;
-            std::string_view slice = std::string_view(r.text).substr(
-                matched->run_byte_start, matched->run_byte_end - matched->run_byte_start);
-            size_t rb = map_text_byte_to_run_byte(fn->text, matched->text_byte_start, matched->text_byte_end, slice, off);
-            float cx = matched->rect.x;
-            if (rb > 0) {
-                cx += _fonts.measure_text(slice.substr(0, rb), r.font_family, r.font_size,
-                                          r.font_weight, r.font_italic, r.font_families.get());
-            }
+            const float cx = r.rect.x + r.pad_x + _fonts.text_x(r.text, run_byte(*matched, off), text_font(r));
             out_color = r.color.transparent() ? out_color : r.color;
             out_rect = {cx, matched->rect.y + 1.0f, 1.5f, std::max(10.0f, matched->rect.h - 2.0f)};
             return true;
@@ -9593,9 +9558,7 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
             const MappedTextRun* target_run = nullptr;
             for (const auto& m : runs) {
                 if (cy >= m.rect.y - 2.0f && cy <= m.rect.y + m.rect.h + 2.0f) {
-                    if (!target_run) target_run = &m;
-                    else if (key == KeyCode::Home && m.rect.x < target_run->rect.x) target_run = &m;
-                    else if (key == KeyCode::End && (m.rect.x + m.rect.w) > (target_run->rect.x + target_run->rect.w)) target_run = &m;
+                    if (!target_run || key == KeyCode::End) target_run = &m; // in the order of the text
                 }
             }
             if (target_run && target_run->text_node) {
@@ -13255,17 +13218,9 @@ void Browser::update_find_matches(bool scroll_to_first) {
                 pos += needle.size(); // to the end of the last character, of which a part may have matched
                 while (places[pos] == last) ++pos;
                 const size_t to = places[pos];
-                float x0 = (from > 0)
-                    ? _fonts.measure_text(run.text.substr(0, from), run.font_family, run.font_size,
-                                          run.font_weight, run.font_italic)
-                    : 0.0f;
-                float mw = _fonts.measure_text(run.text.substr(from, to - from), run.font_family,
-                                               run.font_size, run.font_weight, run.font_italic);
-                if (mw <= 0.0f && !run.text.empty()) {
-                    mw = run.rect.w * (static_cast<float>(to - from) / static_cast<float>(run.text.size()));
-                }
-                x0 = std::clamp(x0, 0.0f, std::max(0.0f, run.rect.w));
-                mw = std::clamp(mw, 4.0f, std::max(4.0f, run.rect.w - x0));
+                const auto parts = _fonts.text_parts(run.text, from, to, text_font(run));
+                const float x0 = parts.empty() ? 0.0f : std::clamp(run.pad_x + parts.front().first, 0.0f, std::max(0.0f, run.rect.w));
+                const float mw = std::clamp(parts.empty() ? 0.0f : parts.back().second - parts.front().first, 4.0f, std::max(4.0f, run.rect.w - x0));
                 FindMatch fm;
                 fm.rect = {run.rect.x + x0, run.rect.y, mw, std::max(10.0f, run.rect.h)};
                 fm.node = run.node;

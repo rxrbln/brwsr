@@ -5415,7 +5415,7 @@ void test_agent1_woff2_avif_typo() {
         float w_ae = fe.measure_text("Ae", brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
         CHECK(std::fabs(w_av - (gA.advance + gV.advance + k_av)) < 0.05f);
         CHECK(std::fabs(w_ae - (gA.advance + ge.advance + k_ae)) < 0.05f);
-        auto laid = fe.layout_text("AVe", brwsr::FontFamily::Sans, 32.0f, 400, false, brwsr::TextDirection::Auto, woff2_stack.get());
+        auto laid = fe.shape_text("AVe", brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
         CHECK(laid.size() == 3);
         CHECK(std::fabs(laid[1].x - (gA.advance + k_av)) < 0.05f);
 
@@ -5467,7 +5467,7 @@ void test_agent1_woff2_avif_typo() {
         using brwsr::TextDirection;
         const auto seen = [&](std::string_view text, TextDirection base) {
             std::vector<uint32_t> out;
-            for (const auto& g : order.layout_text(text, brwsr::FontFamily::Sans, 16.0f, 400, false, base)) out.push_back(g.codepoint);
+            for (const auto& g : order.shape_text(text, brwsr::FontFamily::Sans, 16.0f, 400, false, nullptr, {base})) out.push_back(g.codepoint);
             return out;
         };
         using Seen = std::vector<uint32_t>;
@@ -5475,14 +5475,14 @@ void test_agent1_woff2_avif_typo() {
         CHECK(seen("\u05D0\u05D1 Hi \u05D2\u05D3", TextDirection::Auto) == (Seen{0x05D3, 0x05D2, ' ', 'H', 'i', ' ', 0x05D1, 0x05D0}));
         CHECK(seen("\u05D0 (\u05D1)", TextDirection::Auto) == (Seen{'(', 0x05D1, ')', ' ', 0x05D0})); // mirrored
         CHECK(seen("\u05D0 123", TextDirection::Auto) == (Seen{'1', '2', '3', ' ', 0x05D0}));
-        CHECK(seen("\u05D0!", TextDirection::Ltr) == (Seen{0x05D0, '!'}) && seen("\u05D0!", TextDirection::Rtl) == (Seen{'!', 0x05D0}));
-        CHECK(seen("ab!", TextDirection::Rtl) == (Seen{'!', 'a', 'b'}));
+        CHECK(seen("\u05D0!", TextDirection::FromLeft) == (Seen{0x05D0, '!'}) && seen("\u05D0!", TextDirection::FromRight) == (Seen{'!', 0x05D0}));
+        CHECK(seen("ab!", TextDirection::FromRight) == (Seen{'!', 'a', 'b'}));
         const auto run = order.shape_text("\u05D0\u05D1)", brwsr::FontFamily::Sans, 16.0f, 400, false, nullptr, {TextDirection::Rtl});
         CHECK(run.size() == 3 && run[0].codepoint == '(' && run[0].at == 4 && run[1].at == 2 && run[2].at == 0 && run[2].rtl);
 
         // FontEngine::layout_text on RTL UTF-8 string
         brwsr::FontEngine fe_bidi;
-        auto rtl_glyphs = fe_bidi.layout_text("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D",
+        auto rtl_glyphs = fe_bidi.shape_text("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D",
                                               brwsr::FontFamily::Sans, 16.0f, 400, false);
         CHECK(rtl_glyphs.size() == 4 && rtl_glyphs[0].codepoint == 0x05DDu && rtl_glyphs[0].rtl &&
               rtl_glyphs[3].codepoint == 0x05E9u && rtl_glyphs[3].x > rtl_glyphs[0].x);

@@ -19,14 +19,17 @@ namespace brwsr {
 struct Image;
 
 enum class TextDirection : uint8_t {
-    Auto = 0,
-    Ltr,
+    Auto = 0, // a paragraph that the engine orders by UAX 9, by its first letter
+    Ltr,      // text of this direction only
     Rtl,
+    FromLeft, // a paragraph with this direction
+    FromRight,
 };
 
 // How the text of a run goes, and whether its ends join the letters beyond
 struct TextFlow {
-    TextDirection direction = TextDirection::Auto; // Auto: may be mixed, the engine orders it by UAX 9 itself
+    bool fast() const { return direction != TextDirection::Rtl && direction != TextDirection::FromRight; } // ASCII needs no order
+    TextDirection direction = TextDirection::Auto;
     bool joins_before = false, joins_after = false; // the run is cut inside a joined word
     bool operator==(const TextFlow&) const = default;
 };
@@ -154,10 +157,6 @@ public:
                   const FontFamilyList* families = nullptr, TextFlow flow = {});
     float measure_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic,
                        const FontFamilyList* families = nullptr, TextFlow flow = {});
-    // A paragraph of its own that runs from this direction, Auto by its first letter
-    std::vector<ShapedGlyph> layout_text(std::string_view utf8_text, FontFamily family, float size_px,
-                                         int weight, bool italic, TextDirection base_dir = TextDirection::Auto,
-                                         const FontFamilyList* families = nullptr);
     std::vector<ShapedGlyph> shape_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic,
                                         const FontFamilyList* families = nullptr, TextFlow flow = {});
     // Where the caret stands before the letter at this byte, or at the end of the text

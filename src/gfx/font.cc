@@ -1519,12 +1519,11 @@ struct FontEngine::Impl {
         return pair_kerning(l, char_locked(table, right_cp, fam, size_px, weight, italic, families), to_px(size_px));
     }
 
-    // `text` is a paragraph that runs from `base`, or a run of one direction if `one` says so
     std::vector<ShapedGlyph> shape_locked(std::string_view text, FontFamily fam, float size_px, int weight, bool italic,
-                                          const FontFamilyList* families, TextFlow flow, bool one) {
-        const TextDirection base = flow.direction;
+                                          const FontFamilyList* families, TextFlow flow) {
+        const TextDirection way = flow.direction;
         std::vector<ShapedGlyph> out;
-        if (base != TextDirection::Rtl) {
+        if (flow.fast()) {
             auto& tbl = get_ascii_table_locked(fam, size_px, weight, italic, families);
             want_ascii_locked(tbl, text, fam, size_px, weight, italic, families);
             if (ascii_layout(tbl, text, out)) return out;
@@ -1536,9 +1535,9 @@ struct FontEngine::Impl {
             if (needs_rules(items)) place_by_rules_locked(text, flow, from, to, items, fam, size_px, weight, italic, families, pen, out);
             else place_locked(items, fam, size_px, weight, italic, families, pen, out);
         };
-        if (one && base != TextDirection::Auto) part(0, text.size(), base == TextDirection::Rtl);
-        else if (base != TextDirection::Rtl && utf8::data::all_left(text.data(), text.size())) part(0, text.size(), false);
-        else utf8::Paragraph(text, base == TextDirection::Auto ? utf8::Direction::Auto : base == TextDirection::Rtl ? utf8::Direction::Right : utf8::Direction::Left)
+        if (way == TextDirection::Ltr || way == TextDirection::Rtl) part(0, text.size(), way == TextDirection::Rtl);
+        else if (way != TextDirection::FromRight && utf8::data::all_left(text.data(), text.size())) part(0, text.size(), false);
+        else utf8::Paragraph(text, way == TextDirection::Auto ? utf8::Direction::Auto : way == TextDirection::FromRight ? utf8::Direction::Right : utf8::Direction::Left)
                  .line(0, text.size(), [&](const utf8::Paragraph::Run& r) { part(r.from, r.to, r.right()); });
         return out;
     }
@@ -1897,31 +1896,13 @@ float FontEngine::kerning(uint32_t first_cp, uint32_t second_cp, FontFamily fam,
     return _impl->kerning_locked(left_cp, right_cp, fam, size_px, weight, italic, families);
 }
 
-std::vector<ShapedGlyph> FontEngine::layout_text(std::string_view utf8_text, FontFamily fam,
-                                                 float size_px, int weight, bool italic,
-                                                 TextDirection base_dir,
-                                                 const FontFamilyList* families) {
-    if (utf8_text.empty()) return {};
-#ifndef BRWSR_KRNL
-    if (base_dir != TextDirection::Rtl) {
-        std::shared_lock<std::shared_mutex> slk(_impl->mu);
-        std::vector<ShapedGlyph> out;
-        const auto* tbl = _impl->find_ascii_table(fam, size_px, weight, italic, families);
-        if (tbl && Impl::ascii_layout(*tbl, utf8_text, out)) return out;
-    }
-    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
-#endif
-    return _impl->shape_locked(utf8_text, fam, size_px, weight, italic, families, {base_dir}, false);
-}
-
 float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float size_px, int weight, bool italic,
                                const FontFamilyList* families, TextFlow flow) {
     const size_t n = utf8_text.size();
     if (n == 0 || size_px <= 0.0f) return 0.0f;
     size_t i = 0;
-    const bool right = flow.direction == TextDirection::Rtl;
 #ifndef BRWSR_KRNL
-    if (!right) {
+    if (flow.fast()) {
         std::shared_lock<std::shared_mutex> slk(_impl->mu);
         if (const auto* tbl = _impl->find_ascii_table(fam, size_px, weight, italic, families)) {
             const float w = Impl::ascii_width(*tbl, utf8_text, i);
@@ -1933,9 +1914,9 @@ float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float
     auto& tbl = _impl->get_ascii_table_locked(fam, size_px, weight, italic, families);
     _impl->want_ascii_locked(tbl, utf8_text, fam, size_px, weight, italic, families);
     const float w = Impl::ascii_width(tbl, utf8_text, i);
-    if (i == n && !right) return w;
+    if (i == n && flow.fast()) return w;
 
-    const auto laid = _impl->shape_locked(utf8_text, fam, size_px, weight, italic, families, flow, true);
+    const auto laid = _impl->shape_locked(utf8_text, fam, size_px, weight, italic, families, flow);
     return laid.empty() ? 0.0f : laid.back().x + laid.back().advance;
 }
 
@@ -1943,7 +1924,7 @@ std::vector<ShapedGlyph> FontEngine::shape_text(std::string_view text, FontFamil
                                                 const FontFamilyList* families, TextFlow flow) {
     if (text.empty()) return {};
 #ifndef BRWSR_KRNL
-    if (flow.direction != TextDirection::Rtl) {
+    if (flow.fast()) {
         std::shared_lock<std::shared_mutex> slk(_impl->mu);
         std::vector<ShapedGlyph> out;
         const auto* tbl = _impl->find_ascii_table(fam, size_px, weight, italic, families);
@@ -1951,7 +1932,7 @@ std::vector<ShapedGlyph> FontEngine::shape_text(std::string_view text, FontFamil
     }
     std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
-    return _impl->shape_locked(text, fam, size_px, weight, italic, families, flow, true);
+    return _impl->shape_locked(text, fam, size_px, weight, italic, families, flow);
 }
 
 void space_glyphs(std::vector<ShapedGlyph>& glyphs, std::string_view text, const TextSpacing& spacing, float scale) {
