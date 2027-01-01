@@ -4,10 +4,13 @@
 
 #include "browser/browser.h"
 
+#include "file_server.h"
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
@@ -468,6 +471,39 @@ void test_animations_in_nested_frames() {
     CHECK(pixel(50, 50) == 0xFFFFFF);
 }
 
+// A frame of another origin has a script engine of its own; the text that it sends is that of Chromium
+void test_animations_in_foreign_frames() {
+    const FileServer other({{"/doc", {"text/html", "<!doctype html><style>@keyframes fadein { from { opacity: 0 } to { opacity: 1 } } body { margin: 0 } div { height: 20px; background: #f00 } .d { opacity: 0; animation: fadein .2s forwards }"
+                                                   ".t { opacity: 0; transition: opacity .2s } .t.on { opacity: 1 }</style><div class=d id=d></div><div class=t id=t></div><script>const d = document.getElementById('d'), t = document.getElementById('t'), ev = [];"
+                                                   "for (const n of ['animationstart', 'animationend', 'transitionend']) document.addEventListener(n, e => ev.push(n + e.target.id)); getComputedStyle(t).opacity; t.classList.add('on');"
+                                                   "const an = d.animate([{ width: '10px' }, { width: '20px' }], { duration: 100, fill: 'forwards' });"
+                                                   "onmessage = e => e.source.postMessage(getComputedStyle(d).opacity + getComputedStyle(t).opacity + ev.sort() + ' ' + getComputedStyle(d).width + an.playState, '*')</script>"}}});
+    const FileServer server({{"/page", {"text/html", "<!doctype html><body style='margin:0'><script>var got = ''; onmessage = e => got = e.data</script><iframe id=f style='display:block;border:0;width:100px;height:60px' src='" + other.origin + "/doc'></iframe>"}}});
+    Browser b(400, 300, true);
+    b.navigate(server.origin + "/page");
+    const auto js = [&](const std::string& code) {
+        std::string res, err;
+        return b.js_engine().eval(code, &res, &err) ? res : "error: " + err;
+    };
+    std::string got;
+    const std::string want = "11animationendd,animationstartd,transitionendt 20pxfinished";
+    for (int i = 0; i < 400 && got != want; ++i) {
+        b.tick_frame(false, 0.016f);
+        b.update();
+        got = js("f.contentWindow.postMessage('', '*'); got");
+        ::usleep(5000);
+    }
+    if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
+    CHECK(got == want);
+    const auto red = [&](size_t x, size_t y) {
+        b.update();
+        b.render_software();
+        const uint8_t* c = b.software_renderer().pixels() + (y * b.software_renderer().width() + x) * 4u;
+        return c[0] == 255 && c[1] == 0;
+    };
+    CHECK(red(10, 10) && !red(30, 10) && red(90, 30));
+}
+
 // Scripts see the animations and transitions that styles start, and steer them (CSS Animations 2, CSS Transitions 2)
 void test_style_animations_in_scripts() {
     Animated p("<style>@keyframes w { from { width: 0px; animation-timing-function: ease-in } 50% { width: 20px } to { width: 100px } } @keyframes o { to { opacity: 0 } }"
@@ -518,5 +554,6 @@ void run_animation_tests() {
     test_custom_property_animations();
     test_animations_in_frames();
     test_animations_in_nested_frames();
+    test_animations_in_foreign_frames();
     test_style_animations_in_scripts();
 }
