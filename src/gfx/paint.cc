@@ -6,6 +6,7 @@
 #include "layout/space3d.h"
 #include "core/stack.h"
 #include "core/str.h"
+#include "core/text.h"
 #include "core/url.h"
 #include "gfx/canvas.h"
 #include "gfx/display_index.h"
@@ -1513,8 +1514,7 @@ static void draw_outline(DrawCmd& c, FontEngine& fonts) {
         canvas.stroke_text(c.text, pen, base, fonts);
     } else {
         for (size_t i = 0; i < c.text.size();) {
-            size_t end = i + 1;
-            while (end < c.text.size() && (static_cast<unsigned char>(c.text[end]) & 0xC0) == 0x80) ++end;
+            const size_t end = next_letter(c.text, i);
             const float at = fonts.measure_text(std::string_view(c.text).substr(0, i), c.font_family, c.font_size, c.font_weight, c.font_italic, c.font_families.get());
             canvas.stroke_text(std::string_view(c.text).substr(i, end - i), pen + at + c.spacing().of(std::string_view(c.text).substr(0, i)), base, fonts);
             i = end;

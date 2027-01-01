@@ -748,6 +748,9 @@ void test_import_maps_after_changes() {
     CHECK(import("b") == "https://example.com/b1.js");
     p.eval("document.body.innerHTML = '<div><script type=importmap>{\"imports\":{\"c\":\"/c1.js\"}}</' + 'script></div>'");
     CHECK(import("c") == "https://example.com/c1.js");
+    // Two escapes that are one character, and half of one before another escape
+    p.eval(R"(m = document.createElement('script'); m.type = 'importmap'; m.textContent = '{"imports":{"\\uD83D\\uDE00":"/d1.js","\\uD83D\\u0041":"/e1.js"}}'; document.head.appendChild(m))");
+    CHECK(import("😀") == "https://example.com/d1.js" && import("\\uD83DA") == "https://example.com/e1.js");
 }
 
 // Inserting and removing a leaf costs the same at any depth

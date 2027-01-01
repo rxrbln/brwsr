@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/style.h"
-#include "abi/utf8.h"
+#include "core/text.h"
 #include "css/invalidation.h"
 #include "core/css_math.h"
 #include "core/str.h"

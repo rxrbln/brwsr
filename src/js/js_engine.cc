@@ -17753,7 +17753,10 @@ struct ImportMapJsonParser {
         out.clear();
         while (pos < s.size()) {
             char c = s[pos++];
-            if (c == '"') return true;
+            if (c == '"') {
+                out.resize(utf8::join_halves(out.data(), out.size())); // two escapes can be one character
+                return true;
+            }
             if (c == '\\') {
                 if (pos >= s.size()) return false;
                 char e = s[pos++];
@@ -17767,13 +17770,6 @@ struct ImportMapJsonParser {
                 case 'u': {
                     uint32_t cp = 0;
                     if (!parse_hex4(cp)) return false;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
-                        pos += 2;
-                        uint32_t lo = 0;
-                        if (parse_hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
-                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-                        }
-                    }
                     append_utf8(out, cp);
                     break;
                 }

@@ -248,11 +248,7 @@ bool valid_domain(std::string_view d) {
 }
 
 // The character of s at i
-std::string_view char_at(std::string_view s, size_t i) {
-    size_t n = 1;
-    while (i + n < s.size() && (static_cast<unsigned char>(s[i + n]) & 0xC0) == 0x80) ++n;
-    return s.substr(i, n);
-}
+std::string_view char_at(std::string_view s, size_t i) { return s.substr(i, next_grapheme(s, i) - i); }
 
 // What is wrong with an e-mail address, empty if nothing is
 std::string address_error(std::string_view a) {
