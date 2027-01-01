@@ -22,6 +22,9 @@ enum class InputType : uint8_t {
 };
 InputType input_type(const Node& input);
 std::string_view name_of(InputType type);
+inline bool value_is_attribute(InputType t) { // "default" and "default/on" mode of the value
+    return t == InputType::Checkbox || t == InputType::Radio || t == InputType::Hidden || t >= InputType::Submit;
+}
 
 // A number, or milliseconds since 1970; for <input type=month> months since January 1970
 std::optional<double> value_number(InputType type, std::string_view value);

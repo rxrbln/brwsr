@@ -151,6 +151,7 @@ enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Va
 
 struct SelectorDeps;
 
+enum class InputType : uint8_t;
 struct FormControlState {
     std::string value;
     bool value_dirty = false;
@@ -306,7 +307,7 @@ struct Node {
     std::string control_value() const; // as scripts and servers see it: none if the user typed something wrong
     void set_control_value(std::string_view v);
     void select_text(size_t anchor, size_t end);
-    void type_changed();
+    void type_changed(InputType before);
     void set_user_value(std::string_view v);
     void store_value(std::string v);
     void set_user_interacted();

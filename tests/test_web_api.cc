@@ -330,6 +330,18 @@ void test_checked_state() {
     CHECK(b.js_engine().eval("c.indeterminate = r.checked = false; " + std::string(look), &res) && res == "rgb(0, 0, 0)|rgb(1, 2, 3)");
 }
 
+// HTML 4.10.5.4: the value of a button, a hidden field or a checkbox is its attribute
+void test_input_values() {
+    Page p("<html><body><form id=f><input id=c type=checkbox name=c checked><input id=r type=radio name=r value=1 checked><input id=h type=hidden name=h value=x><input id=t name=t value=y></form></body></html>");
+    CHECK(p.expect("[c.value, r.value, h.value, t.value].join()", "on,1,x,y"));
+    CHECK(p.expect("c.value = 'two'; h.value = 'z'; t.value = 'typed'; [c, h, t].map(i => i.value + ' ' + i.getAttribute('value')).join()", "two two,z z,typed y"));
+    CHECK(p.expect("[...new FormData(f)].join(';')", "c,two;r,1;h,z;t,typed"));
+    CHECK(p.expect("c.removeAttribute('value'); [...new FormData(f)][0].join()", "c,on"));
+    CHECK(p.expect("t.type = 'hidden'; const hidden = [t.value, t.getAttribute('value')]; t.type = 'text'; t.setAttribute('value', 'new'); [...hidden, t.value].join()", "typed,typed,new"));
+    CHECK(p.expect("t.value = 'kept'; t.type = 'search'; const kept = t.value; t.type = 'file'; const file = t.value; t.removeAttribute('type'); [kept, file, t.value].join()", "kept,,new"));
+    CHECK(p.expect("const b = document.createElement('input'); b.type = 'submit'; const before = b.value; b.value = 'Go'; [before, b.outerHTML].join()", ",<input type=\"submit\" value=\"Go\">"));
+}
+
 void test_select() {
     Page p("<html><body><form id=f><select id=s name=s><option disabled>x</option><option value=a>A</option><optgroup><option value=b>B</option></optgroup></select>"
            "<select id=m name=m multiple><option selected>1</option><option>2</option><option selected>3</option></select>"
@@ -763,6 +775,7 @@ void run_web_api_tests() {
     test_interface_tags();
     test_select();
     test_checked_state();
+    test_input_values();
     test_attribute_and_text_nodes();
     test_performance();
     test_dynamic_import();

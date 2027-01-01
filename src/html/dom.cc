@@ -362,7 +362,8 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     if (tag == "input" && key == "type" && !has_text_selection(input_type(*this))) selection_anchor = caret = 0;
-    const bool is_id = (key == "id");
+    const bool is_id = (key == "id"), is_type = tag == "input" && key == "type";
+    const InputType old_type = is_type ? input_type(*this) : InputType::Text;
     if (owner_doc && connected && (is_id || key == "name" || key == "form" || (key == "type" && tag == "input"))) ++owner_doc->_names_gen;
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
     const bool is_iframe_src = is_element() && tag == "iframe" && (key == "src" || key == "srcdoc");
@@ -389,7 +390,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             const std::string old = std::exchange(kv.second, std::string(value));
             if (is_id && owner_doc) owner_doc->_on_id_changed(this, old, kv.second);
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, &kv.second);
-            if (tag == "input" && key == "type") type_changed();
+            if (is_type) type_changed(old_type);
             return;
         }
     }
@@ -399,20 +400,30 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     if (tag == "option" && key == "selected") selected_attr_changed(*this, true);
     if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
     if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, nullptr, &attrs.back().second);
-    if (tag == "input" && key == "type") type_changed();
+    if (is_type) type_changed(old_type);
 }
 
-// HTML 4.10.5, input type change: a value that the new type does not allow is gone
-void Node::type_changed() {
-    if (!has_changed_value() || input_type(*this) == InputType::File) return;
-    _form_state->value = sanitize_value(*this, _form_state->value);
-    select_text(selection_anchor, caret);
+// HTML 4.10.5, input type change: the value moves to the attribute or from it, and loses what the new type does not allow
+void Node::type_changed(InputType before) {
+    const InputType now = input_type(*this);
+    FormControlState* state = _form_state.get();
+    if (!state || !state->value_dirty || now == before) return;
+    const bool keeps = !value_is_attribute(before) && before != InputType::File;
+    if (keeps && !value_is_attribute(now) && now != InputType::File) {
+        state->value = sanitize_value(*this, state->value);
+        return select_text(selection_anchor, caret);
+    }
+    const std::string value = std::exchange(state->value, std::string());
+    state->value_dirty = state->user_edited = false;
+    if (keeps && value_is_attribute(now) && !value.empty()) set_attr("value", value);
 }
 
 void Node::remove_attr(std::string_view name) {
     const bool is_id = ascii_ieq(name, "id");
     if (owner_doc && connected && (is_id || ascii_ieq(name, "name") || ascii_ieq(name, "form") || (tag == "input" && ascii_ieq(name, "type")))) ++owner_doc->_names_gen;
     const bool is_selected = tag == "option" && ascii_ieq(name, "selected");
+    const bool is_type = tag == "input" && ascii_ieq(name, "type");
+    const InputType old_type = is_type ? input_type(*this) : InputType::Text;
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
@@ -428,6 +439,7 @@ void Node::remove_attr(std::string_view name) {
             if (is_selected) selected_attr_changed(*this, false);
             if (is_id && owner_doc && !old.empty()) owner_doc->_on_id_changed(this, old, {});
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, nullptr);
+            if (is_type) type_changed(old_type);
             return;
         }
     }
@@ -1162,7 +1174,7 @@ std::string Node::get_control_value() const {
     std::string raw;
     if (_form_state && _form_state->value_dirty) raw = _form_state->value;
     else if (tag == "textarea") raw = text_content();
-    else raw = std::string(attr_lower("value"));
+    else if (tag != "input" || input_type(*this) != InputType::File) raw = std::string(attr_lower("value"));
 
     if (tag == "input" && !(_form_state && _form_state->user_edited)) return sanitize_value(*this, raw);
     return raw;

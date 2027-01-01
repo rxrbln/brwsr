@@ -118,8 +118,6 @@ bool matches_pattern(std::string_view pattern, std::string_view value) {
     return engine.search(value, 0, true, ascii, ascii, groups.data(), host);
 }
 
-bool value_is_attribute(InputType t) { return t == InputType::Hidden || t == InputType::Checkbox || t == InputType::Radio || t >= InputType::Submit; }
-
 // "value" of an <input>, <textarea> or <select>
 std::string script_value(const Node& n) {
     if (n.tag != "input") return n.control_value();
