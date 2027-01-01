@@ -92,7 +92,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] No input methods (IME) for Chinese, Japanese and others.
 
 ### Single sites
-- [ ] Solved on own pages, not seen on the site yet: consent dialog of theguardian.com, pattern of telegram.org, messages of vimeo.com, glass of threads, ring of immoscout24.
+- [ ] Solved on own pages, not seen on the site yet: pattern of telegram.org, messages of vimeo.com, glass of threads, ring of immoscout24.
 - [ ] telegram.org: "LOG IN BY PASSKEY" is missing, cause open.
 - [ ] gsmarena.com: no consent dialog, it comes with Google's advertising script, which we block.
 - [ ] vercel.com: a WebGL canvas stays transparent. windy.com: black map, the state of vertex array objects is lost (`webgl.cc`).

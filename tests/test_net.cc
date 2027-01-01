@@ -2776,8 +2776,13 @@ void test_beacons() {
 const form = new FormData(); form.append('k', 'v');
 console.log('got ' + [B(O + '/text', 'h\u00e4'), B(O + '/params', new URLSearchParams({a: 'b c'})), B(O + '/form', form), B(O + '/json', new Blob(['{}'], {type: 'application/json'})), B(O + '/bytes', new Uint8Array([65, 66])),
   B('/none'), B(), B('ftp://localhost/'), B('http://'), B(O + '/stream', new ReadableStream()), B(O + '/large', 'x'.repeat(65537))].join());
-setTimeout(() => { console.log('again ' + B(O + '/full', 'x'.repeat(65536))); console.log('entries ' + performance.getEntriesByType('resource').filter(e => e.initiatorType === 'beacon').length); }, 200);
-setTimeout(() => console.log('finished'), 300);</script>)JS";
+// There is room again when the first ones have arrived
+setTimeout(function again() {
+  const sent = performance.getEntriesByType('resource').filter(e => e.initiatorType === 'beacon').length;
+  if (sent < 6) return void setTimeout(again, 20);
+  console.log('again ' + B(O + '/full', 'x'.repeat(65536))); console.log('entries ' + sent);
+  setTimeout(() => console.log('finished'), 100);
+}, 20);</script>)JS";
     script.replace(script.find("OTHER"), 5, other.url("", "localhost"));
     TestServer page([&](const std::string& req) {
         if (req.starts_with("GET /next ")) return html("<script>navigator.sendBeacon('" + other.url("/hide", "localhost") + "', 'bye'); location = '/last';</script>");
