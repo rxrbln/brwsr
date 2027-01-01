@@ -897,11 +897,13 @@ void Browser::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env,
     std::vector<Node*> roots;
     if (!st.styles.empty() && !doc.dirty_style && doc.has_subtree_dirty_style) {
         update_styles(doc, st.sheets, env, st.styles, &st.rule_cache, &roots, [&](const Node* n, const ComputedStyle* old_style, const ComputedStyle* new_style) {
+            if (new_style && !doc.resources_dirty && wants_images(n, old_style, *new_style, st.images, st.attempted_images)) doc.resources_dirty = true;
             if (old_style && ((new_style && new_style->transition && !fresh) || _transitions.count(n))) snap(n, *old_style);
         });
     } else {
         for (const auto& [n, ps] : st.styles) if (ps.transition || _transitions.count(n)) snap(n, ps);
         st.styles = compute_styles(doc, st.sheets, env, &st.rule_cache);
+        doc.resources_dirty = true;
         roots.push_back(doc.root.get());
     }
     Recolored recolored; // the layout that follows takes the colors from the styles

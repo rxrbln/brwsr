@@ -8064,6 +8064,24 @@ void test_box_decoration_break() {
     }
 }
 
+// A class that refers to a picture, or shows one, has it loaded
+void test_pictures_of_new_styles() {
+    Browser b(400, 300, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}div{width:40px;height:40px;float:left}.a{background:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='40' fill='red'/></svg>")}.b::before{content:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='17'><rect width='16' height='40' fill='lime'/></svg>")}.c{-webkit-mask:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='18'><rect width='16' height='40' fill='red'/></svg>");mask:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='18'><rect width='16' height='40' fill='red'/></svg>");background:blue}.d{display:none}.d.o{display:block}.d i{display:block;height:40px;background:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='19'><rect width='16' height='40' fill='aqua'/></svg>")}.e.o{border:10px solid;border-image:url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='20'><rect width='16' height='40' fill='olive'/></svg>") 5}</style><div id=a></div><div id=b></div><div id=c></div><div class=d id=d><i></i></div><div class=e id=e></div><div class=d id=f><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='21'><rect width='16' height='40' fill='teal'/></svg>"></div>)_", Url::parse("https://css.test/"));
+    for (int i = 0; i < 3; ++i) b.update();
+    const auto pictures = [&] {
+        DisplayList dl;
+        build_display_list(b.layout_root(), dl, false);
+        return std::count_if(dl.cmds.begin(), dl.cmds.end(), [](const DrawCmd& c) { return c.op == DrawOp::Image && c.image && c.image->has_content(); });
+    };
+    CHECK(pictures() == 0);
+    std::string got, e;
+    b.js_engine().eval(R"_(a.className='a';b.className='b';c.className='c';d.className='d o';f.className='d o';0)_", &got, &e);
+    for (int i = 0; i < 4; ++i) b.update();
+    CHECK(pictures() == 5);
+    if (pictures() != 5) std::fprintf(stderr, "  %d %s\n", static_cast<int>(pictures()), e.c_str());
+}
+
 // getComputedStyle() has the properties of border images
 void test_border_image_names() {
     Browser b(1280, 744, true);
@@ -8421,6 +8439,7 @@ void run_css_tests() {
     test_extreme_columns();
     test_border_image_names();
     test_missing_pictures();
+    test_pictures_of_new_styles();
     test_lines_in_columns();
     test_box_decoration_break();
     test_check_box_sizes();

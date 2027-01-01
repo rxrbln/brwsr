@@ -6226,13 +6226,18 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     return false;
 }
 
-bool Browser::wants_images(const ComputedStyle& st) const {
+bool Browser::wants_images(const Node* n, const ComputedStyle* old_style, const ComputedStyle& st, const ImageCache& images, const std::unordered_set<std::string>& tried) {
     if (st.display == Display::None) return false;
-    const auto missing = [this](const std::string& url) { return !url.empty() && !_images.count(url) && !_attempted_image_keys.count(url); };
-    for (const FillStyleRef* fill : {&st.bg, &st.mask})
-        if (*fill) for (const FillImage& i : (*fill)->images) if (missing(i.url)) return true;
-    if (st.content_parts) for (const auto& p : *st.content_parts) if (missing(p.url)) return true;
-    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.backdrop_style}) if (*pseudo && wants_images(**pseudo)) return true;
+    if ((!old_style || old_style->display == Display::None) && (n->tag == "img" || n->tag == "video" || n->tag == "use")) return true;
+    const auto missing = [&](const std::string& url) { return !url.empty() && !images.count(url) && !tried.count(url); };
+    const auto any = [&](const ComputedStyle& s) {
+        for (const FillStyleRef* fill : {&s.bg, &s.mask})
+            if (*fill) for (const FillImage& i : (*fill)->images) if (missing(i.url)) return true;
+        if (s.border_image && missing(s.border_image.p->source.url)) return true;
+        return s.content_parts && std::any_of(s.content_parts->begin(), s.content_parts->end(), [&](const auto& p) { return missing(p.url); });
+    };
+    if (any(st)) return true;
+    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.backdrop_style}) if (*pseudo && (*pseudo)->display != Display::None && any(**pseudo)) return true;
     return false;
 }
 
@@ -6410,7 +6415,7 @@ void Browser::recompute_styles() {
     auto snap = [&](const Node* n, const ComputedStyle& shown) { before.emplace(n, unanimated_style(n, shown)); };
     std::unordered_map<const Node*, ComputedStyle> shown_before; // of what is or becomes animated
     const StyleObserver observe = [&](const Node* n, const ComputedStyle* old_style, const ComputedStyle* new_style) {
-        if (new_style && !_doc->resources_dirty && wants_images(*new_style)) _doc->resources_dirty = need_layout = true;
+        if (new_style && !_doc->resources_dirty && wants_images(n, old_style, *new_style, _images, _attempted_image_keys)) _doc->resources_dirty = need_layout = true;
         if (!need_layout && old_style && new_style && is_animated(n, new_style)) {
             shown_before.emplace(n, *old_style);
         } else if (!need_layout) {
