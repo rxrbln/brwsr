@@ -1664,7 +1664,8 @@ struct LayoutCtx {
     float box_baseline(const LayoutBox& b, bool pseudo) const {
         const float bottom = b.border_box.h + b.mar_t + b.mar_b;
         const Node* n = pseudo ? nullptr : b.node;
-        const bool control = n && n->is_element() && (is_control(n) || n->tag == "textarea");
+        if (n && n->is_element() && n->tag == "textarea") return bottom; // it scrolls
+        const bool control = n && n->is_element() && is_control(n);
         float y = 0.0f;
         const std::string* shown = b.style.svg.find("display");
         const bool flow = !is_flex_or_grid(b.style.display) && b.style.display != Display::Table && !(shown && *shown == "inline-table");

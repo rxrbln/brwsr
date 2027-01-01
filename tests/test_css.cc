@@ -8239,6 +8239,19 @@ return Object.entries(want).map(([q,w])=>[all(q).join('\n'),w.join('\n')]).filte
     if (!got.empty() || !e.empty()) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// A text area stands on its margin edge in a line, and with its text on that of the others in a flex box
+void test_text_area_baselines() {
+    Browser b(600, 400, true);
+    b.load_html("<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}textarea{height:30px;padding:2px;border:1px solid}</style><div>a<textarea></textarea></div><div>a<textarea>x</textarea></div>"
+                "<div>a<textarea style='margin:5px;overflow:hidden'>x</textarea></div><div style='display:flex;align-items:baseline'>a<textarea>x</textarea></div>", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval("[...document.querySelectorAll('div')].map(e=>{const r=document.createRange();r.selectNode(e.firstChild);const d=e.getBoundingClientRect().top;"
+                       "return [e.offsetHeight,r.getBoundingClientRect().top-d,e.children[0].getBoundingClientRect().top-d].map(Math.round).join()}).join(' ')", &got, &e);
+    CHECK(got == "41,22,0 41,22,0 51,32,5 36,1,0");
+    if (got != "41,22,0 41,22,0 51,32,5 36,1,0") std::fprintf(stderr, "  %s\n", got.c_str());
+}
+
 // getComputedStyle() has the properties of border images
 void test_border_image_names() {
     Browser b(1280, 744, true);
@@ -8598,6 +8611,7 @@ void run_css_tests() {
     test_missing_pictures();
     test_flex_rows_by_content();
     test_computed_boxes();
+    test_text_area_baselines();
     test_sizes_of_missing_pictures();
     test_pictures_of_new_styles();
     test_lines_in_columns();
