@@ -788,6 +788,7 @@ private:
     // The one check of a request; then it holds for redirects, too. False = refused, and the console knows
     bool csp_admits(const DocumentCsp& csp, HttpRequest& req, std::string_view nonce = {}, bool parser_inserted = true);
     bool csp_admits(HttpRequest& req, const Node& element);
+    bool frame_allowed(const Url& url); // in the page
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
     void frame_size(const Node& frame, int& w, int& h) const;
     bool fit_frame(Node& frame, IframeState& st); // true = has another size now

@@ -996,7 +996,7 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
         }
     }
     if (!is_url_allowed_from(client, nav.url) || !is_pna_allowed(_current_url, nav.url) || is_tracker_host(nav.url.host)) return;
-    if (!csp_of(0u).allows("frame-src", nav.url.str()))
+    if (!frame_allowed(nav.url))
         return log_console("[security] Blocked iframe by CSP frame-src: " + nav.url.str());
     FrameNavigation fn;
     fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client, client_referrer_policy(client_document));
@@ -1053,6 +1053,11 @@ Browser::DocumentPolicies& Browser::policies_of(uint32_t document_id) {
         csp->all.append(policy);
     }
     return *csp;
+}
+
+// about:blank is not asked for anywhere: no policy refuses it
+bool Browser::frame_allowed(const Url& url) {
+    return url.scheme == "about" || csp_of(0u).allows("frame-src", url.str());
 }
 
 const DocumentCsp& Browser::csp_of(const Node& element) {
@@ -6721,7 +6726,7 @@ void Browser::load_iframes(bool allow_remote) {
                 std::string raw_src(n->attr("src"));
                 if (!raw_src.empty()) {
                     Url u = Url::resolve(base_url(), raw_src);
-                    const bool csp_ok = !u.valid || csp_of(0u).allows("frame-src", u.str());
+                    const bool csp_ok = !u.valid || frame_allowed(u);
                     if (!csp_ok) {
                         log_console(std::string("[security] Blocked iframe by CSP frame-src: ") + u.str());
                     }

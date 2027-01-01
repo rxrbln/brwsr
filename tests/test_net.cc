@@ -3017,6 +3017,9 @@ void test_policy_elements() {
         if (has(req, "GET /inline ")) return html("<!doctype html><body><script>top.console.log('inline ran')</script><script nonce=n>top.console.log('nonce ran')</script><script src=/file.js></script>", "Content-Security-Policy: script-src 'self' 'nonce-n'\r\n");
         if (has(req, "GET /file.js ")) return http_ok("top.console.log('file ran')", "Content-Type: text/javascript\r\n");
         if (has(req, "GET /page ")) return html("<!doctype html><body><iframe src=/inline></iframe><iframe src=/frame></iframe><script>onload = () => { " + put + "}</script>");
+        if (has(req, "GET /none ")) return html("<!doctype html><body><script>const add = (name, src) => { const f = document.createElement('iframe'); f.onload = () => { try { console.log(name + ' ' + f.contentDocument.URL); } catch (e) {} };"
+                                                "f.src = src; document.body.append(f); }; add('first', 'about:blank'); add('other', '/inner');"
+                                                "setTimeout(() => console.log('none ended'), 300)</script>", "Content-Security-Policy: frame-src 'none'\r\n");
         if (has(req, "GET /written ")) return html("<!doctype html><body><iframe id=w></iframe><script nonce=n>const d = document.getElementById('w').contentDocument; d.open();"
                                                    "d.write('<script>top.console.log(\"written ran\")<\\/script><script nonce=n>top.console.log(\"written nonce ran\")<\\/script>'); d.close();"
                                                    "console.log('written ended')</script>", "Content-Security-Policy: script-src 'nonce-n'\r\n");
@@ -3024,6 +3027,10 @@ void test_policy_elements() {
     });
     Browser b(800, 600, true);
     if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/none")));
+    const std::string none = console_until(b, "\nnone ended\n");
+    for (const char* line : {"first about:blank", "none ended"}) CHECK(line_in(none, line));
+    CHECK(srv.requests("GET /inner").empty());
     CHECK(b.navigate(srv.url("/written")));
     const std::string written = console_until(b, "\nwritten ended\n");
     CHECK(line_in(written, "written nonce ran") && !line_in(written, "written ran"));
