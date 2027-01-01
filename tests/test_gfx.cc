@@ -892,6 +892,13 @@ void test_svg_filter() {
     CHECK(p.is(115, 35, 0, 0, 255) && p.is(150, 60, 0, 255, 0) && p.is(150, 32, 255, 255, 255));
     CHECK(p.is(215, 35, 0, 255, 0));
     CHECK(p.is(265, 35, 255, 0, 0)); // without the unknown primitive
+    // Linear light keeps dark colours through a blend, and results that nobody uses take no memory
+    Page dark = svg_page("<filter id=f><feFlood flood-opacity=0 result=n /><feBlend in=SourceGraphic in2=n /></filter><rect width=90 height=90 fill='#141414' filter='url(#f)'/>");
+    CHECK(dark.is(50, 50, 20, 20, 20, 1));
+    std::string many = "<svg width=900 height=800 style='display:block'><filter id=f x=0 y=0 width=1 height=1>";
+    for (int i = 0; i < 40; ++i) many += "<feOffset in=SourceGraphic dx=1 result=r" + std::to_string(i) + " />";
+    Page unused(many + "<feFlood flood-color=lime /></filter><rect width=900 height=800 fill=red filter='url(#f)'/></svg>", 900, 800);
+    CHECK(unused.is(400, 400, 0, 255, 0));
     // Opacity applies to the filtered result.
     Page o = svg_page("<filter id=s x=-1 y=-1 width=3 height=3><feDropShadow dx=10 dy=0 stdDeviation=0 flood-color=red /></filter>"
                       "<rect x=30 y=30 width=40 height=40 fill=blue opacity=0.5 filter=\"url(#s)\"/>");

@@ -7,14 +7,15 @@
 #include "core/color.h"
 #include "core/str.h"
 #include "css/css.h"
-#include "gfx/blur.h"
 #include "gfx/display_index.h"
+#include "gfx/effect.h"
 #include "gfx/layer_ops.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <memory>
+#include <functional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,60 +24,15 @@ namespace brwsr {
 
 namespace {
 
-// Premultiplied colours from 0 to 1.
-struct Pixels {
-    std::vector<float> px;
-    bool linear = false; // linearRGB instead of sRGB
-    PixelRect at{};      // the subregion of the primitive, also beyond the layer
+// A result of the filter: a step of the graph, in premultiplied colours from 0 to 1
+struct Pic {
+    int       step = gfx::Effect::kSource;
+    bool      linear = false; // linearRGB instead of sRGB
+    bool      black = false;  // only alpha, the same in both
+    PixelRect at{};           // the subregion of the primitive, also beyond the layer
 };
-using PixelsRef = std::shared_ptr<const Pixels>;
 
 float to_linear(float v) { return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); }
-float to_srgb(float v) { return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f; }
-
-// One of the two, for values from 0 to 1, in steps with straight lines between them: at most 0.005 of 1/255 beside it
-class Curve {
-public:
-    explicit Curve(float (*f)(float)) {
-        for (size_t i = 0; i < _at.size(); ++i) _at[i] = f(std::min(1.0f, static_cast<float>(i) / kSteps));
-    }
-    float operator()(float v) const {
-        const float p = v > 0.0f ? std::min(v, 1.0f) * kSteps : 0.0f; // also for what is not a number
-        const size_t i = static_cast<size_t>(p);
-        return _at[i] + (_at[i + 1] - _at[i]) * (p - static_cast<float>(i));
-    }
-
-private:
-    static constexpr float kSteps = 4096.0f;
-    std::array<float, 4098> _at;
-};
-
-const Curve& curve(bool linear) {
-    static const Curve to(to_linear), from(to_srgb);
-    return linear ? to : from;
-}
-
-// Calls f(rgb, alpha) with the straight colour of every visible pixel and multiplies it again.
-template <class F> void map_straight(std::vector<float>& px, F f) {
-    for (size_t i = 0; i < px.size(); i += 4) {
-        const float a = px[i + 3];
-        if (a <= 0.0f) continue;
-        float c[3] = {px[i] / a, px[i + 1] / a, px[i + 2] / a};
-        f(c);
-        for (size_t k = 0; k < 3; ++k) px[i + k] = std::clamp(c[k], 0.0f, 1.0f) * a;
-    }
-}
-
-PixelsRef in_space(const PixelsRef& p, bool linear) {
-    if (p->linear == linear) return p;
-    auto out = std::make_shared<Pixels>(*p);
-    out->linear = linear;
-    const Curve& to = curve(linear);
-    map_straight(out->px, [&to](float* c) {
-        for (int k = 0; k < 3; ++k) c[k] = to(c[k]);
-    });
-    return out;
-}
 
 std::vector<float> numbers(std::string_view s) {
     std::vector<float> out;
@@ -158,7 +114,8 @@ private:
     std::array<std::array<std::array<float, 2>, 4>, kSize> _grad{};
 };
 
-class FilterRun {
+// Translates a <filter> into a graph of krnl/lib/gfx. For what that has no effect it draws the step itself.
+class FilterRun final : gfx::Steps {
 public:
     FilterRun(const Node& filter, const SvgFilterFrame& f, int w, int h) : _filter(filter), _f(f), _w(w), _h(h) {
         const bool user = ascii_ieq(trim_view(filter.attr("filterunits")), "userSpaceOnUse");
@@ -170,37 +127,75 @@ public:
     PixelRect area() const { return bounds(_region); }
 
     bool run(uint8_t* rgba) {
-        auto src = std::make_shared<Pixels>();
-        src->px.resize(static_cast<size_t>(_w) * static_cast<size_t>(_h) * 4u);
-        const PixelRect clip = to_px(_region);
-        for (int y = clip.y0; y < clip.y1; ++y) {
-            for (int x = clip.x0; x < clip.x1; ++x) {
-                const size_t i = index(x, y);
-                const float a = static_cast<float>(rgba[i + 3]) / 255.0f;
-                for (size_t k = 0; k < 3; ++k) src->px[i + k] = static_cast<float>(rgba[i + k]) / 255.0f * a;
-                src->px[i + 3] = a;
-            }
+        std::vector<float> px(static_cast<size_t>(_w) * static_cast<size_t>(_h) * 4u);
+        for (size_t i = 0; i < px.size(); i += 4) {
+            const float a = static_cast<float>(rgba[i + 3]) / 255.0f;
+            for (size_t k = 0; k < 3; ++k) px[i + k] = static_cast<float>(rgba[i + k]) / 255.0f * a;
+            px[i + 3] = a;
         }
-        src->at = bounds(_region);
-        _source = _last = src;
-        bool any = false;
-        for (const auto& ch : _filter.children) {
-            if (!ch->is_element()) continue;
-            const PixelsRef before = _last;
-            if (!primitive(*ch)) return false;
-            any = any || _last != before; // others than primitives do nothing
-        }
+        _source.at = bounds(_region);
+        if (const PixelRect clip = to_px(_region); clip.intersect({0, 0, _w, _h}).empty() || clip.x0 > 0 || clip.y0 > 0 || clip.x1 < _w || clip.y1 < _h)
+            _source.step = keep(add(gfx::Effect::of(gfx::Offset{}), _source), _region);
+        _last = _source;
+        bool any = false; // others than primitives do nothing
+        for (const auto& ch : _filter.children) if (ch->is_element()) any = primitive(*ch) || any;
         // Without primitives nothing is drawn.
-        const PixelsRef out = any ? in_space(_last, false) : std::make_shared<Pixels>(Pixels{std::vector<float>(src->px.size()), false});
-        for (size_t i = 0; i < out->px.size(); i += 4) {
-            const float a = std::clamp(out->px[i + 3], 0.0f, 1.0f);
-            for (size_t k = 0; k < 3; ++k) rgba[i + k] = a > 0.0f ? to_u8(out->px[i + k] / a) : uint8_t{0};
+        if (!any) std::fill(px.begin(), px.end(), 0.0f);
+        else if (const int out = in_space(_last, false).step; out != gfx::Effect::kSource) {
+            _graph.resize(static_cast<size_t>(out) + 1u);
+            if (!gfx::apply(gfx::Surface::memory(px.data(), _w, _h, gfx::Format::RgbaF), _graph.data(), _graph.size(), this, kMaxBytes)) return false;
+        }
+        for (size_t i = 0; i < px.size(); i += 4) {
+            const float a = std::clamp(px[i + 3], 0.0f, 1.0f);
+            for (size_t k = 0; k < 3; ++k) rgba[i + k] = a > 0.0f ? to_u8(px[i + k] / a) : uint8_t{0};
             rgba[i + 3] = to_u8(a);
         }
         return true;
     }
 
 private:
+    using Own = std::function<void(const float* in, const float* in2, float* out)>; // `out` is transparent before
+
+    int add(gfx::Effect e, const Pic& in = {}, const Pic& in2 = {}) {
+        e.in = in.step, e.in2 = in2.step;
+        _graph.push_back(e);
+        return static_cast<int>(_graph.size()) - 1;
+    }
+    int add_own(int takes, Own draw, const Pic& in = {}, const Pic& in2 = {}) {
+        const int at = add(gfx::Effect::of_caller(takes), in, in2);
+        _own[static_cast<size_t>(at)] = std::move(draw);
+        return at;
+    }
+    // Leaves nothing outside of `region`
+    int keep(int step, const Rect& region) {
+        const PixelRect r = to_px(region).intersect(to_px(_region));
+        gfx::Effect& e = _graph[static_cast<size_t>(step)];
+        e.cut = true;
+        e.keep = {r.x0, r.y0, r.x1, r.y1};
+        return step;
+    }
+    bool draw(size_t i, const gfx::Surface& in, const gfx::Surface& in2, const gfx::Surface& out) override {
+        float* px = static_cast<float*>(out.pixels);
+        std::fill_n(px, size(), 0.0f);
+        _own.at(i)(static_cast<const float*>(in.pixels), static_cast<const float*>(in2.pixels), px);
+        return true;
+    }
+    size_t size() const { return static_cast<size_t>(_w) * static_cast<size_t>(_h) * 4u; }
+
+    Pic in_space(Pic p, bool linear) {
+        if (p.linear != linear && !p.black) {
+            auto it = _converted.find(p.step);
+            if (it == _converted.end()) {
+                const int to = add(gfx::Effect::of(linear ? gfx::Space::Linear : gfx::Space::Srgb), p);
+                _converted[to] = p.step;
+                it = _converted.emplace(p.step, to).first;
+            }
+            p.step = it->second;
+        }
+        p.linear = linear;
+        return p;
+    }
+
     static uint8_t to_u8(float v) { return static_cast<uint8_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f); }
     size_t index(int x, int y) const { return (static_cast<size_t>(y) * static_cast<size_t>(_w) + static_cast<size_t>(x)) * 4u; }
 
@@ -237,17 +232,20 @@ private:
         return r;
     }
 
-    PixelsRef input(const Node& n, std::string_view name, bool linear) const { return in_space(named(n, name), linear); }
+    Pic input(const Node& n, std::string_view name, bool linear) { return in_space(named(n, name), linear); }
 
     // In the colour space that it has
-    PixelsRef named(const Node& n, std::string_view name) const {
+    Pic named(const Node& n, std::string_view name) {
         const std::string_view id = trim_view(n.attr(name));
         if (id == "SourceAlpha") {
-            auto a = std::make_shared<Pixels>();
-            a->at = _source->at;
-            a->px.resize(_source->px.size());
-            for (size_t i = 3; i < a->px.size(); i += 4) a->px[i] = _source->px[i];
-            return a;
+            if (!_alpha.black) {
+                gfx::Matrix m;
+                m.m[0] = m.m[6] = m.m[12] = 0.0f;
+                _alpha = _source;
+                _alpha.step = add(gfx::Effect::of(m), _source);
+                _alpha.black = true;
+            }
+            return _alpha;
         }
         if (id == "SourceGraphic") return _source;
         for (size_t i = _results.size(); i-- > 0;)
@@ -261,78 +259,48 @@ private:
         return c;
     }
 
-    // Colour of a flood, premultiplied and in the colour space of the primitive.
+    // Colour of a flood, in the colour space of the primitive.
     std::array<float, 4> flood(const Node& n, bool linear) const {
         const Color c = color_of(n, "flood-color", Color::black());
         float o = 1.0f;
         parse_float(property(n, "flood-opacity"), o);
         const float a = static_cast<float>(c.a) / 255.0f * std::clamp(o, 0.0f, 1.0f);
         std::array<float, 4> out{static_cast<float>(c.r) / 255.0f, static_cast<float>(c.g) / 255.0f, static_cast<float>(c.b) / 255.0f, a};
-        for (size_t k = 0; k < 3; ++k) out[k] = (linear ? to_linear(out[k]) : out[k]) * a;
+        for (size_t k = 0; k < 3; ++k) if (linear) out[k] = to_linear(out[k]);
         return out;
     }
 
-    void blur(std::vector<float>& px, const Node& n, std::string_view def) const {
+    int blur(const Pic& in, const Node& n, std::string_view def) {
         std::vector<float> s = numbers(n.has_attr("stddeviation") ? n.attr("stddeviation") : def);
-        if (s.empty() || s[0] < 0.0f || (s.size() > 1 && s[1] < 0.0f)) return;
+        if (s.empty() || s[0] < 0.0f || (s.size() > 1 && s[1] < 0.0f)) return add(gfx::Effect::of(gfx::Offset{}), in);
         if (s.size() == 1) s.push_back(s[0]);
         const Affine& m = _f.to_px;
-        gfx::blur(gfx::Surface::memory(px.data(), _w, _h, gfx::Format::RgbaF),
-                  {s[0] * (_bbox_units ? _f.w : 1.0f) * std::hypot(m.a, m.b), s[1] * (_bbox_units ? _f.h : 1.0f) * std::hypot(m.c, m.d), gfx::Edge::Zero});
+        return add(gfx::Effect::of(gfx::Blur{s[0] * (_bbox_units ? _f.w : 1.0f) * std::hypot(m.a, m.b), s[1] * (_bbox_units ? _f.h : 1.0f) * std::hypot(m.c, m.d),
+                                             gfx::Edge::Zero}), in);
     }
 
-    std::vector<float> offset(const std::vector<float>& in, const Node& n, float def) const {
+    int offset(const Pic& in, const Node& n, float def) {
         float dx = def, dy = def;
         parse_float(n.attr("dx"), dx);
         parse_float(n.attr("dy"), dy);
         if (_bbox_units) { dx *= _f.w; dy *= _f.h; }
         const Affine& m = _f.to_px;
         auto px = [](float v) { return static_cast<int>(std::lround(std::clamp(v, -1e6f, 1e6f))); };
-        const int ox = px(m.a * dx + m.c * dy), oy = px(m.b * dx + m.d * dy);
-        std::vector<float> out(in.size());
-        const int x0 = std::max(0, ox), x1 = std::min(_w, _w + ox);
-        if (x0 >= x1) return out;
-        for (int y = std::max(0, oy); y < std::min(_h, _h + oy); ++y) {
-            const auto from = in.begin() + static_cast<ptrdiff_t>(index(x0 - ox, y - oy));
-            std::copy(from, from + static_cast<ptrdiff_t>(x1 - x0) * 4, out.begin() + static_cast<ptrdiff_t>(index(x0, y)));
-        }
-        return out;
+        return add(gfx::Effect::of(gfx::Offset{px(m.a * dx + m.c * dy), px(m.b * dx + m.d * dy)}), in);
     }
 
-    static void over(std::vector<float>& below, const std::vector<float>& top) {
-        for (size_t i = 0; i < below.size(); i += 4) {
-            const float inv = 1.0f - top[i + 3];
-            for (size_t k = 0; k < 4; ++k) below[i + k] = top[i + k] + below[i + k] * inv;
-        }
-    }
-
-    static void composite(std::vector<float>& a, const std::vector<float>& b, const Node& n) {
-        const std::string_view op = trim_view(n.attr("operator"));
-        const bool arithmetic = ascii_ieq(op, "arithmetic"), lighter = ascii_ieq(op, "lighter");
-        const bool in = ascii_ieq(op, "in"), out = ascii_ieq(op, "out"), atop = ascii_ieq(op, "atop"), exclusive = ascii_ieq(op, "xor");
-        float k1 = 0, k2 = 0, k3 = 0, k4 = 0;
-        parse_float(n.attr("k1"), k1);
-        parse_float(n.attr("k2"), k2);
-        parse_float(n.attr("k3"), k3);
-        parse_float(n.attr("k4"), k4);
-        for (size_t i = 0; i < a.size(); i += 4) {
-            const float aa = a[i + 3], ba = b[i + 3];
-            float fa = 1.0f, fb = 1.0f - aa; // over
-            if (in) { fa = ba; fb = 0.0f; }
-            else if (out) { fa = 1.0f - ba; fb = 0.0f; }
-            else if (atop) { fa = ba; }
-            else if (exclusive) { fa = 1.0f - ba; }
-            else if (lighter) { fb = 1.0f; }
-            for (size_t k = 4; k-- > 0;) {
-                const float s = a[i + k], d = b[i + k];
-                const float v = arithmetic ? k1 * s * d + k2 * s + k3 * d + k4 : s * fa + d * fb;
-                a[i + k] = std::clamp(v, 0.0f, k == 3 ? 1.0f : a[i + 3]); // colours stay premultiplied
-            }
-        }
+    static gfx::Composite composite(const Node& n) {
+        using Op = gfx::Composite::Op;
+        constexpr std::pair<std::string_view, Op> ops[] = {{"in", Op::In}, {"out", Op::Out}, {"atop", Op::Atop}, {"xor", Op::Xor}, {"lighter", Op::Lighter}, {"arithmetic", Op::Arithmetic}};
+        gfx::Composite c;
+        for (const auto& [name, op] : ops) if (ascii_ieq(trim_view(n.attr("operator")), name)) c.op = op;
+        constexpr std::string_view names[4] = {"k1", "k2", "k3", "k4"};
+        for (size_t i = 0; i < 4; ++i) parse_float(n.attr(names[i]), c.k[i]);
+        return c;
     }
 
     // Row-major 4 x 5 matrix on straight colours.
-    static void color_matrix(std::vector<float>& px, const Node& n) {
+    static gfx::Matrix color_matrix(const Node& n) {
         const std::string_view type = trim_view(n.attr("type"));
         const std::vector<float> v = numbers(n.attr("values"));
         std::array<float, 20> m{1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0};
@@ -354,18 +322,12 @@ private:
         } else if (v.size() == 20) {
             std::copy(v.begin(), v.end(), m.begin());
         }
-        for (size_t i = 0; i < px.size(); i += 4) {
-            const float a = px[i + 3], inv = a > 0.0f ? 1.0f / a : 0.0f;
-            const float c[4] = {px[i] * inv, px[i + 1] * inv, px[i + 2] * inv, a};
-            float o[4];
-            for (size_t r = 0; r < 4; ++r)
-                o[r] = std::clamp(m[r * 5] * c[0] + m[r * 5 + 1] * c[1] + m[r * 5 + 2] * c[2] + m[r * 5 + 3] * c[3] + m[r * 5 + 4], 0.0f, 1.0f);
-            for (size_t k = 0; k < 3; ++k) px[i + k] = o[k] * o[3];
-            px[i + 3] = o[3];
-        }
+        gfx::Matrix out;
+        std::copy(m.begin(), m.end(), out.m);
+        return out;
     }
 
-    static void component_transfer(std::vector<float>& px, const Node& n) {
+    int component_transfer(const Pic& in, const Node& n) {
         struct Func {
             enum class Kind : uint8_t { Identity, Table, Discrete, Linear, Gamma } kind = Kind::Identity;
             std::vector<float> table;
@@ -408,16 +370,25 @@ private:
             parse_float(ch->attr("offset"), f.offset);
             fs[static_cast<size_t>(at - std::begin(names))] = std::move(f);
         }
-        for (size_t i = 0; i < px.size(); i += 4) {
-            const float a = std::clamp(px[i + 3], 0.0f, 1.0f), inv = a > 0.0f ? 1.0f / a : 0.0f;
-            const float oa = std::clamp(fs[3](a), 0.0f, 1.0f);
-            for (size_t k = 0; k < 3; ++k) px[i + k] = std::clamp(fs[k](std::clamp(px[i + k] * inv, 0.0f, 1.0f)), 0.0f, 1.0f) * oa;
-            px[i + 3] = oa;
+        using Kind = typename Func::Kind;
+        if (std::all_of(fs.begin(), fs.end(), [](const Func& f) { return f.kind == Kind::Identity || f.kind == Kind::Linear; })) {
+            gfx::Matrix m;
+            for (size_t k = 0; k < 4; ++k) if (fs[k].kind == Kind::Linear) m.m[k * 6] = fs[k].slope, m.m[k * 5 + 4] = fs[k].intercept;
+            return add(gfx::Effect::of(m), in);
         }
+        return add_own(1, [fs, n = size()](const float* from, const float*, float* px) {
+            for (size_t i = 0; i < n; i += 4) {
+                const float a = std::clamp(from[i + 3], 0.0f, 1.0f), inv = a > 0.0f ? 1.0f / a : 0.0f;
+                const float oa = std::clamp(fs[3](a), 0.0f, 1.0f);
+                for (size_t k = 0; k < 3; ++k) px[i + k] = std::clamp(fs[k](std::clamp(from[i + k] * inv, 0.0f, 1.0f)), 0.0f, 1.0f) * oa;
+                px[i + 3] = oa;
+            }
+        }, in);
     }
 
     // Minimum or maximum over a box, one axis after the other, with a queue of candidates per line.
-    void morphology(std::vector<float>& px, const Node& n) const {
+    void morphology(const float* in, float* px, const Node& n) const {
+        std::copy_n(in, size(), px);
         std::vector<float> r = numbers(n.attr("radius"));
         if (r.empty()) return;
         if (r.size() == 1) r.push_back(r[0]);
@@ -435,7 +406,7 @@ private:
             line.resize(static_cast<size_t>(cnt));
             for (int l = 0; l < lines; ++l) {
                 for (size_t k = 0; k < 4; ++k) {
-                    float* p = px.data() + (axis == 0 ? index(0, l) : index(l, 0)) + k;
+                    float* p = px + (axis == 0 ? index(0, l) : index(l, 0)) + k;
                     for (int i = 0; i < cnt; ++i) line[static_cast<size_t>(i)] = p[static_cast<size_t>(i) * step];
                     // Pixels outside the layer are transparent, which matters for erode only.
                     auto at = [&](int i) { return i < 0 || i >= cnt ? 0.0f : line[static_cast<size_t>(i)]; };
@@ -454,7 +425,7 @@ private:
         }
     }
 
-    static void blend(std::vector<float>& top, const std::vector<float>& below, std::string_view name) {
+    int blend(const Pic& in, const Pic& below, std::string_view name) {
         constexpr std::pair<std::string_view, BlendMode> modes[] = {
             {"normal", BlendMode::Normal}, {"multiply", BlendMode::Multiply}, {"screen", BlendMode::Screen},
             {"overlay", BlendMode::Overlay}, {"darken", BlendMode::Darken}, {"lighten", BlendMode::Lighten},
@@ -463,25 +434,26 @@ private:
             {"hue", BlendMode::Hue}, {"saturation", BlendMode::Saturation}, {"color", BlendMode::Color}, {"luminosity", BlendMode::Luminosity}};
         BlendMode mode = BlendMode::Normal;
         for (const auto& [text, m] : modes) if (ascii_ieq(trim_view(name), text)) mode = m;
-        std::vector<uint8_t> s(top.size()), d(top.size());
-        std::transform(top.begin(), top.end(), s.begin(), to_u8);
-        std::transform(below.begin(), below.end(), d.begin(), to_u8);
-        const std::vector<uint8_t> cov(top.size() / 4u, 255);
-        blend_row(d.data(), s.data(), cov.data(), static_cast<int>(cov.size()), mode);
-        std::transform(d.begin(), d.end(), top.begin(), [](uint8_t v) { return static_cast<float>(v) / 255.0f; });
+        if (mode == BlendMode::Normal) return add(gfx::Effect::of(gfx::Composite{}), in, below);
+        return add_own(2, [mode, n = size()](const float* a, const float* b, float* px) {
+            std::vector<uint8_t> s(n), d(n);
+            std::transform(a, a + n, s.begin(), to_u8);
+            std::transform(b, b + n, d.begin(), to_u8);
+            const std::vector<uint8_t> cov(n / 4u, 255);
+            blend_row(d.data(), s.data(), cov.data(), static_cast<int>(cov.size()), mode);
+            std::transform(d.begin(), d.end(), px, [](uint8_t v) { return static_cast<float>(v) / 255.0f; });
+        }, in, below);
     }
 
-    std::vector<float> transparent() const { return std::vector<float>(_source->px.size()); }
     std::pair<float, float> number_pair(const Node& n, std::string_view name, float def) const {
         const std::vector<float> v = numbers(n.attr(name));
         return v.empty() ? std::pair{def, def} : std::pair{v[0], v.size() > 1 ? v[1] : v[0]};
     }
 
-    std::vector<float> turbulence(const Node& n, const Rect& region) const {
-        std::vector<float> px = transparent();
+    void turbulence(float* px, const Node& n, const Rect& region) const {
         auto [fx, fy] = number_pair(n, "basefrequency", 0.0f);
         Affine inv;
-        if (!(fx >= 0.0f && fy >= 0.0f) || !_f.to_px.invert(inv)) return px;
+        if (!(fx >= 0.0f && fy >= 0.0f) || !_f.to_px.invert(inv)) return;
         float octaves = 1.0f, seed = 0.0f;
         parse_float(n.attr("numoctaves"), octaves);
         parse_float(n.attr("seed"), seed);
@@ -508,7 +480,7 @@ private:
         for (int y = r.y0; y < r.y1; ++y) {
             for (int x = r.x0; x < r.x1; ++x) {
                 const auto at = inv.apply(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f);
-                float* o = px.data() + index(x, y);
+                float* o = px + index(x, y);
                 float u = (at.first + 0.5f) * fx, v = (at.second + 0.5f) * fy, weight = 1.0f;
                 Turbulence::Stitch st = first;
                 for (int k = 0; k < count; ++k, u *= 2.0f, v *= 2.0f, weight *= 0.5f) {
@@ -523,34 +495,30 @@ private:
                 for (size_t c = 0; c < 3; ++c) o[c] = std::clamp(o[c], 0.0f, 1.0f) * o[3];
             }
         }
-        return px;
     }
 
-    std::vector<float> tile(const Pixels& in, const Rect& region) const {
-        std::vector<float> px = transparent();
-        const int tw = in.at.x1 - in.at.x0, th = in.at.y1 - in.at.y0;
-        if (tw <= 0 || th <= 0) return px;
+    void tile(const float* in, const PixelRect& at, float* px, const Rect& region) const {
+        const int tw = at.x1 - at.x0, th = at.y1 - at.y0;
+        if (tw <= 0 || th <= 0) return;
         const PixelRect r = to_px(region);
         const auto from = [](int v, int start, int size) { return start + ((v - start) % size + size) % size; };
         for (int y = r.y0; y < r.y1; ++y) {
-            const int sy = from(y, in.at.y0, th);
+            const int sy = from(y, at.y0, th);
             if (sy < 0 || sy >= _h) continue;
             for (int x = r.x0; x < r.x1; ++x) {
-                const int sx = from(x, in.at.x0, tw);
-                if (sx >= 0 && sx < _w) std::copy_n(in.px.data() + index(sx, sy), 4, px.data() + index(x, y));
+                const int sx = from(x, at.x0, tw);
+                if (sx >= 0 && sx < _w) std::copy_n(in + index(sx, sy), 4, px + index(x, y));
             }
         }
-        return px;
     }
 
-    std::vector<float> convolve(const Pixels& in, const Node& n, const Rect& region) const {
-        std::vector<float> px = transparent();
+    void convolve(const float* in, const PixelRect& at, float* px, const Node& n, const Rect& region) const {
         const auto [order_x, order_y] = number_pair(n, "order", 3.0f);
         const std::vector<float> kernel = numbers(n.attr("kernelmatrix"));
         constexpr float kMaxOrder = 1 << 15;
-        if (!(order_x >= 1.0f && order_y >= 1.0f && order_x < kMaxOrder && order_y < kMaxOrder)) return px;
+        if (!(order_x >= 1.0f && order_y >= 1.0f && order_x < kMaxOrder && order_y < kMaxOrder)) return;
         const int ox = static_cast<int>(order_x), oy = static_cast<int>(order_y);
-        if (kernel.size() != static_cast<size_t>(ox) * static_cast<size_t>(oy)) return px;
+        if (kernel.size() != static_cast<size_t>(ox) * static_cast<size_t>(oy)) return;
         float divisor = 0.0f, bias = 0.0f, tx = static_cast<float>(ox / 2), ty = static_cast<float>(oy / 2);
         for (const float k : kernel) divisor += k;
         if (float v = 0.0f; parse_float(n.attr("divisor"), v) && v != 0.0f) divisor = v;
@@ -558,7 +526,7 @@ private:
         parse_float(n.attr("bias"), bias);
         parse_float(n.attr("targetx"), tx);
         parse_float(n.attr("targety"), ty);
-        if (!(tx >= 0.0f && ty >= 0.0f && tx < order_x && ty < order_y)) return px;
+        if (!(tx >= 0.0f && ty >= 0.0f && tx < order_x && ty < order_y)) return;
         const std::string_view edge = trim_view(n.attr("edgemode"));
         const bool none = ascii_ieq(edge, "none"), wrap = ascii_ieq(edge, "wrap"), keep_alpha = ascii_ieq(trim_view(n.attr("preservealpha")), "true");
         struct Part { int dx, dy; float k; };
@@ -567,8 +535,8 @@ private:
             for (int j = 0; j < ox; ++j)
                 if (const float k = kernel[static_cast<size_t>(oy - i - 1) * static_cast<size_t>(ox) + static_cast<size_t>(ox - j - 1)]; k != 0.0f)
                     parts.push_back({j - static_cast<int>(tx), i - static_cast<int>(ty), k / divisor});
-        const PixelRect src = in.at.intersect({0, 0, _w, _h}), r = to_px(region);
-        if (src.empty()) return px;
+        const PixelRect src = at.intersect({0, 0, _w, _h}), r = to_px(region);
+        if (src.empty()) return;
         const auto place = [&](int v, int from, int to) {
             if (v >= from && v < to) return v;
             return none ? -1 : wrap ? from + ((v - from) % (to - from) + (to - from)) % (to - from) : std::clamp(v, from, to - 1);
@@ -579,21 +547,19 @@ private:
                 for (const Part& p : parts) {
                     const int sx = place(x + p.dx, src.x0, src.x1), sy = place(y + p.dy, src.y0, src.y1);
                     if (sx < 0 || sy < 0) continue;
-                    const float* c = in.px.data() + index(sx, sy);
+                    const float* c = in + index(sx, sy);
                     const float k = keep_alpha ? c[3] > 0.0f ? p.k / c[3] : 0.0f : p.k;
                     for (size_t e = 0; e < 4; ++e) sum[e] += c[e] * k;
                 }
-                float* o = px.data() + index(x, y);
-                o[3] = keep_alpha ? in.px[index(x, y) + 3] : std::clamp(sum[3] + bias, 0.0f, 1.0f);
+                float* o = px + index(x, y);
+                o[3] = keep_alpha ? in[index(x, y) + 3] : std::clamp(sum[3] + bias, 0.0f, 1.0f);
                 for (size_t e = 0; e < 3; ++e)
                     o[e] = keep_alpha ? std::clamp(sum[e] + bias, 0.0f, 1.0f) * o[3] : std::clamp(sum[e] + bias, 0.0f, o[3]);
             }
         }
-        return px;
     }
 
-    std::vector<float> displace(const Pixels& in, const Pixels& map, const Node& n, const Rect& region) const {
-        std::vector<float> px = transparent();
+    void displace(const float* in, const float* map, float* px, const Node& n, const Rect& region) const {
         float scale = 0.0f;
         parse_float(n.attr("scale"), scale);
         const auto channel = [&](std::string_view name) {
@@ -606,25 +572,23 @@ private:
         const PixelRect r = to_px(region);
         for (int y = r.y0; y < r.y1; ++y) {
             for (int x = r.x0; x < r.x1; ++x) {
-                const float* c = map.px.data() + index(x, y);
+                const float* c = map + index(x, y);
                 const auto value = [&](size_t k) { return k == 3 ? c[3] : c[3] > 0.0f ? std::min(c[k] / c[3], 1.0f) : 0.0f; };
                 const float dx = kx * (value(cx) - 0.5f), dy = ky * (value(cy) - 0.5f);
                 const float sx = std::floor(static_cast<float>(x) + 0.5f + m.a * dx + m.c * dy), sy = std::floor(static_cast<float>(y) + 0.5f + m.b * dx + m.d * dy);
                 if (sx >= 0.0f && sy >= 0.0f && sx < static_cast<float>(_w) && sy < static_cast<float>(_h))
-                    std::copy_n(in.px.data() + index(static_cast<int>(sx), static_cast<int>(sy)), 4, px.data() + index(x, y));
+                    std::copy_n(in + index(static_cast<int>(sx), static_cast<int>(sy)), 4, px + index(x, y));
             }
         }
-        return px;
     }
 
     // Light on a surface whose height is the alpha of `in`
-    std::vector<float> light(const Pixels& in, const Node& n, const Rect& region, bool linear, bool specular) const {
+    void light(const float* in, const PixelRect& at, float* px, const Node& n, const Rect& region, bool linear, bool specular) const {
         using Vec = std::array<float, 3>;
-        std::vector<float> px = transparent();
         const Node* lamp = nullptr;
         for (const auto& ch : n.children)
             if (ch->is_element() && (ch->tag == "fedistantlight" || ch->tag == "fepointlight" || ch->tag == "fespotlight")) { lamp = ch.get(); break; }
-        if (!lamp) return px;
+        if (!lamp) return;
         const auto number = [](const Node& of, std::string_view name, float v) { parse_float(of.attr(name), v); return v; };
         const auto dot = [](const Vec& a, const Vec& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
         const auto unit = [&](Vec v) {
@@ -655,10 +619,10 @@ private:
         Vec color{static_cast<float>(lc.r) / 255.0f, static_cast<float>(lc.g) / 255.0f, static_cast<float>(lc.b) / 255.0f};
         if (linear) for (float& e : color) e = to_linear(e);
 
-        const PixelRect src = in.at.intersect({0, 0, _w, _h}), r = to_px(region).intersect(src);
+        const PixelRect src = at.intersect({0, 0, _w, _h}), r = to_px(region).intersect(src);
         for (int y = r.y0; y < r.y1; ++y) {
             for (int x = r.x0; x < r.x1; ++x) {
-                const auto alpha = [&](int ax, int ay) { return in.px[index(ax, ay) + 3]; };
+                const auto alpha = [&](int ax, int ay) { return in[index(ax, ay) + 3]; };
                 // A Sobel filter; at the edges of the picture of the pixels that are there
                 const int x0 = std::max(x - 1, src.x0), x1 = std::min(x + 1, src.x1 - 1), y0 = std::max(y - 1, src.y0), y1 = std::min(y + 1, src.y1 - 1);
                 float gx = 0.0f, gy = 0.0f, wx = 0.0f, wy = 0.0f;
@@ -682,108 +646,105 @@ private:
                 }
                 if (specular) amount *= std::pow(std::max(0.0f, dot(normal, unit({ray[0], ray[1], ray[2] + 1.0f}))), shine);
                 else amount *= std::max(0.0f, dot(normal, ray));
-                float* o = px.data() + index(x, y);
+                float* o = px + index(x, y);
                 for (size_t k = 0; k < 3; ++k) o[k] = std::clamp(amount * color[k], 0.0f, 1.0f);
                 o[3] = specular ? std::max({o[0], o[1], o[2]}) : 1.0f;
             }
         }
-        return px;
     }
 
+    // False if it is none
     bool primitive(const Node& n) {
         const std::string_view tag = n.tag;
         std::string space = property(n, "color-interpolation-filters");
         if (space.empty()) space = property(_filter, "color-interpolation-filters");
         const bool linear = !ascii_ieq(space, "sRGB");
-        auto out = std::make_shared<Pixels>();
-        out->linear = linear;
-        std::vector<float>& px = out->px;
         const Rect region = subregion(n);
-        out->at = bounds(region).intersect(bounds(_region));
+        Pic out{0, linear, false, bounds(region).intersect(bounds(_region))};
         if (tag == "fegaussianblur") {
-            px = input(n, "in", linear)->px;
-            blur(px, n, "0");
+            const Pic in = input(n, "in", linear);
+            out.step = blur(in, n, "0"), out.black = in.black;
         } else if (tag == "feoffset") {
-            px = offset(input(n, "in", linear)->px, n, 0.0f);
+            const Pic in = input(n, "in", linear);
+            out.step = offset(in, n, 0.0f), out.black = in.black;
         } else if (tag == "feflood") {
             const std::array<float, 4> c = flood(n, linear);
-            px.resize(_source->px.size());
-            for (size_t i = 0; i < px.size(); ++i) px[i] = c[i & 3u];
+            out.step = add(gfx::Effect::of(gfx::Flood{{c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]}}));
         } else if (tag == "fedropshadow") {
-            const PixelsRef in = input(n, "in", linear);
-            px = offset(in->px, n, 2.0f);
-            blur(px, n, "2");
+            const Pic in = input(n, "in", linear);
+            Pic shade = in;
+            shade.step = offset(in, n, 2.0f);
+            shade.step = blur(shade, n, "2");
             const std::array<float, 4> c = flood(n, linear);
-            for (size_t i = 0; i < px.size(); i += 4) {
-                const float a = px[i + 3];
-                for (size_t k = 0; k < 4; ++k) px[i + k] = c[k] * a;
-            }
-            over(px, in->px);
+            shade.step = add(gfx::Effect::of(gfx::Matrix{{0, 0, 0, 0, c[0], 0, 0, 0, 0, c[1], 0, 0, 0, 0, c[2], 0, 0, 0, c[3], 0}}), shade);
+            out.step = add(gfx::Effect::of(gfx::Composite{}), in, shade);
         } else if (tag == "femerge") {
-            px.resize(_source->px.size());
+            Pic below = out;
+            below.step = add(gfx::Effect::of(gfx::Flood{}));
             for (const auto& ch : n.children)
-                if (ch->is_element() && ch->tag == "femergenode") over(px, input(*ch, "in", linear)->px);
+                if (ch->is_element() && ch->tag == "femergenode") below.step = add(gfx::Effect::of(gfx::Composite{}), input(*ch, "in", linear), below);
+            out.step = below.step;
         } else if (tag == "feblend") {
-            px = input(n, "in", linear)->px;
-            blend(px, input(n, "in2", linear)->px, n.attr("mode"));
+            const Pic in = input(n, "in", linear), below = input(n, "in2", linear);
+            out.step = blend(in, below, n.attr("mode"));
         } else if (tag == "fecomposite") {
-            px = input(n, "in", linear)->px;
-            composite(px, input(n, "in2", linear)->px, n);
+            const Pic in = input(n, "in", linear), below = input(n, "in2", linear);
+            out.step = add(gfx::Effect::of(composite(n)), in, below);
         } else if (tag == "fecolormatrix") {
-            px = input(n, "in", linear)->px;
-            color_matrix(px, n);
+            out.step = add(gfx::Effect::of(color_matrix(n)), input(n, "in", linear));
         } else if (tag == "fecomponenttransfer") {
-            px = input(n, "in", linear)->px;
-            component_transfer(px, n);
+            out.step = component_transfer(input(n, "in", linear), n);
         } else if (tag == "femorphology") {
-            px = input(n, "in", linear)->px;
-            morphology(px, n);
+            const Pic in = input(n, "in", linear);
+            out.step = add_own(1, [this, &n](const float* a, const float*, float* px) { morphology(a, px, n); }, in), out.black = in.black;
         } else if (tag == "feturbulence") {
-            px = turbulence(n, region);
+            out.step = add_own(0, [this, &n, region](const float*, const float*, float* px) { turbulence(px, n, region); });
         } else if (tag == "feimage" && _f.picture) {
-            std::vector<uint8_t> drawn(_source->px.size());
-            _f.picture(n, region, drawn);
-            Pixels got;
-            got.px.resize(drawn.size());
-            for (size_t i = 0; i < drawn.size(); ++i)
-                got.px[i] = static_cast<float>(drawn[i]) / 255.0f * ((i & 3u) == 3u ? 1.0f : static_cast<float>(drawn[i | 3u]) / 255.0f);
-            px = in_space(std::make_shared<const Pixels>(std::move(got)), linear)->px;
+            Pic drawn = out;
+            drawn.linear = false;
+            drawn.step = add_own(0, [this, &n, region](const float*, const float*, float* px) {
+                std::vector<uint8_t> rgba(size());
+                _f.picture(n, region, rgba);
+                for (size_t i = 0; i < rgba.size(); ++i)
+                    px[i] = static_cast<float>(rgba[i]) / 255.0f * ((i & 3u) == 3u ? 1.0f : static_cast<float>(rgba[i | 3u]) / 255.0f);
+            });
+            keep(drawn.step, region);
+            out = in_space(drawn, linear);
         } else if (tag == "fetile") {
-            px = tile(*input(n, "in", linear), region);
+            const Pic in = input(n, "in", linear);
+            out.step = add_own(1, [this, at = in.at, region](const float* a, const float*, float* px) { tile(a, at, px, region); }, in), out.black = in.black;
         } else if (tag == "feconvolvematrix") {
-            px = convolve(*input(n, "in", linear), n, region);
+            const Pic in = input(n, "in", linear);
+            out.step = add_own(1, [this, &n, at = in.at, region](const float* a, const float*, float* px) { convolve(a, at, px, n, region); }, in);
         } else if (tag == "fedisplacementmap") { // `in` keeps its colour space
-            const PixelsRef in = named(n, "in");
-            out->linear = in->linear;
-            px = displace(*in, *input(n, "in2", linear), n, region);
+            const Pic in = named(n, "in"), map = input(n, "in2", linear);
+            out.linear = in.linear, out.black = in.black;
+            out.step = add_own(2, [this, &n, region](const float* a, const float* b, float* px) { displace(a, b, px, n, region); }, in, map);
         } else if (tag == "fediffuselighting" || tag == "fespecularlighting") {
-            px = light(*input(n, "in", linear), n, region, linear, tag == "fespecularlighting");
+            const Pic in = input(n, "in", linear);
+            out.step = add_own(1, [this, &n, at = in.at, region, linear, specular = tag == "fespecularlighting"](const float* a, const float*, float* px) {
+                light(a, at, px, n, region, linear, specular);
+            }, in);
         } else {
-            return true;
+            return false;
         }
-        const PixelRect keep = to_px(region).intersect(to_px(_region));
-        for (int y = 0; y < _h; ++y) {
-            const bool inside = y >= keep.y0 && y < keep.y1 && keep.x1 > keep.x0;
-            const auto row = px.begin() + static_cast<ptrdiff_t>(index(0, y));
-            std::fill(row, row + static_cast<ptrdiff_t>(inside ? keep.x0 : _w) * 4, 0.0f);
-            if (inside) std::fill(row + static_cast<ptrdiff_t>(keep.x1) * 4, row + static_cast<ptrdiff_t>(_w) * 4, 0.0f);
-        }
+        keep(out.step, region);
         _last = out;
-        if (n.has_attr("result")) {
-            if ((_results.size() + 1) * px.size() > kMaxHeld) return false;
-            _results.emplace_back(std::string(trim_view(n.attr("result"))), _last);
-        }
+        if (n.has_attr("result")) _results.emplace_back(std::string(trim_view(n.attr("result"))), _last);
         return true;
     }
 
-    static constexpr size_t kMaxHeld = 64u << 20; // floats in named results, 16 layers of 1024 x 1024
+    static constexpr size_t kMaxBytes = size_t{320} << 20; // of results that are needed at once, 20 layers of 1024 x 1024
     const Node& _filter;
     const SvgFilterFrame& _f;
     int _w, _h;
     bool _bbox_units = false;
     Rect _region;
-    PixelsRef _source, _last;
-    std::vector<std::pair<std::string, PixelsRef>> _results;
+    Pic _source, _last, _alpha;
+    std::vector<std::pair<std::string, Pic>> _results;
+    std::vector<gfx::Effect> _graph;
+    std::map<size_t, Own> _own;     // steps that the library has no effect for
+    std::map<int, int> _converted;  // the same picture in the other colour space
 };
 
 } // namespace
