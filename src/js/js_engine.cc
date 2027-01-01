@@ -1040,6 +1040,7 @@ void untrack_children(DomBridge* b, Node* n) {
         if (subtree_has_wrapper(b, it->get())) {
             auto owned = std::move(*it);
             it = n->children.erase(it);
+            n->note_children_changed();
             owned->parent = nullptr;
             owned->set_connected_recursive(false);
             uint32_t cid = owned->id;
@@ -1424,6 +1425,7 @@ void detach_and_collect_ce_children(DomBridge* br, Node* n, std::vector<Node*>& 
         if (subtree_has_custom_tag(it->get(), br->doc)) {
             auto owned = std::move(*it);
             it = n->children.erase(it);
+            n->note_children_changed();
             owned->parent = nullptr;
             owned->set_connected_recursive(false);
             Node* raw = owned.get();

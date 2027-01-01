@@ -2424,6 +2424,13 @@ bool FontEngine::has_web_font(std::string_view family_name) const {
     return it != _impl->web_families.end() && it->second.loaded();
 }
 
+uint64_t FontEngine::state() const {
+#ifndef BRWSR_KRNL
+    std::shared_lock<std::shared_mutex> slk(_impl->mu);
+#endif
+    return _impl->state;
+}
+
 uint64_t FontEngine::font_cache_key(FontFamily fam, int weight, bool italic,
                                     const FontFamilyList* families) const {
 #ifndef BRWSR_KRNL

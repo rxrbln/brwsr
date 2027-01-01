@@ -745,6 +745,8 @@ struct LayoutCtx {
     mutable uint8_t font_mru_count = 0;
     mutable bool truncated = false; // stack_low() cut off part of the tree
     uint32_t laid_out = 0;
+    const Document* doc = nullptr;
+    LayoutBox* last = nullptr; // see compute_layout()
     mutable std::unordered_map<FontKey, FontMetrics, FontKeyHash> font_metrics{};
     mutable const std::pair<const FontKey, FontMetrics>* last_metrics = nullptr;
     float page_x = 0.0f, page_y = 0.0f; // how far the page is scrolled
@@ -6825,7 +6827,7 @@ struct LayoutCtx {
             else if (divides(ch)) divide(ch, deferred);
             else if (!is_block(ch)) add(ch, deferred);
             else if (is_across(ch)) add_across(ch);
-            else if (const BlockPlace at = place_of(ch); auto b = ctx.layout_element_impl(ch, at.w, child_ch, at.x, at.top - at.own, false, -1.0f, -1.0f, &floats))
+            else if (const BlockPlace at = place_of(ch); auto b = ctx.layout_block(ch, at.w, child_ch, at.x, at.top - at.own, floats))
                 add_block(std::move(b), at);
         }
 
@@ -7552,6 +7554,62 @@ struct LayoutCtx {
         return layout_element(made, containing_w, containing_h, x, y, !is_block_level(pst.display));
     }
 
+    static void renumber(LayoutBox& box, uint32_t by) {
+        if (box.dom_order) box.dom_order += by; // a box around loose table parts has none
+        for (auto& ch : box.children) renumber(*ch, by);
+    }
+
+    // The box that a block had in the last layout, if it would become the same one; `at` is the origin of a new one
+    std::unique_ptr<LayoutBox> kept_block(const Node* node, const LayoutBox::Origin& at) {
+        if (!last || doc->layout_changed(node)) return nullptr;
+        const Node* const around = node->parent;
+        if (!around || around->shadow_host || around->shadow_root) return nullptr;
+        for (const Node* p = around; p; p = style_of(p).display == Display::Contents ? p->parent : nullptr) if (p->layout_mark == (doc->layout_round | 1u)) return nullptr;
+        const auto it = last->box_index->find(node);
+        if (it == last->box_index->end()) return nullptr;
+        LayoutBox& old = const_cast<LayoutBox&>(*it->second);
+        const LayoutBox::Origin& was = old.origin;
+        if (!old.closed || !old.plain || was.w != at.w || was.h != at.h || old.border_box.w != was.box.w || old.border_box.h != was.box.h) return nullptr;
+        if (old.open_items && (old.style->display != Display::ListItem || was.ordinal != list_ordinal(node) ||
+                               std::any_of(old.children.begin(), old.children.end(), [](const auto& ch) { return ch->open_items; }))) return nullptr;
+        auto box = std::make_unique<LayoutBox>(std::move(old));
+        old.closed = false;
+        offset_tree(*box, at.x - was.x + was.box.x - box->border_box.x, at.y - was.y + was.box.y - box->border_box.y);
+        if (const uint32_t order = order_of(node); order != box->dom_order) renumber(*box, order - box->dom_order);
+        box->origin.x = at.x;
+        box->origin.y = at.y;
+        box->origin.box = box->border_box;
+        return box;
+    }
+
+    // A block in the flow of its parent
+    std::unique_ptr<LayoutBox> layout_block(const Node* node, float w, float h, float x, float y, FloatList& floats) {
+        LayoutBox::Origin at{x, y, w, h, {}, 0};
+        const auto waiting = [&] { return (cur_pending_abs ? cur_pending_abs->size() : 0) + (cur_pending_fixed ? cur_pending_fixed->size() : 0); };
+        const size_t before = waiting();
+        const bool alone = floats.empty() && !first_letter && !cur_clamp && !across && !notes_lines && !line_trim;
+        if (alone) if (auto box = kept_block(node, at)) return box;
+        auto box = layout_element_impl(node, w, h, x, y, false, -1.0f, -1.0f, &floats);
+        if (!box || !alone || !floats.empty() || waiting() != before) return box;
+        if (box->style->display == Display::ListItem) at.ordinal = list_ordinal(node);
+        at.box = box->border_box;
+        box->origin = at;
+        box->closed = true;
+        return box;
+    }
+
+    // Whether the box itself is made by layout_element_impl() alone, and from nothing but its own style and place
+    static bool is_plain(const LayoutBox& b) {
+        const ComputedStyle& st = *b.style;
+        if (st.has_any_transform() || st.makes_3d_space() || st.position == Position::Sticky || st.position == Position::Fixed || st.anchor || st.mask.refers() ||
+            st.container_type != ContainerType::Normal || st.content_visibility != ContentVisibility::Visible) return false;
+        if (b.slice || b.next_part || b.spans_columns || b.top_layer || b.in_picture || b.marks || !b.line_spans.empty() || !b.column_rules.empty()) return false;
+        if (!b.node || !b.node->is_element() || b.generated) return true;
+        if (has_scroll_overflow(st) || b.node->shadow_root) return false;
+        for (const std::string_view tag : {"iframe", "video", "audio", "canvas", "object", "embed", "svg", "slot"}) if (b.node->tag == tag) return false;
+        return true;
+    }
+
     std::unique_ptr<LayoutBox> layout_element_impl(const Node* node, float containing_w, float containing_h, float x, float y,
                                                    bool shrink_to_fit, float forced_border_w,
                                                    float forced_border_h = -1.0f,
@@ -7931,7 +7989,7 @@ struct LayoutCtx {
                 else if (flow.divides(ch)) flow.divide(ch, deferred_out_of_flow);
                 else if (!flow.is_block(ch)) flow.add(ch, deferred_out_of_flow);
                 else if (flow.is_across(ch)) flow.add_across(ch);
-                else if (const BlockPlace at = flow.place_of(ch); auto cbox = layout_element_impl(ch, at.w, child_ch, at.x, at.top - at.own, false, -1.0f, -1.0f, &flow.floats))
+                else if (const BlockPlace at = flow.place_of(ch); auto cbox = layout_block(ch, at.w, child_ch, at.x, at.top - at.own, flow.floats))
                     flow.add_block(std::move(cbox), at);
             }
             flow.end(!bfc && box->pad_b == 0.0f && st.border_bottom == 0.0f && forced_border_h < 0.0f && !has_definite_h(st.height, containing_h));
@@ -9167,6 +9225,61 @@ Rect LayoutBox::picture_rect() const {
             static_cast<float>(image->width) * kx, static_cast<float>(image->height) * ky};
 }
 
+std::string layout_difference(const LayoutBox& a, const LayoutBox& b) {
+    const auto near = [](float x, float y) { return std::fabs(x - y) <= 0.01f || x == y; };
+    const auto same = [&](const Rect& x, const Rect& y) { return near(x.x, y.x) && near(x.y, y.y) && near(x.w, y.w) && near(x.h, y.h); };
+    const auto sums = [&](const MarginSet& x, const MarginSet& y) { return near(x.pos, y.pos) && near(x.neg, y.neg); };
+    const auto value = [](const auto& x, const auto& y) { return x == y || (x && y && *x == *y); };
+    const auto runs = [&](const InlineRun& x, const InlineRun& y) {
+        return x.node == y.node && x.text == y.text && same(x.rect, y.rect) && near(x.text_h, y.text_h) && x.color == y.color && x.background == y.background && near(x.pad_x, y.pad_x) &&
+               near(x.pad_y, y.pad_y) && x.opacity == y.opacity && x.font_size == y.font_size && x.font_weight == y.font_weight && x.font_italic == y.font_italic && x.font_family == y.font_family &&
+               value(x.font_families, y.font_families) && x.letter_spacing == y.letter_spacing && x.word_spacing == y.word_spacing && near(x.hang, y.hang) && value(x.ink, y.ink) &&
+               x.lines == y.lines && x.visible == y.visible;
+    };
+    // Each layout has a picture of its own for an <svg> that is drawn later
+    const auto later = [](const Image* x) -> std::shared_ptr<const DeferredSvgSpec> {
+        if (!x) return nullptr;
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(x->pixels_mu);
+#endif
+        return x->deferred_svg;
+    };
+    const auto picture = [&](const Image* x, const Image* y) {
+        if (x == y) return true;
+        const auto p = later(x), q = later(y);
+        return p && q && p->target_w == q->target_w && p->target_h == q->target_h && p->open == q->open && p->vars == q->vars;
+    };
+    const char* what = nullptr;
+    const auto check = [&](bool ok, const char* name) { if (!ok && !what) what = name; };
+    check(a.node == b.node && a.generated == b.generated, "node");
+    check(compare_styles(*a.style, *b.style) == StyleChange::None, "style");
+    check(same(a.border_box, b.border_box), "border_box");
+    check(same(a.content_box, b.content_box), "content_box");
+    check(near(a.pad_t, b.pad_t) && near(a.pad_r, b.pad_r) && near(a.pad_b, b.pad_b) && near(a.pad_l, b.pad_l), "padding");
+    check(near(a.mar_t, b.mar_t) && near(a.mar_r, b.mar_r) && near(a.mar_b, b.mar_b) && near(a.mar_l, b.mar_l), "margin");
+    check(sums(a.top_mar, b.top_mar) && sums(a.bot_mar, b.bot_mar) && a.collapses == b.collapses, "margins that meet");
+    check(near(a.flow_h, b.flow_h) && near(a.frame_top, b.frame_top) && near(a.frame_gap_x, b.frame_gap_x) && near(a.frame_gap_w, b.frame_gap_w), "flow");
+    check(near(a.scroll_w, b.scroll_w) && near(a.scroll_h, b.scroll_h) && near(a.scroll_left, b.scroll_left) && near(a.scroll_top, b.scroll_top), "scrolling");
+    check(near(a.rel_x, b.rel_x) && near(a.rel_y, b.rel_y) && near(a.moved_x, b.moved_x) && near(a.moved_y, b.moved_y) && a.is_sticky == b.is_sticky, "moves");
+    check(near(a.reach_r, b.reach_r) && near(a.reach_b, b.reach_b) && same(a.visual_bounds, b.visual_bounds), "bounds");
+    check(a.baselines.any == b.baselines.any && near(a.baselines.first, b.baselines.first) && near(a.baselines.last, b.baselines.last) && a.baseline_child == b.baseline_child, "baselines");
+    check(picture(a.image.get(), b.image.get()) && a.bg_images == b.bg_images && a.mask_images == b.mask_images && a.border_image == b.border_image, "images");
+    check(value(a.hit_order, b.hit_order) && a.top_layer == b.top_layer && a.dom_order == b.dom_order, "order");
+    check(a.has_abs_children == b.has_abs_children && a.text_trim == b.text_trim && a.inline_fragment == b.inline_fragment && a.block_part == b.block_part && a.lasting == b.lasting, "kind");
+    check(a.inline_runs.size() == b.inline_runs.size() && std::equal(a.inline_runs.begin(), a.inline_runs.end(), b.inline_runs.begin(), runs), "text");
+    const auto sizes = [&](const std::vector<float>& x, const std::vector<float>& y) { return std::equal(x.begin(), x.end(), y.begin(), y.end(), near); };
+    const auto *g = a.grid_tracks.get(), *h = b.grid_tracks.get();
+    check(g && h ? sizes(g->cols, h->cols) && sizes(g->rows, h->rows) && sizes(g->col_at, h->col_at) && sizes(g->row_at, h->row_at) : g == h, "grid");
+    check(a.children.size() == b.children.size(), "children");
+    if (what) {
+        const Node* const n = a.node ? a.node : b.node;
+        const auto at = [](const Rect& r) { return " [" + std::to_string(r.x) + "," + std::to_string(r.y) + " " + std::to_string(r.w) + "x" + std::to_string(r.h) + "]"; };
+        return "<" + (n && n->is_element() ? n->tag + "#" + std::string(n->id_attr()) : std::string("text")) + ">: " + what + at(a.border_box) + at(b.border_box);
+    }
+    for (size_t i = 0; i < a.children.size(); ++i) if (std::string found = layout_difference(*a.children[i], *b.children[i]); !found.empty()) return found;
+    return {};
+}
+
 void LayoutBox::attach_fill_images(const ImageCache& images) {
     auto attach = [&](const FillStyleRef& fill, std::vector<std::shared_ptr<Image>>& to) {
         if (!fill) { to.clear(); return; }
@@ -9269,7 +9382,8 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           FontEngine& fonts,
                                           const ImageCache& images,
                                           float viewport_w,
-                                          float viewport_h) {
+                                          float viewport_h,
+                                          LayoutBox* last) {
     std::vector<PendingOof> root_pending_abs;
     std::vector<PendingOof> root_pending_fixed;
     LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed, nullptr, {}, {}, {}, {}, {}, {}, 0, false};
@@ -9304,6 +9418,8 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
     }
 
     ctx.root_font = ctx.style_of(root_elem).root_size();
+    ctx.doc = &doc;
+    if (last && last->box_index && !last->truncated && last->origin.w == viewport_w && last->origin.h == viewport_h && last->style->root_size() == ctx.root_font) ctx.last = last;
     ctx.page_x = doc.page_x;
     ctx.page_y = doc.page_y;
     auto root_box = ctx.layout_element(root_elem, viewport_w, viewport_h, 0.0f, 0.0f, false);
@@ -9340,12 +9456,16 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             if (b.border_image && b.border_image->svg_doc) b.border_image->svg_doc->use_fonts(&fonts);
             for (const auto* list : {&b.bg_images, &b.mask_images}) for (const auto& img : *list) if (img && img->svg_doc) img->svg_doc->use_fonts(&fonts);
             bool need_sort = false;
+            b.plain = LayoutCtx::is_plain(b);
+            b.open_items = b.style->display == Display::ListItem;
             const bool pfg = (b.style->display == Display::Flex || b.style->display == Display::InlineFlex ||
                               b.style->display == Display::Grid || b.style->display == Display::InlineGrid);
             for (size_t i = 0; i < b.children.size(); ++i) {
                 LayoutBox& ch = *b.children[i];
                 ch.parent = &b;
                 finalize_box(ch);
+                b.plain &= ch.plain;
+                b.open_items |= ch.open_items;
                 if (i == 0 || need_sort) continue;
                 const LayoutBox& prev = *b.children[i - 1];
                 const int o = pfg ? flex_order(ch) : 0, before = pfg ? flex_order(prev) : 0;
@@ -9358,6 +9478,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 draw_foreign_parts(b, fonts);
                 draw_svg_box(b, fonts, near_fold ? SvgDrawing::Now : SvgDrawing::Later);
             }
+            if (b.node && b.node->is_element() && (b.node->tag == "ol" || b.node->tag == "ul" || b.node->tag == "menu")) b.open_items = b.style->display == Display::ListItem;
             b.children_need_sort = need_sort;
             if (need_sort) { // the order of painting, backwards; layers are sorted where they are collected
                 auto ho = std::make_unique<std::vector<uint32_t>>(b.children.size());
@@ -9391,6 +9512,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         finalize_box(*root_box);
         root_box->truncated = ctx.truncated;
         root_box->laid_out = ctx.laid_out;
+        root_box->origin = {0.0f, 0.0f, viewport_w, viewport_h, {}, 0};
     }
     return root_box;
 }

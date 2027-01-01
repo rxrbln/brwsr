@@ -190,6 +190,7 @@ public:
     bool register_web_font(std::string_view family_name, int weight, bool italic,
                            const uint8_t* data, size_t len);
     bool has_web_font(std::string_view family_name) const;
+    uint64_t state() const; // another number after each change of the web fonts
     uint64_t font_cache_key(FontFamily family, int weight, bool italic,
                             const FontFamilyList* families = nullptr) const;
     uint64_t web_font_generation() const;

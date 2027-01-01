@@ -3355,8 +3355,21 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
     }
 }
 
-std::unique_ptr<LayoutBox> Browser::make_layout(const Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h) {
-    auto root = compute_layout(doc, styles, _fonts, images, w, h);
+bool& Browser::compares_layouts() {
+    static bool on = std::getenv("BRWSR_COMPARE_LAYOUT") != nullptr;
+    return on;
+}
+
+std::unique_ptr<LayoutBox> Browser::make_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox> last) {
+    const auto whole = compares_layouts() && last ? compute_layout(doc, styles, _fonts, images, w, h) : nullptr;
+    auto root = compute_layout(doc, styles, _fonts, images, w, h, last.get());
+    if (whole && root) {
+        if (const std::string found = layout_difference(*whole, *root); !found.empty()) {
+            ++_layout_stats.differences;
+            std::fprintf(stderr, "layout differs at %s\n", found.c_str());
+        }
+    }
+    doc.layout_round += 2;
     ++_layout_stats.layouts;
     if (root) _layout_stats.elements += root->laid_out;
     return root;
@@ -3366,8 +3379,12 @@ void Browser::layout_page() {
     _doc->skips_far = _doc->has_auto_content;
     _doc->page_x = _scroll_x;
     _doc->page_y = _scroll_y;
+    const uint64_t fonts = _fonts.state();
+    const bool keeps = !_doc->dirty_layout.all() && !_doc->skips_far && _doc->containers.empty() && fonts == _layout_fonts;
+    _layout_fonts = fonts;
+    std::unique_ptr<LayoutBox> last = keeps ? std::move(_layout) : nullptr;
     do {
-        _layout = make_layout(*_doc, _styles, _images, _layout_w, _layout_h);
+        _layout = make_layout(*_doc, _styles, _images, _layout_w, _layout_h, std::move(last));
         // Every round settles one more level of nested containers
         for (size_t round = 0; _layout && update_containers(*_doc, *_layout, _fresh_containers) && round <= _doc->containers.size(); ++round) {
             recompute_styles();
@@ -5674,7 +5691,7 @@ void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
         }
         if (_styles.erase(n) > 0) {
             _layout_node_died = true;
-            _doc->dirty_layout = true;
+            _doc->dirty_layout.by_nodes(); // its parent is marked
         } else if (!n->is_element() && !n->not_shown && (!n->owner_doc || n->owner_doc == _doc.get())) {
             _layout_node_died = true;
         }
@@ -6870,7 +6887,12 @@ void Browser::recompute_styles() {
     if (!_doc->needs_style_recompute() && !_styles.empty()) return; // the new rules are for nothing in the page
     // Subtree-only restyle (e.g. range slider drag / single-node mutation) or the whole document
     const bool subtrees = !_doc->dirty_style && _doc->has_subtree_dirty_style && !_styles.empty();
-    bool need_layout = !subtrees || _doc->dirty_layout || !_layout || _layout_node_died;
+    bool need_layout = !subtrees || _doc->dirty_layout.all() || !_layout; // of everything, otherwise of the marked nodes
+    bool moves = _doc->dirty_layout || _layout_node_died;
+    const auto mark = [&](const Node* n) {
+        _doc->mark_layout_dirty(n, true);
+        moves = true;
+    };
     std::vector<Node*> dirty_roots;
     std::vector<const Node*> repaint; // changed, but not in a way that moves anything
 
@@ -6882,7 +6904,11 @@ void Browser::recompute_styles() {
         if (!need_layout && old_style && new_style && is_animated(n, new_style)) {
             shown_before.emplace(n, *old_style);
         } else if (!need_layout) {
-            if (!old_style || !new_style || !can_keep_layout(n, *old_style, *new_style, repaint)) need_layout = true;
+            if (!old_style || !new_style || !can_keep_layout(n, *old_style, *new_style, repaint)) {
+                mark(n);
+                const auto lines = [](const ComputedStyle* st) { return st && (st->underline || st->line_through || st->overline); };
+                need_layout = lines(old_style) || lines(new_style); // all text inside shows them
+            }
         }
         // A style sheet that arrives must not fade in what had no transition before
         const bool fades = new_style && new_style->transition && !_fresh_containers && !(sheets_came && old_style && !old_style->transition);
@@ -6903,7 +6929,7 @@ void Browser::recompute_styles() {
     for (const auto& [n, old_style] : shown_before) {
         if (need_layout) break;
         const auto it = _styles.find(n);
-        need_layout = it == _styles.end() || !can_keep_layout(n, old_style, it->second, repaint);
+        if (it == _styles.end() || !can_keep_layout(n, old_style, it->second, repaint)) mark(n);
     }
     for (const auto& [n, c] : recolored) {
         if (need_layout) break;
@@ -6912,10 +6938,14 @@ void Browser::recompute_styles() {
         if (it == _styles.end()) continue;
         ComputedStyle shown = it->second;
         shown.color.r ^= 1;
-        need_layout = !can_keep_layout(n, shown, it->second, repaint);
+        if (!can_keep_layout(n, shown, it->second, repaint)) mark(n);
     }
     _doc->dirty_style = false;
-    if (need_layout || !repaint_in_place(repaint)) _doc->dirty_layout = true;
+    if (need_layout) _doc->dirty_layout = true;
+    else if (moves || !repaint_in_place(repaint)) {
+        _doc->dirty_layout.by_nodes();
+        for (const Node* n : repaint) mark(n);
+    }
     _doc->dirty_paint = true;
 }
 
@@ -7155,7 +7185,7 @@ void Browser::update_page(bool load_page_iframes) {
         _js.run_observers();
         if (!_doc) return;
         for (int pass = 0; pass < 2 && (_doc->needs_style_recompute() || _doc->dirty_layout || _layout_node_died || layout_has_dead_nodes()); ++pass) {
-            if (_layout_node_died) _doc->dirty_layout = true;
+            if (_layout_node_died) _doc->dirty_layout.by_nodes();
             if (_doc->needs_style_recompute()) recompute_styles();
             if (_doc->dirty_layout || !_layout || _layout_node_died) {
                 do {

@@ -295,8 +295,10 @@ struct HtmlParser {
 #endif
         if (!xml) return tree.text(txt);
         Node* cur = open.back();
-        if (!cur->children.empty() && cur->children.back()->is_text()) cur->children.back()->text += txt;
-        else if (open.size() > 1 || !std::all_of(txt.begin(), txt.end(), is_ascii_space)) cur->append_child(doc.create_text(txt));
+        if (!cur->children.empty() && cur->children.back()->is_text()) {
+            cur->children.back()->text += txt;
+            cur->children.back()->note_children_changed();
+        } else if (open.size() > 1 || !std::all_of(txt.begin(), txt.end(), is_ascii_space)) cur->append_child(doc.create_text(txt));
     }
 
     void parse_cdata() {

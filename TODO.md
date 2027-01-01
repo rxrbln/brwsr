@@ -17,7 +17,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 
 ### Layout and styles
 - [ ] **Rare groups of styles.** A `ComputedStyle` has 1,440 bytes. Grid, clip-path, counters and rare pseudo-elements take one pointer each (`RarePart`). Transforms (about 160 bytes) could follow; the last step saved 2 to 5 MB on a page of 8,000 rows, so this has little weight.
-- [ ] **Incremental layout.** Every change that may move something lays out the whole page: 14,000 instructions for each element, about 140 M for 10,000 elements, more than the time of a frame. Scripts that change and measure in turn suffer most. In steps, each compared box by box with a full layout.
+- [ ] **Incremental layout.** Blocks in the flow keep their boxes if nothing in them changed (`LayoutCtx::kept_block()`). Still laid out anew each time: items of flex and grid boxes, tables, blocks beside floats, with scrollers, transforms, sticky boxes, columns or an `<svg>`, `<iframe>` or `<video>` in them, and pages with container queries or `content-visibility: auto`. Numbering, the index of the boxes and `finalize_box()` still pass over the whole page. `BRWSR_COMPARE_LAYOUT=1` compares each such layout with a full one.
 - [ ] [checked] Changes of `lang`, `dir`, `accesskey`, `draggable`, `onclick` and unknown attributes lay out the whole page, although no rule asks for them. Needs a list of the attributes that layout does read.
 - [ ] The cache of font metrics (512 entries) is emptied as a whole when it is full.
 - [ ] Limits that no saved page reached: 64 parsed sheets, 8 compiled rule sets, 24 connections (8 per origin), 128 timers per tick, frames of 16,384 px height, search for early files in the first 512 KB.

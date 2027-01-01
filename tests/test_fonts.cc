@@ -1077,6 +1077,24 @@ const arrive = () => new FontFace('Late', 'url()" + late + ")').load().then(f =>
     CHECK(is("all()", "160,80,25.6,49,80,60,160,0,120,160"));
 }
 
+// Blocks that the last layout could give get the sizes of a font that arrives later
+void test_late_font_in_kept_blocks() {
+    const bool was = std::exchange(Browser::compares_layouts(), true);
+    Browser b(400, 300, true);
+    b.load_html("<!doctype html><style>p{font:20px Late,monospace;width:60px}</style><div><p id=p>AA AA AA</p></div><div><p>AA AA</p></div><i id=i>x</i>", Url::parse("https://fonts.test/"));
+    b.update();
+    std::string before, out, err;
+    CHECK(b.js_engine().eval("var out = ''; p.offsetHeight", &before, &err));
+    CHECK(b.js_engine().eval("const f = new FontFace('Late', 'url(" + data_url(make_font({{' ', 500, 0, 0}, {'A', 3000, 2900, 800}})) + ")'); f.load().then(() => { document.fonts.add(f); i.textContent = 'y'; out = p.offsetWidth + ' ' + p.scrollWidth })", nullptr, &err));
+    for (int i = 0; i < 100 && out.empty(); ++i) {
+        b.update(), b.tick_frame(false, 0.016f);
+        CHECK(b.js_engine().eval("out", &out, &err));
+    }
+    CHECK(out == "60 120");
+    CHECK(b.layout_stats().differences == 0);
+    Browser::compares_layouts() = was;
+}
+
 // CSS Font Loading 3: what scripts see of fonts, and the ones that they bring; wanted values from Chromium
 void test_script_fonts() {
     Browser b(400, 300, true);
@@ -1601,6 +1619,7 @@ void run_font_tests() {
     test_local_fonts();
     test_early_layout();
     test_script_fonts();
+    test_late_font_in_kept_blocks();
     test_glyph_units();
     test_script_font_policies();
     test_script_font_lifetime();

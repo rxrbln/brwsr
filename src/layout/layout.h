@@ -107,6 +107,11 @@ struct LayoutBox {
     float scroll_w = 0.0f;
     bool truncated = false; // root only: the stack was too small for all levels of the page
     uint32_t laid_out = 0;  // root only: how often the layout of an element was computed
+    // What the layout of a block was made from, for the next one: see LayoutCtx::kept_block()
+    struct Origin { float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f; Rect box; int ordinal = 0; } origin;
+    bool closed = false; // all that it depends on is in `origin` and its own nodes, and nothing around it depends on more than its size
+    bool plain = false;  // nothing in it is moved or sized after the layout
+    bool open_items = false; // it contains items of a list that is around it
     float scroll_h = 0.0f;
     float scroll_left = 0.0f;
     float scroll_top = 0.0f;
@@ -227,11 +232,17 @@ void undecorated(ComputedStyle& s); // for the parts of an inline element around
 // `fresh` tells if one of them had no size before
 bool update_containers(Document& doc, const LayoutBox& root, bool& fresh);
 
+// The first place where the layouts differ, positions by more than 0.01px; empty if none
+std::string layout_difference(const LayoutBox& a, const LayoutBox& b);
+
+// `last`: the previous layout in a view of the same size, with the same fonts and images. What did not change since then is
+// taken out of it: Document::layout_changed()
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const StyleMap& styles,
                                           FontEngine& fonts,
                                           const ImageCache& images,
                                           float viewport_w,
-                                          float viewport_h);
+                                          float viewport_h,
+                                          LayoutBox* last = nullptr);
 
 } // namespace brwsr
