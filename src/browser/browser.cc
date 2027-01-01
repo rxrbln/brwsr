@@ -10229,6 +10229,9 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
     const bool alt = src_ev ? src_ev->alt : false;
     const bool meta = src_ev ? src_ev->meta : false;
     const uint32_t btns = src_ev ? src_ev->buttons_mask : _pointer_buttons;
+    hit = _js.pointer_target(hit, make_pointer_event(hit, static_cast<float>(mx), static_cast<float>(my), dx, dy,
+                                                     0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, nullptr));
+    if (!_layout || !_doc) return;
 
     if (hit != _hovered_node) {
         const NodeRef old = _hovered_node;
@@ -10626,6 +10629,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
     auto pe = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
                                  ev.button, _pointer_buttons, 1, "mouse",
                                  ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
+    if (!ev.from_touch) _js.pointer_down(hit, pe);
     bool pd_ok = ev.from_touch || _js.dispatch_pointer_event(hit, "pointerdown", pe);
     if (has_pending_navigation()) return;
     bool md_ok = _js.dispatch_mouse_event(hit, "mousedown", pe);
@@ -10825,11 +10829,17 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
         hit = hit_test_page(dx, dy);
     }
 
+    const auto pointer_event = [&] {
+        return make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
+                                  ev.button, _pointer_buttons, 1, "mouse",
+                                  ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
+    };
+    if (!ev.from_touch) hit = _js.pointer_target(hit, pointer_event());
+    if (!_doc) { _mousedown_node = nullptr; return; }
+    const auto pe = pointer_event();
+    if (hit && !ev.from_touch) _js.dispatch_pointer_event(hit, "pointerup", pe);
+    if (!ev.from_touch && !_pointer_buttons) _js.pointer_up(pe);
     if (hit) {
-        auto pe = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
-                                     ev.button, _pointer_buttons, 1, "mouse",
-                                     ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
-        if (!ev.from_touch) _js.dispatch_pointer_event(hit, "pointerup", pe);
         if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
         _js.dispatch_mouse_event(hit, "mouseup", pe);
         if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
@@ -11721,7 +11731,14 @@ bool Browser::send_touch(int64_t id, std::string_view type, std::string_view poi
     te.shift = ev.shift;
     te.alt = ev.alt;
     te.meta = ev.meta;
-    if (!touch->panning) _js.dispatch_pointer_event(target, pointer_type, pointer(*touch));
+    if (!touch->panning) {
+        DomPointerEvent pe = pointer(*touch);
+        NodeRef to = target;
+        if (type == "touchstart") _js.pointer_down(target, pe);
+        else if (to = _js.pointer_target({}, pe); !to) to = hit_test_page(pe.page_x, pe.page_y); // a script released it
+        _js.dispatch_pointer_event(to, pointer_type, pe);
+        if (ends) _js.pointer_up(pe);
+    }
     const bool allowed = !target || _js.dispatch_touch_event(type, te);
     ActiveTouch* now = find_touch(id);
     if (now && !allowed) now->stopped = true;
@@ -11736,8 +11753,9 @@ void Browser::start_panning(int64_t id, const InputEvent& ev) {
     if (!target) return;
     float x = 0.0f, y = 0.0f;
     screen_to_doc(t->cur_x, t->cur_y, x, y);
-    _js.dispatch_pointer_event(target, "pointercancel", make_pointer_event(target, t->cur_x, t->cur_y, x, y, 0, 0, id, "touch",
-                                                                           ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr));
+    const DomPointerEvent pe = make_pointer_event(target, t->cur_x, t->cur_y, x, y, 0, 0, id, "touch", ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
+    _js.dispatch_pointer_event(_js.pointer_target(target, pe), "pointercancel", pe);
+    _js.pointer_up(pe);
 }
 
 bool Browser::track_touch(const InputEvent& ev, bool cancelable, bool panning) {

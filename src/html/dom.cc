@@ -866,12 +866,23 @@ void Node::select_option_index(int idx) {
     else if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Value);
 }
 
-static std::string option_value(const Node& opt) {
-    if (opt.has_attr_lower("value")) return std::string(opt.attr_lower("value"));
-    const std::string raw = opt.text_content();
-    std::string text;
-    for (const std::string_view word : split_ws(raw)) (text += text.empty() ? "" : " ") += word;
-    return text;
+// HTML 4.10.10: without the text of scripts, and its white space stripped and collapsed
+std::string option_text(const Node& opt) {
+    std::string raw, out;
+    walk_nodes(const_cast<Node*>(&opt), false, [&](Node* n) {
+        if (n->type == NodeType::Text && !(n->parent && n->parent->tag == "script")) raw += n->text;
+    });
+    for (const auto word : split_ws(raw)) (out += out.empty() ? "" : " ") += word;
+    return out;
+}
+
+std::string option_value(const Node& opt) {
+    return opt.has_attr_lower("value") ? std::string(opt.attr_lower("value")) : option_text(opt);
+}
+
+std::string option_label(const Node& opt) {
+    const std::string_view label = opt.attr_lower("label");
+    return label.empty() ? option_text(opt) : std::string(label);
 }
 
 std::vector<std::string> Node::selected_values() const {
@@ -884,13 +895,6 @@ std::vector<std::string> Node::selected_values() const {
         if (!disabled && (one ? o == one : own_selectedness(*o))) values.push_back(option_value(*o));
     }
     return values;
-}
-
-static std::string option_label(const Node& opt) {
-    std::string label = opt.text_content();
-    if (label.empty()) label = std::string(opt.attr_lower("label"));
-    if (label.empty()) label = std::string(opt.attr_lower("value"));
-    return std::string(trim_view(label));
 }
 
 std::string Node::selected_option_label() const {

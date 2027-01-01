@@ -79,9 +79,8 @@ constexpr const char* kLeftOut =
     ".inert .headingOffset .headingReset .writingSuggestions .autocapitalize .autocorrect Link.blocking Style.blocking Script.blocking "
     "Image.controls Media.loading Input.alpha Input.colorSpace Button.command Button.commandForElement Dialog.closedBy Template.shadowRootMode "
     "Template.shadowRootDelegatesFocus Template.shadowRootSlotAssignment Template.shadowRootClonable Template.shadowRootSerializable "
-    "Template.shadowRootCustomElementRegistry .accessKeyLabel .outerText Title.text Object.contentDocument Object.contentWindow "
-    "Track.readyState Track.track Media.preservesPitch Media.audioTracks Media.videoTracks Map.areas "
-    "DataList.options FieldSet.elements";
+    "Template.shadowRootCustomElementRegistry .accessKeyLabel Object.contentDocument Object.contentWindow "
+    "Track.readyState Track.track Media.preservesPitch Media.audioTracks Media.videoTracks";
 
 void test_interfaces() {
     Page p("<html><body></body></html>");
@@ -200,6 +199,42 @@ void test_replaced_accessors() {
     })())JS", "n,v;k,on|true|true|/p|https://example.com/p?q|"));
 }
 
+// What Chromium answers for the members that are more than an attribute
+void test_members() {
+    Page p(R"(<html><head><title id=ti>T&lt;b&gt;</title></head><body><form id=f><select id=s><option id=o1> a  b </option><option id=o2 value=v label=L>t</option>
+<optgroup><option id=o3>c</option></optgroup></select><output id=out>x<b>y</b></output><fieldset id=fs><input id=i1><input type=image><button id=bt></button></fieldset></form>
+<map id=mp><area id=ar></map><datalist id=dl><option id=d1></datalist><div id=dv><p>a</p></div><svg><style id=st>a{}</style></svg><canvas id=cv width=2 height=2></canvas></body></html>)");
+    p.eval("var $ = (id) => document.getElementById(id), ids = (list) => [...list].map(e => e.id).join(), fails = (f) => { try { f(); return 'no'; } catch (e) { return e.name; } };");
+    CHECK(p.expect("[$('ti').text, ids($('mp').areas), ids($('dl').options), ids($('fs').elements), $('st').sheet instanceof CSSStyleSheet, $('st') instanceof SVGStyleElement].join('|')",
+                   "T<b>|ar|d1|i1,bt|true|true"));
+    CHECK(p.expect(R"JS((() => { // the list of options changes its <select>
+        const s = $('s'), o = s.options, out = [o instanceof HTMLOptionsCollection, o === s.options, ids(o), o.length, o.item(1).id, o.o3.id];
+        o.add(new Option('n', '1'), 1); out.push(s.length, o[1].text);
+        s.add(new Option('last')); out.push(o[4].value);
+        s.remove(0); out.push(o[0].text, s.isConnected);
+        o[0] = new Option('r'); out.push(o[0].text, o.length);
+        o[5] = new Option('far'); out.push(o.length, o[4].outerHTML);
+        o[5] = null; out.push(s.length);
+        o.selectedIndex = 2; out.push(s.value);
+        o.length = 1; out.push(s.options.length, s.querySelectorAll('optgroup').length);
+        s.length = 0; out.push(o.length, fails(() => s.add(document.createElement('p'))), fails(() => { o[0] = {}; }));
+        return out.join('|'); })())JS", "true|true|o1,o2,o3|3|o2|o3|4|n|last|n|true|r|4|6|<option></option>|5|c|1|1|0|TypeError|TypeError"));
+    CHECK(p.expect("new Option('T', 'V', true, false).outerHTML + new Option().outerHTML + new Option('T', 'V', true).selected + new Option('T', 'V', false, true).selected",
+                   "<option value=\"V\" selected=\"\">T</option><option></option>falsetrue"));
+    CHECK(p.expect("(() => { const o = $('out'); o.value = 'z'; const a = [o.value, o.defaultValue, o.innerHTML]; o.defaultValue = 'q'; a.push(o.value, o.defaultValue);"
+                   "$('f').reset(); a.push(o.value, o.innerHTML); o.defaultValue = 'w'; a.push(o.value); return a.join(); })()", "z,xy,z,z,q,q,q,w"));
+    CHECK(p.expect("(() => { const d = document.createElement('div'); d.innerHTML = 'a<b>x</b>c'; d.firstElementChild.outerText = 'p\\nq';"
+                   "return d.innerHTML + d.childNodes.length + fails(() => { d.outerText = ''; }); })()", "ap<br>qc3NoModificationAllowedError"));
+    CHECK(p.expect("[$('dv').getHTML(), Node.ENTITY_NODE, $('dv').NOTATION_NODE, HTMLMediaElement.prototype.HAVE_ENOUGH_DATA, document.createElement('video').NETWORK_IDLE].join()",
+                   "<p>a</p>,6,12,4,1"));
+    CHECK(p.expect("[$('dv').hasPointerCapture(1), fails(() => $('dv').setPointerCapture(77)), fails(() => $('dv').releasePointerCapture(77)), fails(() => $('dv').setPointerCapture()),"
+                   "fails(() => document.createElement('p').setPointerCapture(1))].join()", "false,NotFoundError,NotFoundError,TypeError,InvalidStateError"));
+    CHECK(p.expect("fails(() => $('cv').toBlob())", "TypeError"));
+    p.eval("var blobs = []; $('cv').toBlob(b => { blobs.push(b.type, b.size > 50); }); $('cv').width = 0; $('cv').toBlob(b => blobs.push(b));");
+    p.js.tick_timers(20.0);
+    CHECK(p.expect("blobs.join()", "image/png,true,"));
+}
+
 } // namespace
 
 void run_reflect_tests() {
@@ -207,4 +242,5 @@ void run_reflect_tests() {
     test_interfaces();
     test_values();
     test_replaced_accessors();
+    test_members();
 }

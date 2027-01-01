@@ -161,6 +161,7 @@ struct FormControlState {
     bool user_edited = false; // the value is what the user typed, which its type may not allow
     bool user_interacted = false; // for :user-valid and :user-invalid
     std::string custom_error; // of setCustomValidity()
+    std::optional<std::string> output_default; // of an <output> whose value a script has set
     size_t none_of = 0;   // of a <select>: the options that were there when a script selected none
 };
 
@@ -355,6 +356,9 @@ Node::Ns namespace_of(const Node* n);
 // The <form> that a control belongs to (HTML 4.10.18.3), and all controls of a form in tree order
 Node* form_owner(const Node* control);
 std::vector<Node*> form_controls(const Node* form);
+std::string option_text(const Node& opt);
+std::string option_value(const Node& opt);
+std::string option_label(const Node& opt);
 std::vector<Node*> radio_group(const Node* radio); // without itself
 void associate_form(Node& control, Node& form);
 

@@ -2297,6 +2297,47 @@ void test_media_leaves_the_page() {
     CHECK(run("log.includes('play') && log.includes('time') && !log.includes('unheld')") == "true");
 }
 
+// Pointer Events 4.1: an element that captured the pointer gets its events until the button is released
+void test_pointer_capture() {
+    InputPage p("<body style='margin:0'><div id=a style='height:50px'>a</div><div id=b style='height:50px'>b</div><script>var log = [], a = document.getElementById('a'), b = document.getElementById('b');"
+                "for (const t of ['gotpointercapture', 'lostpointercapture', 'pointerdown', 'pointermove', 'pointerup', 'mousemove', 'mouseup', 'click'])"
+                "  addEventListener(t, e => log.push(t + ':' + (e.target.id || e.target.nodeName)), true);"
+                "a.onpointerdown = e => { a.setPointerCapture(e.pointerId); log.push(a.hasPointerCapture(e.pointerId)); };</script>");
+    const auto drag = [&](const char* between) {
+        p.eval("log.length = 0");
+        p.send(EventType::MouseDown, 20, 20, 1);
+        p.send(EventType::MouseMove, 20, 70, 1);
+        p.eval(between);
+        p.send(EventType::MouseUp, 20, 70);
+        p.send(EventType::MouseMove, 21, 71);
+        return p.eval("log.join(' ')");
+    };
+    p.send(EventType::MouseMove, 20, 20);
+    CHECK(drag("") == "pointerdown:a true gotpointercapture:a pointermove:a mousemove:a pointerup:a mouseup:a click:a lostpointercapture:a pointermove:b mousemove:b");
+    CHECK(drag("a.releasePointerCapture(1)") == "pointerdown:a true gotpointercapture:a pointermove:a mousemove:a lostpointercapture:a pointerup:b mouseup:b click:BODY pointermove:b mousemove:b");
+    // An element that is gone loses it, and its document hears of that
+    CHECK(drag("a.remove()").find("lostpointercapture:HTML") != std::string::npos);
+    p.eval("document.body.prepend(a)");
+    p.b.update();
+    CHECK(p.eval("log.length = 0; a.hasPointerCapture(1)") == "false");
+    p.eval("a.onpointerdown = () => a.ownerDocument.body.textContent = ''"); // nothing is left of both
+    drag("");
+    CHECK(p.eval("document.body.childNodes.length") == "0");
+}
+
+// img.width is that of its box while it is shown, else of the attribute
+void test_image_size() {
+    InputPage p("<img id=i width=30 height=20 hspace=3><img id=j style='width:44px;height:22px;padding:3px'><img id=k width=30 style='display:none'><input id=l type=image width=9 height=8><input id=m width=9>");
+    const auto size = [&](const char* id) { const std::string e = std::string("document.getElementById('") + id + "')"; return p.eval(e + ".width + 'x' + " + e + ".height"); };
+    CHECK(size("i") == "30x20");
+    CHECK(size("j") == "44x22");
+    CHECK(size("k") == "30x0");
+    CHECK(size("l") == "9x8");
+    CHECK(size("m") == "0x0");
+    p.eval("document.getElementById('i').width = 50");
+    CHECK(size("i") == "50x20");
+}
+
 } // namespace
 
 void run_life_tests() {
@@ -2350,4 +2391,6 @@ void run_life_tests() {
     test_frame_pointer_coordinates();
     test_frame_nodes_are_reported();
     test_transition_and_link_handlers_destroy_nodes();
+    test_pointer_capture();
+    test_image_size();
 }

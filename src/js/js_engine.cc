@@ -219,6 +219,14 @@ private:
 
 struct EngineState;
 
+// Pointers with a button or a finger down, and the elements that captured them
+struct PointerCapture {
+    bool down = false;
+    const void* doc = nullptr; // where it came down
+    NodeRef pending, current;
+};
+using PointerCaptures = std::unordered_map<int64_t, PointerCapture>;
+
 struct DomBridge {
     Document*   doc = nullptr;
     std::string url;
@@ -346,6 +354,7 @@ struct DomBridge {
     JsEngine::FocusHandler*  focus_handler = nullptr;
     JsEngine::SubmitHandler* submit_handler = nullptr;
     JsEngine::InvalidHandler* invalid_handler = nullptr;
+    PointerCaptures* pointers = nullptr;
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::FrameNavigateHandler* frame_navigate_handler = nullptr;
     JsEngine::FrameUrlHandler* frame_url_handler = nullptr;
@@ -5137,7 +5146,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   // --- DOM Class Hierarchy ---
   class Node extends G.EventTarget {}
   const nodeConsts = {
-    ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4,
+    ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4, ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6, NOTATION_NODE: 12,
     PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
     DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11,
     DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2,
@@ -5448,18 +5457,6 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
       return 0;
     }
-    get width() {
-      const a = _getAttribute(this, 'width');
-      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
-      return this.naturalWidth;
-    }
-    set width(v) { _setAttribute(this, 'width', String(Math.max(0, v | 0))); }
-    get height() {
-      const a = _getAttribute(this, 'height');
-      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
-      return this.naturalHeight;
-    }
-    set height(v) { _setAttribute(this, 'height', String(Math.max(0, v | 0))); }
     get currentSrc() { return _urlOf(this, 'src'); }
     decode() { return Promise.resolve(); }
   }
@@ -5517,11 +5514,14 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLBodyElement extends HTMLElement {}
   class HTMLHtmlElement extends HTMLElement {}
   class HTMLSelectElement extends HTMLElement {
-    get options() { return this.getElementsByTagName('option'); }
-    get length() { return this.options.length; }
+    get options() { return _optionsOf(this); }
+    get length() { return this.getElementsByTagName('option').length; }
+    set length(v) { this.options.length = v; }
+    add(el, before) { this.options.add(el, before); }
+    remove(i) { if (arguments.length) this.options.remove(i); else Element.prototype.remove.call(this); }
     get selectedIndex() { return _H.__brwsr_selected_index(this); }
     set selectedIndex(v) { _H.__brwsr_selected_index(this, v | 0); }
-    get selectedOptions() { return Array.prototype.filter.call(this.options, (o) => o.selected); }
+    get selectedOptions() { return Array.prototype.filter.call(this.getElementsByTagName('option'), (o) => o.selected); }
   }
   class HTMLOptionElement extends HTMLElement {
     get form() { const list = this.closest('select'); return list ? list.form : null; }
@@ -5670,10 +5670,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED = MediaError.prototype.MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
   G.MediaError = MediaError;
 
-  HTMLMediaElement.HAVE_NOTHING = 0; HTMLMediaElement.HAVE_METADATA = 1;
-  HTMLMediaElement.HAVE_CURRENT_DATA = 2; HTMLMediaElement.HAVE_FUTURE_DATA = 3; HTMLMediaElement.HAVE_ENOUGH_DATA = 4;
-  HTMLMediaElement.NETWORK_EMPTY = 0; HTMLMediaElement.NETWORK_IDLE = 1;
-  HTMLMediaElement.NETWORK_LOADING = 2; HTMLMediaElement.NETWORK_NO_SOURCE = 3;
+  for (const names of ['HAVE_NOTHING HAVE_METADATA HAVE_CURRENT_DATA HAVE_FUTURE_DATA HAVE_ENOUGH_DATA', 'NETWORK_EMPTY NETWORK_IDLE NETWORK_LOADING NETWORK_NO_SOURCE'])
+    names.split(' ').forEach((name, value) => { for (const o of [HTMLMediaElement, HTMLMediaElement.prototype]) Object.defineProperty(o, name, { value, enumerable: true }); });
   class HTMLVideoElement extends HTMLMediaElement {
     get videoWidth() { return parseInt(this._mop('getVideoWidth'), 10) || 0; }
     get videoHeight() { return parseInt(this._mop('getVideoHeight'), 10) || 0; }
@@ -6006,6 +6004,51 @@ constexpr const char* kWebApiPrelude = R"JS(
     enumerable: true,
     configurable: true
   });
+  // The options of a <select>, which scripts also change by their list
+  const _optionLists = new WeakMap(), _selectOf = new WeakMap();
+  class HTMLOptionsCollection extends HTMLCollection {
+    get selectedIndex() { return _selectOf.get(this).selectedIndex; }
+    add(el, before) {
+      if (!(el instanceof HTMLOptionElement || el instanceof G.HTMLOptGroupElement)) throw new TypeError('The provided value is not an option or a group of options.');
+      const select = _selectOf.get(this), ref = before === undefined || before === null ? null : typeof before === 'object' ? before : this[before | 0];
+      if (typeof before === 'object' && ref && !select.contains(ref)) throw new G.DOMException('The node before which the new node is to be inserted is not a child of this node.', 'NotFoundError');
+      if (ref) ref.parentNode.insertBefore(el, ref); else select.appendChild(el);
+    }
+    remove(i) { const el = this[i | 0]; if (el) el.remove(); }
+  }
+  const _optionListHandler = {
+    get(list, k) { return k in list ? list[k] : Reflect.get(HTMLOptionsCollection.prototype, k, _optionLists.get(_selectOf.get(list))); },
+    has: (list, k) => k in list || k in HTMLOptionsCollection.prototype,
+    getPrototypeOf: () => HTMLOptionsCollection.prototype,
+    set(list, k, v) {
+      const select = _selectOf.get(list), index = typeof k === 'string' && /^(?:0|[1-9]\d*)$/.test(k) ? +k : -1;
+      const resize = (n) => {
+        for (let i = list.length; i > n; i--) list[i - 1].remove();
+        for (let i = list.length; i < n; i++) select.appendChild(select.ownerDocument.createElement('option'));
+      };
+      if (k === 'selectedIndex') select.selectedIndex = v;
+      else if (k === 'length') { v >>>= 0; if (v <= 100000) resize(v); }
+      else if (index < 0) list[k] = v;
+      else if (v === null || v === undefined) { if (list[index]) list[index].remove(); }
+      else {
+        if (!(v instanceof HTMLOptionElement)) throw new TypeError("Failed to set an indexed property on 'HTMLOptionsCollection': parameter 2 is not of type 'HTMLOptionElement'.");
+        if (index < list.length) list[index].parentNode.replaceChild(v, list[index]);
+        else if (index < 100000) { resize(index); select.appendChild(v); }
+      }
+      return true;
+    }
+  };
+  function _optionsOf(select) {
+    const list = select.getElementsByTagName('option'); // as it is now
+    let proxy = _optionLists.get(select);
+    if (!proxy || _selectOf.get(list) !== select) {
+      proxy = new Proxy(list, _optionListHandler);
+      _optionLists.set(select, proxy);
+      _selectOf.set(list, select);
+      _selectOf.set(proxy, select);
+    }
+    return proxy;
+  }
   class HTMLFormControlsCollection extends HTMLCollection {
     namedItem(name) {
       const key = String(name);
@@ -6861,7 +6904,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     return out;
   }
-  for (const C of [HTMLStyleElement, HTMLLinkElement]) Object.defineProperty(C.prototype, 'sheet', {
+  const _sheetProp = {
     get() {
       const tag = this.localName;
       const isStyle = tag === 'style';
@@ -6943,7 +6986,8 @@ constexpr const char* kWebApiPrelude = R"JS(
       return sheetObj;
     },
     configurable: true
-  });
+  };
+  for (const C of [HTMLStyleElement, HTMLLinkElement]) Object.defineProperty(C.prototype, 'sheet', _sheetProp);
 
   // --- Layout geometry getters ---
   function _isShadowTreeConnected(el) {
@@ -7508,11 +7552,14 @@ constexpr const char* kWebApiPrelude = R"JS(
     return null;
   };
   HTMLCanvasElement.prototype.toDataURL = function() {
-    if (typeof _H.__brwsr_canvas_op === 'function') {
-      const u = _H.__brwsr_canvas_op(this, 'toDataURL');
-      if (typeof u === 'string') return u;
-    }
-    return 'data:image/png;base64,';
+    const u = _H.__brwsr_canvas_op(this, 'toDataURL');
+    return typeof u === 'string' ? u : 'data:,';
+  };
+  HTMLCanvasElement.prototype.toBlob = function(callback) {
+    if (typeof callback !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': parameter 1 is not of type 'Function'.");
+    const url = this.width && this.height ? this.toDataURL() : 'data:,', at = url.indexOf(',');
+    const data = at < 0 || at === url.length - 1 ? null : Uint8Array.from(G.atob(url.slice(at + 1)), (c) => c.charCodeAt(0));
+    _sys.setTimeout(() => callback(data && new G.Blob([data], { type: url.slice(5, url.indexOf(';')) })), 0);
   };
   for (const [name, initial] of [['width', 300], ['height', 150]]) {
     const read = (el) => { const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(_getAttribute(el, name) || ''); return m && +m[1] <= 2147483647 ? +m[1] : null; };
@@ -7524,10 +7571,19 @@ constexpr const char* kWebApiPrelude = R"JS(
         if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset(); // also for the same size
       }, enumerable: true, configurable: true
     });
-    // <input type=image> alone has a size
+    // An image has the size of its box as long as it is shown, and <input type=image> alone has one
+    const shown = (el) => {
+      if (!el.isConnected || !el.getClientRects().length) return null;
+      const px = (side) => parseFloat(_H.__brwsr_computed_style(el, 'padding-' + side, '')) || 0;
+      return Math.round(name === 'width' ? el.clientWidth - px('left') - px('right') : el.clientHeight - px('top') - px('bottom'));
+    };
     Object.defineProperty(HTMLInputElement.prototype, name, {
-      get() { return /^image$/i.test(_getAttribute(this, 'type') || '') ? Math.round(this.getBoundingClientRect()[name]) || read(this) || 0 : 0; },
+      get() { return /^image$/i.test(_getAttribute(this, 'type') || '') ? shown(this) ?? read(this) ?? 0 : 0; },
       set(v) { write(this, v); }, enumerable: true, configurable: true
+    });
+    Object.defineProperty(HTMLImageElement.prototype, name, {
+      get() { return shown(this) ?? read(this) ?? (name === 'width' ? this.naturalWidth : this.naturalHeight); },
+      set(v) { v >>>= 0; _setAttribute(this, name, String(v > 2147483647 ? 0 : v)); }, enumerable: true, configurable: true
     });
   }
 
@@ -7798,7 +7854,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.History = History; G.Location = Location; G.Navigator = Navigator;
   G.Screen = Screen;
   G.NodeList = NodeList; G.HTMLCollection = HTMLCollection;
-  G.HTMLFormControlsCollection = HTMLFormControlsCollection; G.RadioNodeList = RadioNodeList;
+  G.HTMLFormControlsCollection = HTMLFormControlsCollection; G.HTMLOptionsCollection = HTMLOptionsCollection; G.RadioNodeList = RadioNodeList;
   G.DOMTokenList = DOMTokenList; G.DOMStringMap = DOMStringMap; G.NamedNodeMap = NamedNodeMap; G.StyleSheetList = StyleSheetList;
   G.CSSStyleDeclaration = CSSStyleDeclaration;
   G.DOMRectReadOnly = DOMRectReadOnly; G.DOMRect = DOMRect;
@@ -7914,7 +7970,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     if (!G[nm]) Object.defineProperty(G[nm] = class extends HTMLElement {}, 'name', { value: nm, configurable: true });
   }
   for (const [base, names] of [
-    ['SVGElement', 'SVGGraphicsElement SVGGradientElement SVGClipPathElement SVGStopElement SVGSymbolElement SVGMaskElement SVGFilterElement'],
+    ['SVGElement', 'SVGGraphicsElement SVGGradientElement SVGClipPathElement SVGStopElement SVGSymbolElement SVGMaskElement SVGFilterElement SVGStyleElement'],
     ['SVGGraphicsElement', 'SVGGeometryElement SVGTextElement SVGGElement SVGUseElement SVGDefsElement SVGImageElement SVGForeignObjectElement'],
     ['SVGGradientElement', 'SVGLinearGradientElement SVGRadialGradientElement'],
     ['SVGGeometryElement', 'SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolygonElement SVGPolylineElement']])
@@ -7936,6 +7992,33 @@ constexpr const char* kWebApiPrelude = R"JS(
       for (let e = this; e; e = e.parentElement) { const v = e.getAttribute('translate'); if (v !== null) return v.toLowerCase() !== 'no'; }
       return true;
     }, function(v) { put(this, 'translate', v ? 'yes' : 'no'); });
+
+    accessor(G.HTMLTitleElement.prototype, 'text', function() { let s = ''; for (let c = this.firstChild; c; c = c.nextSibling) if (c.nodeType === 3) s += c.data; return s; }, function(v) { this.textContent = v; });
+    accessor(G.HTMLMapElement.prototype, 'areas', function() { return this.getElementsByTagName('area'); }, undefined);
+    accessor(G.HTMLDataListElement.prototype, 'options', function() { return this.getElementsByTagName('option'); }, undefined);
+    accessor(G.HTMLFieldSetElement.prototype, 'elements', function() { return Array.prototype.reduce.call(this.querySelectorAll('button,fieldset,input:not([type=image i]),object,output,select,textarea'), (list, el) => (list.push(el), list), new HTMLCollection()); }, undefined);
+    accessor(HTMLElement.prototype, 'outerText', function() { return this.innerText; }, function(v) {
+      const parent = this.parentNode;
+      if (!parent) throw new G.DOMException("Failed to set the 'outerText' property on 'HTMLElement': The element has no parent.", 'NoModificationAllowedError');
+      const doc = this.ownerDocument, next = this.nextSibling, before = this.previousSibling, nodes = [];
+      String(v === null ? '' : v).split(/\r\n|\r|\n/).forEach((line, i) => { if (i) nodes.push(doc.createElement('br')); if (line) nodes.push(doc.createTextNode(line)); });
+      if (!nodes.length) nodes.push(doc.createTextNode(''));
+      for (const n of nodes) parent.insertBefore(n, this);
+      this.remove();
+      const join = (a, b) => { if (a && b && a.nodeType === 3 && b.nodeType === 3) { a.appendData(b.data); b.remove(); } };
+      join(nodes[nodes.length - 1], next);
+      join(before, nodes[0]);
+    });
+    const capture = (el, name, op, id) => {
+      if (id === undefined) throw new TypeError("Failed to execute '" + name + "' on 'Element': 1 argument required, but only 0 present.");
+      const r = _H.__brwsr_pointer_capture(el, id | 0, op);
+      if (r) throw new G.DOMException("Failed to execute '" + name + "' on 'Element': " + (r === 1 ? 'No active pointer with the given id is found.' : 'The element is not in a document.'), r === 1 ? 'NotFoundError' : 'InvalidStateError');
+    };
+    method(Element.prototype, 'setPointerCapture', function(pointerId) { capture(this, 'setPointerCapture', 'set', pointerId); });
+    method(Element.prototype, 'releasePointerCapture', function(pointerId) { capture(this, 'releasePointerCapture', 'release', pointerId); });
+    method(Element.prototype, 'hasPointerCapture', function(pointerId) { return _H.__brwsr_pointer_capture(this, pointerId | 0); });
+    method(Element.prototype, 'getHTML', function() { return this.innerHTML; });
+    Object.defineProperty(G.SVGStyleElement.prototype, 'sheet', _sheetProp);
 
     // Tables (HTML 4.9)
     {
@@ -8010,11 +8093,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     constant('TextArea', 'type', () => 'textarea');
     constant('Output', 'type', () => 'output');
     constant('FieldSet', 'type', () => 'fieldset');
-    const outputs = new WeakMap(); // the default value of an <output> whose value was set
-    accessor(HTMLOutputElement.prototype, 'defaultValue', function() { return outputs.get(this) ?? this.textContent; },
-      function(v) { if (outputs.has(this)) outputs.set(this, String(v)); else this.textContent = String(v); });
-    accessor(HTMLOutputElement.prototype, 'value', function() { return this.textContent; },
-      function(v) { v = String(v); if (!outputs.has(this)) outputs.set(this, this.textContent); this.textContent = v; });
+    accessor(HTMLOutputElement.prototype, 'value', function() { return this.textContent; }, function(v) { _H.__brwsr_output(this, 'value', String(v)); });
+    accessor(HTMLOutputElement.prototype, 'defaultValue', function() { return _H.__brwsr_output(this); }, function(v) { _H.__brwsr_output(this, 'default', String(v)); });
     const real = (el, name, def) => { const v = parseFloat(_getAttribute(el, name)); return isFinite(v) ? v : def; };
     const number = (C, name, get) => accessor(C.prototype, name, function() { return get(this); }, function(v) {
       v = +v;
@@ -8125,10 +8205,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     method(HTMLFormElement.prototype, 'reportValidity', function() { return _H.__brwsr_validate(this, true); });
     method(HTMLSelectElement.prototype, 'item', function(i) { return this.options[i >>> 0] || null; });
     method(HTMLSelectElement.prototype, 'namedItem', function(n) { return Array.prototype.find.call(this.options, (o) => o.id === String(n) || o.getAttribute('name') === String(n)) || null; });
-    method(HTMLSelectElement.prototype, 'add', function(el, before) {
-      const ref = typeof before === 'number' ? this.options[before] : before;
-      if (ref) ref.parentNode.insertBefore(el, ref); else this.appendChild(el);
-    });
 
     // Nodes and events
     method(Node.prototype, 'normalize', function() {
@@ -12838,10 +12914,12 @@ R"JS(
     if (src !== undefined) a.setAttribute('src', String(src));
     return a;
   };
-  G.Option = function(text, value) {
+  G.Option = function(text, value, defaultSelected, selected) {
     const o = _ownDocument().createElement('option');
     if (text !== undefined) o.textContent = String(text);
     if (value !== undefined) o.setAttribute('value', String(value));
+    if (defaultSelected) o.setAttribute('selected', '');
+    if (arguments.length > 3 || defaultSelected) o.selected = !!selected;
     return o;
   };
   G.CSS = {
@@ -19222,6 +19300,15 @@ Node* this_control(JSRuntime* r, JSVal th) {
     return n;
 }
 
+void reset_outputs(DomBridge* br, const Node* form) {
+    for (Node* n : form_controls(form)) {
+        if (n->tag != "output" || !n->_form_state || !n->_form_state->output_default) continue;
+        const std::string text = std::move(*n->_form_state->output_default);
+        n->_form_state->output_default.reset();
+        replace_children_with_text(br, n, text);
+    }
+}
+
 template <typename ProtoOf>
 void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject* el_proto, JSObject* html_proto, JSObject* data_proto, const ProtoOf& proto_of) {
     JSRuntime* rt = b->rt;
@@ -19643,17 +19730,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             mark_dom_mutated(get_bridge(r)->doc, n, true, true);
             return JS_UNDEF;
         });
-    // An option without these attributes has its text as label and value
-    static const auto option_text = [](const Node* n) {
-        const std::string raw = n->text_content();
-        std::string out;
-        for (const std::string_view word : split_ws(raw)) (out += out.empty() ? "" : " ") += word;
-        return out;
-    };
     on_interfaces("Option", "value",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             const Node* n = this_control(r, th);
-            return fromPtr(TAG_STR, r->newString(n->has_attr("value") ? std::string(n->attr("value")) : option_text(n)));
+            return fromPtr(TAG_STR, r->newString(option_value(*n)));
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             this_control(r, th);
@@ -19664,7 +19744,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     on_interfaces("Option", "label",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             const Node* n = this_control(r, th);
-            return fromPtr(TAG_STR, r->newString(!n->attr("label").empty() ? std::string(n->attr("label")) : option_text(n)));
+            return fromPtr(TAG_STR, r->newString(option_label(*n)));
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             this_control(r, th);
@@ -19673,7 +19753,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return JS_UNDEF;
         });
     on_interfaces("Option", "text",
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal { return fromPtr(TAG_STR, r->newString(option_text(this_control(r, th)))); },
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal { return fromPtr(TAG_STR, r->newString(option_text(*this_control(r, th)))); },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             this_control(r, th);
             const std::string s = argc ? r->toString(a[0]) : std::string();
@@ -21513,6 +21593,43 @@ void init_dom_bindings(DomBridge* b) {
         r->gcTop = gf.prev;
         return arr_v;
     }, "__brwsr_field_selection"));
+    // HTML 4.10.12: the default of an <output> is its text until a script sets its value
+    set_hook(b, rt, "__brwsr_output", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const NodeRef n(argc ? unwrap_node(r, a[0]) : nullptr);
+        if (!br || !br->doc || !n) return fromPtr(TAG_STR, r->emptyStr);
+        const auto& state = n->_form_state;
+        if (argc < 3) return fromPtr(TAG_STR, r->newString(state && state->output_default ? *state->output_default : n->text_content()));
+        const std::string what = r->toString(a[1]), text = r->toString(a[2]);
+        if (what == "default" && state && state->output_default) {
+            state->output_default = text;
+            return JS_UNDEF;
+        }
+        if (what == "value") {
+            if (!n->_form_state) n->_form_state = std::make_unique<FormControlState>();
+            if (!state->output_default) state->output_default = n->text_content();
+        }
+        replace_children_with_text(br, n.get(), text);
+        return JS_UNDEF;
+    }, "__brwsr_output"));
+    // (element, pointer, 'set' | 'release') returns 1 if there is no such pointer, 2 if the element is in no document
+    set_hook(b, rt, "__brwsr_pointer_capture", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const NodeRef n(argc ? unwrap_node(r, a[0]) : nullptr);
+        if (!br || !br->pointers || !n || argc < 2) return JS_FALSE;
+        const double id = toNumber(a[1]);
+        const auto at = br->pointers->find(id >= -2147483648.0 && id <= 2147483647.0 ? static_cast<int64_t>(id) : -1);
+        const bool known = at != br->pointers->end();
+        if (argc < 3) return known && at->second.pending == n ? JS_TRUE : JS_FALSE;
+        if (!known && id != 1.0) return fromNum(1); // the mouse is always there
+        if (r->toString(a[2]) == "release") {
+            if (known && at->second.pending == n) at->second.pending = {};
+        } else {
+            if (!n->connected) return fromNum(2);
+            if (known && at->second.down && at->second.doc == n->owner_doc) at->second.pending = n;
+        }
+        return fromNum(0);
+    }, "__brwsr_pointer_capture"));
     // (form, submitter, charset) returns [name, value or element, ...]
     set_hook(b, rt, "__brwsr_form_items", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -21978,6 +22095,7 @@ void init_dom_bindings(DomBridge* b) {
         for (Node* n : form_controls(form))
             if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") n->reset_control();
         mark_dom_mutated(br->doc, form, true, true);
+        reset_outputs(br, form);
         return JS_TRUE;
     }, "__brwsr_reset_form"));
 
@@ -26365,7 +26483,7 @@ void init_dom_bindings(DomBridge* b) {
         {"h5", "HTMLHeadingElement"}, {"h6", "HTMLHeadingElement"}, {"table", "HTMLTableElement"}, {"tr", "HTMLTableRowElement"},
         {"td", "HTMLTableCellElement"}, {"th", "HTMLTableCellElement"}, {"tbody", "HTMLTableSectionElement"},
         {"thead", "HTMLTableSectionElement"}, {"tfoot", "HTMLTableSectionElement"}, {"caption", "HTMLTableCaptionElement"},
-        {"col", "HTMLTableColElement"}, {"colgroup", "HTMLTableColElement"}, {"pre", "HTMLPreElement"}, {"br", "HTMLBRElement"},
+        {"col", "HTMLTableColElement"}, {"colgroup", "HTMLTableColElement"}, {"pre", "HTMLPreElement"}, {"listing", "HTMLPreElement"}, {"xmp", "HTMLPreElement"}, {"br", "HTMLBRElement"},
         {"hr", "HTMLHRElement"}, {"label", "HTMLLabelElement"}, {"fieldset", "HTMLFieldSetElement"}, {"legend", "HTMLLegendElement"},
         {"details", "HTMLDetailsElement"}, {"track", "HTMLTrackElement"}, {"picture", "HTMLPictureElement"}, {"area", "HTMLAreaElement"},
         {"map", "HTMLMapElement"}, {"progress", "HTMLProgressElement"}, {"meter", "HTMLMeterElement"}, {"output", "HTMLOutputElement"},
@@ -26374,7 +26492,7 @@ void init_dom_bindings(DomBridge* b) {
         {"optgroup", "HTMLOptGroupElement"}, {"title", "HTMLTitleElement"}, {"object", "HTMLObjectElement"}, {"embed", "HTMLEmbedElement"},
         {"menu", "HTMLMenuElement"}, {"font", "HTMLFontElement"}, {"param", "HTMLParamElement"}, {"dir", "HTMLDirectoryElement"},
         {"frameset", "HTMLFrameSetElement"}, {"math", "MathMLElement"},
-        {"svg path", "SVGPathElement"}, {"svg g", "SVGGElement"}, {"svg rect", "SVGRectElement"}, {"svg circle", "SVGCircleElement"},
+        {"svg style", "SVGStyleElement"}, {"svg path", "SVGPathElement"}, {"svg g", "SVGGElement"}, {"svg rect", "SVGRectElement"}, {"svg circle", "SVGCircleElement"},
         {"svg ellipse", "SVGEllipseElement"}, {"svg line", "SVGLineElement"}, {"svg polygon", "SVGPolygonElement"},
         {"svg polyline", "SVGPolylineElement"}, {"svg text", "SVGTextElement"}, {"svg use", "SVGUseElement"}, {"svg defs", "SVGDefsElement"},
         {"svg clipPath", "SVGClipPathElement"}, {"svg clippath", "SVGClipPathElement"},
@@ -26443,6 +26561,7 @@ struct JsEngine::Impl {
     JsEngine::FocusHandler  focus_handler;
     JsEngine::SubmitHandler submit_handler;
     JsEngine::InvalidHandler invalid_handler;
+    PointerCaptures pointers;
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::FrameNavigateHandler frame_navigate_handler;
     JsEngine::FrameUrlHandler frame_url_handler;
@@ -27156,6 +27275,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.focus_handler = &focus_handler;
     st->bridge.submit_handler = &submit_handler;
     st->bridge.invalid_handler = &invalid_handler;
+    st->bridge.pointers = &pointers;
     st->bridge.navigate_handler = &navigate_handler;
     st->bridge.frame_navigate_handler = &frame_navigate_handler;
     st->bridge.frame_url_handler = &frame_url_handler;
@@ -28627,6 +28747,36 @@ bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type,
     });
 }
 
+void JsEngine::pointer_down(const NodeRef& target, const DomPointerEvent& info) {
+    PointerCapture& p = _impl->pointers[info.pointer_id];
+    p.down = true;
+    p.doc = target ? target->owner_doc : nullptr;
+    if (info.pointer_type == "touch") p.pending = target;
+}
+
+NodeRef JsEngine::pointer_target(const NodeRef& hit, const DomPointerEvent& info) {
+    const auto at = _impl->pointers.find(info.pointer_id);
+    if (at == _impl->pointers.end()) return hit;
+    if (at->second.pending && !at->second.pending->connected) at->second.pending = {};
+    const NodeRef old = at->second.current, now = at->second.pending;
+    if (old != now) {
+        at->second.current = now; // handlers may change the table
+        if (old && old->connected) dispatch_pointer_event(old, "lostpointercapture", info);
+        else if (old && old->owner_doc) dispatch_pointer_event(old->owner_doc->document_element(), "lostpointercapture", info);
+        if (now) dispatch_pointer_event(now, "gotpointercapture", info);
+    }
+    return now ? now : hit;
+}
+
+void JsEngine::pointer_up(const DomPointerEvent& info) {
+    const auto at = _impl->pointers.find(info.pointer_id);
+    if (at == _impl->pointers.end()) return;
+    at->second.pending = {};
+    at->second.down = false;
+    pointer_target({}, info);
+    _impl->pointers.erase(info.pointer_id);
+}
+
 bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info) {
     return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_keyboard_event(br, rt, target, event_type, info);
@@ -28745,6 +28895,7 @@ void JsEngine::field_selected(Node* field, bool some) {
 void JsEngine::form_was_reset(Node* form) {
     if (!form) return;
     host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        reset_outputs(&br, form);
         if (!br.has_custom_controls) return true;
         JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_form_was_reset"), JS_UNDEF};
         GcFrame gf{rt.gcTop, roots, 2};
@@ -29543,6 +29694,9 @@ void JsEngine::set_http_transport(JsHttpTransport) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
 void JsEngine::set_invalid_handler(InvalidHandler) {}
+void JsEngine::pointer_down(const NodeRef&, const DomPointerEvent&) {}
+NodeRef JsEngine::pointer_target(const NodeRef& hit, const DomPointerEvent&) { return hit; }
+void JsEngine::pointer_up(const DomPointerEvent&) {}
 bool JsEngine::validate_form(Node* form) { return !form || !is_invalid(*form); }
 void JsEngine::set_navigate_handler(NavigateHandler) {}
 void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler) {}

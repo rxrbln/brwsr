@@ -369,6 +369,11 @@ public:
     // The nodes with such listeners, a document stands for its window too; true: window or document of the page has one
     bool blocking_listeners(std::string_view type, std::vector<Node*>& nodes);
     bool dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
+    // Pointer Events 4.1: a pointer is active from here to pointer_up(); that of a touch is captured by its target
+    void pointer_down(const NodeRef& target, const DomPointerEvent& info);
+    // Where the next event of the pointer goes: the element that captured it, else `hit`. Sends got- and lostpointercapture.
+    NodeRef pointer_target(const NodeRef& hit, const DomPointerEvent& info);
+    void pointer_up(const DomPointerEvent& info);
     bool dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info);
     bool dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target = nullptr);
     bool dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info);
