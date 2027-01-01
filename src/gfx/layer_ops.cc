@@ -116,63 +116,6 @@ void drop_shadow(uint8_t* px, int w, int h, const FilterOp& op, float scale) {
     }
 }
 
-float lum(const float* c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; }
-
-void set_lum(const float* c, float l, float* o) {
-    const float d = l - lum(c);
-    for (int k = 0; k < 3; ++k) o[k] = c[k] + d;
-    const float y = lum(o), n = std::min({o[0], o[1], o[2]}), x = std::max({o[0], o[1], o[2]});
-    if (n < 0.0f && y > n) for (int k = 0; k < 3; ++k) o[k] = y + (o[k] - y) * y / (y - n);
-    if (x > 1.0f && x > y) for (int k = 0; k < 3; ++k) o[k] = y + (o[k] - y) * (1.0f - y) / (x - y);
-}
-
-float sat(const float* c) { return std::max({c[0], c[1], c[2]}) - std::min({c[0], c[1], c[2]}); }
-
-void set_sat(const float* c, float s, float* o) {
-    const float mn = std::min({c[0], c[1], c[2]}), d = sat(c);
-    for (int k = 0; k < 3; ++k) o[k] = d > 0.0f ? (c[k] - mn) * s / d : 0.0f;
-}
-
-float blend_channel(float b, float s, BlendMode mode) {
-    switch (mode) {
-    case BlendMode::Multiply:   return b * s;
-    case BlendMode::Screen:     return b + s - b * s;
-    case BlendMode::Overlay:    return blend_channel(s, b, BlendMode::HardLight);
-    case BlendMode::Darken:     return std::min(b, s);
-    case BlendMode::Lighten:    return std::max(b, s);
-    case BlendMode::ColorDodge: return b <= 0.0f ? 0.0f : (s >= 1.0f ? 1.0f : std::min(1.0f, b / (1.0f - s)));
-    case BlendMode::ColorBurn:  return b >= 1.0f ? 1.0f : (s <= 0.0f ? 0.0f : 1.0f - std::min(1.0f, (1.0f - b) / s));
-    case BlendMode::HardLight:  return s <= 0.5f ? b * 2.0f * s : b + (2.0f * s - 1.0f) - b * (2.0f * s - 1.0f);
-    case BlendMode::SoftLight: {
-        if (s <= 0.5f) return b - (1.0f - 2.0f * s) * b * (1.0f - b);
-        const float d = b <= 0.25f ? ((16.0f * b - 12.0f) * b + 4.0f) * b : std::sqrt(b);
-        return b + (2.0f * s - 1.0f) * (d - b);
-    }
-    case BlendMode::Difference: return std::fabs(b - s);
-    case BlendMode::Exclusion:  return b + s - 2.0f * b * s;
-    case BlendMode::Normal:
-    case BlendMode::Hue:
-    case BlendMode::Saturation:
-    case BlendMode::Color:
-    case BlendMode::Luminosity:
-    case BlendMode::PlusLighter:
-        break;
-    }
-    return s;
-}
-
-void blend_color(const float* b, const float* s, BlendMode mode, float* o) {
-    float t[3];
-    switch (mode) {
-    case BlendMode::Hue:        set_sat(s, sat(b), t); set_lum(t, lum(b), o); return;
-    case BlendMode::Saturation: set_sat(b, sat(s), t); set_lum(t, lum(b), o); return;
-    case BlendMode::Color:      set_lum(s, lum(b), o); return;
-    case BlendMode::Luminosity: set_lum(b, lum(s), o); return;
-    default: break;
-    }
-    for (int k = 0; k < 3; ++k) o[k] = blend_channel(b[k], s[k], mode);
-}
-
 } // namespace
 
 float filter_outset(const FilterList& filters) {
@@ -245,26 +188,27 @@ void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float s
     }
 }
 
+gfx::Blend blend_of(BlendMode mode) { return static_cast<gfx::Blend>(static_cast<int>(mode) - static_cast<int>(BlendMode::Multiply)); }
+static_assert(static_cast<int>(BlendMode::Luminosity) - static_cast<int>(BlendMode::Multiply) == static_cast<int>(gfx::Blend::Luminosity));
+
 void blend_row(uint8_t* dst, const uint8_t* src, const uint8_t* cov, int n, BlendMode mode) {
-    constexpr float k255 = 1.0f / 255.0f;
-    for (int i = 0; i < n; ++i, dst += 4, src += 4) {
-        const float c = cov[i] * k255;
-        const float as = src[3] * k255 * c;
-        if (as <= 0.0f && mode != BlendMode::PlusLighter) continue;
-        const float ab = dst[3] * k255;
-        if (mode == BlendMode::PlusLighter) {
-            for (int k = 0; k < 4; ++k) dst[k] = clamp_u8(dst[k] + src[k] * c);
-            continue;
+    constexpr int kPart = 64;
+    uint8_t part[kPart * 4];
+    float top[kPart * 4], below[kPart * 4];
+    for (int x = 0; x < n; x += kPart, dst += kPart * 4, src += kPart * 4, cov += kPart) {
+        const int m = std::min(kPart, n - x);
+        const bool whole = std::all_of(cov, cov + m, [](uint8_t c) { return c == 255; });
+        if (mode == BlendMode::Normal || mode == BlendMode::PlusLighter) {
+            if (!whole) for (int i = 0; i < m * 4; ++i) part[i] = div255_round(static_cast<uint32_t>(src[i]) * cov[i / 4]);
+            gfx::composite(dst, whole ? src : part, dst, m, {mode == BlendMode::Normal ? gfx::Composite::Op::Over : gfx::Composite::Op::Lighter, {}});
+        } else if (whole) {
+            gfx::blend(dst, src, dst, m, blend_of(mode));
+        } else { // some modes make much of a small error of the colour
+            constexpr float k255 = 1.0f / 255.0f;
+            for (int i = 0; i < m * 4; ++i) top[i] = static_cast<float>(src[i] * cov[i / 4]) * (k255 * k255), below[i] = static_cast<float>(dst[i]) * k255;
+            gfx::blend(below, top, below, m, blend_of(mode));
+            for (int i = 0; i < m * 4; ++i) dst[i] = clamp_u8(below[i] * 255.0f);
         }
-        float cs[3], cb[3], o[3];
-        for (int k = 0; k < 3; ++k) {
-            cs[k] = std::min(1.0f, static_cast<float>(src[k]) / src[3]);
-            cb[k] = dst[3] ? std::min(1.0f, static_cast<float>(dst[k]) / dst[3]) : 0.0f;
-        }
-        blend_color(cb, cs, mode, o);
-        for (int k = 0; k < 3; ++k)
-            dst[k] = clamp_u8(255.0f * (as * (1.0f - ab) * cs[k] + ab * (1.0f - as) * cb[k] + as * ab * o[k]));
-        dst[3] = clamp_u8(255.0f * (as + ab - as * ab));
     }
 }
 

@@ -336,7 +336,6 @@ private:
                 const float cnt = static_cast<float>(table.size());
                 switch (kind) {
                 case Kind::Table: {
-                    if (table.size() < 2) return table.empty() ? c : table[0];
                     const float at = c * (cnt - 1.0f);
                     const size_t k = std::min(static_cast<size_t>(at), table.size() - 2);
                     return table[k] + (at - static_cast<float>(k)) * (table[k + 1] - table[k]);
@@ -371,10 +370,21 @@ private:
             fs[static_cast<size_t>(at - std::begin(names))] = std::move(f);
         }
         using Kind = typename Func::Kind;
-        if (std::all_of(fs.begin(), fs.end(), [](const Func& f) { return f.kind == Kind::Identity || f.kind == Kind::Linear; })) {
-            gfx::Matrix m;
-            for (size_t k = 0; k < 4; ++k) if (fs[k].kind == Kind::Linear) m.m[k * 6] = fs[k].slope, m.m[k * 5 + 4] = fs[k].intercept;
-            return add(gfx::Effect::of(m), in);
+        for (Func& f : fs) { // up to two values are a line
+            if (f.kind != Kind::Table || f.table.size() > 2) continue;
+            f.kind = f.table.empty() ? Kind::Identity : Kind::Linear;
+            if (!f.table.empty()) f.slope = f.table.back() - f.table.front(), f.intercept = f.table.front();
+        }
+        const auto any = [&fs](Kind kind) { return std::any_of(fs.begin(), fs.end(), [kind](const Func& f) { return f.kind == kind; }); };
+        if (!any(Kind::Table) && !any(Kind::Discrete)) {
+            gfx::Matrix lines;
+            gfx::Transfer curves;
+            for (size_t k = 0; k < 4; ++k) {
+                const Func& f = fs[k];
+                if (f.kind == Kind::Linear) curves.amplitude[k] = lines.m[k * 6] = f.slope, curves.offset[k] = lines.m[k * 5 + 4] = f.intercept;
+                else if (f.kind == Kind::Gamma) curves.amplitude[k] = f.amplitude, curves.exponent[k] = f.exponent, curves.offset[k] = f.offset;
+            }
+            return add(any(Kind::Gamma) ? gfx::Effect::of(curves) : gfx::Effect::of(lines), in);
         }
         return add_own(1, [fs, n = size()](const float* from, const float*, float* px) {
             for (size_t i = 0; i < n; i += 4) {
@@ -435,14 +445,7 @@ private:
         BlendMode mode = BlendMode::Normal;
         for (const auto& [text, m] : modes) if (ascii_ieq(trim_view(name), text)) mode = m;
         if (mode == BlendMode::Normal) return add(gfx::Effect::of(gfx::Composite{}), in, below);
-        return add_own(2, [mode, n = size()](const float* a, const float* b, float* px) {
-            std::vector<uint8_t> s(n), d(n);
-            std::transform(a, a + n, s.begin(), to_u8);
-            std::transform(b, b + n, d.begin(), to_u8);
-            const std::vector<uint8_t> cov(n / 4u, 255);
-            blend_row(d.data(), s.data(), cov.data(), static_cast<int>(cov.size()), mode);
-            std::transform(d.begin(), d.end(), px, [](uint8_t v) { return static_cast<float>(v) / 255.0f; });
-        }, in, below);
+        return add(gfx::Effect::of(blend_of(mode)), in, below);
     }
 
     std::pair<float, float> number_pair(const Node& n, std::string_view name, float def) const {
