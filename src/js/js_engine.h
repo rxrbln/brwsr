@@ -139,7 +139,8 @@ public:
     using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len, std::string_view mime_type)>;
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
     using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
-    using HitQuery = std::function<Node*(Node* root, float x, float y)>; // what is drawn on top there, in the document of root
+    // What is drawn there in the document of root, from the top; only the first one without `all`
+    using HitQuery = std::function<void(Node* root, float x, float y, bool all, std::vector<Node*>& out)>;
     using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines)>;
     // The lines of a part of a text node, in bytes, as rectangles in the view
     using TextRectsQuery = std::function<bool(Node* text, size_t from, size_t to, std::vector<Rect>& out)>;

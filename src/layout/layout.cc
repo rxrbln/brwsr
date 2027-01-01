@@ -2224,14 +2224,17 @@ struct LayoutCtx {
             for (auto& it : line) {
                 InlinePiece& p = *it.piece;
                 LayoutBox& into = open_parent<OpenBox>(open, nullptr, parent);
+                // An element without content has a place, too
+                const bool empty = it.kind == Kind::Open && &it != &line.back() && (&it + 1)->kind == Kind::Close && (&it + 1)->piece->node == p.node;
                 const float top = p.valign == VerticalAlign::Top ? y : p.valign == VerticalAlign::Bottom ? y + line_h - it.above - it.below : base - p.shift - it.above;
                 if (it.kind == Kind::Open) {
                     open.push_back({&p, nullptr, x});
-                    if (needs_inline_box(*p.style)) {
+                    if (empty || needs_inline_box(*p.style)) {
                         const float margin = p.style->margin.left.is_auto() ? 0.0f : len(p.style->margin.left, containing_w, p.style->font_size);
                         x += margin;
                         open_box(open.back(), true);
                         x -= margin;
+                        if (!any && !needs_inline_box(*p.style)) open.back().box->border_box.h = open.back().box->content_box.h = 0.0f;
                     }
                 } else if (it.kind == Kind::Close) {
                     if (!open.empty()) {
@@ -5355,7 +5358,7 @@ struct LayoutCtx {
             if (!ctx.is_block_content(pst)) return;
             flush();
             const BlockPlace at = place(*pst, nullptr);
-            if (auto b = ctx.layout_pseudo_box(box.node, *pst, at.w, child_ch, at.x, at.top - at.own)) add_block(std::move(b), at);
+            if (auto b = ctx.layout_pseudo_box(box.node, *pst, at.w, child_ch, at.x, at.top - at.own, &floats)) add_block(std::move(b), at);
         }
 
         // Up to the first child: markers and ::before
@@ -5586,7 +5589,9 @@ struct LayoutCtx {
                                                  FloatList* bfc_floats = nullptr) {
         if (pst.display == Display::None || !pst.has_content) return nullptr;
         const bool after = style_of(owner).after_style.get() == &pst;
-        return layout_element(stand_in_for(owner, pst, after, false), containing_w, containing_h, x, y, !is_block_level(pst.display));
+        const Node* made = stand_in_for(owner, pst, after, false);
+        if (bfc_floats) return layout_element_impl(made, containing_w, containing_h, x, y, false, -1.0f, -1.0f, bfc_floats);
+        return layout_element(made, containing_w, containing_h, x, y, !is_block_level(pst.display));
     }
 
     std::unique_ptr<LayoutBox> layout_element_impl(const Node* node, float containing_w, float containing_h, float x, float y,
@@ -6756,21 +6761,31 @@ void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, f
     });
 }
 
-const Node* hit_test_self_runs(const LayoutBox& box, float px, float py) {
+// Takes a hit as the result, or with a list notes it there and goes on to what is below
+using HitList = std::vector<const Node*>;
+const Node* take_hit(const Node* n, HitList* all) {
+    if (!all) return n;
+    if (n && std::find(all->begin(), all->end(), n) == all->end()) all->push_back(n);
+    return nullptr;
+}
+
+const Node* hit_test_self_runs(const LayoutBox& box, float px, float py, HitList* all) {
     if (!box.style.visible || box.style.pointer_events_none) return nullptr;
     for (size_t i = box.inline_runs.size(); i-- > 0;) {
-        if (box.inline_runs[i].rect.contains(px, py)) return box.inline_runs[i].node;
+        if (!box.inline_runs[i].rect.contains(px, py)) continue;
+        if (!all) return box.inline_runs[i].node;
+        for (const Node* n = box.inline_runs[i].node; n && n != box.node; n = n->parent) take_hit(n, all);
     }
     return nullptr;
 }
 
-const Node* hit_test_self_box(const LayoutBox& box, float px, float py) {
+const Node* hit_test_self_box(const LayoutBox& box, float px, float py, HitList* all) {
     if (!box.style.visible || box.style.pointer_events_none) return nullptr;
-    if (box.border_box.contains(px, py)) return box.node;
+    if (box.border_box.contains(px, py)) return take_hit(box.node, all);
     return nullptr;
 }
 
-const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, float py) {
+const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, float py, HitList* all) {
     if (stack_low()) return nullptr;
     const bool pfg = hit_is_flex_or_grid(parent);
     const Node* found = nullptr;
@@ -6784,16 +6799,16 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
         HitClip hc{};
         if (hit_box_clip(*ch, hc, false) && hit_clipped_by(hc, px, py)) return false;
 
-        if (const Node* hit = hit_test_normal_flow_children(*ch, px, py)) { found = hit; return true; }
-        if (const Node* hit = hit_test_self_runs(*ch, px, py)) { found = hit; return true; }
-        if (const Node* hit = hit_test_self_box(*ch, px, py)) { found = hit; return true; }
+        if (const Node* hit = hit_test_normal_flow_children(*ch, px, py, all)) { found = hit; return true; }
+        if (const Node* hit = hit_test_self_runs(*ch, px, py, all)) { found = hit; return true; }
+        if (const Node* hit = hit_test_self_box(*ch, px, py, all)) { found = hit; return true; }
         return false;
     });
     return found;
 }
 
 const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, float sy,
-                        bool in_fixed, bool is_root, PlanePart part = PlanePart::None) {
+                        bool in_fixed, bool is_root, HitList* all, PlanePart part = PlanePart::None) {
     const bool as_plane = part != PlanePart::None;
     if (box.style.visually_hidden || stack_low()) return nullptr;
     const bool enter_fixed = (!in_fixed && is_root && box.style.position == Position::Fixed);
@@ -6809,7 +6824,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             Planar back;
             float x = px, y = py;
             if (!Planar(planes[i].m).invert(back) || !back.map(x, y)) continue;
-            if (const Node* hit = hit_test_sc(*planes[i].box, x, y, sx, sy, in_fixed, is_root && planes[i].box == &box, planes[i].part)) return hit;
+            if (const Node* hit = hit_test_sc(*planes[i].box, x, y, sx, sy, in_fixed, is_root && planes[i].box == &box, all, planes[i].part)) return hit;
         }
         return nullptr;
     }
@@ -6835,7 +6850,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
                              box.style.filters || box.style.isolate;
     if (self_clipped && (!is_root || is_fixed_cb)) return nullptr;
 
-    if (part == PlanePart::Background) return self_clipped ? nullptr : hit_test_self_box(box, px, py);
+    if (part == PlanePart::Background) return self_clipped ? nullptr : hit_test_self_box(box, px, py, all);
     if (!box.children.empty()) {
         std::vector<HitClip> active_clips;
         if (has_self_clip) active_clips.push_back(self_clip);
@@ -6856,15 +6871,15 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             const float ly = l.enter_fixed ? (py - sy) : py;
             const bool lfixed = in_fixed || l.enter_fixed;
             if (l.is_sc) {
-                return hit_test_sc(*l.box, lx, ly, sx, sy, lfixed, false);
+                return hit_test_sc(*l.box, lx, ly, sx, sy, lfixed, false, all);
             }
             // Non-stacking-context positioned element (e.g. position: relative/absolute; z-index: auto):
             // its stacking-context descendants were already hoisted into this SC; test normal flow + self.
             HitClip lc{};
             if (hit_box_clip(*l.box, lc, true) && hit_clipped_by(lc, lx, ly)) return nullptr;
-            if (const Node* hit = hit_test_normal_flow_children(*l.box, lx, ly)) return hit;
-            if (const Node* hit = hit_test_self_runs(*l.box, lx, ly)) return hit;
-            return hit_test_self_box(*l.box, lx, ly);
+            if (const Node* hit = hit_test_normal_flow_children(*l.box, lx, ly, all)) return hit;
+            if (const Node* hit = hit_test_self_runs(*l.box, lx, ly, all)) return hit;
+            return hit_test_self_box(*l.box, lx, ly, all);
         };
 
         // 1. Positive z-index stacking contexts (highest z, latest paint order first)
@@ -6878,8 +6893,8 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
         }
         // 3. Normal-flow descendants & own inline runs (skipped if self overflow clips point)
         if (!self_clipped) {
-            if (const Node* hit = hit_test_normal_flow_children(box, px, py)) return hit;
-            if (const Node* hit = hit_test_self_runs(box, px, py)) return hit;
+            if (const Node* hit = hit_test_normal_flow_children(box, px, py, all)) return hit;
+            if (const Node* hit = hit_test_self_runs(box, px, py, all)) return hit;
         }
         // 4. Negative z-index stacking contexts (highest z e.g. -1 before -2, latest paint order first)
         if (neg_sc.size() > 1) std::stable_sort(neg_sc.begin(), neg_sc.end(), by_z_desc);
@@ -6887,18 +6902,18 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             if (const Node* hit = test_layer(l)) return hit;
         }
     } else if (!self_clipped) {
-        if (const Node* hit = hit_test_self_runs(box, px, py)) return hit;
+        if (const Node* hit = hit_test_self_runs(box, px, py, all)) return hit;
     }
 
     // 5. Own border box (background/border sits behind negative-z children in Appendix E)
-    if (!self_clipped && part != PlanePart::Content) return hit_test_self_box(box, px, py);
+    if (!self_clipped && part != PlanePart::Content) return hit_test_self_box(box, px, py, all);
     return nullptr;
 }
 
 } // namespace
 
-const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll_y) const {
-    return hit_test_sc(*this, px, py, scroll_x, scroll_y, false, true);
+const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll_y, std::vector<const Node*>* all) const {
+    return hit_test_sc(*this, px, py, scroll_x, scroll_y, false, true, all);
 }
 
 // An inline element that shows or contains more than its text gets a box on each of its lines

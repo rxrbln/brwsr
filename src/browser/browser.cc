@@ -1767,14 +1767,24 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!_audio.is_open()) _audio.open(rate, ch);
         if (_audio.is_open()) _audio.queue_f32(pcm, samples);
     });
-    _js.set_hit_query([this](Node* root, float x, float y) -> Node* {
+    _js.set_hit_query([this](Node* root, float x, float y, bool all, std::vector<Node*>& out) {
         flush_layout();
-        if (!_doc || root == _doc->root.get() || root->owner_doc == _doc.get()) return hit_node(x + _scroll_x, y + _scroll_y);
-        flush_iframe_layout_if_dirty(root);
-        for (const auto& kv : _iframes)
-            if (kv.second.doc_keepalive.get() == root->owner_doc && kv.second.layout)
-                return const_cast<Node*>(kv.second.layout->hit_test(x, y + kv.second.scroll_y, 0.0f, kv.second.scroll_y));
-        return nullptr;
+        const LayoutBox* layout = _layout.get();
+        float sx = _scroll_x, sy = _scroll_y;
+        if (_doc && root != _doc->root.get() && root->owner_doc != _doc.get()) {
+            flush_iframe_layout_if_dirty(root);
+            layout = nullptr;
+            sx = 0.0f;
+            for (const auto& kv : _iframes) {
+                if (kv.second.doc_keepalive.get() != root->owner_doc) continue;
+                layout = kv.second.layout.get();
+                sy = kv.second.scroll_y;
+            }
+        }
+        if (!layout) return;
+        std::vector<const Node*> hits;
+        if (const Node* top = layout->hit_test(x + sx, y + sy, sx, sy, all ? &hits : nullptr)) hits.push_back(top);
+        for (const Node* n : hits) out.push_back(const_cast<Node*>(n));
     });
     _js.set_text_rects_query([this](Node* n, size_t from, size_t to, std::vector<Rect>& out) {
         if (!n->connected) return false;

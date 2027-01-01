@@ -97,7 +97,8 @@ struct LayoutBox {
     std::unique_ptr<std::pair<std::vector<float>, std::vector<float>>> grid_tracks; // used columns and rows of a grid
     std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
 
-    const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f) const;
+    // The element drawn on top; with `all` every one there from the top to the bottom, and no result
+    const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f, std::vector<const Node*>* all = nullptr) const;
     const LayoutBox* find_box(const Node* target) const;
     void attach_fill_images(const ImageCache& images);
     // Where the content is, also outside of the box; no more than the inner edge at the top

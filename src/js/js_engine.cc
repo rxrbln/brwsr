@@ -12878,15 +12878,13 @@ R"JS(
     }
     Document.prototype.elementFromPoint = function(x, y) {
       if (typeof _H.__brwsr_elements_from_point === 'function') {
-        const hit = _H.__brwsr_elements_from_point(this, +x, +y, true);
-        if (hit) return hit;
+        return _H.__brwsr_elements_from_point(this, +x, +y, true);
       }
       return this.body || this.documentElement || null;
     };
     Document.prototype.elementsFromPoint = function(x, y) {
       if (typeof _H.__brwsr_elements_from_point === 'function') {
-        const list = _H.__brwsr_elements_from_point(this, +x, +y, false);
-        if (Array.isArray(list)) return list;
+        return _H.__brwsr_elements_from_point(this, +x, +y, false) || [];
       }
       const out = [];
       if (this.body) out.push(this.body);
@@ -23419,19 +23417,24 @@ void init_dom_bindings(DomBridge* b) {
         std::vector<Node*> hits;
         const bool drawn = br->hit_query && *br->hit_query;
         if (drawn) {
-            Node* n = nullptr;
-            with_layout_grace(*r, *br, [&] { return (n = (*br->hit_query)(root, static_cast<float>(x), static_cast<float>(y))) != nullptr; });
-            // The element of this tree that has it: the host for what is in a shadow tree
-            while (n) {
-                Node* top = n;
-                while (top->parent) top = top->parent;
-                if (top == root && n->is_element()) break;
-                n = n->parent ? n->parent : n->shadow_host;
+            std::vector<Node*> found;
+            with_layout_grace(*r, *br, [&] {
+                (*br->hit_query)(root, static_cast<float>(x), static_cast<float>(y), !single, found);
+                return !found.empty();
+            });
+            for (Node* n : found) {
+                // The element of this tree that has it: the host for what is in a shadow tree
+                while (n) {
+                    Node* top = n;
+                    while (top->parent) top = top->parent;
+                    if (top == root && n->is_element()) break;
+                    n = n->parent ? n->parent : n->shadow_host;
+                }
+                if (n && std::find(hits.begin(), hits.end(), n) == hits.end()) hits.push_back(n);
             }
-            if (n) hits.push_back(n);
         }
-        // Those below it come by their rectangles
-        if ((!drawn || !single) && br->layout_rect_query && *br->layout_rect_query) {
+        // Without a layout by the rectangles
+        if (!drawn && br->layout_rect_query && *br->layout_rect_query) {
             auto skip_tag = [](const std::string& t) -> bool {
                 return t == "head" || t == "script" || t == "style" || t == "meta" ||
                        t == "link" || t == "title" || t == "template" || t == "noscript";
@@ -23452,7 +23455,7 @@ void init_dom_bindings(DomBridge* b) {
                     rw > 0.0f && rh > 0.0f &&
                     x >= static_cast<double>(rx) && x <= static_cast<double>(rx + rw) &&
                     y >= static_cast<double>(ry) && y <= static_cast<double>(ry + rh)) {
-                    if (hits.empty() || cur != hits[0]) hits.push_back(cur);
+                    hits.push_back(cur);
                     if (single) break;
                 }
             }
