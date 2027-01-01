@@ -897,6 +897,8 @@ struct ComputedStyle {
     std::shared_ptr<ComputedStyle> backdrop_style; // of an element in the top layer
     std::shared_ptr<ComputedStyle> file_button_style; // of an <input type=file>
 
+    bool field_by_content = false; // field-sizing: content
+    bool hide_empty_cells = false; // empty-cells: hide
     enum class Resize : uint8_t { None, Both, Horizontal, Vertical, Inline, Block } resize = Resize::None;
     ScrollbarWidth scrollbar_width = ScrollbarWidth::Auto;
     std::shared_ptr<const ScrollbarColors> scrollbar_colors; // null: auto

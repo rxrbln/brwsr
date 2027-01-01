@@ -184,6 +184,8 @@ constexpr Grammar kGrammars[] = {
     {"counter-reset", "none | [<ident> <integer>?]+"},
     {"counter-set", "none | [<ident> <integer>?]+"},
     {"direction", "ltr | rtl"},
+    {"empty-cells", "show | hide"},
+    {"field-sizing", "fixed | content"},
     {"filter", "<@filters>"},
     {"flex", "none | [<number 0> <number 0>?] || <flex-basis>"},
     {"flex-basis", "<@size> | content"},

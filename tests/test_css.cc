@@ -1891,6 +1891,29 @@ void test_flex_baselines() {
     }
 }
 
+void test_field_sizing() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}section{float:left;width:300px;height:100px}input,textarea{font:16px/20px Arial;field-sizing:content;padding:2px;border:1px solid;margin:0;box-sizing:content-box}</style>
+        <section><input value="hello world"></section><section><input></section><section><input placeholder="place"></section><section><input placeholder="a long placeholder" value=x></section><section><input value="hello" style="width:100px"></section>
+        <section><textarea>one
+two three
+four</textarea></section><section><textarea rows=5 cols=10></textarea></section><section><textarea style="width:60px">one two three four five</textarea></section>
+        <section style="width:80px"><textarea style="max-width:100%;box-sizing:border-box">one two three four five</textarea></section>
+        <section><textarea style="min-height:50px;max-height:60px">1
+2
+3
+4
+5</textarea></section><section><input value="hello" style="min-width:80px"></section>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    const char* sizes = "[...document.querySelectorAll('input,textarea')].map(e=>e.offsetWidth+' '+e.offsetHeight).join()";
+    CHECK(b.js_engine().eval(sizes, &out, &err));
+    CHECK(out == "82 26,7 26,44 26,14 26,106 26,72 66,7 26,66 66,80 66,15 66,86 26");
+    if (!out.starts_with("82 26,7 26,44 26,14 26,106 26,72 66,7 26,66 66,80 66,15 66,86 26")) std::fprintf(stderr, "fields: %s\n", out.c_str());
+    CHECK(b.js_engine().eval("(()=>{const i=document.querySelectorAll('input')[1],t=document.querySelector('textarea');i.value='hello world';t.value='a\\nb';return [i.offsetWidth,t.offsetHeight]+''})()", &out, &err));
+    CHECK(out == "82,46");
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9549,6 +9572,7 @@ void run_css_tests() {
     test_counter_scopes_and_quotes();
     test_scroll_snap();
     test_hyphens();
+    test_field_sizing();
     test_flex_baselines();
     test_resize();
     test_scrollbar_and_background_values();

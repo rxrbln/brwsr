@@ -965,7 +965,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     const bool control = st.native_frame && box.node && !lines && st.border_top > 0.0f;
     const CornerRadii radii = control ? CornerRadii::uniform(is_push_button(*box.node) ? 3.0f : 1.5f) : st.resolve_border_radii(bb.w, bb.h);
 
-    if (st.visible && part != PlanePart::Content) {
+    const bool blank = st.hide_empty_cells && st.display == Display::TableCell && !st.border_collapse && box.children.empty() && box.inline_runs.empty(); // CSS 2.1 17.6.1.1
+    if (st.visible && !blank && part != PlanePart::Content) {
         // 1. Outset box shadows, the first on top; nothing of them is seen through the box
         const bool covered = &box != canvas_background && st.background.a == 255 && op >= 1.0f && !st.bg;
         for (auto sh = st.shadows.rbegin(); sh != st.shadows.rend(); ++sh) {

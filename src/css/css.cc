@@ -2990,7 +2990,10 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "display") return PropId::Display;
         if (p == "direction") return PropId::Direction;
         return PropId::Unknown;
+    case 'e':
+        return p == "empty-cells" ? PropId::EmptyCells : PropId::Unknown;
     case 'f':
+        if (p == "field-sizing") return PropId::FieldSizing;
         if (p == "font-size") return PropId::FontSize;
         if (p == "font-weight") return PropId::FontWeight;
         if (p == "font-family") return PropId::FontFamily;

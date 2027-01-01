@@ -1780,6 +1780,13 @@ struct LayoutCtx {
         below = std::max(below, e.below);
     }
 
+    // CSS Forms: field-sizing: content, with room for the caret
+    float field_content_width(const Node* field, const ComputedStyle& st) const {
+        ComputedStyle left = st;
+        left.text_align = TextAlign::Left;
+        return std::max(1.0f, std::ceil(FieldText(*field, left, fonts, 1e6f).widest() * 64.0f) / 64.0f);
+    }
+
     // First or last baseline of the lines in a box
     bool find_baseline(const LayoutBox& b, bool last, float& y) const {
         // CSS Flexbox 8.5, Grid 10.6: there is always one with an item, the same as first and as last one
@@ -3497,10 +3504,12 @@ struct LayoutCtx {
             }
             if (node->tag == "select") {
                 float w = 0.0f;
-                for (const std::string& label : node->option_labels()) w = std::max(w, measure_text_spaced(label, st));
+                const std::vector<std::string> labels = st.field_by_content && node->list_rows() == 0 ? std::vector{node->selected_option_label()} : node->option_labels();
+                for (const std::string& label : labels) w = std::max(w, measure_text_spaced(label, st));
                 w = std::ceil(w);
                 return clamp_intrinsic_w(node, st, w + select_room(node, st) + pad, pad, max_w, unconstrained, depth > 0);
             }
+            if (st.field_by_content) return clamp_intrinsic_w(node, st, field_content_width(node, st) + pad, pad, max_w, unconstrained, depth > 0);
             float cols = 20.0f;
             const bool sized = !(ascii_ieq(type, "number") || ascii_ieq(type, "date") || ascii_ieq(type, "time") || ascii_ieq(type, "month") || ascii_ieq(type, "week") || ascii_ieq(type, "datetime-local"));
             if (sized && (!parse_float(node->attr("size"), cols) || cols < 1.0f)) cols = 20.0f;
@@ -3509,6 +3518,7 @@ struct LayoutCtx {
             return clamp_intrinsic_w(node, st, std::ceil((std::floor(cols) - 1.0f) * average_character(st) + most) + pad, pad, max_w, unconstrained, depth > 0);
         }
         if (node->is_element() && node->tag == "textarea") {
+            if (st.field_by_content) return clamp_intrinsic_w(node, st, field_content_width(node, st) + pad, pad, max_w, unconstrained, depth > 0);
             float cols = 20.0f;
             if (!parse_float(node->attr("cols"), cols) || cols < 1.0f) cols = 20.0f;
             return clamp_intrinsic_w(node, st, std::ceil(std::floor(cols) * average_character(st)) + pad, pad, max_w, unconstrained, depth > 0);
@@ -6952,7 +6962,7 @@ struct LayoutCtx {
         } else if (node->is_element() && !has_flow && (node->tag == "input" || node->tag == "textarea" || node->tag == "select")) {
             [&]() NOINLINE_LAMBDA {
             if (node->tag == "select") {
-                const int rows = node->list_rows();
+                int rows = node->list_rows();
                 const bool menu = rows == 0 && !st.appearance_none;
                 const float lh = menu || rows > 0 ? normal_line_height(metrics_of(st)) : line_height_of(st);
                 const float row_h = rows > 0 ? lh + 1.0f : lh;
@@ -6960,6 +6970,7 @@ struct LayoutCtx {
                 std::vector<std::string> labels;
                 if (rows > 0) labels = node->option_labels();
                 else labels.push_back(node->selected_option_label());
+                if (rows > 0 && st.field_by_content) rows = std::max(1, static_cast<int>(labels.size()));
                 if (rows > 0 && labels.size() > static_cast<size_t>(rows)) labels.resize(static_cast<size_t>(rows));
                 float label_y = content_y + (menu ? 1.0f : 0.0f);
                 for (std::string& label : labels) {
@@ -7022,7 +7033,7 @@ struct LayoutCtx {
                 // HTML 4.10.11: as high as its rows, whatever it contains
                 float rows = area ? 2.0f : 1.0f;
                 if (area && (!parse_float(node->attr("rows"), rows) || rows < 1.0f)) rows = 2.0f;
-                box->content_box.h = line_height_of(st) * std::floor(rows);
+                box->content_box.h = area && st.field_by_content ? field.line_h * static_cast<float>(field.lines.size()) : line_height_of(st) * std::floor(rows);
                 if (area) lines_h = field.line_h * static_cast<float>(field.lines.size());
             }
             }();

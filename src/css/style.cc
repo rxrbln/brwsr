@@ -2158,6 +2158,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ScrollbarColor: inherit(&S::scrollbar_colors); break;
     case PropId::ScrollbarGutter: reset(&S::scrollbar_gutter); break;
     case PropId::Resize: reset(&S::resize); break;
+    case PropId::FieldSizing: reset(&S::field_by_content); break;
+    case PropId::EmptyCells: inherit(&S::hide_empty_cells); break;
     case PropId::ScrollBehavior: {
         ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
         s.smooth = reset_src.scroll && reset_src.scroll->smooth;
@@ -4871,6 +4873,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "all")) st.column_span_all = true;
         else if (ascii_ieq(val, "none")) st.column_span_all = false;
         break;
+    case PropId::FieldSizing: st.field_by_content = ascii_ieq(val, "content"); break;
+    case PropId::EmptyCells: st.hide_empty_cells = ascii_ieq(val, "hide"); break;
     case PropId::Resize: {
         const auto* name = std::find_if(std::begin(kResizeNames), std::end(kResizeNames), [&](std::string_view n) { return ascii_ieq(n, val); });
         if (name != std::end(kResizeNames)) st.resize = static_cast<ComputedStyle::Resize>(name - std::begin(kResizeNames));
@@ -6930,6 +6934,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.hyphens = from.hyphens;
     st.hyphen = from.hyphen;
     st.scrollbar_colors = from.scrollbar_colors;
+    st.hide_empty_cells = from.hide_empty_cells;
 }
 
 std::string color_scheme_text(std::string_view val) {
@@ -7744,6 +7749,7 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.scrollbar_colors = from.scrollbar_colors;
     to.scrollbar_gutter = from.scrollbar_gutter;
     to.resize = from.resize;
+    to.hide_empty_cells = from.hide_empty_cells;
     to.border_image = from.border_image;
     for (const BorderSide& side : kBorderSides) {
         to.*side.color = from.*side.color;
