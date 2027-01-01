@@ -554,6 +554,38 @@ xml=a)";
     CHECK(res == "4,3,3||0");
 }
 
+// Scopes of on<type> attributes and onerror; the values are those of Chromium
+void test_event_handler_scopes() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html(R"HTML(<!doctype html><title>doc</title><body onerror="R.push('body', typeof source, lineno > 0, error && error.message.slice(0, 6), typeof title, String(event).slice(0, 12)); return true"><form id=f name=fo title=form><input id=i name=nm onclick="R.push(typeof nm, type, this === i, form === f, URL === document.URL, typeof forms, event.type, typeof after, typeof remove)"><input name=title2><button type=button id=b2 onclick="R.push(title2.name, name, title, action === f.action, typeof elements)"></button></form><div id=d title=T onclick="title = 'x'; own = 5; var loc = 6; R.push(title, id, tagName, typeof loc)"></div><link id=l rel=x media=print onload="media = 'all'; return false"><p id=p onclick="'use strict'; R.push(this === undefined, arguments.length)"></p><div id=bad onclick="}); R.push('broken'); (function(){"></div>
+<script>var R = [];
+i.dispatchEvent(new Event('click')); d.dispatchEvent(new Event('click')); b2.dispatchEvent(new Event('click')); R.push(d.title, window.title, window.own, window.loc);
+{ const e = new Event('load', { cancelable: true }); R.push(l.dispatchEvent(e), l.media); p.dispatchEvent(new Event('click')); }
+R.push(d.onclick.name, d.onclick.length, d.onclick.toString().replace(/\n/g, '~'), document.body.onerror === window.onerror, window.onerror.length, d.onclick === d.onclick);
+{ const say = (e) => { e.preventDefault(); }; window.addEventListener('error', say); R.push(bad.onclick); bad.dispatchEvent(new Event('click')); window.removeEventListener('error', say); }
+R.push('|'); window.dispatchEvent(new ErrorEvent('error', { message: 'made', lineno: 3, error: new Error('mine'), cancelable: true }));
+R.push('|'); for (const C of [Element, Document, DocumentFragment, CharacterData, DocumentType]) R.push(Object.keys(C.prototype[Symbol.unscopables]).filter(k => /^(after|append|before|prepend|remove|replace.*|slot)$/.test(k)).sort().join('+'));
+R.push('|', typeof Notification, typeof navigator.geolocation.getCurrentPosition, 'geolocation' in navigator);
+{ const old = window.onerror; window.onerror = (m, s, l, c, e) => { R.push('on', m, e.message); return true; }; setTimeout(() => { setTimeout(() => { window.onerror = null; document.body.onerror = old; throw new Error('second'); }, 0); setTimeout(() => { navigator.permissions.query({ name: 'nonsense' }).catch((e) => { R.push(e.name); window.DONE = 1; }); }, 20); throw new Error('first'); }, 0); }
+</script>
+)HTML", brwsr::Url::parse("https://example.com/")));
+    std::string res, err;
+    for (int i = 0; i < 400 && (!b.js_engine().eval("String(window.DONE)", &res, &err) || res != "1"); ++i) {
+        b.js_engine().tick_timers(4.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(b.js_engine().eval("R.join(' ').replace(/ +/g, ' ').replace(/ \\| /g, '\\n|\\n')", &res, &err));
+    const std::string want = R"(object text true true true object click undefined undefined x d DIV number title2 true object x 5 false all false 1 onclick 1 function onclick(event) {~title = 'x'; own = 5; var loc = 6; R.push(title, id, tagName, typeof loc)~} true 5 true body string true Failed string Uncaught Syn
+|
+body string true mine string made
+|
+after+append+before+prepend+remove+replaceChildren+replaceWith+slot append+prepend+replaceChildren append+prepend+replaceChildren after+before+remove+replaceWith after+before+remove+replaceWith
+|
+function function true on Uncaught Error: first first body string true second string Uncaught Err TypeError)";
+    if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+    CHECK(res == want);
+}
+
 // HTML 4.13.5 and 4.13.7; the values are those of Chromium
 void test_element_internals() {
     brwsr::Browser b(400, 300, true);
@@ -678,4 +710,5 @@ void run_web_api_tests() {
     test_element_internals();
     test_script_clicks();
     test_xml_http_request();
+    test_event_handler_scopes();
 }

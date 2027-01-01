@@ -3438,6 +3438,20 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     run_guarded(rt, *br, [&] { publish_uncaught_error(rt, br, err_val); });
 }
 
+JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::string& code);
+
+// onerror of a window takes the parts of an ErrorEvent and answers true when the error is handled (HTML 8.1.8.1)
+JSVal call_onerror(JSRuntime& rt, JSVal fn, JSVal window, JSObject* ev) {
+    JSVal args[7] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, fn, fromPtr(TAG_OBJ, ev)};
+    GcFrame gf{rt.gcTop, args, 7};
+    rt.gcTop = &gf;
+    u32 n = 0;
+    for (const char* part : {"message", "filename", "lineno", "colno", "error"}) args[n++] = rt.getObjProp(ev, rt.internProp(part));
+    JSVal ret = rt.call(args[5], window, args, 5);
+    rt.gcTop = gf.prev;
+    return ret;
+}
+
 // script_message: of a <script> whose error the page may not read; empty if it may, the console has it already
 void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message) {
     const bool muted = script_message && *script_message;
@@ -3489,16 +3503,14 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     JSVal onerr = isTag(rt.globalThisVal, TAG_OBJ)
         ? rt.getObjProp(asPtr<JSObject>(rt.globalThisVal), rt.internProp("onerror"))
         : JS_UNDEF;
-    if (isTag(onerr, TAG_FUNC)) {
+    Node* body = br->doc && !isTag(onerr, TAG_FUNC) ? br->doc->body() : nullptr;
+    const bool in_markup = body && body->has_attr("onerror");
+    if (isTag(onerr, TAG_FUNC) || in_markup) {
         ErrFrame ef;
         rt.pushErrFrame(ef);
         if (setjmp(ef.env) == 0) {
-            JSVal args[6] = { roots[1], JS_UNDEF, fromNum(0.0), fromNum(0.0), roots[0], onerr };
-            GcFrame gf2{rt.gcTop, args, 6};
-            rt.gcTop = &gf2;
-            args[1] = fromPtr(TAG_STR, rt.newString(source));
-            rt.call(args[5], rt.globalThisVal, args, 5);
-            rt.gcTop = gf2.prev;
+            if (in_markup) onerr = inline_handler(br, body, "onerror", std::string(body->attr("onerror")));
+            if (isTag(onerr, TAG_FUNC) && call_onerror(rt, onerr, rt.globalThisVal, ev) == JS_TRUE) rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_TRUE);
             rt.errTop = ef.prev;
         } else {
             rt.errTop = ef.prev;
@@ -3637,30 +3649,51 @@ std::vector<std::string> free_names(const Parser& parser) {
     return names;
 }
 
-// With `frame`, evaluates to function(window) that returns the handler: its names are read from that
-// window at each call, and what it assigned goes back there.
-JSProto* compile_inline_handler(DomBridge* b, const std::string& code, bool frame) {
-    const std::string key = (frame ? 'f' : 'p') + code;
+// on... attributes of <body> that belong to the window (_bodyWindowEvents in the prelude); all others are its own
+bool is_body_window_event(std::string_view type) {
+    static const std::unordered_set<std::string_view> kTypes = {
+        "blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange",
+        "message", "messageerror", "offline", "online", "pagehide", "pageshow", "popstate", "rejectionhandled", "storage", "unhandledrejection", "unload"};
+    return kTypes.contains(type);
+}
+
+// What the source of an on<type> attribute is compiled for
+struct HandlerShape {
+    bool frame = false;   // the names are read from the window of a frame at each call, and what it assigned goes back there
+    bool form = false;    // the element has a form owner
+    bool on_error = false; // onerror of a window: five arguments
+};
+
+// Evaluates to function(window, document, form, element) that returns the handler. Its names are searched in the
+// element, its form and its document, and then in the window (HTML 8.1.8.1, "get the current value of the event handler").
+JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std::string& code, HandlerShape shape) {
+    std::string key = type;
+    for (bool flag : {shape.frame, shape.form, shape.on_error}) key += flag ? '1' : '0';
+    key += code;
     if (auto it = b->inline_protos.find(key); it != b->inline_protos.end()) return it->second;
     JSRuntime* rt = b->rt;
-    std::string wrapped = "(function(event){\n" + code + "\n})";
-    Parser parser(wrapped, rt);
+    const std::string handler = "function " + type + (shape.on_error ? "(event, source, lineno, colno, error) {\n" : "(event) {\n") + code + "\n}";
+    std::string wrapped = "(" + handler + ")";
+    Parser parser(wrapped, rt); // the source alone must be a function body
     Ast* prog = parser.parseProgram();
     if (prog->list.size() != 1 || prog->list[0]->kind != AstKind::ExprStmt || !prog->list[0]->a ||
         prog->list[0]->a->kind != AstKind::Func)
         rt->throwSyntaxError("Event handler is not a function body");
-    std::unique_ptr<Parser> frame_parser;
-    if (frame) {
+    const std::string scoped = std::string("with(__brwsr_d)") + (shape.form ? "with(__brwsr_f)" : "") + "with(__brwsr_e)return " + handler;
+    std::string body = scoped;
+    if (shape.frame) {
         const std::vector<std::string> names = free_names(parser);
-        std::string head = "(function(__brwsr_w){return function(event){\nvar __brwsr_o={}", tail;
+        std::string head = "return function(event){\nvar __brwsr_o={}", tail;
         for (const std::string& nm : names) {
+            if (nm == type) continue;
             head += "," + nm + "=__brwsr_o." + nm + "=__brwsr_w." + nm;
             tail += "if(" + nm + "!==__brwsr_o." + nm + ")__brwsr_w." + nm + "=" + nm + ";";
         }
-        wrapped = head + ";\ntry{return " + wrapped + ".apply(this,arguments)}finally{" + tail + "}}})";
-        frame_parser = std::make_unique<Parser>(wrapped, rt);
-        prog = frame_parser->parseProgram();
+        body = head + ";\ntry{return (function(){" + scoped + "})().apply(this,arguments)}finally{" + tail + "}}";
     }
+    wrapped = "(function(__brwsr_w,__brwsr_d,__brwsr_f,__brwsr_e){" + body + "})";
+    Parser scope_parser(wrapped, rt);
+    prog = scope_parser.parseProgram();
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(prog, true);
     b->inline_protos.emplace(key, p);
@@ -3692,10 +3725,11 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
     JSRuntime* rt = b->rt;
     const Document* doc = n->owner_doc;
     const bool frame = doc && doc != b->doc;
+    if (!std::all_of(attr.begin(), attr.end(), [](char c) { return c >= 'a' && c <= 'z'; })) return JS_NULL; // no event handler has such a name
     if (frame && (!doc->sandbox.allows("allow-scripts") || !doc->root || !b->iframe_root_to_el.count(doc->root->id))) return JS_NULL;
-    JSVal roots[4] = { wrap_node(b, n), JS_UNDEF, JS_UNDEF, JS_UNDEF }; // wrapper, {attr: [code, fn, doc]}, entry, window
+    JSVal roots[7] = { wrap_node(b, n), JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF }; // wrapper, {attr: [code, fn, doc]}, entry, and the scopes
     if (!isTag(roots[0], TAG_OBJ)) return JS_UNDEF;
-    GcFrame gf{rt->gcTop, roots, 4};
+    GcFrame gf{rt->gcTop, roots, 7};
     rt->gcTop = &gf;
     const u32 pid = rt->internProp(attr);
     roots[1] = rt->getObjProp(asPtr<JSObject>(roots[0]), b->pid_inline);
@@ -3712,11 +3746,19 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
             if (isTag(roots[3], TAG_OBJ)) roots[3] = rt->getProp(roots[3], rt->internProp("defaultView"));
             if (!isTag(roots[3], TAG_OBJ)) { rt->gcTop = gf.prev; return JS_NULL; }
         }
-        JSProto* p = compile_inline_handler(b, code, frame);
+        HandlerShape shape;
+        shape.frame = frame;
+        shape.on_error = attr == "onerror" && (n->tag == "body" || n->tag == "frameset");
+        Node* form = form_owner(n);
+        shape.form = form != nullptr;
+        roots[4] = frame ? wrap_node(b, doc->root.get()) : fromPtr(TAG_OBJ, b->doc_obj);
+        if (form) roots[5] = wrap_node(b, form);
+        roots[6] = roots[0];
+        JSProto* p = compile_inline_handler(b, attr, code, shape);
         roots[2] = fromPtr(TAG_ARR, rt->newArray(0));
         rt->arrAppend(asPtr<JSArray>(roots[2]), fromPtr(TAG_STR, rt->newString(code)));
         JSVal fn = rt->runFunc(rt->newClosure(p), rt->globalThisVal, nullptr, 0);
-        if (frame) fn = rt->call(fn, JS_UNDEF, &roots[3], 1);
+        fn = rt->call(fn, JS_UNDEF, &roots[3], 4);
         rt->arrAppend(asPtr<JSArray>(roots[2]), fn);
         rt->arrAppend(asPtr<JSArray>(roots[2]), doc_key);
         rt->setObjProp(asPtr<JSObject>(roots[1]), pid, roots[2]);
@@ -3727,14 +3769,6 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
 }
 
 bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles);
-
-// on... attributes of <body> that belong to the window (_bodyWindowEvents in the prelude); all others are its own
-bool is_body_window_event(std::string_view type) {
-    static const std::unordered_set<std::string_view> kTypes = {
-        "blur", "error", "focus", "load", "resize", "scroll", "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange",
-        "message", "messageerror", "offline", "online", "pagehide", "pageshow", "popstate", "rejectionhandled", "storage", "unhandledrejection", "unload"};
-    return kTypes.contains(type);
-}
 
 [[gnu::noinline]] bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles) {
     if (!b || !b->rt || b->detached || !isTag(ev_val, TAG_OBJ)) return false;
@@ -4166,8 +4200,9 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                 local_roots[2] = isTag(idl_fn, TAG_FUNC) ? idl_fn
                     : inline_handler(b, attr_node, on_attr_name, attr_code);
                 if (isTag(local_roots[2], TAG_FUNC)) {
-                    JSVal ret = rt->call(local_roots[2], this_val, &roots[0], 1);
-                    if (ret == JS_FALSE && !passive && ev_type != "error" && ev_type != "beforeunload" &&
+                    const bool is_report = nid == kWinNodeId && ev_type == "error" && rt->getObjProp(ev, rt->internProp("lineno")) != JS_UNDEF;
+                    JSVal ret = is_report ? call_onerror(*rt, local_roots[2], this_val, ev) : rt->call(local_roots[2], this_val, &roots[0], 1);
+                    if (ret == (is_report ? JS_TRUE : JS_FALSE) && !passive && (is_report || nid != kWinNodeId || ev_type != "error") && ev_type != "beforeunload" &&
                         isTruthy(rt->getObjProp(ev, b->pid_ev_cancelable)))
                         rt->setObjProp(ev, b->pid_ev_defaultPrevented, JS_TRUE);
                     handled = true;
@@ -9847,7 +9882,79 @@ R"JS(
   const _navLanguages = Object.freeze(['en-US', 'en']);
   const _navPlugins = [];
   const _navMimeTypes = [];
-  const _navPermissions = { query() { return Promise.resolve({ state: 'granted', addEventListener() {}, removeEventListener() {} }); } };
+  // Nobody is asked: what the browser can not do is denied
+  const _permissionStates = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', 'persistent-storage': 'denied', 'window-management': 'denied' };
+  for (const name of ['camera', 'microphone', 'clipboard-read', 'clipboard-write', 'storage-access', 'screen-wake-lock', 'background-sync', 'accelerometer', 'gyroscope', 'magnetometer'])
+    _permissionStates[name] = 'granted';
+  class PermissionStatus extends G.EventTarget {
+    constructor(name, state) {
+      if (!name || !name[_make]) throw new TypeError('Illegal constructor');
+      super();
+      Object.defineProperties(this, { name: { value: name[_make], enumerable: true }, state: { value: state, enumerable: true }, onchange: { value: null, writable: true, enumerable: true } });
+    }
+  }
+  const _make = Symbol('make');
+  class Permissions {
+    constructor(key) { if (key !== _make) throw new TypeError('Illegal constructor'); }
+    query(descriptor) {
+      return new Promise((resolve) => {
+        const name = String(descriptor.name);
+        if (!Object.hasOwn(_permissionStates, name)) throw new TypeError("Failed to execute 'query' on 'Permissions': The provided value '" + name + "' is not a valid enum value of type PermissionName.");
+        resolve(new PermissionStatus({ [_make]: name }, _permissionStates[name]));
+      });
+    }
+  }
+  G.Permissions = Permissions; G.PermissionStatus = PermissionStatus;
+  const _navPermissions = new Permissions(_make);
+  class Notification extends G.EventTarget {
+    constructor(title, options) {
+      if (!arguments.length) throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present.");
+      super();
+      const o = options || {};
+      this.title = String(title);
+      for (const k of ['body', 'tag', 'icon', 'badge', 'lang']) this[k] = o[k] === undefined ? '' : String(o[k]);
+      this.dir = o.dir === undefined ? 'auto' : String(o.dir);
+      this.data = o.data === undefined ? null : G.structuredClone(o.data);
+      this.silent = o.silent === undefined || o.silent === null ? null : !!o.silent;
+      this.requireInteraction = !!o.requireInteraction;
+      this.onclick = this.onshow = this.onerror = this.onclose = null;
+      _sys.setTimeout(() => { // without permission
+        const ev = new G.Event('error');
+        if (typeof this.onerror === 'function') this.onerror(ev);
+        this.dispatchEvent(ev);
+      }, 0);
+    }
+    close() {}
+    static get permission() { return _permissionStates.notifications; }
+    static get maxActions() { return 2; }
+    static requestPermission(done) {
+      const state = _permissionStates.notifications;
+      if (typeof done === 'function') _sys.setTimeout(() => done(state), 0);
+      return Promise.resolve(state);
+    }
+  }
+  G.Notification = Notification;
+  class GeolocationPositionError {
+    constructor(key) {
+      if (key !== _make) throw new TypeError('Illegal constructor');
+      this.code = 1; this.message = 'User denied Geolocation';
+    }
+  }
+  ['PERMISSION_DENIED', 'POSITION_UNAVAILABLE', 'TIMEOUT'].forEach((name, i) => {
+    for (const o of [GeolocationPositionError, GeolocationPositionError.prototype]) Object.defineProperty(o, name, { value: i + 1, enumerable: true });
+  });
+  let _watches = 0;
+  class Geolocation {
+    constructor(key) { if (key !== _make) throw new TypeError('Illegal constructor'); }
+    getCurrentPosition(done, failed) {
+      if (typeof done !== 'function') throw new TypeError("Failed to execute 'getCurrentPosition' on 'Geolocation': parameter 1 is not a function.");
+      if (typeof failed === 'function') _sys.setTimeout(() => failed(new GeolocationPositionError(_make)), 0);
+    }
+    watchPosition(done, failed) { this.getCurrentPosition(done, failed); return ++_watches; }
+    clearWatch() {}
+  }
+  G.Geolocation = Geolocation; G.GeolocationPositionError = GeolocationPositionError;
+  const _navGeolocation = new Geolocation(_make);
   // Like Chrome, the version decides the order of the brands and the made-up one among them
   const _uaBrands = (major) => {
     const chars = ' (:-./);=?_', order = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]][major % 6];
@@ -9884,6 +9991,7 @@ R"JS(
     mimeTypes: { get() { return _navMimeTypes; }, enumerable: true, configurable: true },
     clipboard: { get() { return _clipboardObj; }, enumerable: true, configurable: true },
     permissions: { get() { return _navPermissions; }, enumerable: true, configurable: true },
+    geolocation: { get() { return _navGeolocation; }, enumerable: true, configurable: true },
     locks: { get() { return _navLocks; }, enumerable: true, configurable: true },
     userAgentData: { get() { return _navUaData; }, enumerable: true, configurable: true },
     serviceWorker: {
@@ -13556,6 +13664,13 @@ R"JS(
       ev.initCustomEvent = function(t, b, c, d) { this.type = String(t || ''); this.bubbles = !!b; this.cancelable = !!c; this.detail = d !== undefined ? d : null; };
       return ev;
     };
+    // Names that the source of an on<type> attribute does not find in its element or document
+    for (const [C, names] of [[Element, 'after append before prepend remove replaceChildren replaceWith slot'], [Document, 'append prepend replaceChildren'],
+                              [G.DocumentFragment, 'append prepend replaceChildren'], [G.CharacterData, 'after before remove replaceWith'], [G.DocumentType, 'after before remove replaceWith']]) {
+      const hidden = Object.create(null);
+      for (const name of names.split(' ')) hidden[name] = true;
+      if (C) Object.defineProperty(C.prototype, Symbol.unscopables, { value: hidden, configurable: true });
+    }
     Document.prototype.createTreeWalker = function(root, whatToShow, filter) {
       return new TreeWalker(root, whatToShow, filter);
     };
