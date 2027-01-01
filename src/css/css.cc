@@ -3318,7 +3318,8 @@ Node* query_selector(Node* root, std::string_view selector) {
     }
     if (s[0] == '.' && is_plain_ident(s.substr(1))) {
         const std::string_view want = s.substr(1);
-        return find_in_tree(root, [&](const Node* n) { return n->has_class(want); });
+        const uint64_t bits = selector_bloom_bits('.', want); // most elements are left out without a look at their text
+        return find_in_tree(root, [&](const Node* n) { return !(bits & ~node_bloom_bits(n)) && n->has_class(want); });
     }
     if (is_plain_ascii_tag(s)) {
         char buf[64];
@@ -3362,7 +3363,8 @@ std::vector<Node*> query_selector_all(Node* root, std::string_view selector) {
     }
     if (s[0] == '.' && is_plain_ident(s.substr(1))) {
         const std::string_view want = s.substr(1);
-        collect_in_tree(root, out, [&](const Node* n) { return n->has_class(want); });
+        const uint64_t bits = selector_bloom_bits('.', want);
+        collect_in_tree(root, out, [&](const Node* n) { return !(bits & ~node_bloom_bits(n)) && n->has_class(want); });
         return out;
     }
     if (is_plain_ascii_tag(s)) {

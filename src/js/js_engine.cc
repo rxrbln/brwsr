@@ -10,6 +10,7 @@
 #include "core/url.h"
 #include "css/css.h"
 #include "css/declaration_text.h"
+#include "css/invalidation.h"
 #include "gfx/canvas.h"
 #include "gfx/font.h"
 #include "gfx/image.h"
@@ -131,6 +132,8 @@ struct LiveList {
     Kind        kind = Kind::Children;
     bool        self = false; // the root itself may be in the list
     std::string arg, ns;
+    mutable std::vector<std::string> classes; // those of arg, taken apart at the first use
+    mutable uint64_t bits = 0;                // selector_bloom_bits() of them all
     JSArray*    arr = nullptr;
     std::vector<uint32_t> ids; // node ids of the elements of arr
     std::unordered_map<std::string, uint32_t> names; // properties of arr by id and name attribute
@@ -2903,8 +2906,12 @@ bool live_list_matches(const LiveList& l, const Node* n) {
     }
     case LiveList::Kind::TableRows: return n->tag == "tr";
     case LiveList::Kind::Class: {
-        const auto classes = split_ws(l.arg);
-        return !classes.empty() && std::all_of(classes.begin(), classes.end(), [&](auto c) { return n->has_class(c); });
+        if (l.classes.empty()) for (const auto& c : split_ws(l.arg)) {
+            l.classes.emplace_back(c);
+            l.bits |= selector_bloom_bits('.', l.classes.back());
+        }
+        return !l.classes.empty() && !(l.bits & ~node_bloom_bits(n)) &&
+               std::all_of(l.classes.begin(), l.classes.end(), [&](const std::string& c) { return n->has_class(c); });
     }
     default: return true;
     }
