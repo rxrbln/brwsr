@@ -66,7 +66,7 @@ uint64_t Browser::script_font(Document& doc, JsEngine::FontQuery& q) {
     switch (q.op) {
     case Op::Make: {
         FontFaceRule rule = font_face_rule(std::move(q.descriptors), scope.base);
-        FontFaceDecl d = font_decl(rule, scope.base, scope.page_csp, scope.frame);
+        FontFaceDecl d = font_decl(rule, scope.base, csp_of(doc), scope.frame);
         const bool again = own != _script_fonts.end();
         if (again) d.urls = own->second.decl.urls;
         const uint64_t number = again ? q.number : ++_font_number;

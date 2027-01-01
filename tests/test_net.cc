@@ -1254,6 +1254,11 @@ void test_csp_and_sri() {
     CHECK(two.allows("script-src", "https://cdn.example/a.js", page) == false);
     CHECK(two.has_directive("default-src") && !two.empty());
 
+    CspPolicy many;
+    for (int i = 0; i < 200000; ++i) many.append("img-src 'self'"); // a list of any length goes away without recursion
+    const CspPolicy same = many;
+    many.append("font-src 'none'");
+    CHECK(!same.allows("img-src", "https://cdn.example/a.png", page) && same.allows("font-src", "https://cdn.example/a", page) && !many.allows("font-src", "https://cdn.example/a", page));
     auto sd = CspPolicy::parse("script-src 'self' https: 'unsafe-inline' 'nonce-n1' 'strict-dynamic'; img-src 'self'");
     CHECK(sd.allows("script-src", "https://site.example/a.js", page, "n1"));
     CHECK(!sd.allows("script-src", "https://site.example/a.js", page));
@@ -2921,6 +2926,115 @@ void test_csp_after_redirects() {
     }
 }
 
+// CSP 3, HTML "policy container": a document has the policies of its header and its <meta> elements, one without an
+// address of its own also those of its maker; all it asks for has to meet them
+void test_frame_policies() {
+    const std::vector<std::string> kinds = {"img", "background", "fontface", "fontscript", "sheet", "script", "module", "import", "media", "fetch", "xhr", "worker"};
+    std::string self, away;
+    // Everything from both servers, the other one first
+    const auto content = [&](const std::string& name) {
+        std::string s = "<style>@font-face{font-family:A;src:url(AWAY/fontface)}@font-face{font-family:S;src:url(SELF/fontface)}"
+                        "#a{font-family:A;background:url(AWAY/background)}#s{font-family:S;background:url(SELF/background)}</style>"
+                        "<link rel=stylesheet href=AWAY/sheet><link rel=stylesheet href=SELF/sheet><p id=a>A</p><p id=s>S</p>"
+                        "<img src=AWAY/img><img src=SELF/img><audio id=am src=AWAY/media.mp4></audio><audio id=sm src=SELF/media.mp4></audio>"
+                        "<script src=AWAY/script></script><script src=SELF/script></script><script type=module src=AWAY/module></script><script type=module src=SELF/module></script>"
+                        "<script>for (const o of ['AWAY', 'SELF']) { const s = document.createElement('style'), p = document.createElement('p'), f = 'F' + o.length + o.indexOf('localhost');"
+                        "s.textContent = '@font-face{font-family:' + f + ';src:url(' + o + '/fontscript)}'; p.style.fontFamily = f; p.textContent = 'A'; document.head.append(s); document.body.append(p);"
+                        "const x = new XMLHttpRequest(); x.open('GET', o + '/xhr'); x.send(); fetch(o + '/fetch').catch(() => 0); import(o + '/import').catch(() => 0); }"
+                        "for (const m of ['am', 'sm']) { try { const p = document.getElementById(m).play(); if (p) p.catch(() => 0); } catch (e) {} }"
+                        "try { new Worker(URL.createObjectURL(new Blob(['fetch(\"AWAY/worker\").catch(() => 0).then(() => fetch(\"SELF/worker\"))']))); } catch (e) {}</script>";
+        for (const auto& [from, to] : {std::pair<std::string, std::string>{"AWAY", away + "/r/" + name}, {"SELF", self + "/r/" + name}})
+            for (size_t p; (p = s.find(from)) != std::string::npos;) s.replace(p, from.size(), to);
+        return s;
+    };
+    const auto answer = [](const std::string& req) {
+        const bool js = has(req.substr(0, req.find("\r\n")), "/script ") || has(req.substr(0, req.find("\r\n")), "/module ") || has(req.substr(0, req.find("\r\n")), "/import ");
+        return http_ok(js ? "1;" : "", std::string("Access-Control-Allow-Origin: *\r\nContent-Type: ") + (js ? "text/javascript" : "text/css") + "\r\n");
+    };
+    const std::string rule = "default-src 'self' 'unsafe-inline' blob:", meta = "<meta http-equiv=Content-Security-Policy content=\"" + rule + "\">";
+    const auto quoted = [](std::string s) { // in an attribute with single quotes
+        for (size_t p = 0; (p = s.find_first_of("&'", p)) != std::string::npos; ++p) s.replace(p, 1, s[p] == '&' ? "&amp;" : "&#39;");
+        return s;
+    };
+    const auto text = [](std::string s) { // in a script, between back quotes
+        for (size_t p = 0; (p = s.find("</script")) != std::string::npos;) s.replace(p, 2, "<\\/");
+        return "`" + s + "`";
+    };
+    TestServer other(answer);
+    TestServer own([&](const std::string& req) {
+        const size_t from = req.find('/') + 1;
+        const std::string path = req.substr(from, req.find(' ', from) - from), name = path.substr(path.find('/') + 1);
+        const bool strict = !has(name, "free"), inherit = has(name, "inherit");
+        if (path.compare(0, 2, "r/") == 0) return answer(req);
+        const std::string policy = "Content-Security-Policy: " + rule + "; frame-src * data:\r\n";
+        const std::string own_meta = strict && !inherit ? meta : "", body = "<!doctype html><head>" + own_meta + "</head><body>" + content(name);
+        if (path.compare(0, 6, "frame/") == 0)
+            return http_ok(has(name, "header") ? content(name) : body, "Content-Type: text/html\r\n" + (strict && has(name, "header") ? policy : std::string{}));
+        std::string frame = "<iframe src='/frame/" + name + "'></iframe>";
+        if (has(name, "srcdoc")) frame = "<iframe srcdoc='" + quoted(body) + "'></iframe>";
+        if (has(name, "data")) frame = "<script>const f = document.createElement('iframe'); f.src = 'data:text/html,' + encodeURIComponent(" + text(body) + "); document.body.append(f);</script>";
+        if (has(name, "blank")) frame = "<iframe id=f></iframe><script>f.contentDocument.open(); f.contentDocument.write(" + text(body) + "); f.contentDocument.close();</script>";
+        return html("<!doctype html><body>" + frame, strict && inherit ? policy : "");
+    });
+    self = own.url("");
+    away = other.url("", "localhost");
+    const auto run = [&](const std::string& name) {
+        Browser b(800, 600, true);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(own.url("/page/" + name)));
+        const auto missing = [&](TestServer& srv) {
+            std::string out;
+            for (const std::string& k : kinds) if (srv.requests("GET /r/" + name + "/" + k).empty()) out += " " + k;
+            return out;
+        };
+        const bool strict = !has(name, "free");
+        for (int i = 0; i < 150 && !(missing(own).empty() && (strict || missing(other).empty())); ++i) {
+            b.tick_frame();
+            b.update();
+            ::usleep(10000);
+        }
+        std::string came;
+        for (const std::string& k : kinds) if (!other.requests("GET /r/" + name + "/" + k).empty()) came += " " + k;
+        const std::string left = missing(own), wrong = strict ? came : missing(other);
+        if (!left.empty() || !wrong.empty()) std::printf("  frame %s: not from its own site:%s, %s:%s\n", name.c_str(), left.c_str(), strict ? "against the policy" : "not from the other", wrong.c_str());
+        CHECK(left.empty() && wrong.empty());
+    };
+    for (const char* kind : {"header", "meta", "srcdoc", "blank", "data"}) {
+        run(std::string("free-") + kind);
+        run(kind);
+        if (std::strcmp(kind, "header") != 0 && std::strcmp(kind, "meta") != 0) run(std::string("inherit-") + kind);
+    }
+}
+
+// A <meta> counts from the moment it comes into the head, also by a script, and for good; scripts in the text need 'unsafe-inline'
+void test_policy_elements() {
+    TestServer srv([](const std::string& req) {
+        const std::string put = "const who = location.pathname.slice(1), put = (where, v) => { const m = document.createElement('meta'); m.httpEquiv = 'Content-Security-Policy'; m.content = v; where.append(m); return m; };"
+                                "const ask = n => fetch('/' + n).then(() => top.console.log(who + ' ' + n + ' yes'), () => top.console.log(who + ' ' + n + ' no'));"
+                                "(async () => { await ask('first'); put(document.body, \"connect-src 'none'\"); await ask('body'); const m = put(document.head, \"connect-src 'none'\");"
+                                "await ask('head'); m.remove(); await ask('removed'); top.console.log(who + ' ended'); })();";
+        if (has(req, "GET /frame ")) return html("<!doctype html><body><script>" + put + "</script>");
+        if (has(req, "GET /inline ")) return html("<!doctype html><body><script>top.console.log('inline ran')</script><script nonce=n>top.console.log('nonce ran')</script><script src=/file.js></script>", "Content-Security-Policy: script-src 'self' 'nonce-n'\r\n");
+        if (has(req, "GET /file.js ")) return http_ok("top.console.log('file ran')", "Content-Type: text/javascript\r\n");
+        if (has(req, "GET /page ")) return html("<!doctype html><body><iframe src=/inline></iframe><iframe src=/frame></iframe><script>onload = () => { " + put + "}</script>");
+        if (has(req, "GET /written ")) return html("<!doctype html><body><iframe id=w></iframe><script nonce=n>const d = document.getElementById('w').contentDocument; d.open();"
+                                                   "d.write('<script>top.console.log(\"written ran\")<\\/script><script nonce=n>top.console.log(\"written nonce ran\")<\\/script>'); d.close();"
+                                                   "console.log('written ended')</script>", "Content-Security-Policy: script-src 'nonce-n'\r\n");
+        return http_ok("x");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/written")));
+    const std::string written = console_until(b, "\nwritten ended\n");
+    CHECK(line_in(written, "written nonce ran") && !line_in(written, "written ran"));
+    CHECK(b.navigate(srv.url("/page")));
+    console_until(b, "\nframe ended\n");
+    const std::string got = console_until(b, "\npage ended\n");
+    for (const char* line : {"nonce ran", "file ran", "frame first yes", "frame body yes", "frame head no", "frame removed no", "page first yes", "page body yes", "page head no", "page removed no"})
+        CHECK(line_in(got, line));
+    CHECK(!line_in(got, "inline ran"));
+}
+
 // One string for HTTP, the page, its frames and workers
 void test_one_user_agent() {
     TestServer srv([](const std::string&) {
@@ -3900,6 +4014,8 @@ void run_net_tests() {
     test_worker_policy();
     test_worker_waits();
     test_csp_after_redirects();
+    test_frame_policies();
+    test_policy_elements();
     test_one_user_agent();
     test_hsts();
     test_framing_policy();

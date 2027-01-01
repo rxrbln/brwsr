@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -111,8 +113,58 @@ private:
                               std::string_view resource_url, std::string_view page_origin,
                               std::string_view nonce_or_hash, bool parser_inserted, bool redirected = false);
 
-    std::vector<DirectiveMap> _policies;
+    // The latest first. A copy of the list shares what it has, as each document and each <meta> makes one
+    class PolicyList {
+        struct Link {
+            DirectiveMap policy;
+            mutable std::shared_ptr<const Link> older;
+            Link(DirectiveMap&& p, std::shared_ptr<const Link>&& o) : policy(std::move(p)), older(std::move(o)) {}
+            Link(const Link&) = delete;
+            Link& operator=(const Link&) = delete;
+            ~Link(); // without recursion
+        };
+        std::shared_ptr<const Link> _last;
+    public:
+        class const_iterator {
+            const Link* _at;
+        public:
+            using iterator_category = std::forward_iterator_tag;
+            using value_type = DirectiveMap;
+            using difference_type = std::ptrdiff_t;
+            using pointer = const DirectiveMap*;
+            using reference = const DirectiveMap&;
+            explicit const_iterator(const Link* at = nullptr) : _at(at) {}
+            reference operator*() const { return _at->policy; }
+            pointer operator->() const { return &_at->policy; }
+            const_iterator& operator++() { _at = _at->older.get(); return *this; }
+            const_iterator operator++(int) { const_iterator was = *this; ++*this; return was; }
+            bool operator==(const const_iterator& o) const { return _at == o._at; }
+        };
+        const_iterator begin() const { return const_iterator(_last.get()); }
+        const_iterator end() const { return const_iterator(); }
+        bool empty() const { return !_last; }
+        void push(DirectiveMap&& policy) { _last = std::make_shared<const Link>(std::move(policy), std::move(_last)); }
+    };
+
+    PolicyList _policies;
     bool _upgrade_insecure_requests = false;
+};
+
+// CSP 3 "CSP list" of one document: its policies, null = none, and the origin that 'self' stands for in them.
+// A copy is what a document without an address of its own takes over from its maker.
+struct DocumentCsp {
+    std::shared_ptr<const CspPolicy> policies; // shared with the requests, so never changed
+    std::string self;
+
+    void append(std::string_view header);
+    bool active() const { return policies && policies->active(); }
+    void upgrade(Url& url) const; // upgrade-insecure-requests
+    bool allows(std::string_view directive, std::string_view url, std::string_view nonce = {}, bool parser_inserted = true) const {
+        return !policies || policies->allows(directive, url, self, nonce, parser_inserted);
+    }
+    bool allows_inline(std::string_view directive, std::string_view nonce, std::string_view text) const {
+        return !policies || policies->allows_inline(directive, self, nonce, text);
+    }
 };
 
 // ---------------------------------------------------------------------------

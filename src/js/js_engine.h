@@ -40,7 +40,8 @@ struct JsHttpRequest {
     // "script", "worker" (the script of a Worker), "importscripts": loaded by the engine itself, not visible to scripts
     std::string destination;
     std::string nonce;                       // of the script element, for CSP
-    uint32_t client_document = 0; // root node id of the frame document that asks, 0 = the page
+    uint32_t client_document = 0; // root node id of the frame document whose address and origin count, 0 = the page
+    uint32_t document = 0;        // of the one that asks itself, maybe a blank one of it: its policies hold
     bool keepalive = false;       // the server gets it even if the page goes away
     const JsWorkerClient* worker = nullptr; // during the call
 };
@@ -307,6 +308,7 @@ public:
                      std::string* out_result = nullptr, std::string* out_error = nullptr);
     // Root node id of the frame document that runs now, also in its timers and promise jobs; 0 = the page
     uint32_t active_document_id() const;
+    uint32_t running_document_id() const; // that document itself, also if it has its origin from another one
     uint32_t responsible_document_id(const Document& doc) const;
     // Document whose origin about:blank and srcdoc have in this frame
     uint32_t blank_frame_owner(const Node& iframe) const;
@@ -342,6 +344,8 @@ public:
     void report_script_error(bool muted);
     // Runs an inline script that another script inserted, at once; false if its document is not shown
     void set_inline_script_runner(std::function<bool(Node*)> run);
+    // Whether the policies of its document let a script run: one with an address, or one with this text
+    void set_script_policy(std::function<bool(const Node& script, std::string_view url, std::string_view text)> allows);
     std::string element_nonce(const Node& element) const; // its [[CryptographicNonce]]
     void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);

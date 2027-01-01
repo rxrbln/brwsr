@@ -12,6 +12,7 @@
 #include "net/webcrypto.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 namespace brwsr {
@@ -199,6 +200,18 @@ void CspPolicy::append(std::string_view header) {
     }
 }
 
+void DocumentCsp::append(std::string_view header) {
+    auto all = policies ? std::make_shared<CspPolicy>(*policies) : std::make_shared<CspPolicy>();
+    all->append(header);
+    policies = std::move(all);
+}
+
+void DocumentCsp::upgrade(Url& url) const {
+    if (!policies || !policies->upgrade_insecure_requests() || !url.valid || url.scheme != "http") return;
+    url.scheme = "https";
+    if (url.port == 80) url.port = 0;
+}
+
 void CspPolicy::append_one(std::string_view header) {
     DirectiveMap directives;
     size_t pos = 0;
@@ -348,7 +361,15 @@ void CspPolicy::append_one(std::string_view header) {
         }
         directives.emplace(std::move(name), std::move(dir));
     }
-    if (!directives.empty()) _policies.push_back(std::move(directives));
+    if (!directives.empty()) _policies.push(std::move(directives));
+}
+
+CspPolicy::PolicyList::Link::~Link() {
+    for (auto next = std::move(older); next && next.use_count() == 1;) {
+        std::atomic_thread_fence(std::memory_order_acquire); // other threads had it, too
+        auto after = std::move(next->older);
+        next = std::move(after);
+    }
 }
 
 bool CspPolicy::has_directive(std::string_view directive) const {
