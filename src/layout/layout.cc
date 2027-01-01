@@ -5576,7 +5576,14 @@ struct LayoutCtx {
         return layout_element_impl(node, containing_w, containing_h, x, y, shrink_to_fit, -1.0f);
     }
 
-    std::unique_ptr<LayoutBox> layout_pseudo_box(const Node* owner, const ComputedStyle& pst, float containing_w, float containing_h, float x, float y) {
+    // CSS Sizing 3 5.1: as wide as there is room, but not below the widest part that cannot be broken
+    __attribute__((noinline)) float fit_content_width(const Node* node, float room) {
+        const float w = compute_intrinsic_width(node, room);
+        return w < room - 0.5f || style_of(node).display == Display::Table ? w : std::max(w, compute_min_content_width(node, room));
+    }
+
+    std::unique_ptr<LayoutBox> layout_pseudo_box(const Node* owner, const ComputedStyle& pst, float containing_w, float containing_h, float x, float y,
+                                                 FloatList* bfc_floats = nullptr) {
         if (pst.display == Display::None || !pst.has_content) return nullptr;
         const bool after = style_of(owner).after_style.get() == &pst;
         return layout_element(stand_in_for(owner, pst, after, false), containing_w, containing_h, x, y, !is_block_level(pst.display));
@@ -5651,7 +5658,7 @@ struct LayoutCtx {
             border_w = (iw > 0.0f) ? (iw + horiz_pb)
                                    : (shrink_to_fit ? 0.0f : std::max(0.0f, containing_w - box->mar_l - box->mar_r));
         } else if (shrink_to_fit || fits_content(node) || st.display == Display::Table) {
-            border_w = compute_intrinsic_width(node, std::max(0.0f, containing_w - box->mar_l - box->mar_r));
+            border_w = fit_content_width(node, std::max(0.0f, containing_w - box->mar_l - box->mar_r));
         } else {
             border_w = std::max(0.0f, containing_w - box->mar_l - box->mar_r);
         }
