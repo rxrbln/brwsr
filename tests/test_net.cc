@@ -1783,6 +1783,21 @@ void test_csp_browser_report_only_and_strict_dynamic() {
     CHECK(srv.requests("GET /dyn.js ").size() == 1);
 }
 
+// What Chromium sends to a server on the own computer without TLS
+void test_local_secure_cookies() {
+    for (const char* address : {"http://127.0.0.1:8742/", "http://localhost:8742/", "http://shop.example/"}) {
+        HttpClient c;
+        const Url u = Url::parse(address);
+        for (const char* set : {"part=1; Path=/; HttpOnly; Secure; SameSite=None; Partitioned", "__Secure-a=1; Path=/; Secure", "__Host-b=1; Path=/; Secure", "none=1; Path=/; SameSite=None"})
+            c.store_set_cookie(u, set);
+        c.set_cookie_from_js(u, "js=1; Path=/; Secure");
+        const std::string sent = c.build_cookie_header(u, false, true, true);
+        const bool local = u.host != "shop.example";
+        for (const char* name : {"part=1", "__Secure-a=1", "__Host-b=1", "js=1"}) CHECK(has(sent, name) == local);
+        CHECK(!has(sent, "none=1"));
+    }
+}
+
 void test_js_cookie_bridge() {
     HttpClient c;
     const Url u = Url::parse("https://app.example/sub/page");
@@ -5442,6 +5457,7 @@ void run_net_tests() {
     test_csp_and_sri();
     test_cors_preflight_expose_and_redirects();
     test_csp_browser_report_only_and_strict_dynamic();
+    test_local_secure_cookies();
     test_js_cookie_bridge();
     test_script_cookies_stay_home();
     test_style_text_needs_cors();

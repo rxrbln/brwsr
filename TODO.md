@@ -135,6 +135,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] uber.com: the arrow of the location is red, black in Chromium. The page sets the colour itself (`rgb(225, 25, 0)` by a class); likely because we answer "denied" for the permission `geolocation`, not proven.
 - [ ] stepstone.de: new script errors in the last run, could not be repeated. bild.de: its own script against ad blockers.
 - [ ] 40 of the 202 sites show us a bot check or a block page. We do not work around these.
+- [ ] eurowings.com: the flight data (`/flightsearch/v1/search/airports`) is answered with 403 and `cf-mitigated: challenge`, in Chromium with 200; the start page passes the check. easyjet.com: 403 of Akamai for `/funnel/api/query`, not compared with Chromium. Both only driven by script. `[checked]`
 
 ## 3. rivr (JavaScript engine)
 

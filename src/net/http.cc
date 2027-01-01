@@ -203,6 +203,9 @@ bool is_trustworthy_url(const Url& u) {
            (h.starts_with("127.") && host_is_ip_literal(h));
 }
 
+// Secure cookies also work on the own computer without TLS, as in Chrome
+bool keeps_secure_cookies(const Url& u) { return u.scheme == "wss" || is_trustworthy_url(u); }
+
 // Url drops the userinfo while parsing, so look for it in the raw Location.
 bool location_has_userinfo(std::string_view loc) {
     const size_t slashes = loc.find_first_of("/\\");
@@ -4654,7 +4657,7 @@ void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cook
     if (c.name.size() + c.value.size() > kMaxCookieBytes) return;
 
     std::string req_host = ascii_lower(url.host);
-    const bool req_secure = (url.scheme == "https" || url.scheme == "wss");
+    const bool req_secure = keeps_secure_cookies(url);
     c.domain = req_host;
     c.host_only = true;
     if (!url.path.empty() && url.path[0] == '/') {
@@ -4854,7 +4857,7 @@ void HttpClient::enforce_cookie_limits_locked(const std::string& domain, size_t 
 std::string HttpClient::cookie_header_for_js(const Url& url) const {
     std::string req_host = ascii_lower(url.host);
     std::string_view req_path = url.path.empty() ? std::string_view("/") : std::string_view(url.path);
-    const bool is_secure = (url.scheme == "https" || url.scheme == "wss");
+    const bool is_secure = keeps_secure_cookies(url);
     const int64_t now = current_epoch_sec();
 
     std::string cookie_hdr;
@@ -4902,7 +4905,7 @@ std::string HttpClient::build_cookie_header(const Url& url, bool for_js,
                                             bool is_same_site, bool is_top_level_nav) {
     std::string req_host = ascii_lower(url.host);
     std::string_view req_path = url.path.empty() ? std::string_view("/") : std::string_view(url.path);
-    const bool is_secure = (url.scheme == "https" || url.scheme == "wss");
+    const bool is_secure = keeps_secure_cookies(url);
     const int64_t now = current_epoch_sec();
 
     std::string cookie_hdr;
