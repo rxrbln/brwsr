@@ -3044,6 +3044,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "text-decoration-color") return PropId::TextDecorationColor;
         if (p == "text-decoration-thickness") return PropId::TextDecorationThickness;
         if (p == "text-underline-offset") return PropId::TextUnderlineOffset;
+        if (p == "text-box") return PropId::TextBox;
+        if (p == "text-box-trim") return PropId::TextBoxTrim;
+        if (p == "text-box-edge") return PropId::TextBoxEdge;
         if (p == "text-transform") return PropId::TextTransform;
         if (p == "text-wrap" || p == "text-wrap-mode") return PropId::TextWrap;
         if (p == "text-wrap-style") return PropId::TextWrapStyle;

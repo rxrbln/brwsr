@@ -127,6 +127,7 @@ bool resets(std::string_view shorthand, std::string_view prop) {
     const auto one_of = [&](std::initializer_list<std::string_view> names) { return std::find(names.begin(), names.end(), prop) != names.end(); };
     if (shorthand == "inset") return prop.starts_with("inset-");
     if (shorthand == "gap") return one_of({"row-gap", "column-gap"});
+    if (shorthand == "text-box") return one_of({"text-box-trim", "text-box-edge"});
     if (shorthand == "overflow") return one_of({"overflow-x", "overflow-y"});
     if (shorthand == "flex") return one_of({"flex-grow", "flex-shrink", "flex-basis"});
     if (shorthand == "flex-flow") return one_of({"flex-direction", "flex-wrap"});

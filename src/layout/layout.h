@@ -101,6 +101,7 @@ struct LayoutBox {
     Rect visual_bounds;
     bool children_need_sort = false;
     bool has_abs_children = false;
+    uint8_t text_trim = 0;        // text-box-trim, also of a box around it whose first or last line is here
     bool inline_fragment = false; // of an inline element, on one line
     bool block_part = false;      // one around blocks that divide the element
     bool lasting = false;         // of an inline element, also if its style draws nothing but text

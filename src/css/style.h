@@ -446,6 +446,14 @@ struct TextLines {
     static float through_y(float ascent, float thick) { return -ascent / 3.0f - thick * 0.5f; }
 };
 
+// CSS Inline 3 5: where a box ends above its first and below its last line
+struct TextBoxEdge {
+    enum class Line : uint8_t { Auto, Text, Cap, Ex, Alphabetic };
+    Line over = Line::Auto, under = Line::Auto;
+    bool operator==(const TextBoxEdge&) const = default;
+};
+inline constexpr uint8_t kTrimStart = 1, kTrimEnd = 2;
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
@@ -645,6 +653,8 @@ struct ComputedStyle {
     Color         decoration_color;
     float         decoration_thickness = TextLines::kAuto;
     float         underline_offset = TextLines::kAuto;
+    TextBoxEdge   text_box_edge;
+    uint8_t       text_box_trim = 0; // kTrimStart, kTrimEnd
     WhiteSpace    white_space = WhiteSpace::Normal;
     bool          text_balance = false; // text-wrap-style
     bool          text_ellipsis = false;

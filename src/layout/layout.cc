@@ -2040,6 +2040,16 @@ struct LayoutCtx {
         bool content = false;
     };
 
+    uint8_t line_trim = 0; // for the next block or group of lines: text-box-trim of the boxes around it
+
+    // What text-box-edge takes off a line above or below its baseline
+    float trimmed(const ComputedStyle& st, float extent, bool over) const {
+        using Line = TextBoxEdge::Line;
+        const FontMetrics m = metrics_of(st);
+        if (!over) return extent - (st.text_box_edge.under == Line::Alphabetic ? 0.0f : m.descent);
+        return extent - (st.text_box_edge.over == Line::Cap ? m.cap : st.text_box_edge.over == Line::Ex ? m.ex : m.ascent);
+    }
+
     // `earlier` keeps what calls with `end_of` have collected; those lay out nothing yet
     float layout_inline_group(LayoutBox& parent, const std::vector<InlineNode>& nodes,
                               float start_x, float start_y, float avail_w, float containing_h = -1.0f,
@@ -2048,6 +2058,7 @@ struct LayoutCtx {
                               std::vector<InlinePiece>* earlier = nullptr, LineEnd* end_of = nullptr,
                               const Divided* carried = nullptr) {
         using Kind = InlinePiece::Kind;
+        const uint8_t trim = std::exchange(line_trim, 0);
         const ComputedStyle& ps = parent.style;
         const float containing_w = box_right > box_left ? box_right - box_left : avail_w; // floats make only the lines shorter
         std::vector<InlinePiece> own;
@@ -2391,6 +2402,7 @@ struct LayoutCtx {
             }
             const float line_h = std::max(0.0f, above + below);
             if (!any) text_extent(ps, above, below); // for empty boxes
+            if (any && (trim & kTrimStart) && &bl == &lines.front()) y -= trimmed(ps, above, true);
             const float base = y + above;
 
             float x = bl.lx, more_space = 0.0f; // for each space of justified text
@@ -2521,6 +2533,7 @@ struct LayoutCtx {
             }
             for (size_t i = open.size(); i-- > 0;) close_box(open[i], false, x);
             y += line_h;
+            if (any && (trim & kTrimEnd) && &bl == &lines.back()) y -= trimmed(ps, below, false);
         }
         for (InlinePiece& p : pieces) {
             if (!p.box) continue;
@@ -5566,6 +5579,31 @@ struct LayoutCtx {
         MarginSet mar;
         bool at_top;
         const ComputedStyle* outer_letter = nullptr;
+        bool trim_first = false; // no line or block so far
+        const Node* trim_last = nullptr; // the block with the last line, `box.node`: it is in the box itself
+
+        // Finds out where the first and the last line are
+        __attribute__((noinline)) void begin_trim(const std::vector<const Node*>& children) {
+            trim_first = box.text_trim & kTrimStart;
+            const ComputedStyle& st = style();
+            if (!(box.text_trim & kTrimEnd) || ctx.is_block_content(st.after_style)) return;
+            trim_last = box.node;
+            if (ctx.is_inline_content(st.after_style)) return;
+            for (size_t i = children.size(); i-- > 0;) {
+                const Node* n = children[i];
+                if (n->is_element()) {
+                    const ComputedStyle& cst = ctx.style_of(n);
+                    if (cst.display == Display::None || ctx.is_out_of_flow(cst) || cst.float_mode != FloatMode::None) continue;
+                    if (ctx.is_block_level(cst.display)) trim_last = n;
+                } else if (trim_view(n->text).empty()) {
+                    continue;
+                }
+                return;
+            }
+        }
+        void hand_trim(const Node* to) {
+            ctx.line_trim = static_cast<uint8_t>((trim_first ? kTrimStart : 0) | (trim_last && trim_last == to ? kTrimEnd : 0));
+        }
 
         BlockFlow(LayoutCtx& c, LayoutBox& b, FloatList* shared, float ch)
             : ctx(c), box(b), child_ch(ch), floats(shared ? *shared : own_floats), cur_y(b.content_box.y),
@@ -5588,7 +5626,7 @@ struct LayoutCtx {
             return std::max(y, floats.lowest_bottom(cm));
         }
 
-        __attribute__((noinline)) void flush(LineEnd* end_of = nullptr) {
+        __attribute__((noinline)) void flush(LineEnd* end_of = nullptr, bool last = false) {
             if (!open_line()) return;
             const float start_y = cur_y + gap_with({});
             const Rect& in = box.content_box;
@@ -5597,12 +5635,14 @@ struct LayoutCtx {
             const size_t runs_before = box.inline_runs.size();
             const std::vector<InlineNode> nodes = std::exchange(batch, {});
             BlockFlow* const outer = std::exchange(ctx.float_sink, this);
+            if (!end_of) hand_trim(last ? box.node : nullptr);
             const float h = ctx.layout_inline_group(box, nodes, lx, start_y, std::max(1.0f, rx - lx), child_ch, &floats, in.x, in.x + in.w, &pieces, end_of, divided.get());
             ctx.float_sink = outer;
             if (end_of) return;
             pieces.clear();
             if (divided) finish_divided();
             if (h > 0.0f || box.inline_runs.size() != runs_before) {
+                trim_first = false;
                 end_margins();
                 cur_y = start_y + h;
             }
@@ -5787,6 +5827,8 @@ struct LayoutCtx {
             BlockPlace at = place(cst, &margins);
             if (!floats.empty() && ctx.is_bfc_root(ch, cst)) ctx.beside_floats(ch, floats, box.content_box, at.top, at.x, at.w);
             at.cleared = at.top > hypo;
+            hand_trim(ch);
+            trim_first = false;
             return at;
         }
         void add_inline_generated(const Node* of, const std::shared_ptr<ComputedStyle>& pst) {
@@ -5797,7 +5839,10 @@ struct LayoutCtx {
             if (!ctx.is_block_content(pst)) return;
             flush();
             const BlockPlace at = place(*pst, nullptr);
-            if (auto b = ctx.layout_pseudo_box(of, *pst, at.w, child_ch, at.x, at.top - at.own, &floats)) add_block(std::move(b), at);
+            if (auto b = ctx.layout_pseudo_box(of, *pst, at.w, child_ch, at.x, at.top - at.own, &floats)) {
+                trim_first = trim_first && b->border_box.h <= 0.0f;
+                add_block(std::move(b), at);
+            }
         }
 
         // Up to the first child: markers and ::before
@@ -5886,7 +5931,7 @@ struct LayoutCtx {
             const bool floats_beside = ctx.is_float_content(st.after_style);
             if (floats_beside) add_generated(box.node, st.after_style, true);
             ctx.push_generated(batch, box.node, st.after_style);
-            flush();
+            flush(nullptr, true);
             if (!floats_beside) add_generated(box.node, st.after_style, true);
             if (st.first_letter_style) ctx.first_letter = nullptr;
             else if (st.float_mode != FloatMode::None) ctx.first_letter = outer_letter;
@@ -6081,6 +6126,7 @@ struct LayoutCtx {
         box->node = node;
         box->style = st;
         box->dom_order = order_of(node);
+        box->text_trim = static_cast<uint8_t>(std::exchange(line_trim, 0) | st.text_box_trim);
         resolve_edges(*box, containing_w);
 
         float border_w = 0.0f;
@@ -6753,6 +6799,7 @@ struct LayoutCtx {
             collect_flow_children(node, raw_children);
             BlockFlow flow(*this, *box, bfc ? nullptr : bfc_floats, child_ch);
             const Node* legend = node->tag == "fieldset" ? layout_legend(*box, raw_children, flow.cur_y) : nullptr;
+            if (box->text_trim) flow.begin_trim(raw_children);
             flow.begin();
             for (size_t ci = 0; ci < raw_children.size(); ++ci) {
                 const Node* ch = raw_children[ci];

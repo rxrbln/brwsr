@@ -2065,6 +2065,18 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return true;
         }
         if (prop == "text-decoration-color") { out = fmt_color(st.decoration_color_set ? st.decoration_color : st.color); return true; }
+        if (prop == "text-box" || prop == "text-box-trim" || prop == "text-box-edge") {
+            using Line = TextBoxEdge::Line;
+            const TextBoxEdge e = st.text_box_edge;
+            const auto name = [](Line l) { return l == Line::Cap ? "cap" : l == Line::Ex ? "ex" : l == Line::Alphabetic ? "alphabetic" : "text"; };
+            const std::string trim = st.text_box_trim == 0 ? "none" : st.text_box_trim == kTrimStart ? "trim-start" : st.text_box_trim == kTrimEnd ? "trim-end" : "trim-both";
+            const std::string edge = e.over == Line::Auto ? "auto" : e.over == e.under ? name(e.over) : std::string(name(e.over)) + " " + name(e.under);
+            if (prop == "text-box-trim") out = trim;
+            else if (prop == "text-box-edge") out = edge;
+            else if (edge == "auto") out = st.text_box_trim == 0 ? "normal" : trim;
+            else out = st.text_box_trim == (kTrimStart | kTrimEnd) ? edge : trim + " " + edge;
+            return true;
+        }
         if (prop == "text-decoration-thickness" || prop == "text-underline-offset") {
             const float v = prop == "text-underline-offset" ? st.underline_offset : st.decoration_thickness;
             out = v == TextLines::kAuto ? "auto" : fmt_px(v);

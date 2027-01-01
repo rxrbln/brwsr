@@ -55,6 +55,7 @@ struct FontMetrics {
     float ascent = 12.0f;
     float descent = 4.0f;
     float line_height = 18.0f;
+    float cap = 11.2f, ex = 8.0f; // heights of H and x
 };
 
 // In a kerning table: the two may be the start of a ligature, so the text has to be shaped

@@ -1767,6 +1767,12 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::TextDecorationColor: reset(&S::decoration_color_set, &S::decoration_color); break;
     case PropId::TextDecorationThickness: reset(&S::decoration_thickness); break;
     case PropId::TextUnderlineOffset: inherit(&S::underline_offset); break;
+    case PropId::TextBoxEdge: inherit(&S::text_box_edge); break;
+    case PropId::TextBoxTrim: reset(&S::text_box_trim); break;
+    case PropId::TextBox:
+        inherit(&S::text_box_edge);
+        reset(&S::text_box_trim);
+        break;
     case PropId::WhiteSpace:
     case PropId::TextWrap: inherit(&S::white_space, &S::text_balance); break;
     case PropId::TextWrapStyle: inherit(&S::text_balance); break;
@@ -2567,6 +2573,36 @@ void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     s.font_families = std::move(list);
 }
 
+// The values of text-box: trim and edge in any order, each only once. `parts`: 1 trim, 2 edge, 3 both
+bool parse_text_box(std::string_view val, int parts, uint8_t& trim, TextBoxEdge& edge) {
+    using Line = TextBoxEdge::Line;
+    const auto words = split_css_tokens(val);
+    const auto is = [&](size_t i, std::string_view w) { return i < words.size() && ascii_ieq(words[i], w); };
+    trim = 0;
+    edge = {};
+    if (words.size() == 1 && parts == 3 && is(0, "normal")) return true;
+    bool trimmed = false, edged = false;
+    for (size_t i = 0; i < words.size(); ++i) {
+        const bool start = is(i, "trim-start"), end = is(i, "trim-end"), both = is(i, "trim-both");
+        if ((parts & 1) && !trimmed && (start || end || both || is(i, "none"))) {
+            trimmed = true;
+            trim = static_cast<uint8_t>((start || both ? kTrimStart : 0) | (end || both ? kTrimEnd : 0));
+            continue;
+        }
+        if (!(parts & 2) || edged) return false;
+        edged = true;
+        const bool text = is(i, "text"), cap = is(i, "cap"), ex = is(i, "ex");
+        if (is(i, "auto")) continue;
+        if (!text && !cap && !ex) return false;
+        edge.over = text ? Line::Text : cap ? Line::Cap : Line::Ex;
+        if (is(i + 1, "alphabetic") || is(i + 1, "text")) edge.under = ascii_ieq(words[++i], "text") ? Line::Text : Line::Alphabetic;
+        else if (text) edge.under = Line::Text;
+        else return false;
+    }
+    if (parts == 3 && !trimmed) trim = kTrimStart | kTrimEnd;
+    return trimmed || edged;
+}
+
 // An <integer>; the result of a math function is rounded
 bool parse_integer(std::string_view val, int& out) {
     CssNumber n;
@@ -2687,6 +2723,11 @@ bool known_keyword(PropId pid, std::string_view val) {
                                         "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center"});
     case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end", "match-parent"});
     case PropId::CaptionSide: return any({"top", "bottom"});
+    case PropId::TextBox: case PropId::TextBoxTrim: case PropId::TextBoxEdge: {
+        uint8_t trim;
+        TextBoxEdge edge;
+        return parse_text_box(val, pid == PropId::TextBox ? 3 : pid == PropId::TextBoxTrim ? 1 : 2, trim, edge);
+    }
     case PropId::TextWrapMode: return any({"wrap", "nowrap"});
     case PropId::WhiteSpaceCollapse: return any({"collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"});
     case PropId::WordBreak: return any({"normal", "break-all", "keep-all", "break-word", "auto-phrase"});
@@ -3919,6 +3960,17 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (!current && !parse_color_or_current(val, st.color, c)) return;
         st.decoration_color_set = !current;
         st.decoration_color = c;
+        break;
+    }
+    case PropId::TextBox: parse_text_box(val, 3, st.text_box_trim, st.text_box_edge); break;
+    case PropId::TextBoxTrim: {
+        TextBoxEdge edge;
+        parse_text_box(val, 1, st.text_box_trim, edge);
+        break;
+    }
+    case PropId::TextBoxEdge: {
+        uint8_t trim;
+        parse_text_box(val, 2, trim, st.text_box_edge);
         break;
     }
     case PropId::TextDecorationThickness:
@@ -5883,6 +5935,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.tab_size_px = from.tab_size_px;
     st.caption_below = from.caption_below;
     st.underline_offset = from.underline_offset;
+    st.text_box_edge = from.text_box_edge;
     st.white_space = from.white_space;
     st.text_balance = from.text_balance;
     st.letter_spacing = from.letter_spacing;

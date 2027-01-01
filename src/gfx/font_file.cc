@@ -943,6 +943,13 @@ void FontFile::vmetrics(float em_px, float& ascent, float& descent, float& line_
     line_gap = static_cast<float>(g) * s;
 }
 
+void FontFile::letter_heights(float em_px, float& cap, float& ex) const {
+    if (_t->os2.n < 90 || _t->os2.u16(0) < 2) return;
+    const float s = scale(em_px);
+    if (const int x = _t->os2.s16(86); x > 0) ex = static_cast<float>(x) * s;
+    if (const int h = _t->os2.s16(88); h > 0) cap = static_cast<float>(h) * s;
+}
+
 uint32_t FontFile::glyph_index(uint32_t cp) const {
     uint32_t g = _t->lookup(cp);
     if (g == 0 && _t->symbol && cp < 256) g = _t->lookup(0xF000u + cp);

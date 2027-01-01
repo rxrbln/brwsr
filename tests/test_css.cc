@@ -5679,6 +5679,43 @@ void test_svg_objects() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// text-box-trim and text-box-edge: the height of a box ends at the letters
+void test_text_box_trim() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:40px/60px Arial}div{margin:0 0 10px;width:300px;background:#eee}</style>
+<div>Ag</div><div style="text-box-trim:trim-both;text-box-edge:cap alphabetic">Ag</div><div style="text-box-trim:trim-start;text-box-edge:cap alphabetic">Ag</div><div style="text-box-trim:trim-end;text-box-edge:cap alphabetic">Ag</div><div style="text-box:trim-both cap alphabetic">Ag<br>Ag</div><div style="text-box:trim-both ex alphabetic">Ag</div><div style="text-box:trim-both text">Ag</div><div style="text-box:trim-both">Ag</div><div style="text-box:trim-both cap">Ag</div><div style="text-box:cap alphabetic">Ag</div><div style="text-box:normal">Ag</div><div style="text-box:trim-both cap alphabetic"><p style="margin:0">Ag</p><p style="margin:0">Ag</p></div><div style="text-box:trim-both cap alphabetic"><p style="margin:20px 0">Ag</p></div><div style="text-box:trim-both cap alphabetic;padding:5px">Ag</div><div style="text-box:trim-both cap alphabetic;display:flex"><p style="margin:0">Ag</p></div><div style="text-box:trim-both cap alphabetic"><span style="font-size:60px">Ag</span></div><div style="text-box-edge:cap alphabetic"><p style="margin:0;text-box-trim:trim-both">Ag</p></div><div style="display:flex"><p style="margin:0;text-box:trim-both cap alphabetic">Ag</p><b>b</b></div><div style="text-box:trim-both cap alphabetic;line-height:20px">Ag</div><div><span style="display:inline-block;text-box:trim-both cap alphabetic">Ag</span></div><div><span style="text-box:trim-both cap alphabetic;background:#fc0">Ag</span></div><div style="text-box:trim-both cap alphabetic;height:50px">Ag</div><div style="text-box:trim-both cap alphabetic;overflow:auto">Ag</div><div style="text-box:trim-both cap alphabetic"><p style="display:none">x</p><p style="margin:0">Ag</p> <b style="position:absolute">x</b></div><div style="text-box:trim-both cap alphabetic">Ag<p style="margin:0">Ag</p></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map((e,i)=>{const r=e.getBoundingClientRect(),g=document.createRange();g.selectNodeContents(e);const t=g.getBoundingClientRect(),c=getComputedStyle(e),k=e.firstElementChild,q=k&&k.getClientRects().length&&k.localName!=='br'&&k.getBoundingClientRect();return [i,r.height.toFixed(1),(t.y-r.y).toFixed(1),t.height.toFixed(1),q?(q.y-r.y).toFixed(1)+' '+q.height.toFixed(1):'-',c.textBoxTrim,c.textBoxEdge,c.textBox].join(' ')}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 60.0 8.0 44.0 - none auto normal
+1 27.5 -8.5 44.0 - trim-both cap alphabetic cap alphabetic
+2 43.5 -8.5 44.0 - trim-start cap alphabetic trim-start cap alphabetic
+3 44.0 8.0 44.0 - trim-end cap alphabetic trim-end cap alphabetic
+4 87.5 -8.5 104.0 - trim-both cap alphabetic cap alphabetic
+5 21.1 -14.9 44.0 - trim-both ex alphabetic ex alphabetic
+6 44.0 0.0 44.0 - trim-both text text
+7 44.0 0.0 44.0 - trim-both auto trim-both
+8 60.0 8.0 44.0 - none auto normal
+9 27.5 -8.5 44.0 - trim-both cap alphabetic cap alphabetic
+10 60.0 8.0 44.0 - none auto normal
+11 87.5 -8.5 104.0 0.0 43.5 trim-both cap alphabetic cap alphabetic
+12 27.5 -8.5 44.0 0.0 27.5 trim-both cap alphabetic cap alphabetic
+13 37.5 -3.5 44.0 - trim-both cap alphabetic cap alphabetic
+14 60.0 0.0 60.0 0.0 60.0 trim-both cap alphabetic cap alphabetic
+15 27.5 -26.5 67.0 -26.5 67.0 trim-both cap alphabetic cap alphabetic
+16 27.5 -8.5 44.0 0.0 27.5 none cap alphabetic none cap alphabetic
+17 60.0 -8.5 68.5 0.0 60.0 none auto normal
+18 27.5 -8.5 44.0 - trim-both cap alphabetic cap alphabetic
+19 60.0 8.0 44.0 16.5 27.5 none auto normal
+20 60.0 8.0 44.0 8.0 44.0 none auto normal
+21 50.0 -8.5 44.0 - trim-both cap alphabetic cap alphabetic
+22 27.5 -8.5 44.0 - trim-both cap alphabetic cap alphabetic
+23 27.5 -8.5 96.0 - trim-both cap alphabetic cap alphabetic
+24 87.5 -8.5 104.0 43.5 44.0 trim-both cap alphabetic cap alphabetic)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Pseudo-elements inherit every inherited property, and their lengths are of themselves
 void test_pseudo_inheritance() {
     Browser b(1280, 744, true);
@@ -6061,6 +6098,7 @@ void run_css_tests() {
     test_nowrap_ends();
     test_indent_by_content();
     test_pseudo_inheritance();
+    test_text_box_trim();
     test_svg_objects();
     test_no_size_hidden();
     test_replaced_in_flex();
