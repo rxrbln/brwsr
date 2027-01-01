@@ -3479,6 +3479,9 @@ struct LayoutCtx {
         float grow = 0.0f;
         float shrink = 1.0f;
         float outer_margin = 0.0f;
+        float sides = 0.0f; // padding and border, which do not shrink
+
+        float weight() const { return shrink * std::max(0.0f, raw_basis - sides); }
     };
 
     static std::vector<float> resolve_flex_lengths(const std::vector<FlexSolveItem>& items,
@@ -3531,7 +3534,7 @@ struct LayoutCtx {
                 if (!frozen[i]) {
                     ++unfrozen;
                     flex_sum += growing ? items[i].grow : items[i].shrink;
-                    shrink_scaled_sum += items[i].shrink * rb;
+                    shrink_scaled_sum += items[i].weight();
                 }
             }
             if (unfrozen == 0) break;
@@ -3554,7 +3557,7 @@ struct LayoutCtx {
                 if (growing && rem_free > 0.0f && flex_sum > 0.0f) {
                     nw = rb + rem_free * (items[i].grow / flex_sum);
                 } else if (!growing && rem_free < 0.0f && shrink_scaled_sum > 0.0f) {
-                    nw = rb + rem_free * ((items[i].shrink * rb) / shrink_scaled_sum);
+                    nw = rb + rem_free * (items[i].weight() / shrink_scaled_sum);
                 }
                 float clamped = std::clamp(nw, items[i].min_size, eff_max[i]);
                 viol[i] = clamped - nw;
@@ -3623,7 +3626,7 @@ struct LayoutCtx {
         if (!is_row) {
             struct ColItem {
                 const Node* node = nullptr;
-                float raw_basis = 0.0f, grow = 0.0f, shrink = 1.0f;
+                float raw_basis = 0.0f, grow = 0.0f, shrink = 1.0f, sides = 0.0f;
                 float min_h = 0.0f, max_h = 1e9f;
                 float mar_t = 0.0f, mar_b = 0.0f, mar_l = 0.0f, mar_r = 0.0f;
                 bool  mar_t_auto = false, mar_b_auto = false;
@@ -3678,6 +3681,7 @@ struct LayoutCtx {
                     float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                                 std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) +
                                 cst.border_top + cst.border_bottom;
+                    ci.sides = vpb;
                     if (has_definite_h(cst.min_height, base_h)) {
                         ci.min_h = len(cst.min_height, std::max(0.0f, base_h), cst.font_size);
                         if (cst.box_sizing == BoxSizing::ContentBox) ci.min_h += vpb;
@@ -3686,6 +3690,7 @@ struct LayoutCtx {
                         ci.max_h = len(cst.max_height, std::max(0.0f, base_h), cst.font_size);
                         if (cst.box_sizing == BoxSizing::ContentBox) ci.max_h += vpb;
                     }
+                    ci.min_h = std::max(ci.min_h, vpb);
                     if (ci.max_h < ci.min_h) ci.max_h = ci.min_h;
 
                     const bool has_explicit_basis = !cst.flex_basis.is_auto() && !cst.flex_basis.is_intrinsic() &&
@@ -3727,7 +3732,7 @@ struct LayoutCtx {
                     }
                     if (auto_min) ci.min_h = std::max(ci.min_h, std::min(ci.has_def_basis ? natural_h() : ci.raw_basis, ci.max_h));
                 }
-                solve_items.push_back({ci.raw_basis, ci.min_h, ci.max_h, ci.grow, ci.shrink, ci.mar_t + ci.mar_b});
+                solve_items.push_back({ci.raw_basis, ci.min_h, ci.max_h, ci.grow, ci.shrink, ci.mar_t + ci.mar_b, ci.sides});
                 citems.push_back(std::move(ci));
             }
 
@@ -3907,7 +3912,7 @@ struct LayoutCtx {
         // Row flex layout (CSS Flexbox L1 §9.2-9.7)
         struct FlexItem {
             const Node* node;
-            float basis = 0, hypo = 0, grow = 0, shrink = 1;
+            float basis = 0, hypo = 0, grow = 0, shrink = 1, sides = 0;
             float min_w = 0, max_w = 1e9f;
             float mar_l = 0, mar_r = 0;
             bool  mar_l_auto = false, mar_r_auto = false;
@@ -3948,6 +3953,7 @@ struct LayoutCtx {
                 float hpb = std::max(0.0f, len(cst.padding.left, content_w, cst.font_size)) +
                             std::max(0.0f, len(cst.padding.right, content_w, cst.font_size)) +
                             cst.border_left + cst.border_right;
+                fi.sides = hpb;
                 if (!cst.max_width.is_auto() && !cst.max_width.is_intrinsic()) {
                     fi.max_w = len(cst.max_width, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.max_w += hpb;
@@ -3994,6 +4000,7 @@ struct LayoutCtx {
                         fi.min_w = std::min(std::max(0.0f, auto_min), fi.max_w);
                     }
                 }
+                fi.min_w = std::max(fi.min_w, hpb);
                 if (fi.max_w < fi.min_w) fi.max_w = fi.min_w;
 
                 const bool unc_basis = (cst.flex_shrink <= 0.0f) ||
@@ -4014,7 +4021,7 @@ struct LayoutCtx {
                 } else {
                     fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : fills_room(n, cst) ? filled_width(n, cst, content_w, base_h, hpb) : compute_intrinsic_width(n, content_w, 0, unc_basis);
                 }
-                fi.basis = std::max(0.0f, fi.basis);
+                fi.basis = std::max(hpb, fi.basis);
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
             }
             float needed = fi.hypo + fi.mar_l + fi.mar_r + (lines.back().empty() ? 0.0f : col_gap);
@@ -4036,7 +4043,7 @@ struct LayoutCtx {
             std::vector<FlexSolveItem> solve_items;
             solve_items.reserve(line.size());
             for (const auto& fi : line) {
-                solve_items.push_back({fi.basis, fi.min_w, fi.max_w, fi.grow, fi.shrink, fi.mar_l + fi.mar_r});
+                solve_items.push_back({fi.basis, fi.min_w, fi.max_w, fi.grow, fi.shrink, fi.mar_l + fi.mar_r, fi.sides});
             }
             std::vector<float> target_w = resolve_flex_lengths(solve_items, content_w, total_gap);
 

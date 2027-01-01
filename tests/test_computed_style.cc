@@ -420,6 +420,22 @@ void test_least_widths() {
                      "a:100 b:100 c:100 d:100 e:100 f:200 h:40"));
 }
 
+// CSS Flexbox 9.7: items shrink by their content, not by padding and border. Values of Chromium
+void test_flex_sides() {
+    Browser b(1200, 800, true);
+    b.load_html("<!doctype html><style>* { box-sizing: border-box } body { margin: 0; font: 16px/20px monospace } .f { display: flex; width: 600px } .p > :first-child { padding: 0 50px } .c { flex-direction: column; height: 200px; width: 100px }"
+                ".c > :first-child { padding: 30px 0 } .q > * { flex: 1 1 0 } .s > * { flex: 0 1 500px } .c.s > * { flex: 0 1 150px; min-height: 0 }</style>"
+                "<div class='f p q'><i></i><i></i></div><div class='f p q' style='width: 80px'><i></i><i></i></div><div class='f p s'><i></i><i></i><i></i></div><div class='f p s'><i style='min-width: 10px; flex-basis: 20px'></i><i></i><i></i></div>"
+                "<div class='f c q'><i></i><i></i></div><div class='f c s'><i></i><i></i><i></i></div><div class='f c s'><i style='flex-basis: 10px'></i><i></i><i></i></div><div class='f p s'><i style='max-width: 60px'></i><i></i></div>"
+                "<div class='f p s'><i style='box-sizing: content-box'></i><i></i></div><div class='f p'><i style='width: 40px; flex: none'></i><i style='flex: 1'></i></div>", Url::parse("https://flex.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('.f')].map(x => [...x.children].map(n => +n.getBoundingClientRect()[x.matches('.c') ? 'height' : 'width'].toFixed(1)).join()).join(' | ')", &out, &err));
+    const std::string want = "350,250 | 100,0 | 242.9,178.6,178.6 | 100,250,250 | 130,70 | 92.3,53.8,53.8 | 60,70,70 | 100,500 | 350,250 | 100,500";
+    if (out != want) std::fprintf(stderr, "  flex: %s %s\n", out.c_str(), err.c_str());
+    CHECK(out == want);
+}
+
 // CSS Flexbox 4: text nodes next to each other are one item, and stay nodes of their own; sizes by those of one node
 void test_joined_texts() {
     for (const char* css : {"display:flex", "display:inline-flex;gap:10px", "display:grid;gap:10px", "display:flex;flex-direction:column;gap:5px"}) {
@@ -457,5 +473,6 @@ void run_computed_style_tests() {
     test_text_indent_units();
     test_joined_texts();
     test_least_widths();
+    test_flex_sides();
     test_textarea_scroll_height();
 }
