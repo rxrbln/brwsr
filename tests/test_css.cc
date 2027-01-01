@@ -8334,6 +8334,42 @@ void test_text_area_baselines() {
     if (got != "41,22,0 41,22,0 51,32,5 36,1,0") std::fprintf(stderr, "  %s\n", got.c_str());
 }
 
+// CSS Grid 2 9: a subgrid knows the lines and areas of its parent, and its items give the tracks their sizes. The values are those of Chromium
+void test_subgrids() {
+    const auto check = [](const char* html, const char* want) {
+        Browser b(1280, 744, true);
+        b.load_html(std::string("<!DOCTYPE html>") + html, Url::parse("https://css.test/"));
+        b.update();
+        std::string got, e;
+        b.js_engine().eval(R"_((()=>{const want=')_" + std::string(want) + R"_('.split(' ');return [...document.querySelectorAll('body *')].filter(e=>e.localName!='br').map((e,i)=>{const r=e.getBoundingClientRect(),
+v=[r.x,r.y,r.width,r.height];return want[i].split(',').some((w,k)=>Math.abs(w-v[k])>0.6)?i+e.localName+' '+v+' not '+want[i]:''}).filter(x=>x).join('\n')})())_", &got, &e);
+        CHECK(got.empty() && e.empty());
+        if (!got.empty() || !e.empty()) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+    };
+    check(R"_(<style>body{margin:0;font:16px/20px Arial;width:600px}.q{container-type:inline-size;width:400px;margin-bottom:10px}
+.w{display:grid;gap:4px 12px;grid-template-columns:auto 1fr;grid-template-rows:auto;grid-template-areas:"media body"}.v{display:grid;grid-column:1/-1;grid-row:1/-1;grid-template-columns:subgrid;grid-template-rows:subgrid}
+.m{grid-area:media;display:flex;align-items:start}.m i{width:48px;height:48px;flex-shrink:0}.b{grid-area:body;display:grid;align-items:start;width:100%;grid-template-columns:1fr max-content;gap:16px}.t{min-height:48px;display:flex;flex-direction:column;justify-content:center}
+@container (width>308px){.cq{grid-template-columns:auto 1fr;grid-template-rows:auto;grid-template-areas:"media body"}}.cq0{display:grid;gap:4px 12px}</style>
+<div><div class=w><div class=v><div class=m><i></i></div><div class=b><span class=t>A<b>x</b></span></div></div></div></div>
+<div class=q><div class=w><div class=v><div class=m><i></i></div><div class=b><span class=t>A<b>x</b></span></div></div></div></div>
+<div class=q><div class="cq0 cq"><div class=v><div class=m><i></i></div><div class=b><span class=t>A<b>x</b></span></div></div></div></div>
+<div><div class=w style="grid-template-rows:auto auto;grid-template-areas:'media body' 'x y'"><div class=v><div class=m><i></i></div><div class=b><span class=t>A<b>x</b></span></div><p style="grid-area:y;margin:0">second<br>row</p></div></div></div>
+<div><div class=w style="grid-template-rows:auto auto;grid-template-areas:none"><div class=v style="grid-template-columns:none"><p style="margin:0;grid-row:1">one<br>two</p><p style="margin:0;grid-row:2">three</p></div></div></div>
+<div><div class=w style="grid-template-areas:none"><div class=v style="grid-template-rows:none"><p style="margin:0">aaaa</p><p style="margin:0">b<br>c</p><p style="margin:0">d</p></div></div></div>
+<div><div style="display:grid;grid-template-rows:auto auto;grid-template-columns:1fr 1fr 1fr;gap:5px"><div class=v style="grid-row:span 2;grid-column:auto;grid-template-columns:none"><p style="margin:0">t</p><p style="margin:0">a<br>b<br>c</p></div><div class=v style="grid-row:span 2;grid-column:auto;grid-template-columns:none"><p style="margin:0">t<br>u</p><p style="margin:0">a</p></div><div class=v style="grid-row:span 2;grid-column:auto;grid-template-columns:none;padding:3px;border:1px solid;margin:2px"><p style="margin:0">t</p><p style="margin:0">a</p></div></div></div>)_",
+          "0.0,0.0,600.0,48.0 0.0,0.0,600.0,48.0 0.0,0.0,600.0,48.0 0.0,0.0,48.0,48.0 0.0,0.0,48.0,48.0 60.0,0.0,540.0,48.0 60.0,0.0,524.0,48.0 60.0,24.0,524.0,20.0 0.0,48.0,400.0,48.0 0.0,48.0,400.0,48.0 0.0,48.0,400.0,48.0 0.0,48.0,48.0,48.0 0.0,48.0,48.0,48.0 60.0,48.0,340.0,48.0 60.0,48.0,324.0,48.0 60.0,72.0,324.0,20.0 0.0,106.0,400.0,48.0 0.0,106.0,400.0,48.0 0.0,106.0,400.0,48.0 0.0,106.0,48.0,48.0 0.0,106.0,48.0,48.0 60.0,106.0,340.0,48.0 60.0,106.0,324.0,48.0 60.0,130.0,324.0,20.0 0.0,164.0,600.0,92.0 0.0,164.0,600.0,92.0 0.0,164.0,600.0,92.0 0.0,164.0,48.0,48.0 0.0,164.0,48.0,48.0 60.0,164.0,540.0,48.0 60.0,164.0,524.0,48.0 60.0,188.0,524.0,20.0 60.0,216.0,540.0,40.0 0.0,256.0,600.0,64.0 0.0,256.0,600.0,64.0 0.0,256.0,600.0,64.0 0.0,256.0,600.0,40.0 0.0,300.0,600.0,20.0 0.0,320.0,600.0,60.0 0.0,320.0,600.0,60.0 0.0,320.0,600.0,60.0 0.0,320.0,35.6,40.0 47.6,320.0,552.4,40.0 0.0,360.0,35.6,20.0 0.0,380.0,600.0,105.0 0.0,380.0,600.0,105.0 0.0,380.0,196.7,105.0 0.0,380.0,196.7,40.0 0.0,425.0,196.7,60.0 201.7,380.0,196.7,105.0 201.7,380.0,196.7,40.0 201.7,425.0,196.7,60.0 405.3,382.0,192.7,101.0 409.3,386.0,184.7,34.0 409.3,425.0,184.7,54.0");
+    check(R"_(<style>body{margin:0;font:16px/20px Arial;width:600px}p{margin:0}.g{display:grid;justify-content:start;margin-bottom:6px}.s{display:grid;grid-template-columns:subgrid;grid-column:span 2}.r{grid-template-rows:subgrid;grid-row:span 2}i{display:block;height:10px;background:#ccc}</style>
+<div class=g style="grid-template-columns:auto auto;gap:0 10px"><div class=s style="padding:0 7px;border:1px solid;margin:0 4px"><i style="width:50px"></i><i style="width:30px"></i></div><div class=s><i style="width:20px"></i><i style="width:60px"></i></div></div>
+<div class=g style="grid-template-columns:auto auto auto;gap:0 10px"><div class=s style="grid-column:1/-1;gap:0 30px"><i style="width:50px"></i><i style="width:30px"></i><i style="width:40px"></i></div><div class=s style="grid-column:2/4;gap:0"><i style="width:60px"></i><i style="width:20px"></i></div></div>
+<div class=g style="grid-template-columns:[a] auto [b] auto [c] auto [d]"><div class=s style="grid-column:b/d;grid-template-columns:subgrid [x] [y] [z]"><i style="grid-column:y/z;width:33px"></i><i style="grid-column:b;width:44px"></i></div><i style="grid-column:a;width:5px"></i></div>
+<div class=g style="grid-template-areas:'h h m' 'l c m';grid-template-columns:auto auto auto;grid-template-rows:auto auto"><div class="s r" style="grid-column:2/4;grid-row:1/3"><i style="grid-area:m;width:20px"></i><i style="grid-area:c;width:40px;height:30px"></i><i style="grid-area:h;width:15px;height:12px"></i></div><i style="grid-area:l;width:25px"></i></div>
+<div class=g style="grid-template-columns:auto auto auto"><div class=s style="grid-column:1/-1"><div class=s style="padding-left:5px"><i style="width:10px"></i><i style="width:20px"></i></div><i style="width:30px"></i></div></div>
+<div class=g style="grid-template-columns:min-content max-content 1fr;width:400px;justify-content:normal"><div class=s style="grid-column:1/-1"><p>aa bbbb</p><p>cc dddd</p><p>ee</p></div></div>
+<div style="float:left"><div class=g style="grid-template-columns:auto auto;gap:5px"><div class=s><p>one two</p><p>three</p></div><div class=s></div></div></div><div style="clear:both;width:min-content"><div class=g style="grid-template-columns:auto auto"><div class=s><p>one two</p><p>three</p></div></div></div>
+<div class=g style="grid-template-columns:repeat(3,auto)"><div class=s style="grid-column:1/-1;grid-template-columns:subgrid repeat(2,[q] [w])"><i style="grid-column:q 2;width:9px"></i><i style="grid-column:w 1/q 2;width:19px"></i><i style="grid-column:1;width:3px"></i></div></div>)_",
+          "0.0,0.0,600.0,22.0 4.0,0.0,124.0,12.0 12.0,1.0,50.0,10.0 72.0,1.0,30.0,10.0 0.0,12.0,132.0,10.0 0.0,12.0,20.0,10.0 72.0,12.0,60.0,10.0 0.0,28.0,600.0,20.0 0.0,28.0,185.0,10.0 0.0,28.0,50.0,10.0 80.0,28.0,30.0,10.0 145.0,28.0,40.0,10.0 70.0,38.0,115.0,10.0 70.0,38.0,60.0,10.0 130.0,38.0,20.0,10.0 0.0,54.0,600.0,30.0 5.0,54.0,77.0,20.0 49.0,54.0,33.0,10.0 5.0,64.0,44.0,10.0 0.0,74.0,5.0,10.0 0.0,90.0,600.0,42.0 25.0,90.0,60.0,42.0 65.0,90.0,20.0,10.0 25.0,102.0,40.0,30.0 25.0,90.0,15.0,12.0 0.0,102.0,25.0,10.0 0.0,138.0,600.0,10.0 0.0,138.0,65.0,10.0 0.0,138.0,35.0,10.0 5.0,138.0,10.0,10.0 15.0,138.0,20.0,10.0 35.0,138.0,30.0,10.0 0.0,154.0,400.0,40.0 0.0,154.0,400.0,40.0 0.0,154.0,35.6,40.0 35.6,154.0,56.0,40.0 91.6,154.0,308.4,40.0 0.0,200.0,97.5,31.0 0.0,200.0,97.5,25.0 0.0,200.0,97.5,20.0 0.0,200.0,56.0,20.0 61.0,200.0,36.5,20.0 0.0,225.0,97.5,0.0 0.0,231.0,63.2,40.0 0.0,231.0,63.2,40.0 0.0,231.0,63.2,40.0 0.0,231.0,26.7,40.0 26.7,231.0,36.5,40.0 0.0,277.0,600.0,30.0 0.0,277.0,31.0,30.0 22.0,277.0,9.0,10.0 3.0,287.0,19.0,10.0 0.0,297.0,3.0,10.0");
+}
+
 // getComputedStyle() has the properties of border images
 void test_border_image_names() {
     Browser b(1280, 744, true);
@@ -8698,6 +8734,7 @@ void run_css_tests() {
     test_computed_boxes();
     test_clip_edges();
     test_text_area_baselines();
+    test_subgrids();
     test_sizes_of_missing_pictures();
     test_pictures_of_new_styles();
     test_lines_in_columns();

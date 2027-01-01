@@ -626,6 +626,7 @@ struct PendingOof {
 };
 
 struct SubgridTracks {
+    size_t cols = 0, rows = 0; // how many tracks it spans, 0 if the axis is its own; the sizes of rows may come later
     bool has_cols = false;
     std::vector<float> col_w;
     GridLineNameList col_lines;
@@ -4497,12 +4498,12 @@ struct LayoutCtx {
 
     // CSS Grid 8.5: which cells the items get; the lines are those of the flow direction, the cross axis has a known count
     GridPlan plan_grid(const ComputedStyle& st, const std::vector<const Node*>& items, const SubgridTracks* sub = nullptr) const {
-        const bool sg_cols = sub && sub->has_cols && !sub->col_w.empty(), sg_rows = sub && sub->has_rows && !sub->row_h.empty();
+        const bool sg_cols = sub && sub->cols > 0, sg_rows = sub && sub->rows > 0;
         const size_t area_cols = static_cast<size_t>(st.grid_areas.cols), area_rows = static_cast<size_t>(st.grid_areas.rows);
-        const size_t exp_cols = sg_cols ? sub->col_w.size() : std::max(st.grid_cols.size(), area_cols);
-        const size_t exp_rows = sg_rows ? sub->row_h.size() : std::max(st.grid_rows.size(), area_rows);
-        const GridAxisLines col_axis{sg_cols && !sub->col_lines.empty() ? &sub->col_lines : &st.grid_col_lines, &st.grid_areas, true, static_cast<int>(exp_cols)};
-        const GridAxisLines row_axis{sg_rows && !sub->row_lines.empty() ? &sub->row_lines : &st.grid_row_lines, &st.grid_areas, false, static_cast<int>(exp_rows)};
+        const size_t exp_cols = sg_cols ? sub->cols : std::max(st.grid_cols.size(), area_cols);
+        const size_t exp_rows = sg_rows ? sub->rows : std::max(st.grid_rows.size(), area_rows);
+        const GridAxisLines col_axis{sg_cols ? &sub->col_lines : &st.grid_col_lines, &st.grid_areas, true, static_cast<int>(exp_cols)};
+        const GridAxisLines row_axis{sg_rows ? &sub->row_lines : &st.grid_row_lines, &st.grid_areas, false, static_cast<int>(exp_rows)};
         const bool by_col = st.grid_auto_flow_col;
         const bool cross_fixed = by_col ? sg_rows : sg_cols, main_fixed = by_col ? sg_cols : sg_rows;
         size_t cross = std::max<size_t>(1, by_col ? exp_rows : exp_cols);
@@ -4607,6 +4608,26 @@ struct LayoutCtx {
             plan.nrows = std::max(plan.nrows, it.row + it.row_span);
         }
         return plan;
+    }
+
+    // CSS Grid 2 9: the names of the lines in a subgrid, those of its parent with the edges of the areas there, and its own
+    static GridLineNameList subgrid_lines(const GridLineNameList* parent, const GridAreas& areas, const GridLineNameList& own, bool cols, size_t at, size_t span) {
+        GridLineNameList out(span + 1);
+        for (size_t l = 0; l <= span; ++l) {
+            if (parent && at + l < parent->size()) out[l] = (*parent)[at + l];
+            if (l < own.size()) out[l].insert(out[l].end(), own[l].begin(), own[l].end());
+        }
+        for (const auto& [name, rect] : areas) {
+            const size_t from = static_cast<size_t>((cols ? rect.col_start : rect.row_start) - 1), to = from + static_cast<size_t>(cols ? rect.col_span : rect.row_span);
+            if (to <= at || from >= at + span) continue;
+            out[std::max(from, at) - at].push_back(name + "-start");
+            out[std::min(to, at + span) - at].push_back(name + "-end");
+        }
+        return out;
+    }
+
+    static bool is_subgrid(const ComputedStyle& st, bool cols) {
+        return (st.display == Display::Grid || st.display == Display::InlineGrid) && (cols ? st.grid_subgrid_cols : st.grid_subgrid_rows);
     }
 
     static std::vector<GridTrack> grid_tracks(const std::vector<GridTrack>& listed, const std::vector<GridTrack>& implicit, size_t n) {
@@ -4785,15 +4806,39 @@ struct LayoutCtx {
         return out;
     }
 
-    // Widths of the columns; avail < 0: for the max-content width of the grid, or its min-content width if tight
-    std::vector<float> size_grid_columns(const ComputedStyle& st, const GridPlan& plan, float avail, float max_w, bool tight, int depth) {
-        const std::vector<GridTrack> defs = grid_tracks(st.grid_cols, st.grid_auto_cols, plan.ncols);
-        const bool stretch = st.justify_content == JustifyContent::Stretch;
-        std::vector<TrackNeed> needs;
+    // Where a subgrid is in the tracks of its parent, and what it has around its own items there
+    struct SubgridEdges { size_t at = 0; float before = 0.0f, after = 0.0f, gap = 0.0f; };
+
+    // The items of a grid and of the subgrids in it; `st` and `defs` are those of the grid with the tracks (CSS Grid 2 9)
+    void add_column_needs(const ComputedStyle& st, const std::vector<GridTrack>& defs, const SubgridEdges& in, const GridLineNameList* lines, const GridAreas& areas,
+                          const GridPlan& plan, float avail, float max_w, bool tight, int depth, std::vector<TrackNeed>& needs) {
         for (const GridItem& it : plan.items) {
+            const auto& cst = style_of(it.node);
+            const bool first = it.col == 0, last = it.col + it.span == plan.ncols;
+            const float mar = (cst.margin.left.is_auto() ? 0.0f : len(cst.margin.left, max_w, cst.font_size)) + (first ? in.before : in.gap) +
+                              (cst.margin.right.is_auto() ? 0.0f : len(cst.margin.right, max_w, cst.font_size)) + (last ? in.after : in.gap);
+            if (it.node->is_element() && is_subgrid(cst, true) && depth <= 32) {
+                std::vector<const Node*> kids;
+                collect_flow_children(it.node, kids);
+                if (const std::vector<const Node*> items = grid_items(kids); !items.empty()) {
+                    SubgridTracks names;
+                    names.cols = it.span;
+                    names.col_lines = subgrid_lines(lines, areas, cst.grid_col_lines, true, it.col, it.span);
+                    const auto side = [&](const Length& margin, const Length& padding, float border) {
+                        return (margin.is_auto() ? 0.0f : len(margin, max_w, cst.font_size)) + std::max(0.0f, len(padding, max_w, cst.font_size)) + border;
+                    };
+                    SubgridEdges edges;
+                    edges.at = in.at + it.col;
+                    edges.before = (first ? in.before : in.gap) + side(cst.margin.left, cst.padding.left, cst.border_left);
+                    edges.after = (last ? in.after : in.gap) + side(cst.margin.right, cst.padding.right, cst.border_right);
+                    edges.gap = in.gap + (cst.col_gap_explicit ? (gap_of(cst.col_gap, avail, cst) - gap_of(st.col_gap, avail, st)) * 0.5f : 0.0f);
+                    add_column_needs(st, defs, edges, &names.col_lines, cst.grid_areas, plan_grid(cst, items, &names), avail, max_w, tight, depth + 1, needs);
+                    continue;
+                }
+            }
             bool any = false, by_max = false, flexible = false, bounded = true;
             float room = gap_of(st.col_gap, avail, st) * static_cast<float>(it.span - 1);
-            for (size_t c = it.col; c < it.col + it.span; ++c) {
+            for (size_t c = in.at + it.col; c < in.at + it.col + it.span; ++c) {
                 const GridTrack& def = defs[c];
                 const bool fr = def.max_len.unit == Length::Unit::Fr, fixed = !fr && has_definite_h(def.max_len, avail);
                 any |= !def.is_minmax ? !fixed : !has_definite_h(def.min_len, avail) || (!fixed && !fr);
@@ -4804,9 +4849,6 @@ struct LayoutCtx {
                 if (fixed) room += len(def.max_len, std::max(0.0f, avail), st.font_size);
             }
             if (!any && !by_max) continue;
-            const auto& cst = style_of(it.node);
-            const float mar = (cst.margin.left.is_auto() ? 0.0f : len(cst.margin.left, max_w, cst.font_size)) +
-                              (cst.margin.right.is_auto() ? 0.0f : len(cst.margin.right, max_w, cst.font_size));
             const float mn = compute_min_content_width(it.node, max_w, depth);
             const float mx = by_max ? std::max(mn, compute_intrinsic_width(it.node, max_w, depth, true)) : mn;
             float least = mn;
@@ -4817,8 +4859,16 @@ struct LayoutCtx {
                 else if (has_scroll_overflow(cst) || (it.span > 1 && flexible)) least = edges;
                 else if (bounded) least = std::max(edges, std::min(mn, room - mar));
             }
-            needs.push_back({it.col, it.span, std::max(0.0f, std::min(least, mx) + mar), std::max(0.0f, mn + mar), std::max(0.0f, mx + mar)});
+            needs.push_back({in.at + it.col, it.span, std::max(0.0f, std::min(least, mx) + mar), std::max(0.0f, mn + mar), std::max(0.0f, mx + mar)});
         }
+    }
+
+    // Widths of the columns; avail < 0: for the max-content width of the grid, or its min-content width if tight
+    std::vector<float> size_grid_columns(const ComputedStyle& st, const GridPlan& plan, float avail, float max_w, bool tight, int depth) {
+        const std::vector<GridTrack> defs = grid_tracks(st.grid_cols, st.grid_auto_cols, plan.ncols);
+        const bool stretch = st.justify_content == JustifyContent::Stretch;
+        std::vector<TrackNeed> needs;
+        add_column_needs(st, defs, {}, &st.grid_col_lines, st.grid_areas, plan, avail, max_w, tight, depth, needs);
         return size_tracks(defs, gap_of(st.col_gap, avail, st), avail, 0.0f, st.font_size, stretch && avail >= 0.0f, tight, needs);
     }
 
@@ -4855,10 +4905,8 @@ struct LayoutCtx {
             return;
         }
 
-        const GridLineNameList* active_col_lines = (sg_cols && !subgrid->col_lines.empty())
-            ? &subgrid->col_lines : &st.grid_col_lines;
-        const GridLineNameList* active_row_lines = (sg_rows && !subgrid->row_lines.empty())
-            ? &subgrid->row_lines : &st.grid_row_lines;
+        const GridLineNameList* active_col_lines = subgrid && subgrid->cols ? &subgrid->col_lines : &st.grid_col_lines;
+        const GridLineNameList* active_row_lines = subgrid && subgrid->rows ? &subgrid->row_lines : &st.grid_row_lines;
         const GridPlan plan = plan_grid(st, items, subgrid);
         const size_t ncols = plan.ncols, nrows = plan.nrows;
 
@@ -4925,6 +4973,14 @@ struct LayoutCtx {
             const bool is_grid_item = (cst.display == Display::Grid || cst.display == Display::InlineGrid);
             if (!is_grid_item || (!cst.grid_subgrid_cols && !cst.grid_subgrid_rows)) return false;
             out_sg = {};
+            if (cst.grid_subgrid_cols) {
+                out_sg.cols = pl.span;
+                out_sg.col_lines = subgrid_lines(active_col_lines, st.grid_areas, cst.grid_col_lines, true, pl.col, pl.span);
+            }
+            if (cst.grid_subgrid_rows) {
+                out_sg.rows = pl.row_span;
+                out_sg.row_lines = subgrid_lines(active_row_lines, st.grid_areas, cst.grid_row_lines, false, pl.row, pl.row_span);
+            }
             if (cst.grid_subgrid_cols && pl.col + pl.span <= ncols) {
                 out_sg.has_cols = true;
                 out_sg.col_gap = cst.col_gap_explicit ? gap_of(cst.col_gap, item_w, cst) : (eff_col_gap + extra_cgap);
@@ -4934,12 +4990,6 @@ struct LayoutCtx {
                 if (!out_sg.col_w.empty()) {
                     out_sg.col_w.front() = std::max(0.0f, out_sg.col_w.front() - mar_l);
                     out_sg.col_w.back() = std::max(0.0f, out_sg.col_w.back() - mar_r);
-                }
-                if (active_col_lines && !active_col_lines->empty()) {
-                    out_sg.col_lines.resize(pl.span + 1);
-                    for (size_t l = 0; l <= pl.span && pl.col + l < active_col_lines->size(); ++l) {
-                        out_sg.col_lines[l] = (*active_col_lines)[pl.col + l];
-                    }
                 }
             }
             if (allow_rows && cst.grid_subgrid_rows && pl.row + pl.row_span <= nrows) {
@@ -4954,14 +5004,8 @@ struct LayoutCtx {
                     out_sg.row_h.front() = std::max(0.0f, out_sg.row_h.front() - mar_t);
                     out_sg.row_h.back() = std::max(0.0f, out_sg.row_h.back() - mar_b);
                 }
-                if (active_row_lines && !active_row_lines->empty()) {
-                    out_sg.row_lines.resize(pl.row_span + 1);
-                    for (size_t l = 0; l <= pl.row_span && pl.row + l < active_row_lines->size(); ++l) {
-                        out_sg.row_lines[l] = (*active_row_lines)[pl.row + l];
-                    }
-                }
             }
-            return out_sg.has_cols || out_sg.has_rows;
+            return true;
         };
 
         std::vector<TrackNeed> needs;

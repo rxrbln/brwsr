@@ -1568,6 +1568,28 @@ std::string_view text_name(PropId pid) {
 }
 void apply_svg_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop, std::string_view val, float root_font, float vw, float vh);
 
+// CSS Grid 2 9: the names behind "subgrid", a list for each line; repeat() with a number
+GridLineNameList subgrid_line_names(const SmallTokens<8>& toks) {
+    GridLineNameList out;
+    const auto add = [&](std::string_view t) {
+        if (t.size() < 2 || t.front() != '[' || t.back() != ']') return;
+        auto& names = out.emplace_back();
+        for (const std::string_view name : split_ws(t.substr(1, t.size() - 2))) names.emplace_back(name);
+    };
+    for (size_t i = 1; i < toks.size(); ++i) {
+        const std::string_view t = toks[i];
+        float times = 0.0f;
+        const size_t comma = ascii_istarts_with(t, "repeat(") ? t.find(',') : std::string_view::npos;
+        if (comma == std::string_view::npos || !parse_number(trim_view(t.substr(7, comma - 7)), times)) {
+            add(t);
+            continue;
+        }
+        const auto inner = split_css_tokens(t.substr(comma + 1, t.size() - comma - 2));
+        for (int n = static_cast<int>(std::min(times, 1000.0f)); n-- > 0;) for (const auto& name : inner) add(name);
+    }
+    return out;
+}
+
 // CSS Logical 1: the property that a logical one means with this direction, or the two of a pair
 struct PhysicalProp { PropId first, second = PropId::Unknown; };
 PhysicalProp physical_prop(PropId id, const ComputedStyle& st) {
@@ -4687,7 +4709,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
             st.grid_subgrid_cols = true;
             st.grid_cols.clear();
-            st.grid_col_lines.clear();
+            st.grid_col_lines = subgrid_line_names(toks);
             st.grid_cols_repeat = {};
         } else {
             std::vector<GridTrack> tracks;
@@ -4709,7 +4731,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
             st.grid_subgrid_rows = true;
             st.grid_rows.clear();
-            st.grid_row_lines.clear();
+            st.grid_row_lines = subgrid_line_names(toks);
             st.grid_rows_repeat = {};
         } else {
             std::vector<GridTrack> tracks;
