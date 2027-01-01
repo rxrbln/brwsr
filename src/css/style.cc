@@ -458,6 +458,15 @@ bool parse_line_style(std::string_view t, BorderStyle& out, bool outline = false
     return true;
 }
 
+// Nothing for currentcolor, which stays the color of each element that inherits it
+bool parse_ink_color(std::string_view val, std::optional<Color>& out) {
+    Color c;
+    if (!parse_color_or_current(val, Color::black(), c)) return false;
+    if (ascii_ieq(val, "currentcolor")) out.reset();
+    else out = c;
+    return true;
+}
+
 bool parse_line_width(std::string_view t, float& out, float font_px, float root_px, float vw, float vh) {
     static constexpr std::pair<const char*, float> kNames[] = {{"thin", 1.0f}, {"medium", kMediumLine}, {"thick", 5.0f}};
     for (const auto& [name, width] : kNames) if (ascii_ieq(t, name)) { out = width; return true; }
@@ -1644,6 +1653,20 @@ void copy_corners(ComputedStyle& st, const ComputedStyle& from, PropId pid) {
     st.corners.set(c);
 }
 
+template <class Change>
+void set_ink(ComputedStyle& st, Change change) {
+    TextInk ink = st.text_ink ? *st.text_ink : TextInk{};
+    change(ink);
+    st.text_ink = ink == TextInk{} ? nullptr : std::make_shared<const TextInk>(std::move(ink));
+}
+
+void copy_ink(TextInk& to, const TextInk& from, PropId pid) {
+    if (pid == PropId::TextShadow) to.shadows = from.shadows;
+    if (pid == PropId::WebkitTextFillColor) to.fill = from.fill;
+    if (pid == PropId::WebkitTextStroke || pid == PropId::WebkitTextStrokeWidth) to.stroke = from.stroke;
+    if (pid == PropId::WebkitTextStroke || pid == PropId::WebkitTextStrokeColor) to.stroke_color = from.stroke_color;
+}
+
 // Applies CSS-wide keywords (`inherit`, `initial`, `unset`) to any property per CSS Cascade L4 §7.3.
 void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, PropId pid, CssWideKw kw) {
     const PhysicalProp physical = physical_prop(pid, st);
@@ -1820,7 +1843,13 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         st.bg.p = std::make_shared<const FillStyle>(std::move(b));
         break;
     }
-    case PropId::WebkitTextFillColor: inherit(&S::color); break;
+    case PropId::WebkitTextFillColor:
+    case PropId::WebkitTextStroke:
+    case PropId::WebkitTextStrokeWidth:
+    case PropId::WebkitTextStrokeColor:
+    case PropId::TextShadow:
+        set_ink(st, [&](TextInk& ink) { copy_ink(ink, inh_src.text_ink ? *inh_src.text_ink : TextInk{}, pid); });
+        break;
     case PropId::Background: reset(&S::background, &S::bg); break;
     case PropId::BackgroundColor: reset(&S::background); break;
     case PropId::Color: inherit(&S::color); break;
@@ -3911,8 +3940,48 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::WebkitTextFillColor: {
-        Color c;
-        if (parse_color_or_current(val, st.color, c)) st.color = c;
+        if (std::optional<Color> c; parse_ink_color(val, c)) set_ink(st, [&](TextInk& ink) { ink.fill = c; });
+        break;
+    }
+    case PropId::WebkitTextStroke:
+    case PropId::WebkitTextStrokeWidth:
+    case PropId::WebkitTextStrokeColor: {
+        float width = 0.0f;
+        std::optional<Color> color;
+        bool has_width = false, has_color = false;
+        for (std::string_view tok : split_css_tokens(val)) {
+            if (!has_width && pid != PropId::WebkitTextStrokeColor && parse_line_width(tok, width, fp, root_font, vw, vh)) has_width = true;
+            else if (!has_color && pid != PropId::WebkitTextStrokeWidth && parse_ink_color(tok, color)) has_color = true;
+            else return;
+        }
+        if (!has_width && !has_color) return;
+        set_ink(st, [&](TextInk& ink) {
+            if (pid != PropId::WebkitTextStrokeColor) ink.stroke = width;
+            if (pid != PropId::WebkitTextStrokeWidth) ink.stroke_color = color;
+        });
+        break;
+    }
+    case PropId::TextShadow: {
+        std::vector<TextInk::Shadow> list;
+        if (!ascii_ieq(val, "none")) {
+            for (std::string_view layer : split_top_level(val, ',')) {
+                TextInk::Shadow shadow;
+                std::vector<float> lengths;
+                bool has_color = false;
+                for (auto tok : split_css_tokens(layer)) {
+                    Length l;
+                    if (!has_color && parse_ink_color(tok, shadow.color)) has_color = true;
+                    else if (parse_length(tok, l, fp, root_font, vw, vh) && is_fixed_size(l) && l.unit != Length::Unit::Percent) lengths.push_back(l.resolve(0.0f, fp, root_font, vw, vh));
+                    else return;
+                }
+                if (lengths.size() < 2 || lengths.size() > 3 || (lengths.size() == 3 && lengths[2] < 0.0f)) return;
+                shadow.x = lengths[0];
+                shadow.y = lengths[1];
+                shadow.blur = lengths.size() == 3 ? lengths[2] : 0.0f;
+                list.push_back(shadow);
+            }
+        }
+        set_ink(st, [&](TextInk& ink) { ink.shadows = std::move(list); });
         break;
     }
     case PropId::Background: {
@@ -6332,6 +6401,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.tab_size_px = from.tab_size_px;
     st.caption_below = from.caption_below;
     st.underline_offset = from.underline_offset;
+    st.text_ink = from.text_ink;
     st.text_box_edge = from.text_box_edge;
     st.white_space = from.white_space;
     st.text_balance = from.text_balance;
@@ -7034,6 +7104,7 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.decoration_color = from.decoration_color;
     to.decoration_thickness = from.decoration_thickness;
     to.underline_offset = from.underline_offset;
+    to.text_ink = from.text_ink;
     to.opacity = from.opacity;
     to.shadows = from.shadows;
     to.background = from.background;
@@ -7110,6 +7181,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     const auto by_value = [](auto& x, const auto& y) { if (x && y && *x == *y) x = y; };
     by_value(t.filters, b.filters);
     by_value(t.clip, b.clip);
+    by_value(t.text_ink, b.text_ink);
     by_value(t.container_names, b.container_names);
     by_value(t.content_parts, b.content_parts);
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {

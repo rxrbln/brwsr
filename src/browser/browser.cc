@@ -6150,6 +6150,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
         rest.decoration_color = new_style.decoration_color;
         rest.decoration_thickness = new_style.decoration_thickness;
         rest.underline_offset = new_style.underline_offset;
+        rest.text_ink = new_style.text_ink;
         // Colors of lines that are not there
         for (const BorderSide& side : kBorderSides) if (new_style.*side.width <= 0.0f) rest.*side.color = new_style.*side.color;
         if (new_style.outline_style == BorderStyle::None) rest.outline_color = new_style.outline_color;
@@ -6235,6 +6236,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
             const auto it = runs_of.find(run.node);
             if (it == runs_of.end()) continue;
             run.color = it->second->color;
+            run.ink = it->second->text_ink;
             run.lines = text_lines(_styles, run.node);
             found.insert(run.node);
         }

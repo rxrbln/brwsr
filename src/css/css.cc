@@ -2903,6 +2903,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
         if (p == "-moz-tab-size") return PropId::TabSize;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
+        if (p == "-webkit-text-stroke") return PropId::WebkitTextStroke;
+        if (p == "-webkit-text-stroke-width") return PropId::WebkitTextStrokeWidth;
+        if (p == "-webkit-text-stroke-color") return PropId::WebkitTextStrokeColor;
         return PropId::Unknown;
     case 'a':
         if (p == "align-items") return PropId::AlignItems;
@@ -3188,6 +3191,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "text-box-trim") return PropId::TextBoxTrim;
         if (p == "text-box-edge") return PropId::TextBoxEdge;
         if (p == "text-transform") return PropId::TextTransform;
+        if (p == "text-shadow") return PropId::TextShadow;
         if (p == "text-wrap" || p == "text-wrap-mode") return PropId::TextWrap;
         if (p == "text-wrap-style") return PropId::TextWrapStyle;
         if (p == "text-overflow") return PropId::TextOverflow;

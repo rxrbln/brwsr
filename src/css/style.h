@@ -366,6 +366,19 @@ struct BoxShadow {
     bool operator==(const BoxShadow&) const = default;
 };
 
+// What letters are drawn with besides the color of the text, which stands for the colors that are missing
+struct TextInk {
+    struct Shadow {
+        float x = 0.0f, y = 0.0f, blur = 0.0f;
+        std::optional<Color> color;
+        bool operator==(const Shadow&) const = default;
+    };
+    std::vector<Shadow> shadows; // the first one is on top
+    std::optional<Color> fill, stroke_color;
+    float stroke = 0.0f;         // width of the outline
+    bool operator==(const TextInk&) const = default;
+};
+
 // Colors along a line (CSS Images 4, 3)
 struct CssGradient {
     enum class Type : uint8_t { None, Linear, Radial, Conic };
@@ -679,6 +692,7 @@ struct ComputedStyle {
     Color         decoration_color;
     float         decoration_thickness = TextLines::kAuto;
     float         underline_offset = TextLines::kAuto;
+    std::shared_ptr<const TextInk> text_ink; // null for the color alone
     TextBoxEdge   text_box_edge;
     uint8_t       text_box_trim = 0; // kTrimStart, kTrimEnd
     WhiteSpace    white_space = WhiteSpace::Normal;

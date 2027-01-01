@@ -7,6 +7,7 @@
 #include "core/stack.h"
 #include "core/str.h"
 #include "core/url.h"
+#include "gfx/canvas.h"
 #include "gfx/display_index.h"
 #include "gfx/form_controls.h"
 #include "gfx/moving_layers.h"
@@ -607,7 +608,7 @@ DrawCmd text_cmd(const InlineRun& run) {
     cmd.op = DrawOp::Text;
     cmd.rect = {run.rect.x + run.pad_x, run.rect.y + run.pad_y, run.rect.w - run.pad_x * 2.0f, run.rect.h - run.pad_y * 2.0f};
     cmd.text = run.text;
-    cmd.color = run.color;
+    cmd.color = run.ink ? run.ink->fill.value_or(run.color) : run.color;
     cmd.font_size = run.font_size;
     cmd.font_weight = run.font_weight;
     cmd.font_italic = run.font_italic;
@@ -616,6 +617,31 @@ DrawCmd text_cmd(const InlineRun& run) {
     cmd.letter_spacing = run.letter_spacing;
     cmd.lines = run.lines;
     return cmd;
+}
+
+// The shadows of `n` runs with the same ink, which are below all of their text
+void paint_text_shadows(const InlineRun* runs, size_t n, std::vector<DrawCmd>& out, float op) {
+    const auto& shadows = runs[0].ink->shadows;
+    for (auto sh = shadows.rbegin(); sh != shadows.rend(); ++sh) {
+        if (sh->blur > 0.0f) {
+            auto layer = std::make_shared<LayerParams>();
+            layer->opacity = op;
+            FilterOp blur;
+            blur.kind = FilterOp::Kind::Blur;
+            blur.amount = sh->blur * 0.5f;
+            layer->filters.push_back(blur);
+            out.push_back(DisplayList::push_layer_cmd(std::move(layer)));
+        }
+        for (size_t i = 0; i < n; ++i) {
+            DrawCmd cmd = text_cmd(runs[i]);
+            cmd.rect.x += sh->x;
+            cmd.rect.y += sh->y;
+            cmd.color = cmd.lines.under_color = cmd.lines.through_color = sh->color.value_or(runs[i].color);
+            if (sh->blur <= 0.0f) cmd.opacity = op;
+            out.push_back(std::move(cmd));
+        }
+        if (sh->blur > 0.0f) DisplayList::pop_layer_into(out);
+    }
 }
 
 // All text in a box, opaque, as the shape of background-clip: text
@@ -1012,12 +1038,27 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         for (const Rect& r : box.marks->selected) DisplayList::fill_rect_into(out, r, Color::rgba(59, 130, 246, 95), 0.0f, op);
 
     // 6. Inline text runs
-    for (const auto& run : box.inline_runs) {
-        if (!run.visible || run.opacity <= 0.0f || run.font_size <= 0.0f) continue;
+    const auto shown = [](const InlineRun& run) { return run.visible && run.opacity > 0.0f && run.font_size > 0.0f; };
+    for (size_t i = 0, shaded = 0; i < box.inline_runs.size(); ++i) {
+        const InlineRun& run = box.inline_runs[i];
+        if (!shown(run)) continue;
         const float rop = op * run.opacity;
-        if (!run.background.transparent()) DisplayList::fill_rect_into(out, run.rect, run.background, run.border_radii, rop);
+        if (i >= shaded && run.ink && !run.ink->shadows.empty()) {
+            const auto same = [&](const InlineRun& r) { return shown(r) && r.ink == run.ink && r.opacity == run.opacity && r.background.transparent(); };
+            for (shaded = i + 1; shaded < box.inline_runs.size() && same(box.inline_runs[shaded]);) ++shaded;
+            if (!run.background.transparent()) DisplayList::fill_rect_into(out, run.rect, run.background, run.border_radii, rop);
+            paint_text_shadows(&run, shaded - i, out, rop);
+        } else if (!run.background.transparent()) {
+            DisplayList::fill_rect_into(out, run.rect, run.background, run.border_radii, rop);
+        }
         out.push_back(text_cmd(run));
         out.back().opacity = rop;
+        if (run.ink && run.ink->stroke > 0.0f) {
+            out.push_back(out.back());
+            out.back().color = run.ink->stroke_color.value_or(run.color);
+            out.back().stroke = run.ink->stroke;
+            if (const std::string* order = st.svg.find("paint-order"); order && order->starts_with("stroke")) std::swap(out.back(), out[out.size() - 2]);
+        }
     }
 
     // 7. Focused text input / textarea caret
@@ -1429,14 +1470,64 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& out, flo
 
 } // namespace
 
+// The outline of a text as a picture, drawn where the renderers put the text
+static void draw_outline(DrawCmd& c, FontEngine& fonts) {
+    const FontMetrics fm = fonts.metrics(c.font_family, c.font_size, c.font_weight, c.font_italic, c.font_families.get());
+    const float more = std::ceil(c.stroke * 2.0f + c.font_size * 0.5f); // for corners and what reaches beyond its advance
+    const float x = std::floor(c.rect.x) - more, y = std::floor(c.rect.y) - more;
+    const int w = static_cast<int>(std::ceil(c.rect.w + more * 2.0f)) + 1, h = static_cast<int>(std::ceil(c.rect.h + more * 2.0f)) + 1;
+    // The same picture as long as nothing changes, so that the renderers need not take a new one
+#ifndef BRWSR_KRNL
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+#endif
+    static auto* made = new std::unordered_map<std::string, std::shared_ptr<Image>>();
+    constexpr size_t kMaxKept = 256;
+    char numbers[160];
+    const float pen = c.rect.x - x, base = std::round(c.rect.y + std::floor((c.rect.h - fm.ascent - fm.descent) * 0.5f) + fm.ascent) - y;
+    std::snprintf(numbers, sizeof numbers, "%llx %d %d %d %d %g %g %g %g %g %02x%02x%02x%02x ", static_cast<unsigned long long>(c.font_key), c.font_weight, c.font_italic ? 1 : 0, w, h,
+                  static_cast<double>(c.font_size), static_cast<double>(c.stroke), static_cast<double>(c.letter_spacing), static_cast<double>(pen), static_cast<double>(base), c.color.r, c.color.g, c.color.b, c.color.a);
+    if (made->size() > kMaxKept) made->clear();
+    std::shared_ptr<Image>& picture = (*made)[numbers + c.text];
+    DrawCmd out;
+    out.op = DrawOp::Image;
+    out.rect = {x, y, static_cast<float>(w), static_cast<float>(h)};
+    out.opacity = c.opacity;
+    if (picture) {
+        out.image = picture;
+        c = std::move(out);
+        return;
+    }
+    Canvas2D canvas(nullptr, w, h);
+    canvas.set_font(c.font_family, c.font_families, c.font_size, c.font_weight, c.font_italic);
+    canvas.set_stroke_color(c.color);
+    canvas.set_line_width(c.stroke);
+    canvas.set_miter_limit(4.0f);
+    if (c.letter_spacing == 0.0f) {
+        canvas.stroke_text(c.text, pen, base, fonts);
+    } else {
+        size_t n = 0;
+        for (size_t i = 0; i < c.text.size(); ++n) {
+            size_t end = i + 1;
+            while (end < c.text.size() && (static_cast<unsigned char>(c.text[end]) & 0xC0) == 0x80) ++end;
+            const float at = fonts.measure_text(std::string_view(c.text).substr(0, i), c.font_family, c.font_size, c.font_weight, c.font_italic, c.font_families.get());
+            canvas.stroke_text(std::string_view(c.text).substr(i, end - i), pen + at + c.letter_spacing * static_cast<float>(n), base, fonts);
+            i = end;
+        }
+    }
+    out.image = picture = canvas.image();
+    c = std::move(out);
+}
+
 // Notes which fonts the text has, so that it counts as changed when others came for the same names
-static void note_fonts(std::vector<DrawCmd>& cmds, const FontEngine& fonts) {
+static void note_fonts(std::vector<DrawCmd>& cmds, FontEngine& fonts) {
     const DrawCmd* last = nullptr;
     for (DrawCmd& c : cmds) {
         if (c.op != DrawOp::Text) continue;
         const bool same = last && last->font_families == c.font_families && last->font_family == c.font_family && last->font_weight == c.font_weight && last->font_italic == c.font_italic;
         c.font_key = same ? last->font_key : fonts.font_cache_key(c.font_family, c.font_weight, c.font_italic, c.font_families.get());
-        last = &c;
+        if (c.stroke > 0.0f) draw_outline(c, fonts);
+        else last = &c;
     }
 }
 
@@ -1445,7 +1536,7 @@ bool visible_part(const LayoutBox& box, Rect& out) {
     return box_clip_rect(box, out, radii);
 }
 
-void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas, const FontEngine* fonts) {
+void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas, FontEngine* fonts) {
     out.cmds.clear();
     out.layers.clear();
     ++out.generation;

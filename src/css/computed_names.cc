@@ -413,9 +413,10 @@ const std::vector<std::string_view>& computed_longhands() {
             "padding-right", "padding-top", "perspective", "perspective-origin", "pointer-events", "position", "right", "rotate", "row-gap", "scale", "scroll-behavior",
             "scroll-margin-block-end", "scroll-margin-block-start", "scroll-margin-inline-end", "scroll-margin-inline-start", "scroll-padding-block-end",
             "scroll-padding-block-start", "scroll-padding-inline-end", "scroll-padding-inline-start", "scrollbar-width", "tab-size", "table-layout", "text-align",
-            "text-align-last", "text-decoration-color", "text-decoration-line", "text-indent", "text-overflow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
+            "text-align-last", "text-decoration-color", "text-decoration-line", "text-indent", "text-overflow", "text-shadow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
             "transform", "transform-origin", "transform-style", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
-            "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "writing-mode", "z-index", "-webkit-line-clamp", "-webkit-text-fill-color"};
+            "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "writing-mode", "z-index", "-webkit-line-clamp", "-webkit-text-fill-color",
+            "-webkit-text-stroke-color", "-webkit-text-stroke-width"};
         add_text_properties(v);
         // What the cascade keeps as text comes in between
         std::sort(v.begin(), v.end(), [](std::string_view a, std::string_view b) { return (a[0] == '-') != (b[0] == '-') ? b[0] == '-' : a < b; });

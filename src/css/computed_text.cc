@@ -439,6 +439,15 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, const
         out = list(st.shadows, ", ", [](const BoxShadow& s) {
             return css_color_text(s.color) + " " + px(s.offset_x) + " " + px(s.offset_y) + " " + px(s.blur) + " " + px(s.spread) + (s.inset ? " inset" : "");
         });
+    } else if (prop == "text-shadow") {
+        out = !st.text_ink ? "" : list(st.text_ink->shadows, ", ", [&](const TextInk::Shadow& s) {
+            return css_color_text(s.color.value_or(st.color)) + " " + px(s.x) + " " + px(s.y) + " " + px(s.blur);
+        });
+    } else if (prop == "text-fill-color") {
+        out = css_color_text(st.text_ink ? st.text_ink->fill.value_or(st.color) : st.color);
+    } else if (prop.substr(0, 11) == "text-stroke") {
+        const std::string width = px(st.text_ink ? st.text_ink->stroke : 0.0f), color = css_color_text(st.text_ink ? st.text_ink->stroke_color.value_or(st.color) : st.color);
+        out = prop == "text-stroke-width" ? width : prop == "text-stroke-color" ? color : width + " " + color;
     } else if (prop == "filter") {
         if (st.filters) out = list(*st.filters, " ", [&](const FilterOp& op) { return filter(op, st.color); });
         else out.clear();

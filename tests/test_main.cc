@@ -10060,6 +10060,7 @@ void run_animation_tests();
 void run_layer_tests();
 void run_computed_style_tests();
 void run_form_control_tests();
+void run_text_paint_tests();
 void run_transform3d_tests();
 void run_growth_tests();
 void run_range_tests();
@@ -11294,6 +11295,7 @@ int main(int argc, char** argv) {
     part(run_layer_tests);
     part(run_computed_style_tests);
     part(run_form_control_tests);
+    part(run_text_paint_tests);
     part(run_transform3d_tests);
     part(run_growth_tests);
     part(run_range_tests);

@@ -38,6 +38,7 @@ struct InlineRun {
     float       letter_spacing = 0.0f;
     float       hang = 0.0f;     // width of the spaces at the end of a line that do not count
     TextLines   lines;
+    std::shared_ptr<const TextInk> ink; // with the colors that are not `color`
     bool        visible = true;
 
     Rect text_rect() const { return text_h > 0.0f ? Rect{rect.x, rect.y + std::floor((rect.h - text_h) * 0.5f), rect.w, text_h} : rect; }

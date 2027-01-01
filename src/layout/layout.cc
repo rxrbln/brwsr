@@ -1041,6 +1041,7 @@ struct LayoutCtx {
         if (st.display != Display::ListItem || st.list_style == ListStyle::None) return nullptr;
         auto m = std::make_unique<ComputedStyle>();
         m->color = st.color;
+        m->text_ink = st.text_ink;
         m->font_size = st.font_size;
         m->font_weight = st.font_weight;
         m->font_family = st.font_family;
@@ -2272,6 +2273,7 @@ struct LayoutCtx {
             run.text.assign(word);
             run.text_h = std::round(m.ascent) + std::round(m.descent);
             run.color = st.color;
+            run.ink = st.text_ink;
             run.opacity = p.opacity;
             run.font_size = st.font_size;
             run.font_weight = st.font_weight;
@@ -6062,6 +6064,7 @@ struct LayoutCtx {
                 const float marker_w = st.list_style < ListStyle::Decimal ? 16.0f : ctx.measure_text_spaced(bullet.text, st);
                 bullet.rect = {box.content_box.x - marker_w, cur_y, marker_w, ctx.line_height_of(st)};
                 bullet.color = st.color;
+                bullet.ink = st.text_ink;
                 bullet.font_size = st.font_size;
                 bullet.font_family = st.font_family;
                 bullet.font_families = st.font_families;
@@ -6524,6 +6527,7 @@ struct LayoutCtx {
                     label_y += row_h;
                     if (r.text.empty()) continue;
                     r.color = st.color;
+                    r.ink = st.text_ink;
                     r.font_size = st.font_size;
                     r.font_weight = st.font_weight;
                     r.font_italic = st.font_italic;
@@ -6913,6 +6917,7 @@ struct LayoutCtx {
                     r.text = std::move(ch_utf8);
                     r.rect = {cx, cy, col_w_step, char_h_step};
                     r.color = tst.color;
+                    r.ink = tst.text_ink;
                     r.font_size = tst.font_size;
                     r.font_weight = tst.font_weight;
                     r.font_italic = tst.font_italic;
