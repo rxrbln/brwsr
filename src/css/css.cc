@@ -582,26 +582,47 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
 }
 
 // Bits demanded by every alternative of each :is()/:where()/`&` list in a compound.
-template <class F>
-uint64_t is_lists_bloom(const SimpleSelector& ss, F&& alt_bits) {
+uint64_t is_lists_bloom(const SimpleSelector& ss) {
     uint64_t bits = 0;
     for (size_t pi = 0; pi < ss.pseudo_selectors.size(); ++pi) {
         if (ss.parsed_pseudos[pi].kind != ParsedPseudo::Kind::IsOrWhere) continue;
         const auto& list = ss.pseudo_selectors[pi];
         if (!list || list->empty()) continue;
         uint64_t common = ~0ull;
-        for (const auto& alt : *list) common &= alt_bits(alt);
+        for (const auto& alt : *list) common &= alt.subject_bloom;
         bits |= common;
     }
     return bits;
 }
 
 uint64_t compound_bloom(const SimpleSelector& ss) {
-    uint64_t bits = is_lists_bloom(ss, [](const ComplexSelector& alt) { return alt.subject_bloom; });
+    uint64_t bits = is_lists_bloom(ss);
     if (!ss.tag.empty() && ss.tag != "*") bits |= selector_bloom_bits('t', ss.tag);
     if (!ss.id.empty()) bits |= selector_bloom_bits('#', ss.id);
     for (const auto& cls : ss.classes) bits |= selector_bloom_bits('.', cls);
     return bits;
+}
+
+// What every alternative of each :is()/:where()/`&` list demands
+void add_common_keys(SelectorKeys& out, const SimpleSelector& ss, SelectorKeys ComplexSelector::* of) {
+    for (size_t pi = 0; pi < ss.pseudo_selectors.size(); ++pi) {
+        if (ss.parsed_pseudos[pi].kind != ParsedPseudo::Kind::IsOrWhere) continue;
+        const auto& list = ss.pseudo_selectors[pi];
+        if (!list || list->empty()) continue;
+        SelectorKeys common = list->front().*of;
+        for (const auto& alt : *list) common.keep_common(alt.*of);
+        for (const uint16_t k : common.keys)
+            if (k) out.add(k);
+    }
+}
+
+void add_names(SelectorKeys& out, const SimpleSelector& ss) {
+    if (!ss.id.empty()) out.add(AncestorFilter::key(selector_hash('#', ss.id)));
+    for (const auto& cls : ss.classes) out.add(AncestorFilter::key(selector_hash('.', cls)));
+}
+
+void add_tag(SelectorKeys& out, const SimpleSelector& ss) {
+    if (!ss.tag.empty() && ss.tag != "*") out.add(AncestorFilter::key(selector_hash('t', ss.tag)));
 }
 
 // Compounds per selector; matching recurses once per compound. Longer selectors are invalid.
@@ -784,18 +805,23 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
         cs.combinators.push_back(comb);
     }
     if (cs.combinators.size() + 1 != cs.parts.size()) return {};
-    // Precompute 64-bit bloom filter of mandatory strict-ancestor tags/IDs/classes.
+    // What strict ancestors must have; ids and classes first, as they rule out more than tags.
     // Every compound `parts[i]` followed by Child ('>') or Descendant (' ') MUST match
     // a strict ancestor of the subject `parts.back()` (even if siblings follow later).
-    uint64_t ab = 0;
-    for (size_t i = 0; i + 1 < cs.parts.size(); ++i) {
-        if (cs.combinators[i] == Combinator::Descendant || cs.combinators[i] == Combinator::Child) {
-            ab |= compound_bloom(cs.parts[i]);
-        }
-    }
+    const auto each_ancestor = [&](auto&& use) {
+        for (size_t i = cs.combinators.size(); i-- > 0;)
+            if (cs.combinators[i] == Combinator::Descendant || cs.combinators[i] == Combinator::Child) use(cs.parts[i]);
+    };
+    each_ancestor([&](const SimpleSelector& ss) {
+        add_names(cs.ancestor_keys, ss);
+        add_common_keys(cs.ancestor_keys, ss, &ComplexSelector::subject_keys);
+    });
     // Siblings share their ancestors, so what `:is()`/`&` demands above any compound holds for the subject.
-    for (const auto& part : cs.parts) ab |= is_lists_bloom(part, [](const ComplexSelector& alt) { return alt.ancestor_bloom; });
-    cs.ancestor_bloom = ab;
+    for (const auto& part : cs.parts) add_common_keys(cs.ancestor_keys, part, &ComplexSelector::ancestor_keys);
+    each_ancestor([&](const SimpleSelector& ss) { add_tag(cs.ancestor_keys, ss); });
+    add_names(cs.subject_keys, cs.parts.back());
+    add_common_keys(cs.subject_keys, cs.parts.back(), &ComplexSelector::subject_keys);
+    add_tag(cs.subject_keys, cs.parts.back());
     for (auto& part : cs.parts) part.bloom = compound_bloom(part);
     cs.subject_bloom = cs.parts.back().bloom;
     return cs;

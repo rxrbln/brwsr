@@ -6,11 +6,15 @@
 
 #include "html/dom.h"
 
+#include <algorithm>
+#include <array>
+#include <bitset>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -330,15 +334,52 @@ enum class PropId : uint16_t {
 PropId lookup_prop_id(std::string_view prop);
 std::string_view separate_tokens(std::string_view value, std::string& buf); // puts spaces where they were left out
 
-inline uint64_t selector_bloom_bits(char kind, std::string_view s) {
+// Of a tag ('t'), an id ('#') or a class ('.')
+inline uint64_t selector_hash(char kind, std::string_view s) {
     uint64_t h = 14695981039346656037ull ^ static_cast<unsigned char>(kind);
     h *= 1099511628211ull;
     for (unsigned char c : s) {
         h ^= c;
         h *= 1099511628211ull;
     }
+    return h;
+}
+
+inline uint64_t selector_bloom_bits(char kind, std::string_view s) {
+    const uint64_t h = selector_hash(kind, s);
     return (1ull << (h & 63u)) | (1ull << ((h >> 6) & 63u));
 }
+
+// The tags, ids and classes of all ancestors of an element
+struct AncestorFilter {
+    static constexpr size_t kSlots = 4096;
+    std::bitset<kSlots> slots;
+    static uint16_t key(uint64_t hash) { return static_cast<uint16_t>(1 + (hash >> 12) % kSlots); }
+    void add(const Node* n);
+};
+
+// Some of what a match demands; those left out only cost a closer look
+struct SelectorKeys {
+    std::array<uint16_t, 4> keys{}; // AncestorFilter::key(), 0: none
+    void add(uint16_t k) {
+        for (uint16_t& have : keys) {
+            if (have == k) return;
+            if (!have) { have = k; return; }
+        }
+    }
+    void keep_common(const SelectorKeys& o) {
+        const auto all = std::exchange(keys, {});
+        for (const uint16_t k : all)
+            if (k && std::find(o.keys.begin(), o.keys.end(), k) != o.keys.end()) add(k);
+    }
+    bool may_match(const AncestorFilter* f) const {
+        for (const uint16_t k : keys) {
+            if (!k) break;
+            if (!f || !f->slots[k - 1u]) return false;
+        }
+        return true;
+    }
+};
 
 struct SiblingInfo {
     const Node* node = nullptr;
@@ -481,8 +522,9 @@ struct ComplexSelector {
     std::vector<SimpleSelector> parts;
     std::vector<Combinator> combinators;
     Specificity specificity;
-    uint64_t ancestor_bloom = 0; // 64-bit bloom filter of mandatory ancestor tags/IDs/classes
-    uint64_t subject_bloom = 0;  // same filter for what the subject itself must have
+    SelectorKeys ancestor_keys;  // of what the ancestors must have
+    SelectorKeys subject_keys;   // of what the subject itself must have
+    uint64_t subject_bloom = 0;  // selector_bloom_bits() of the same
     bool has_nest_ref = false;   // contains the nesting selector `&`
     bool has_inner_list = false; // contains :is(), :where(), :not() or `&`
 };

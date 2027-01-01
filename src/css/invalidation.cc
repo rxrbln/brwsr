@@ -96,6 +96,14 @@ uint64_t node_bloom_bits(const Node* n) {
     return bits;
 }
 
+void AncestorFilter::add(const Node* n) {
+    if (!n->is_element()) return;
+    const auto put = [&](char kind, std::string_view s) { slots.set(key(selector_hash(kind, s)) - 1u); };
+    put('t', n->tag);
+    if (const auto& id = n->id_attr(); !id.empty()) put('#', id);
+    for_each_token(n->attr_lower("class"), [&](std::string_view cls) { put('.', cls); });
+}
+
 // Reach of N when the compound to the right of combinator `c` has reach `after`.
 SelectorDeps::Reach SelectorDeps::step(Combinator c, Reach after) {
     Reach r;

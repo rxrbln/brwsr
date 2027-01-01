@@ -4714,7 +4714,8 @@ void collect_shadow_styles(const Node* host, ShadowSheetStore& cache, const Medi
 }
 
 struct RuleEntry {
-    uint64_t ancestor_bloom, subject_bloom;
+    SelectorKeys ancestor_keys;
+    uint64_t subject_bloom;
     uint32_t sheet_idx;
     uint32_t rule_idx;
     uint32_t sel_idx;
@@ -4873,7 +4874,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
                 if (back.has_nth_of_type) idx.has_nth_of_type = true;
 
                 const RuleEntry entry{
-                    sel.ancestor_bloom, sel.subject_bloom,
+                    sel.ancestor_keys, sel.subject_bloom,
                     static_cast<uint32_t>(s_idx),
                     static_cast<uint32_t>(r_idx),
                     static_cast<uint32_t>(sel_idx),
@@ -4955,13 +4956,21 @@ const Node* style_parent(const Node* n) {
     return n->parent && n->parent->shadow_host ? n->parent->shadow_host : n->parent;
 }
 
+using AncestorFilterPtr = std::shared_ptr<const AncestorFilter>; // null: no ancestors
+
+AncestorFilterPtr filter_below(const AncestorFilterPtr& above, const Node* n) {
+    auto f = above ? std::make_shared<AncestorFilter>(*above) : std::make_shared<AncestorFilter>();
+    f->add(n);
+    return f;
+}
+
 struct WalkFrame {
     const Node* node = nullptr;
     const ComputedStyle* style = nullptr;
     const decltype(Node::children)* list = nullptr;
     TreeRules rules;
     float root_font = 16.0f;
-    uint64_t bloom = 0;
+    AncestorFilterPtr filter;
     size_t next = 0;
     int elem_idx = 0;
     int total_elems = 0;
@@ -5001,12 +5010,12 @@ struct StyleWalker {
 
     // Styles `root` and all its descendants.
     void run(const Node* root, const ComputedStyle* parent, float root_font, const TreeRules& rules,
-             uint64_t ancestor_bloom, const SiblingInfo* sib_info);
+             const AncestorFilterPtr& above, const SiblingInfo* sib_info);
     void style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
-                    std::vector<CounterSave>& parent_saves, uint64_t ancestor_bloom,
+                    std::vector<CounterSave>& parent_saves, const AncestorFilterPtr& above,
                     const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info);
     void push_children(const Node* node, const ComputedStyle* st, const decltype(Node::children)& list,
-                       const TreeRules& rules, float root_font, uint64_t bloom, bool check_slots);
+                       const TreeRules& rules, float root_font, const AncestorFilterPtr& above, bool check_slots);
 
     // Calls `use(container, style)` for the containers around a node, the nearest first, until it returns true.
     // `own` is the style of the node, for its pseudo-elements, which it contains itself
@@ -5067,7 +5076,7 @@ void StyleWalker::unit_sizes(const Node* node, const ComputedStyle* own, float& 
 }
 
 void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
-                             std::vector<CounterSave>& parent_saves, uint64_t ancestor_bloom,
+                             std::vector<CounterSave>& parent_saves, const AncestorFilterPtr& above,
                              const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info) {
     int quotes_after = counters.quotes;
     const auto& sheets = *rules.sheets;
@@ -5166,8 +5175,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         const uint64_t own_bits = node_bloom_bits(node);
         auto eval_bucket = [&](const std::vector<RuleEntry>& bucket) {
             for (const auto& e : bucket) {
-                // O(1) 64-bit ancestor Bloom filter rejection before dereferencing StyleRule
-                if ((e.ancestor_bloom & ~ancestor_bloom) != 0 || (e.subject_bloom & ~own_bits) != 0) continue;
+                // Most rules end here, without a look at the StyleRule
+                if ((e.subject_bloom & ~own_bits) != 0 || !e.ancestor_keys.may_match(above.get())) continue;
                 const auto& rule = sheets[e.sheet_idx]->rules[e.rule_idx];
                 const auto& sel = rule.selectors[e.sel_idx];
                 const Node* scope_root = nullptr;
@@ -5743,7 +5752,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     if (sprites) {
         const ComputedStyle* own = &sprite_styles.emplace_back(std::move(st));
         if (!node->children.empty())
-            push_children(node, own, node->children, rules, root_font, ancestor_bloom | node_bloom_bits(node), false);
+            push_children(node, own, node->children, rules, root_font, above, false);
         return;
     }
 
@@ -5774,11 +5783,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
     const size_t outer_frames = stack.size();
 
-    const uint64_t self_bloom = node_bloom_bits(node);
-    const uint64_t child_bloom = ancestor_bloom | self_bloom;
-
     if (!node->children.empty())
-        push_children(node, self_st, node->children, rules, root_font, child_bloom, node->shadow_root != nullptr);
+        push_children(node, self_st, node->children, rules, root_font, above, node->shadow_root != nullptr);
     if (node->shadow_root) {
         std::vector<const Stylesheet*> scoped;
         scoped.reserve(1 + own_shadow_sheets.size());
@@ -5787,24 +5793,24 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, shadow_rule_cache);
         // Shadow tree ancestors start at the shadow host itself; it is styled before the light children.
         push_children(node, self_st, node->shadow_root->children, {&sc.key_sheets, &sc.ranks, &sc.index, node},
-                      root_font, self_bloom, false);
+                      root_font, nullptr, false);
     }
     if (stack.size() > outer_frames) stack[outer_frames].quotes_after = quotes_after;
     else counters.quotes = quotes_after;
 }
 
 void StyleWalker::push_children(const Node* node, const ComputedStyle* st, const decltype(Node::children)& list,
-                                const TreeRules& rules, float root_font, uint64_t bloom, bool check_slots) {
+                                const TreeRules& rules, float root_font, const AncestorFilterPtr& above, bool check_slots) {
     WalkFrame f;
     f.node = node;
     f.style = st;
     f.list = &list;
     f.rules = rules;
     f.root_font = root_font;
-    f.bloom = bloom;
     f.check_slots = check_slots;
     for (const auto& ch : list)
         if (ch->is_element()) ++f.total_elems;
+    if (f.total_elems > 0) f.filter = filter_below(above, node);
     if (rules.index->has_nth_of_type && f.total_elems > 1) {
         f.tag_counts = std::make_unique<TagCounters>();
         for (const auto& ch : list)
@@ -5831,11 +5837,11 @@ void StyleWalker::style_sprites(const Node* root, float root_font, const TreeRul
         for (const Node* p = svg->parent; p && !nested; p = p->parent) nested = p == done;
         if (nested) continue;
         done = svg;
-        uint64_t bloom = 0;
-        for (const Node* p = style_parent(svg); p && p != rules.shadow_host; p = style_parent(p)) bloom |= node_bloom_bits(p);
-        if (rules.shadow_host) bloom |= node_bloom_bits(rules.shadow_host);
+        auto filter = std::make_shared<AncestorFilter>();
+        for (const Node* p = style_parent(svg); p && p != rules.shadow_host; p = style_parent(p)) filter->add(p);
+        if (rules.shadow_host) filter->add(rules.shadow_host);
         sprites = true;
-        run(svg, nullptr, root_font, rules, bloom, nullptr);
+        run(svg, nullptr, root_font, rules, filter, nullptr);
         sprites = false;
         sprite_styles.clear();
     }
@@ -5843,9 +5849,9 @@ void StyleWalker::style_sprites(const Node* root, float root_font, const TreeRul
 }
 
 void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_font, const TreeRules& rules,
-                      uint64_t ancestor_bloom, const SiblingInfo* sib_info) {
+                      const AncestorFilterPtr& above, const SiblingInfo* sib_info) {
     std::vector<CounterSave> root_saves;
-    style_node(root, parent, root_font, rules, root_saves, ancestor_bloom, nullptr, sib_info);
+    style_node(root, parent, root_font, rules, root_saves, above, nullptr, sib_info);
     while (!stack.empty()) {
         WalkFrame& f = stack.back();
         if (f.next == f.list->size()) {
@@ -5893,8 +5899,9 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
         // style_node() may grow the stack and move the frame, so the counter saves travel separately.
         std::vector<CounterSave> saves = std::move(f.saves);
         const TreeRules child_rules = f.rules;
+        const AncestorFilterPtr filter = f.filter;
         const size_t self = stack.size() - 1;
-        style_node(ch, parent_st, f.root_font, child_rules, saves, f.bloom,
+        style_node(ch, parent_st, f.root_font, child_rules, saves, filter,
                    slot_chain.empty() ? nullptr : &slot_chain, sinfo.node ? &sinfo : nullptr);
         stack[self].saves = std::move(saves);
     }
@@ -6340,7 +6347,7 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
         const std::string target = target_id(doc);
         StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, target,
                            sync_selector_deps(doc, all, compiled, true), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}};
-        walker.run(doc.root.get(), nullptr, 16.0f, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, 0ull, nullptr);
+        walker.run(doc.root.get(), nullptr, 16.0f, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, nullptr, nullptr);
     }
     return out;
 }
@@ -6390,12 +6397,14 @@ std::vector<Node*> collect_restyle_roots(Document& doc) {
 }
 
 // The rules for a tree that begins at `root`, in the document or in a shadow tree
-TreeRules rules_at(StyleWalker& walker, const Document& doc, const Node* root, const MediaEnv& env, const TreeRules& of_doc, uint64_t& ancestor_bloom) {
+TreeRules rules_at(StyleWalker& walker, const Document& doc, const Node* root, const MediaEnv& env, const TreeRules& of_doc, AncestorFilterPtr& above) {
     const Node* const host = enclosing_shadow_host(root);
+    const auto filter = std::make_shared<AncestorFilter>();
     for (const Node* p = style_parent(root); p; p = style_parent(p)) {
-        ancestor_bloom |= node_bloom_bits(p);
+        filter->add(p);
         if (p == host) break;
     }
+    above = filter;
     walker.counters = {};
     if (!host) return of_doc;
     std::vector<const Stylesheet*> scoped{&default_ua_stylesheet(doc.quirks)};
@@ -6438,14 +6447,14 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
         }
         const bool hidden = pit == styles.end() || pit->second.display == Display::None;
 
-        uint64_t anc_bloom = 0;
-        const TreeRules rules = rules_at(walker, doc, root, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, anc_bloom);
+        AncestorFilterPtr above;
+        const TreeRules rules = rules_at(walker, doc, root, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
         if (hidden) {
             clear_dirty_subtree_flags(root);
             walker.style_sprites(root, root_font, rules);
             continue;
         }
-        walker.run(root, &pit->second, root_font, rules, anc_bloom, nullptr);
+        walker.run(root, &pit->second, root_font, rules, above, nullptr);
         if (walker.counters_touched) return false;
     }
     return true;
@@ -6472,9 +6481,9 @@ StyleMap compute_hidden_styles(const Document& doc, const Node* n, const std::ve
     StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, target,
                        sync_selector_deps(doc, all, compiled, false), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}};
     walker.hidden_too = true;
-    uint64_t bloom = 0;
-    const TreeRules rules = rules_at(walker, doc, root, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, bloom);
-    walker.run(root, &known->second, root_font, rules, bloom, nullptr);
+    AncestorFilterPtr above;
+    const TreeRules rules = rules_at(walker, doc, root, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
+    walker.run(root, &known->second, root_font, rules, above, nullptr);
     return out;
 }
 

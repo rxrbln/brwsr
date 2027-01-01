@@ -6205,6 +6205,41 @@ flexitem fl 0,30 0,30)_";
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
+// A rule applies to what its selector matches, however much the filter of the ancestors holds or a selector demands
+void test_ancestor_filter() {
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><style id=s></style><div id=top class='a b'><section class='c d e f g'><p class=x id=p1><i class=y>1</i></p><p class='x z'><i>2</i></p></section>"
+                "<section class=h><x-a class=host><b class=y>3</b></x-a></section></div><p class=x><i class=y>4</i></p><script>"
+                "for (let i = 0; i < 300; i++) document.documentElement.classList.add('many-' + i);"
+                "const inner = document.querySelector('x-a').attachShadow({mode: 'open'}); inner.innerHTML = '<style></style><div class=c><u class=y>5</u><slot></slot></div>';"
+                "function wrong(root, css, selector) { root.querySelector('style').textContent = css; return [...root.querySelectorAll('*')].filter(e => e.matches(selector) !== (getComputedStyle(e).outlineOffset === '7px')).length + '/' + root.querySelectorAll(selector).length; }"
+                "</script>", Url::parse("http://127.0.0.1:1/page"));
+    const auto is = [&](const std::string& js, const char* want) {
+        std::string res, err;
+        if (!b.js_engine().eval(js, &res, &err)) res = "error: " + err;
+        if (res != want) std::fprintf(stderr, "  %s\n    got: %s, want: %s\n", js.c_str(), res.c_str(), want);
+        return res == want;
+    };
+    const auto rule = [&](const std::string& sel, const char* want) { return is("wrong(document, '" + sel + " { outline-offset: 7px }', '" + sel + "')", want); };
+    CHECK(rule(".a .y", "0/2"));
+    CHECK(rule(".many-7 .y", "0/3"));
+    CHECK(rule(".none .y", "0/0"));
+    CHECK(rule("html body div#top.a.b section.c.d.e.f.g p#p1.x i.y", "0/1")); // more names than are kept
+    CHECK(rule(".a.b.c.d.e.f .y", "0/0"));
+    CHECK(rule(".h ~ .c .y, .c ~ .h .y", "0/1"));
+    CHECK(rule(":is(.c, .h) .y", "0/2"));
+    CHECK(rule(":where(.c .x, .h .host) > .y", "0/2"));
+    CHECK(rule(":is(.a .c, .a .h) :is(i, b)", "0/3"));
+    CHECK(rule(":not(.c) > .y", "0/3"));
+    CHECK(rule("section:has(.z) i", "0/2"));
+    CHECK(is("wrong(document, '.a { .c, .h { & .y, & .z > i { outline-offset: 7px } } }', '.a :is(.c, .h) :is(.y, .z > i)')", "0/3"));
+    CHECK(is("s.textContent = ''; wrong(inner, '.c .y { outline-offset: 7px }', '.c .y')", "0/1"));
+    CHECK(is("wrong(inner, '.h .y, .many-1 .y { outline-offset: 7px }', '.none')", "0/0")); // from outside of the tree
+    CHECK(is("wrong(inner, ':host(.host) .y { outline-offset: 7px }', '.y')", "0/1"));
+    // A class that arrives or goes above
+    CHECK(is("s.textContent = '.late .y { outline-offset: 7px }'; const q = () => getComputedStyle(p1.firstChild).outlineOffset, r = [q()]; top.document.body.className = 'late'; r.push(q()); document.body.className = ''; r.push(q()); r.join()", "0px,7px,0px"));
+}
+
 void run_css_tests() {
     test_math_functions();
     test_all_keyword();
@@ -6363,4 +6398,5 @@ void run_css_tests() {
     test_letter_spacing();
     test_floats_in_inline_elements();
     test_offsets();
+    test_ancestor_filter();
 }
