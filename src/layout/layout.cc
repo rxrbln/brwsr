@@ -3668,6 +3668,7 @@ struct LayoutCtx {
         }
 
         std::vector<std::vector<bool>> busy;
+        std::vector<size_t> taken; // cells by line
         auto fits = [&](size_t at, size_t c, const Span& along, const Span& over) {
             for (size_t l = at; l < std::min(at + along.n, busy.size()); ++l)
                 for (size_t k = c; k < std::min(c + over.n, busy[l].size()); ++k) if (busy[l][k]) return false;
@@ -3677,10 +3678,16 @@ struct LayoutCtx {
         plan.items.resize(items.size());
         auto put = [&](size_t i, size_t at, size_t c) {
             const auto& [along, over] = want[i];
-            if (busy.size() < at + along.n) busy.resize(at + along.n);
+            if (busy.size() < at + along.n) {
+                busy.resize(at + along.n);
+                taken.resize(at + along.n);
+            }
             for (size_t l = at; l < at + along.n; ++l) {
                 if (busy[l].size() < c + over.n) busy[l].resize(c + over.n, false);
-                for (size_t k = c; k < c + over.n; ++k) busy[l][k] = true;
+                for (size_t k = c; k < c + over.n; ++k) {
+                    taken[l] += !busy[l][k];
+                    busy[l][k] = true;
+                }
             }
             plan.items[i] = by_col ? GridItem{items[i], at, along.n, c, over.n} : GridItem{items[i], c, over.n, at, along.n};
         };
@@ -3694,11 +3701,15 @@ struct LayoutCtx {
             cross = std::max(cross, c + over.n);
             put(i, along.at, c);
         }
-        size_t line = 0, c = 0;
+        size_t line = 0, c = 0, full = 0; // the lines before `full` have no room
         for (size_t i = 0; i < items.size(); ++i) {
             const auto& [along, over] = want[i];
             if (along.set) continue;
-            if (st.grid_auto_flow_dense) line = c = 0;
+            while (full < taken.size() && taken[full] >= cross) ++full;
+            if (st.grid_auto_flow_dense) {
+                line = full;
+                c = 0;
+            }
             if (over.set) {
                 if (over.at < c) ++line;
                 c = over.at;

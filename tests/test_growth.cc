@@ -119,10 +119,18 @@ void test_floats() {
     CHECK(best_ms(8000, lay) < best_ms(1000, lay) * 24 + 20); // quadratic: 64
 }
 
+void test_dense_grid() {
+    Page p("<style>p { margin: 0 } #g { display: grid; grid-template-columns: repeat(3, 10px); grid-auto-rows: 10px; grid-auto-flow: dense } .w { grid-column: span 2 } .e { grid-column: 3 }</style>"
+           "<div id=g><p class=w></p><p class=w></p><p></p><p></p><p class=e></p><p class=w></p><p></p><p></p></div>");
+    CHECK(p.expect("[...g.children].map(e => { const a = e.getBoundingClientRect(), o = g.getBoundingClientRect(); return (a.left - o.left) / 10 + ',' + (a.top - o.top) / 10; }).join(' ')",
+                   "0,0 0,1 2,0 2,1 2,2 0,2 0,3 1,3"));
+}
+
 } // namespace
 
 void run_growth_tests() {
     test_observed_once();
     test_mutation_observers();
     test_floats();
+    test_dense_grid();
 }
