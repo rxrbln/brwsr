@@ -7,9 +7,11 @@
 #include "html/parser.h"
 #include "js/js_engine.h"
 
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
@@ -79,6 +81,20 @@ void test_timer_arguments() {
     std::string res;
     for (int i = 0; i < 20; ++i) b.tick_frame(false, 1.0f / 60.0f);
     CHECK(b.js_engine().eval("got", &res) && res == "frame");
+}
+
+// Web IDL: the proxy of a function is a function too
+void test_proxies_as_callbacks() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("var o = [], P = (name, f = () => {}) => new Proxy(function() { o.push(name + ' ' + [...arguments].map((a) => a && a.type || typeof a)); return f(); }, {});"
+                   "setTimeout(P('timeout'), 1, 1); const iv = setInterval(P('interval', () => clearInterval(iv)), 1); setTimeout(new Proxy(P('twice'), {}), 1); requestAnimationFrame(P('frame'));"
+                   "document.body.onclick = P('handler', () => false); document.body.addEventListener('click', P('listener')); document.body.addEventListener('click', { handleEvent: P('object') });"
+                   "onclick = P('window'); const e = new MouseEvent('click', { bubbles: true, cancelable: true }); document.body.dispatchEvent(e); o.push(e.defaultPrevented);"
+                   "const c = new AbortController(); c.signal.onabort = P('attribute'); c.signal.addEventListener('abort', P('target')); c.abort(); o.splice(0).join()",
+                   "handler click,listener click,object click,window click,true,attribute abort,target abort"));
+    for (int i = 0; i < 5; ++i) p.js.tick_timers(20.0);
+    for (int i = 0; i < 3; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); p.js.run_animation_frame(); }
+    CHECK(p.expect("o.sort().join()", "frame number,interval ,timeout number,twice "));
 }
 
 // In an element like <script> innerHTML is text, whatever it looks like
@@ -1351,6 +1367,7 @@ void run_web_api_tests() {
     if (!brwsr::JsEngine().available()) return;
     test_console();
     test_timer_arguments();
+    test_proxies_as_callbacks();
     test_raw_text_markup();
     test_immediate_scripts();
     test_element_interfaces();

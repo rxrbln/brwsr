@@ -92,6 +92,10 @@ static void describe_eval_error(JSRuntime& rt, std::string_view source, std::str
 namespace {
 
 struct DomBridge;
+
+// Functions and the proxies of functions
+bool is_callable(JSVal v) { return isTag(v, TAG_FUNC) || JSRuntime::isCallableTarget(v); }
+
 bool validate_controls(DomBridge& br, JSRuntime& rt, Node* of, bool report);
 bool fire_submit_event(DomBridge& br, JSRuntime& rt, Node* form, Node* submitter);
 
@@ -3883,7 +3887,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     rt.pushErrFrame(handler_frame);
     if (!in_frame && setjmp(handler_frame.env) == 0) {
         const JSVal onerr = rt.getProp(rt.globalThisVal, rt.internProp("onerror"));
-        if (isTag(onerr, TAG_FUNC) && call_onerror(rt, onerr, rt.globalThisVal, ev) == JS_TRUE) rt.setObjProp(ev, br->pid_ev_defaultPrevented, JS_TRUE);
+        if (is_callable(onerr) && call_onerror(rt, onerr, rt.globalThisVal, ev) == JS_TRUE) rt.setObjProp(ev, br->pid_ev_defaultPrevented, JS_TRUE);
     }
     rt.errTop = handler_frame.prev;
 
@@ -3978,12 +3982,12 @@ void publish_unhandled_rejection(JSRuntime* rt, DomBridge* br, JSObject* pObj, J
     ErrFrame ef;
     rt->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
-        if (isTag(listener, TAG_FUNC)) {
+        if (is_callable(listener)) {
             rt->call(listener, this_val, &ev_arg, 1);
             handled = true;
         } else if (isTag(listener, TAG_OBJ)) {
             JSVal he = rt->getProp(listener, rt->internProp("handleEvent"));
-            if (isTag(he, TAG_FUNC)) {
+            if (is_callable(he)) {
                 rt->call(he, listener, &ev_arg, 1);
                 handled = true;
             }
@@ -4405,16 +4409,16 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     } else if (!has_any_listener) {
         for (uint32_t pnid : path) {
             if (pnid == kWinNodeId) {
-                if (isTag(rt->getProp(rt->globalThisVal, pid_idl), TAG_FUNC)) {
+                if (is_callable(rt->getProp(rt->globalThisVal, pid_idl))) {
                     has_any_listener = true; break;
                 }
             } else if (pnid == kDocNodeId) {
-                if (b->doc_obj && isTag(rt->getProp(fromPtr(TAG_OBJ, b->doc_obj), pid_idl), TAG_FUNC)) {
+                if (b->doc_obj && is_callable(rt->getProp(fromPtr(TAG_OBJ, b->doc_obj), pid_idl))) {
                     has_any_listener = true; break;
                 }
             } else {
                 if (auto wit = b->node_wrappers.find(pnid); wit != b->node_wrappers.end() && wit->second &&
-                    isTag(get_idl_handler(b, wit->second, pid_idl), TAG_FUNC)) {
+                    is_callable(get_idl_handler(b, wit->second, pid_idl))) {
                     has_any_listener = true; break;
                 }
                 if (Node* nd = find_node(b, pnid); nd && nd->is_element() && nd->has_attr(on_attr_name)) {
@@ -4534,7 +4538,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         if (!capture) {
             if (isTag(this_val, TAG_OBJ)) {
                 JSVal v = get_idl_handler(b, asPtr<JSObject>(this_val), pid_idl);
-                if (isTag(v, TAG_FUNC)) idl_fn = v;
+                if (is_callable(v)) idl_fn = v;
                 else if (v == JS_NULL && nid != kWinNodeId) idl_fn = JS_NULL; // attribute handler was cleared
             }
             if (idl_fn == JS_UNDEF) {
@@ -4546,7 +4550,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             }
         }
 
-        if (fns.empty() && !isTag(idl_fn, TAG_FUNC) && attr_code.empty()) {
+        if (fns.empty() && !is_callable(idl_fn) && attr_code.empty()) {
             pop_local();
             return true;
         }
@@ -4559,16 +4563,16 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         rt->setObjProp(ev, pid_phase, fromNum(static_cast<double>(phase)));
         rt->setObjProp(ev, pid_curr, this_val);
 
-        if (isTag(idl_fn, TAG_FUNC) || !attr_code.empty()) {
+        if (is_callable(idl_fn) || !attr_code.empty()) {
             const bool passive = default_passive(b, nid, ev_type);
             if (passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
             const ListenerTime time(*rt, own_ms);
             ErrFrame ef;
             rt->pushErrFrame(ef);
             if (setjmp(ef.env) == 0) {
-                local_roots[2] = isTag(idl_fn, TAG_FUNC) ? idl_fn
+                local_roots[2] = is_callable(idl_fn) ? idl_fn
                     : inline_handler(b, attr_node, on_attr_name, attr_code);
-                if (isTag(local_roots[2], TAG_FUNC)) {
+                if (is_callable(local_roots[2])) {
                     const bool is_report = nid == kWinNodeId && ev_type == "error" && instance_of_event(*b, ev, "ErrorEvent");
                     JSVal ret = is_report ? call_onerror(*rt, local_roots[2], this_val, ev) : rt->call(local_roots[2], this_val, &roots[0], 1);
                     if (ret == (is_report ? JS_TRUE : JS_FALSE) && !passive && (is_report || nid != kWinNodeId || ev_type != "error") && ev_type != "beforeunload" &&
@@ -19887,7 +19891,7 @@ JSVal start_timer(JSRuntime* rt, const JSVal* a, u32 argc, bool repeat) {
     tm.fn = a[0];
     GcFrame gf{rt->gcTop, &tm.fn, 1};
     rt->gcTop = &gf;
-    if (!isTag(a[0], TAG_FUNC)) {
+    if (!is_callable(a[0])) {
         tm.fn = fromPtr(TAG_STR, rt->newString(rt->toString(a[0])));
         JSClosure* run = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
             const JSVal text = r->curNativeCl->upvals[0]->val, maker = r->curNativeCl->upvals[1]->val;
@@ -23805,7 +23809,7 @@ void init_dom_bindings(DomBridge* b) {
 
     // The function in the context of the caller, whoever calls it later
     set_hook(b, rt, "__brwsr_bind_context", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        return argc > 0 && isTag(a[0], TAG_FUNC) ? bind_context(r, a[0]) : JS_UNDEF;
+        return argc > 0 && is_callable(a[0]) ? bind_context(r, a[0]) : JS_UNDEF;
     }, "__brwsr_bind_context"));
 
     // Enters the context of a document (its root node id, undefined = the page) and returns the previous one
@@ -23837,7 +23841,7 @@ void init_dom_bindings(DomBridge* b) {
 
     set_hook(b, rt, "__brwsr_request_frame", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || argc == 0 || !isTag(a[0], TAG_FUNC)) return fromNum(0.0);
+        if (!br || argc == 0 || !is_callable(a[0])) return fromNum(0.0);
         const uint32_t id = br->next_frame_id++;
         br->frame_callbacks.push_back({id, a[0], r->alsContext, 0});
         return fromNum(static_cast<double>(id));
@@ -26033,7 +26037,7 @@ bool JsEngine::awaits_event(const Node* node, std::string_view type) const {
     if (node->has_attr("on" + std::string(type)) || listens(node->id, true) || listens(kDocNodeId, false)) return true;
     if (const auto it = b.node_wrappers.find(node->id); it != b.node_wrappers.end() && it->second) {
         const JSVal handler = b.rt->getProp(fromPtr(TAG_OBJ, it->second), hidden_prop(*b.rt, "on_" + std::string(type)));
-        if (isTag(handler, TAG_FUNC)) return true;
+        if (is_callable(handler)) return true;
     }
     for (const Node* p = node->parent; p; p = p->parent) if (listens(p->id, false)) return true;
     return false;
@@ -26676,8 +26680,8 @@ bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target
     if (target && target->owner_doc && target->owner_doc != br.doc) return true; // listeners of the frame's window are not known here
 
     const u32 pid_idl = cached_on_event_pid(br, rt, event_type);
-    if (isTag(rt.getProp(rt.globalThisVal, pid_idl), TAG_FUNC)) return true;
-    if (br.doc_obj && isTag(rt.getProp(fromPtr(TAG_OBJ, br.doc_obj), pid_idl), TAG_FUNC)) return true;
+    if (is_callable(rt.getProp(rt.globalThisVal, pid_idl))) return true;
+    if (br.doc_obj && is_callable(rt.getProp(fromPtr(TAG_OBJ, br.doc_obj), pid_idl))) return true;
 
     char on_buf[64];
     std::string on_heap;
@@ -26702,7 +26706,7 @@ bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target
         if (!br.node_wrappers.empty()) {
             if (auto wit = br.node_wrappers.find(cur->id);
                 wit != br.node_wrappers.end() && wit->second &&
-                isTag(get_idl_handler(&br, wit->second, pid_idl), TAG_FUNC)) {
+                is_callable(get_idl_handler(&br, wit->second, pid_idl))) {
                 return true;
             }
         }
@@ -27782,7 +27786,7 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     br.frame_running.swap(br.frame_callbacks);
     for (size_t i = 0; i < br.frame_running.size() && !br.detached; ++i) {
         JSVal v[3] = { br.frame_running[i].fn, fromNum(ts), rt.alsContext };
-        if (!isTag(v[0], TAG_FUNC)) continue; // cancelled by an earlier callback
+        if (!is_callable(v[0])) continue; // cancelled by an earlier callback
         GcFrame gf{rt.gcTop, v, 3};
         rt.gcTop = &gf;
         ScopedExecDeadline guard(rt, 60000.0);
