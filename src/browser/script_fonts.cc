@@ -13,7 +13,7 @@ constexpr uint32_t kUnused = 0x80000000u; // scope of the fonts of a frame that 
 // For the same rule again, when the sheets were read anew
 std::string rule_key(const FontFaceDecl& d) {
     std::string key = std::to_string(d.scope) + '\n' + d.family + '\n' + (d.italic ? "i" : "") + (d.upright ? "u" : "");
-    for (const float v : {d.weight_min, d.weight_max, d.stretch_min, d.stretch_max}) key += ' ' + std::to_string(v);
+    for (const float v : {d.weight_min, d.weight_max, d.stretch_min, d.stretch_max, d.size, d.ascent, d.descent, d.line_gap}) key += ' ' + std::to_string(v);
     for (const auto& [lo, hi] : d.ranges) key += ' ' + std::to_string(lo) + '-' + std::to_string(hi);
     for (const auto& url : d.urls) key += '\n' + url;
     return key;
@@ -35,7 +35,8 @@ void Browser::declare_script_fonts(std::vector<FontFaceDecl>& decls) {
         if (!f.used && !f.wanted) continue;
         decls.push_back(scoped(f.decl, f.frame, f.used));
         for (const std::string& key : f.decl.urls)
-            if (std::string url = key.substr(f.document.size()); Url::parse(url).valid) _font_sources.emplace(key, FontSource{f.frame, std::move(url)});
+            if (is_local_font(key)) continue;
+            else if (std::string url = key.substr(f.document.size()); Url::parse(url).valid) _font_sources.emplace(key, FontSource{f.frame, std::move(url)});
     }
 }
 

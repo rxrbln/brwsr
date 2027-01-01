@@ -6306,6 +6306,7 @@ FontFaceDecl Browser::font_decl(const FontFaceRule& rule, const Url& base, bool 
     const std::string document = font_document(frame);
     if (document.empty()) return d;
     for (const auto& src : rule.srcs) {
+        if (is_local_font(src)) { d.urls.push_back(src); continue; }
         Url u = Url::resolve(base, src);
         if (page_csp && _csp.upgrade_insecure_requests() && u.valid && u.scheme == "http") {
             u.scheme = "https";
@@ -6324,6 +6325,10 @@ FontFaceDecl Browser::font_decl(const FontFaceRule& rule, const Url& base, bool 
     d.italic = rule.italic;
     d.upright = rule.upright;
     d.ranges = rule.ranges;
+    d.size = rule.size;
+    d.ascent = rule.ascent;
+    d.descent = rule.descent;
+    d.line_gap = rule.line_gap;
     return d;
 }
 

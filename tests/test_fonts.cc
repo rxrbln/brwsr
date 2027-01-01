@@ -286,17 +286,18 @@ void test_font_face_rules() {
         @font-face { font-family: c; src: url(c); unicode-range: U+110000-2 }
         @font-face { font-family: d; src: local(d) }
     )CSS", 800, 600);
-    CHECK(sheet.font_faces.size() == 3);
-    if (sheet.font_faces.size() != 3) return;
+    CHECK(sheet.font_faces.size() == 4);
+    if (sheet.font_faces.size() != 4) return;
     const auto& a = sheet.font_faces[0];
     CHECK(a.family == "two words" && a.weight_min == 100.0f && a.weight_max == 900.0f && a.stretch_min == 75.0f && a.stretch_max == 125.0f);
     CHECK(a.italic && a.upright);
     CHECK((a.ranges == std::vector<std::pair<uint32_t, uint32_t>>{{0, 0x7F}, {0x400, 0x4FF}, {0x1F600, 0x1F600}}));
-    CHECK((a.srcs == std::vector<std::string>{"c,d.woff2", "e.ttf"}));
+    CHECK((a.srcs == std::vector<std::string>{"=x", "c,d.woff2", "e.ttf"}));
     const auto& b = sheet.font_faces[1];
     CHECK(b.weight_min == 700.0f && b.weight_max == 700.0f && b.italic && !b.upright && b.ranges.empty());
     CHECK((b.srcs == std::vector<std::string>{"y", "data:font/woff2;base64,AA,BB"}) && b.src_url == "y");
     CHECK(sheet.font_faces[2].ranges.empty() && sheet.font_faces[2].weight_min == 400.0f);
+    CHECK(sheet.font_faces[3].srcs == std::vector<std::string>{"=d"});
 }
 
 FontFaceDecl decl(float weight, std::vector<std::string> urls, std::vector<std::pair<uint32_t, uint32_t>> ranges = {}, bool italic = false) {
@@ -455,6 +456,76 @@ void test_fonts_on_page() {
     auto dark = [&](int x, int y) { return sw.pixels()[(static_cast<size_t>(y) * sw.width() + static_cast<size_t>(x)) * 4u] < 60; };
     CHECK(dark(50, 40) && dark(98, 40) && dark(165, 40) && !dark(180, 40) && dark(78, 140) && !dark(84, 140));
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// size-adjust and the metrics of a rule, in Chromium: of the changed size, with half of the line gap above
+void test_font_overrides() {
+    const std::string url = data_url(make_font({{'A', 1000, 1000, 800}}));
+    const std::pair<const char*, const char*> rules[] = {
+        {"", "80/40/32/80/32/8"}, {"size-adjust:150%", "120/60/48/120/48/12"}, {"ascent-override:120%", "80/56/48/80/48/8"}, {"descent-override:50%", "80/52/32/80/32/20"},
+        {"line-gap-override:50%", "80/60/42/80/32/8"}, {"size-adjust:150%;ascent-override:100%;descent-override:20%;line-gap-override:10%", "120/78/63/120/60/12"},
+        {"size-adjust:0%", "0/0/0/0/0/0"}, {"size-adjust:-50%;ascent-override:-10%;line-gap-override:5px", "80/40/32/80/32/8"}, {"ascent-override:200%;ascent-override:normal", "80/40/32/80/32/8"}};
+    std::string css, rows;
+    for (size_t i = 0; i < std::size(rules); ++i) {
+        css += "@font-face{font-family:f" + std::to_string(i) + ";src:url(" + url + ");" + rules[i].first + "}";
+        rows += "<div style='font-family:f" + std::to_string(i) + "'>AA<b></b></div>";
+    }
+    Browser b(800, 800, true);
+    b.load_html("<!DOCTYPE html><style>" + css + "body{margin:0;font-size:40px}div{width:max-content}b{display:inline-block}</style>" + rows + "<script>"
+                "const size = d => { const r = d.getBoundingClientRect(), c = document.createElement('canvas').getContext('2d'); c.font = '40px ' + getComputedStyle(d).fontFamily; const m = c.measureText('AA');"
+                "return [r.width, r.height, d.lastChild.getBoundingClientRect().bottom - r.top, m.width, m.fontBoundingBoxAscent, m.fontBoundingBoxDescent].map(v => +v.toFixed(1)).join('/'); };"
+                "const s = new FontFace('s', 'url(" + url + ")', {sizeAdjust: '200%', ascentOverride: '50%'}); document.fonts.add(s); const last = document.createElement('div'); last.style.fontFamily = 's'; last.innerHTML = 'AA<b></b>'; document.body.append(last);"
+                "const bad = [{sizeAdjust: '-5%'}, {ascentOverride: 'x'}, {lineGapOverride: 'normal'}, {sizeAdjust: 'normal'}].map(o => { const f = new FontFace('b', 'url(https://a.test/x)', o); f.loaded.catch(() => {}); return f.status; }).join();</script>", Url{});
+    for (int i = 0; i < 5; ++i) { b.tick_frame(false, 0.016f); b.update(); }
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    auto dark = [&](int x, int y) { return sw.pixels()[(static_cast<size_t>(y) * sw.width() + static_cast<size_t>(x)) * 4u] < 60; };
+    // The second line: glyphs of 60 x 48 px
+    CHECK(dark(77, 80) && dark(117, 42) && dark(117, 86) && !dark(123, 80) && !dark(77, 90));
+    std::string got;
+    if (b.js_engine().available()) {
+        for (size_t i = 0; i < std::size(rules); ++i) {
+            const bool ok = b.js_engine().eval("size(document.querySelectorAll('div')[" + std::to_string(i) + "])", &got) && got == rules[i].second;
+            CHECK(ok);
+            if (!ok) std::fprintf(stderr, "  %s: %s, not %s\n", rules[i].first, got.c_str(), rules[i].second);
+        }
+        const bool ok = b.js_engine().eval("size(last) + ' ' + bad", &got) && got == "160/56/40/160/40/16 error,error,unloaded,error";
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  FontFace: %s\n", got.c_str());
+    }
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// local() takes an installed font by its full or its PostScript name; without one the next source is used
+void test_local_fonts() {
+    for (const SystemFont& f : system_fonts()) {
+        if (f.color || f.index || f.names.empty() || !f.has('H') || !f.has('g')) continue;
+        std::vector<uint8_t> file;
+        FILE* fp = std::fopen(f.path.c_str(), "rb");
+        for (int c; fp && (c = std::fgetc(fp)) != EOF;) file.push_back(static_cast<uint8_t>(c));
+        if (fp) std::fclose(fp);
+        FontEngine e;
+        CHECK(e.register_web_font("ref", 400, false, file.data(), file.size()));
+        FontFaceDecl d, none;
+        d.family = "there";
+        d.urls = {"=no such font", "=" + f.names.back()};
+        none.family = "none";
+        none.urls = {"=no such font"};
+        e.declare_fonts({d, none});
+        CHECK(e.font_load(d) == FontLoad::Unloaded);
+        auto width = [&](std::vector<std::string> names) { return e.measure_text("Hg", FontFamily::Mono, 50.0f, 400, false, make_font_family_list(names).get()); };
+        const float want = width({"ref"});
+        CHECK(want > 10.0f && near(width({"there"}), want) && near(width({"none", "ref"}), want));
+        CHECK(e.font_load(d) == FontLoad::Loaded && e.font_load(none) == FontLoad::Failed && !e.wants_fonts());
+        // Behind a file that is not there
+        d.urls = {"https://a.test/x", "=" + f.names.front()};
+        e.declare_fonts({d});
+        width({"there"});
+        CHECK(e.take_wanted_fonts().size() == 1);
+        e.finish_font("https://a.test/x", nullptr);
+        CHECK(near(width({"there"}), want) && e.font_load(d) == FontLoad::Loaded);
+        return;
+    }
 }
 
 // Each document asks for its fonts itself, with its origin (CORS) and its policy (font-src), whoever else has them
@@ -837,6 +908,8 @@ void run_font_tests() {
     test_font_loading();
     test_fallback_fonts();
     test_fonts_on_page();
+    test_font_overrides();
+    test_local_fonts();
     test_early_layout();
     test_script_fonts();
     test_script_font_policies();

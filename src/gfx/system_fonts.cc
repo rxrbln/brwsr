@@ -42,14 +42,14 @@ size_t covered(const SystemFont& f, uint32_t first, uint32_t last) {
     return n;
 }
 
-// Family names of a name table, those that are plain ASCII
-std::vector<std::string> family_names(const std::vector<uint8_t>& table) {
+// Two kinds of names of a name table, those that are plain ASCII
+std::vector<std::string> names_of(const std::vector<uint8_t>& table, uint32_t kind, uint32_t other) {
     const FontBytes t{table.data(), table.size()};
     std::vector<std::string> out;
     for (uint32_t i = 0; i < t.u16(2); ++i) {
         const size_t r = 6 + size_t{i} * 12;
         const uint32_t platform = t.u16(r), id = t.u16(r + 6);
-        if ((id != 1 && id != 16) || (platform != 0 && platform != 1 && platform != 3)) continue;
+        if ((id != kind && id != other) || (platform != 0 && platform != 1 && platform != 3)) continue;
         const FontBytes text = t.sub(size_t{t.u16(4)} + t.u16(r + 10), t.u16(r + 8));
         std::string name;
         const size_t step = platform == 1 ? 1 : 2;
@@ -109,7 +109,11 @@ void read_system_font(const std::string& path, std::vector<SystemFont>& out) {
             if (name == 0x676C7966u || name == 0x43464620u || name == 0x43464632u) outlines = true;         // glyf, CFF, CFF2
             if (name == 0x43424454u) f.color = true;                                                        // CBDT
             if (name == 0x66766172u) f.variable = true;                                                     // fvar
-            if (name == 0x6E616D65u) f.families = family_names(read_at(file.get(), off, std::min(len, 1u << 20))); // name
+            if (name == 0x6E616D65u) {                                                                      // name
+                const std::vector<uint8_t> t = read_at(file.get(), off, std::min(len, 1u << 20));
+                f.families = names_of(t, 1, 16);
+                f.names = names_of(t, 4, 6);
+            }
             if (name == 0x4F532F32u) {                                                                      // OS/2
                 const std::vector<uint8_t> t = read_at(file.get(), off, 64);
                 const FontBytes o{t.data(), t.size()};

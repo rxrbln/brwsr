@@ -664,6 +664,16 @@ struct Face {
 #ifdef BRWSR_HAS_FREETYPE
     FT_Face ft = nullptr; // system fonts are hinted, under the lock of the engine
 #endif
+    float size = 1.0f, ascent = -1.0f, descent = -1.0f, line_gap = -1.0f; // as in FontFaceDecl
+
+    float em(int px) const { return static_cast<float>(px) / 64.0f * size; }
+    void vmetrics(int px, float& up, float& down, float& gap) const {
+        const float e = em(px);
+        file->vmetrics(e, up, down, gap);
+        if (ascent >= 0.0f) up = ascent * e;
+        if (descent >= 0.0f) down = descent * e;
+        if (line_gap >= 0.0f) gap = line_gap * e;
+    }
 };
 using FaceRef = std::shared_ptr<const Face>;
 
@@ -840,6 +850,20 @@ const FontFamilies& installed_families() {
     return *families;
 }
 
+// By the full or the PostScript name, null without one
+const SystemFont* installed_font(const std::string& name) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_sys_font_mu);
+#endif
+    static const auto* names = [] {
+        auto* all = new std::unordered_map<std::string, const SystemFont*>();
+        for (const SystemFont& f : system_fonts()) for (const std::string& n : f.names) all->emplace(n, &f);
+        return all;
+    }();
+    const auto it = names->find(name);
+    return it == names->end() ? nullptr : it->second;
+}
+
 std::shared_ptr<const PreparedFont> load_installed_font(const SystemFont& font) {
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(g_sys_font_mu);
@@ -894,12 +918,31 @@ struct FontEngine::Impl {
                 if (!made->file) made->file = font->file;
                 made->kern = font->kern;
                 made->synth = synth;
+                made->size = decl.size;
+                made->ascent = decl.ascent;
+                made->descent = decl.descent;
+                made->line_gap = decl.line_gap;
                 f = std::move(made);
             }
             return f;
         }
     };
     using WebFaceRef = std::shared_ptr<WebFace>;
+
+    // Goes on to the next source of a rule that is there. An installed font is read at once, false if a file is needed or none is left.
+    static bool open_local(WebFace& f) {
+        const auto& urls = f.decl.urls;
+        if (!f.declared || f.state == WebFace::State::Failed) return false;
+        for (; f.next_url < urls.size() && is_local_font(urls[f.next_url]); ++f.next_url) {
+            const SystemFont* font = installed_font(urls[f.next_url].substr(1));
+            if (font) f.font = load_installed_font(*font);
+            if (!f.font) continue;
+            f.state = WebFace::State::Loaded;
+            return true;
+        }
+        if (f.next_url == urls.size()) f.state = WebFace::State::Failed;
+        return false;
+    }
 
     static WebFaceRef make_installed(const SystemFont& font) {
         auto face = std::make_shared<WebFace>();
@@ -1243,7 +1286,8 @@ struct FontEngine::Impl {
             for (auto f = web->faces.rbegin(); f != web->faces.rend(); ++f) {
                 WebFace& face = **f;
                 if (face.state == WebFace::State::Failed || !face.same_style(*style) || !face.in_range(cp)) continue;
-                if (!face.font) {
+                if (!face.font && !open_local(face)) {
+                    if (face.state == WebFace::State::Failed) continue;
                     out.pending = true;
                     if (want && face.state == WebFace::State::Idle) {
                         face.state = WebFace::State::Wanted;
@@ -1302,7 +1346,7 @@ struct FontEngine::Impl {
             if (!web) return nullptr;
             const WebFace* style = match_style(*web, weight, italic);
             for (auto f = web->faces.rbegin(); f != web->faces.rend(); ++f)
-                if ((*f)->font && (*f)->same_style(*style) && (*f)->in_range(' ')) return &(*f)->instance(weight, italic, px);
+                if ((*f)->same_style(*style) && (*f)->in_range(' ') && ((*f)->font || open_local(**f))) return &(*f)->instance(weight, italic, px);
             return nullptr;
         };
         if (families) {
@@ -1388,21 +1432,21 @@ struct FontEngine::Impl {
             if (FT_Load_Glyph(face.ft, gid, FT_LOAD_DEFAULT) == 0) return static_cast<float>(face.ft->glyph->advance.x) / 64.0f;
         }
 #endif
-        return face.file->advance(gid, em(px));
+        return face.file->advance(gid, face.em(px));
     }
 
     // A glyph that is a picture, scaled to the size of the text
     static bool draw_picture(const Face& face, uint32_t gid, int px, GlyphBitmap& g) {
-        const FontFile::Picture pic = face.file->picture(gid, em(px));
+        const FontFile::Picture pic = face.file->picture(gid, face.em(px));
         Image src;
         if (!pic.png.n || !decode_image(pic.png.p, pic.png.n, src) || !src.valid()) return false;
-        const float k = em(px) / pic.ppem;
+        const float k = face.em(px) / pic.ppem;
         auto out = std::make_shared<Image>();
         out->width = g.width = std::max(1, static_cast<int>(std::lround(static_cast<float>(src.width) * k)));
         out->height = g.height = std::max(1, static_cast<int>(std::lround(static_cast<float>(src.height) * k)));
         g.bearing_x = static_cast<int>(std::lround(static_cast<float>(pic.bearing_x) * k));
         g.bearing_y = static_cast<int>(std::lround(static_cast<float>(pic.bearing_y) * k));
-        g.advance = face.file->advance(gid, em(px));
+        g.advance = face.file->advance(gid, face.em(px));
         out->rgba.resize(static_cast<size_t>(g.width) * static_cast<size_t>(g.height) * 4u);
         g.alpha.resize(static_cast<size_t>(g.width) * static_cast<size_t>(g.height));
         const float sx = static_cast<float>(src.width) / static_cast<float>(g.width), sy = static_cast<float>(src.height) / static_cast<float>(g.height);
@@ -1434,7 +1478,7 @@ struct FontEngine::Impl {
     }
 
     static void draw_glyph(const Face& face, uint32_t gid, int px, GlyphBitmap& g) {
-        if (draw_picture(face, gid, px, g)) return;
+        if (face.size <= 0.0f || draw_picture(face, gid, px, g)) return;
 #ifdef BRWSR_HAS_FREETYPE
         if (face.ft) {
             FT_Set_Char_Size(face.ft, 0, px, 72, 72);
@@ -1461,7 +1505,7 @@ struct FontEngine::Impl {
             }
         }
 #endif
-        face.file->rasterize(gid, em(px), face.synth, g);
+        face.file->rasterize(gid, std::min(face.em(px), 4.0f * kMaxGlyphPx), face.synth, g);
     }
 
     void store_glyph_locked(const GlyphCacheKey& key, std::shared_ptr<const GlyphBitmap> g) {
@@ -1521,11 +1565,11 @@ struct FontEngine::Impl {
             tbl.advance[ch] = faces[ch] ? face_advance(*faces[ch], r.gid, px) : fallback_advance(size_px);
             tbl.pending[ch] = r.pending;
             tbl.pending_count += r.pending;
-            if (!main && ch > 32u && table_of(faces[ch])) main = faces[ch];
+            if (!main && ch > 32u && faces[ch] && faces[ch]->size > 0.0f && table_of(faces[ch])) main = faces[ch];
         }
         if (!main) return tbl;
         for (uint32_t ch = 32; ch < 128u; ++ch) mixed |= faces[ch] != main;
-        tbl.kern_scale = main->file->scale(em(px));
+        tbl.kern_scale = main->file->scale(main->em(px));
         tbl.kern_fu = table_of(main);
         if (!mixed) return tbl;
         // Only two characters of the same font have kerning; that of other fonts goes into the units of `main`.
@@ -1533,7 +1577,7 @@ struct FontEngine::Impl {
         for (uint32_t l = 32; l < 128u; ++l) {
             const auto* kern = table_of(faces[l]).get();
             if (!kern) continue;
-            const float k = faces[l]->file->scale(em(px)) / tbl.kern_scale;
+            const float k = faces[l]->file->scale(faces[l]->em(px)) / tbl.kern_scale;
             for (uint32_t r = 32; r < 128u; ++r) {
                 const size_t at = (l - 32u) * 96u + (r - 32u);
                 if (faces[l] != faces[r]) continue;
@@ -1585,7 +1629,7 @@ struct FontEngine::Impl {
         if (!l.gid || !r.gid || l.face != r.face || (l.face->kern->table.empty() && !l.face->kern->gpos)) return 0.0f;
         const Face& face = *l.face;
         const int32_t v = face.kern->gpos ? face.file->kerning(l.gid, r.gid) : face.kern->table.lookup(l.gid, r.gid);
-        return static_cast<float>(v) * face.file->scale(em(px));
+        return static_cast<float>(v) * face.file->scale(face.em(px));
     }
 
     float kerning_locked(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
@@ -1773,7 +1817,7 @@ FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool 
     m.line_height = fpx * 1.3f;
     if (const FaceRef& face = _impl->primary_face_locked(fam, families, weight, italic, px)) {
         float gap = 0.0f;
-        face->file->vmetrics(fpx, m.ascent, m.descent, gap);
+        face->vmetrics(px, m.ascent, m.descent, gap);
         // Whole pixels, so that all lines have the same height
         m.ascent = std::round(m.ascent);
         m.descent = std::round(m.descent);
@@ -1819,7 +1863,7 @@ TextExtent FontEngine::extent(std::string_view text, FontFamily fam, float size_
         const Impl::Resolved r = _impl->resolve_locked(cp, fam, families, weight, italic, px, false);
         if (r.gid && !default_ignorable(cp)) {
             float ascent = 0.0f, descent = 0.0f, gap = 0.0f;
-            (*r.face)->file->vmetrics(Impl::em(px), ascent, descent, gap);
+            (*r.face)->vmetrics(px, ascent, descent, gap);
             const float half = std::max(0.0f, std::round(gap)) * 0.5f;
             own = {std::round(ascent) + half, std::round(descent) + half};
         }
@@ -2170,7 +2214,7 @@ void FontEngine::add_font(const FontFaceDecl& d) {
     std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
     if (d.family.empty() || d.urls.empty()) return;
-    auto font = _impl->file_of(d.urls.front()); // another rule may have it
+    auto font = is_local_font(d.urls.front()) ? nullptr : _impl->file_of(d.urls.front()); // another rule may have it
     const auto face = _impl->add_declared(d);
     if (font) _impl->set_font(face, std::move(font));
     _impl->declared.push_back(d);
@@ -2191,7 +2235,7 @@ void FontEngine::want_font(const FontFaceDecl& d) {
     std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
     Impl::WebFace* f = _impl->find_declared(d);
-    if (!f || f->state != Impl::WebFace::State::Idle) return;
+    if (!f || f->state != Impl::WebFace::State::Idle || Impl::open_local(*f) || f->state == Impl::WebFace::State::Failed) return;
     f->state = Impl::WebFace::State::Wanted;
     _wanted.store(true, std::memory_order_relaxed);
 }
@@ -2251,7 +2295,7 @@ void FontEngine::finish_font(const std::string& url, std::shared_ptr<const Prepa
         for (const auto& f : fam.faces) {
             if (!f->declared || f->state == State::Loaded || f->state == State::Failed || f->decl.urls[f->next_url] != url) continue;
             if (font) _impl->set_font(f, font);
-            else if (++f->next_url == f->decl.urls.size()) f->state = State::Failed;
+            else if (++f->next_url; Impl::open_local(*f) || f->state == State::Failed) {}
             else if (auto known = _impl->file_of(f->decl.urls[f->next_url])) _impl->set_font(f, std::move(known));
             else if (f->state != State::Idle) { f->state = State::Wanted; _wanted.store(true, std::memory_order_relaxed); }
             changed.insert(f.get());

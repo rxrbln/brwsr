@@ -1338,6 +1338,7 @@ std::string font_source(std::string_view item, const Url& base) {
         const std::string name = ascii_lower(part.substr(0, open));
         std::string_view arg = trim_view(part.substr(open + 1, part.size() - open - 2));
         if (arg.size() >= 2 && (arg.front() == '"' || arg.front() == '\'') && arg.back() == arg.front()) arg = arg.substr(1, arg.size() - 2);
+        if (name == "local") return kLocalFont + normalize_font_family_name(arg);
         if (name == "url") {
             url = resolve_css_ref(arg, base);
         } else if (name == "format") {
@@ -1398,6 +1399,13 @@ FontFaceRule font_face_rule(std::vector<Declaration> descriptors, const Url& bas
             }, lo, hi);
             ff.upright = !ff.italic || (lo <= 0.0f && hi >= 0.0f);
             if (lo == 0.0f && hi == 0.0f) ff.italic = false;
+        } else if (d.property == "size-adjust" || d.property == "ascent-override" || d.property == "descent-override" || d.property == "line-gap-override") {
+            float& to = d.property[0] == 's' ? ff.size : d.property[0] == 'a' ? ff.ascent : d.property[0] == 'd' ? ff.descent : ff.line_gap;
+            const std::string_view v = parts[0];
+            float percent = 0.0f;
+            if (parts.size() == 1 && v.back() == '%' && parse_float(v.substr(0, v.size() - 1), percent) && percent >= 0.0f) to = percent / 100.0f;
+            else if (parts.size() == 1 && &to != &ff.size && ascii_ieq(v, "normal")) to = -1.0f;
+            else ff.valid = false;
         } else if (d.property == "unicode-range") {
             std::vector<std::pair<uint32_t, uint32_t>> ranges;
             std::pair<uint32_t, uint32_t> r;
