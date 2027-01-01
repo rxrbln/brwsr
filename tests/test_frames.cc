@@ -1541,6 +1541,38 @@ void test_document_open() {
     }
 }
 
+// <iframe src="javascript:...">: the script runs in the blank document, and a string is the next one
+void test_frame_script_address() {
+    const std::string head = "<body><script>var log = [], loads = {}; const loaded = f => loads[f.id] = (loads[f.id] || 0) + 1;</script>";
+    const auto frame = [](const std::string& id, const std::string& src, const std::string& attrs = {}) {
+        return "<iframe id=" + id + " onload=loaded(this) " + attrs + " src=\"" + src + "\"></iframe>";
+    };
+    {
+        Framed p(head + frame("a", "javascript:'<p id=p>1</p><script>parent.log.push(p.id + location.href)</script>'") + frame("b", "JavaScript:parent.log.push(window === parent.b.contentWindow)%3Bvoid 0") +
+                 frame("c", "javascript:false") + frame("d", "javascript:''") + frame("e", "javascript:parent.log.push('no');'<p>'", "sandbox=allow-scripts"));
+        p.settle();
+        CHECK(p.expect(p.eval("log.sort().join()"), "pabout:blank,true"));
+        CHECK(p.expect(p.eval("Object.entries(loads).sort().join()"), "a,1,b,1,c,1,d,1,e,1"));
+        CHECK(p.expect(p.eval("[a, b, c, d].map(f => f.contentDocument.body.textContent.slice(0, 1) + f.contentDocument.readyState).join()"), "1complete,complete,complete,complete"));
+        // Later the script runs in the document that is there; only a string loads anything
+        p.eval("a.contentWindow.k = 7; a.src = 'javascript:parent.log = [k]; 1'; 0");
+        p.settle();
+        CHECK(p.expect(p.eval("[log, loads.a, a.contentDocument.body.textContent.slice(0, 1)].join()"), "7,1,1"));
+        p.eval("a.src = 'javascript:document.body.firstChild.id + k'; 0");
+        p.settle();
+        CHECK(p.expect(p.eval("[loads.a, a.contentDocument.body.textContent, typeof a.contentWindow.k].join()"), "2,p7,undefined"));
+    }
+    {
+        // It may remove its frame, and the policy of the page counts for it and for what it loads
+        Framed p(head + frame("a", "javascript:parent.log.push(1);frameElement.remove();'<p>'"));
+        p.settle();
+        CHECK(p.expect(p.eval("[log, document.getElementById('a'), loads.a].join()"), "1,,"));
+        Framed q("<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n'\"><body><iframe id=a src=\"javascript:parent.document.title=1;'<p>1'\"></iframe>");
+        q.settle();
+        CHECK(q.expect(q.eval("document.title + a.contentDocument.body.textContent"), ""));
+    }
+}
+
 void test_frame_jobs_end() {
     const std::string head = "<div id=box></div><script>var log = [], n = {}; var count = k => { n[k] = (n[k] || 0) + 1; }; const ran = () => { const s = Object.keys(n).sort().join(); n = {}; return s; };</script>";
     const std::string jobs = "w.setInterval(() => count('NAMEinterval'), 1); (function chain() { count('NAMEchain'); w.setTimeout(chain, 1); })(); (function draw() { count('NAMEdraw'); w.requestAnimationFrame(draw); })();";
@@ -1854,6 +1886,7 @@ void run_frame_tests() {
     test_kept_parts_of_frames();
     test_errors_of_frames();
     test_document_open();
+    test_frame_script_address();
     test_frame_jobs_end();
     test_frame_removal_cases();
     test_frame_lifetime();

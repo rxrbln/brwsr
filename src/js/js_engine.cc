@@ -2046,12 +2046,6 @@ Document* shown_document(const Node* root) {
     return root && root->owner_doc && root->owner_doc->root.get() == root ? static_cast<Document*>(root->owner_doc) : nullptr;
 }
 
-// Null before the parser has come to it
-Node* body_element(const Document& doc) {
-    Node* body = doc.body();
-    return body && body != doc.document_element() ? body : nullptr;
-}
-
 JSVal make_native_fn(JSRuntime* rt, JSNativeFn fn, const char* name, bool pin = false) {
     JSClosure* cl = rt->newClosure(nullptr, fn);
     cl->nativeName = name;
@@ -25365,7 +25359,7 @@ struct JsEngine::Impl {
 
     // `own`: global object of a frame, undefined for the page; the caller keeps it
     static bool eval(std::shared_ptr<RuntimeState> state, std::string_view code, std::string* out_result, std::string* out_error,
-                     std::string_view script_url, JSVal own = JS_UNDEF);
+                     std::string_view script_url, JSVal own = JS_UNDEF, bool* out_is_string = nullptr);
     static bool eval_module(std::shared_ptr<RuntimeState> state, std::string_view code, std::string_view module_url,
                             std::string* out_result, std::string* out_error, JSVal own = JS_UNDEF);
 
@@ -26191,7 +26185,7 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
 }
 
 bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string_view code, std::string* out_result,
-                          std::string* out_error, std::string_view script_url, JSVal own) {
+                          std::string* out_error, std::string_view script_url, JSVal own, bool* out_is_string) {
     if (!state || !state->rt || state->bridge.detached) return false;
     JSRuntime* volatile rt_ptr = state->rt.get();
     const RunningScope running(state->bridge);
@@ -26240,6 +26234,7 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
             deadline.start(5000.0);
             rt_ptr->drainMicrotasks();
         }
+        if (out_is_string) *out_is_string = isTag(res, TAG_STR);
         if (out_result) {
             deadline.start(5000.0);
             *out_result = rt_ptr->toString(res);
@@ -26409,12 +26404,19 @@ void JsEngine::notify_node_destroyed(const Node* n) {
 }
 
 bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
-                              std::string* out_error, bool is_module) {
+                              std::string* out_error, bool is_module, std::optional<std::string>* out_text) {
     if (!iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return false;
     const auto state = _impl->start(iframe);
     if (!state || !state->rt || state->bridge.detached) return false;
-    if (state->bridge.doc == iframe->iframe_doc.get())
-        return is_module ? Impl::eval_module(state, code, base_url, nullptr, out_error) : Impl::eval(state, code, nullptr, out_error, base_url);
+    std::string text;
+    bool is_string = false;
+    const auto run = [&](JSVal own) {
+        const bool ok = is_module ? Impl::eval_module(state, code, base_url, nullptr, out_error, own)
+                                  : Impl::eval(state, code, out_text ? &text : nullptr, out_error, base_url, own, &is_string);
+        if (ok && is_string && out_text) *out_text = std::move(text);
+        return ok;
+    };
+    if (state->bridge.doc == iframe->iframe_doc.get()) return run(JS_UNDEF);
     const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
     const std::string_view document_url = is_module ? std::string_view() : base_url;
@@ -26432,8 +26434,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
     rt.gcTop = &gf;
     bool ok = false;
     const ContextScope context(rt, document_context(b, iframe->iframe_doc.get()));
-    if (frame_own_global(b, iframe, document_url, own))
-        ok = is_module ? Impl::eval_module(state, code, base_url, nullptr, out_error, own) : Impl::eval(state, code, nullptr, out_error, base_url, own);
+    if (frame_own_global(b, iframe, document_url, own)) ok = run(own);
     rt.gcTop = gf.prev;
     return ok;
 }
@@ -28230,7 +28231,7 @@ void JsEngine::sync_visual_viewport(float, float, float, float, float, float, fl
 void JsEngine::page_resized(int, int) {}
 bool JsEngine::eval(std::string_view, std::string*, std::string*, std::string_view) { return false; }
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*) { return false; }
-bool JsEngine::eval_in_iframe(Node*, std::string_view, std::string_view, std::string*, bool) { return false; }
+bool JsEngine::eval_in_iframe(Node*, std::string_view, std::string_view, std::string*, bool, std::optional<std::string>*) { return false; }
 bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view, std::string_view, std::string_view) { return false; }
 void JsEngine::set_frame_scroll(Node*, float) {}
 void JsEngine::scrolled(Node*, bool) {}

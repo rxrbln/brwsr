@@ -845,19 +845,13 @@ std::string Browser::cursor() const {
     return last == std::string::npos ? *said : said->substr(last + 1);
 }
 
-bool Browser::execute_javascript_url(std::string_view href, const Node* source) {
-    if (!is_javascript_url(href)) return false;
-    if (!(source && source->owner_doc ? csp_of(*source->owner_doc) : csp_of(0u)).allows("script-src-attr", "")) {
-        log_console("[security] Blocked javascript: URL by Content-Security-Policy");
-        return true;
-    }
-    std::string_view raw = trim_view(href.substr(href.find(':') + 1));
+static std::string javascript_url_code(std::string_view href) {
+    const std::string_view raw = trim_view(href.substr(href.find(':') + 1));
     std::string code;
     code.reserve(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) {
         if (raw[i] == '%' && i + 2 < raw.size()) {
-            int hi = hex_val(raw[i + 1]);
-            int lo = hex_val(raw[i + 2]);
+            const int hi = hex_val(raw[i + 1]), lo = hex_val(raw[i + 2]);
             if (hi >= 0 && lo >= 0) {
                 code.push_back(static_cast<char>((hi << 4) | lo));
                 i += 2;
@@ -866,6 +860,16 @@ bool Browser::execute_javascript_url(std::string_view href, const Node* source) 
         }
         code.push_back(raw[i]);
     }
+    return code;
+}
+
+bool Browser::execute_javascript_url(std::string_view href, const Node* source) {
+    if (!is_javascript_url(href)) return false;
+    if (!(source && source->owner_doc ? csp_of(*source->owner_doc) : csp_of(0u)).allows("script-src-attr", "")) {
+        log_console("[security] Blocked javascript: URL by Content-Security-Policy");
+        return true;
+    }
+    const std::string code = javascript_url_code(href);
     if (source && source->owner_doc != _doc.get()) {
         // From a frame: only ever in the frame, if its sandbox allows scripts
         Node* element = nullptr;
@@ -7346,6 +7350,8 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
 }
 
 // A frame that is to load
+static constexpr const char* kBlank = "<!doctype html><html><head></head><body></body></html>";
+
 struct Browser::PendingFrame {
     NodeRef node;
     std::string key;
@@ -7364,11 +7370,13 @@ struct Browser::PendingFrame {
     ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     Encoding encoding = Encoding::Utf8;
     std::shared_ptr<const HttpResponse> response;
+    std::string script; // of a javascript: address
+    std::optional<DocumentCsp> policies; // of the document that it came from
     void refuse(); // for an address that fails or is refused: an empty document of no origin, which has a load event
 };
 
 void Browser::PendingFrame::refuse() {
-    html = "<!doctype html><html><head></head><body></body></html>";
+    html = kBlank;
     sandbox = {true, {}};
 }
 
@@ -7422,7 +7430,6 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
         item.nav_gen = n->iframe_nav_gen;
         item.url = address;
         item.sandbox = sandbox_of(*n);
-        static constexpr const char* kBlank = "<!doctype html><html><head></head><body></body></html>";
         auto nav = _frame_navs.find(n->id);
         if (nav != _frame_navs.end() && nav->second.nav_gen != n->iframe_nav_gen) {
             _frame_navs.erase(nav);
@@ -7449,10 +7456,11 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
             item.key = "src:" + item.url.str();
             if (there && loaded->second.loaded_key == item.key && loaded->second.loaded_nav_gen == n->iframe_nav_gen) return true;
             if (item.url.scheme == "about") item.html = kBlank;
+            else if (is_javascript_url(raw)) item.script = javascript_url_code(raw);
             else if (item.url.valid && shown_around(host.frame, item.url)) return true;
             else if (!may_frame(*n, client, item.url)) item.refuse();
         }
-        item.need_fetch = item.html.empty();
+        item.need_fetch = item.html.empty() && item.script.empty();
         if (item.need_fetch && !allow_remote) {
             _frames_left = true;
             return true;
@@ -7516,6 +7524,47 @@ bool Browser::may_frame(const Node& frame, const Url& client, const Url& url) {
     return false;
 }
 
+// HTML 7.4.2.3.2: a javascript: address runs in the document that the frame shows; a string is the next document
+bool Browser::start_script_frame(PendingFrame& item, int64_t deadline, bool allow_remote) {
+    Node* n = item.node;
+    if (!n) return false;
+    const uint32_t id = static_cast<uint32_t>(n->id);
+    const std::string code = std::exchange(item.script, {});
+    const bool first = !_iframes.count(id); // has a load event, whatever the script does
+    if (first && n->iframe_doc) {
+        show_blank_frame(*n);
+    } else if (first) {
+        PendingFrame blank = item;
+        blank.url = Url::parse("about:blank");
+        blank.html = kBlank;
+        if (!start_frame(blank, deadline, allow_remote) || !(n = item.node)) return false;
+    }
+    IframeState& st = _iframes.at(id);
+    st.loaded_key = item.key;
+    st.loaded_nav_gen = item.nav_gen;
+    const std::shared_ptr<Document> doc = st.doc_keepalive;
+    const uint32_t outer = _js.responsible_document_id(*n->owner_doc), inner = _js.responsible_document_id(*doc);
+    const std::string origin = document_origin(client_url(inner));
+    if (outer != inner && (origin == "null" || origin != document_origin(client_url(outer)))) return first;
+    if (!doc->sandbox.allows("allow-scripts")) return first;
+    if (!csp_of(*n).allows("script-src-elem", "")) {
+        log_console("[security] Blocked javascript: URL by Content-Security-Policy");
+        return first;
+    }
+    std::string err;
+    std::optional<std::string> text;
+    const std::string address = st.url.str();
+    if (!_js.eval_in_iframe(n, code, address, &err, false, &text) && !err.empty() && item.node) script_failed(address, err, false, item.node);
+    n = item.node;
+    if (!n || !shown_frame(id, doc.get()) || n->iframe_nav_gen != item.nav_gen) return false;
+    if (!text) return first;
+    item.html = text->empty() ? kBlank : std::move(*text);
+    item.url = _iframes.at(id).url;
+    item.policies = csp_of(*doc);
+    item.referrer_policy = client_referrer_policy(inner);
+    return start_frame(item, deadline, allow_remote);
+}
+
 // Shows the document of a frame and runs its scripts. False if there is none, or its scripts took the frame away
 bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remote) {
     if (item.need_fetch) {
@@ -7562,7 +7611,7 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
     st.scroll_to_fragment = !sdoc->url_hash.empty();
     st.loaded_nav_gen = item.nav_gen;
     st.url = item.url;
-    st.base_url = srcdoc ? document_base(*n) : item.url;
+    st.base_url = srcdoc || item.url.scheme == "about" ? document_base(*n) : item.url;
     st.base_url.query_encoding = item.encoding;
     st.around_base = st.base_url;
     st.parser = std::make_shared<DocumentParser>(*sdoc, item.html, item.sandbox.allows("allow-scripts"));
@@ -7586,7 +7635,8 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
     _frame_urls[doc->root->id] = frame_url;
     // HTML "policy container": a document without an address of its own has the policies of the one that made it
     DocumentCsp csp{nullptr, st.url.origin()};
-    if (inherits || st.url.scheme == "data" || st.url.scheme == "blob") csp = csp_of(blank_owner);
+    if (item.policies) csp = *item.policies;
+    else if (inherits || st.url.scheme == "data" || st.url.scheme == "blob") csp = csp_of(blank_owner);
     else if (!item.csp.empty()) csp.append(item.csp);
     _frame_csps[doc->root->id] = {std::move(csp), {}};
     _frame_referrer_policies[doc->root->id] = inherits ? client_referrer_policy(blank_owner) : item.referrer_policy;
@@ -7666,7 +7716,7 @@ void Browser::load_iframes(bool allow_remote) {
             PendingFrame& item = host.pending[host.next++];
             const uint32_t id = item.node ? static_cast<uint32_t>(item.node->id) : 0u;
             loaded = true;
-            if (id && start_frame(item, deadline, allow_remote)) enter(id, true);
+            if (id && (item.script.empty() ? start_frame(item, deadline, allow_remote) : start_script_frame(item, deadline, allow_remote))) enter(id, true);
         } else if (!host.shown.empty()) {
             const uint32_t id = host.shown.back();
             host.shown.pop_back();
