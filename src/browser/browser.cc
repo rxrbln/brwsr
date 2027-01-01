@@ -9771,24 +9771,22 @@ void Browser::select_in_field(NodeRef field, size_t anchor, size_t caret) {
     if (before != std::pair(field->selection_anchor, field->caret)) _js.field_selected(field, field->selection_anchor != field->caret);
 }
 
+// What a click or drag selects there: nothing yet, a word or a line
+std::pair<size_t, size_t> Browser::field_unit_at(Node* field, float x, float y) {
+    const size_t pos = field_position(field, x, y);
+    if (_field_unit == SelectBy::Character) return {pos, pos};
+    const std::string value = field->get_control_value();
+    if (_field_unit == SelectBy::Word && !is_password(*field)) {
+        const WordSpan word = clicked_word(value, pos);
+        return {word.from, word.to};
+    }
+    if (field->tag != "textarea") return {0, value.size()};
+    return {pos ? value.rfind('\n', pos - 1) + 1 : 0, std::min(value.find('\n', pos), value.size() - 1) + 1};
+}
+
 void Browser::drag_in_field(float x, float y) {
     const NodeRef field = _dragging_field;
-    const size_t pos = field_position(field, x, y);
-    size_t from = pos, to = pos;
-    if (_field_unit != SelectBy::Character) {
-        const std::string value = field->get_control_value();
-        if (_field_unit == SelectBy::Word && !is_password(*field)) {
-            const WordSpan word = clicked_word(value, pos);
-            from = word.from;
-            to = word.to;
-        } else if (field->tag == "textarea") {
-            from = pos ? value.rfind('\n', pos - 1) + 1 : 0;
-            to = std::min(value.find('\n', pos), value.size() - 1) + 1;
-        } else {
-            from = 0;
-            to = value.size();
-        }
-    }
+    const auto [from, to] = field_unit_at(field, x, y);
     if (from < _field_from) select_in_field(field, _field_to, from);
     else select_in_field(field, _field_from, std::max(_field_to, to));
 }
@@ -10422,19 +10420,12 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
         const NodeRef foc = nearest_focusable(hit);
         focus_node(foc);
         if (foc && is_text_editable_input(foc)) {
-            const size_t pos = field_position(foc, dx, dy);
             _dragging_field = foc;
             _caret_column = -1.0f;
             _field_unit = _click_detail == 1 ? SelectBy::Character : _click_detail == 2 ? SelectBy::Word : SelectBy::Line;
-            _field_from = _field_to = ev.shift ? std::min<size_t>(foc->selection_anchor, foc->get_control_value().size()) : pos;
-            if (_field_unit != SelectBy::Character && !ev.shift) { // the word or line itself is what a drag begins with
-                _field_from = SIZE_MAX;
-                _field_to = 0;
-                drag_in_field(dx, dy);
-                _field_from = std::min(foc->selection_anchor, foc->caret);
-                _field_to = std::max(foc->selection_anchor, foc->caret);
-                select_in_field(foc, _field_from, _field_to);
-            } else drag_in_field(dx, dy);
+            if (ev.shift) _field_from = _field_to = std::min<size_t>(foc->selection_anchor, foc->get_control_value().size());
+            else std::tie(_field_from, _field_to) = field_unit_at(foc, dx, dy);
+            drag_in_field(dx, dy);
             if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
             clear_page_selection(true);
         } else if (foc && editable_host(foc)) {

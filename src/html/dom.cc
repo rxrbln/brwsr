@@ -389,6 +389,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             const std::string old = std::exchange(kv.second, std::string(value));
             if (is_id && owner_doc) owner_doc->_on_id_changed(this, old, kv.second);
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, &kv.second);
+            if (tag == "input" && key == "type") type_changed();
             return;
         }
     }
@@ -398,6 +399,14 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     if (tag == "option" && key == "selected") selected_attr_changed(*this, true);
     if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
     if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, nullptr, &attrs.back().second);
+    if (tag == "input" && key == "type") type_changed();
+}
+
+// HTML 4.10.5, input type change: a value that the new type does not allow is gone
+void Node::type_changed() {
+    if (!has_changed_value() || input_type(*this) == InputType::File) return;
+    _form_state->value = sanitize_value(*this, _form_state->value);
+    select_text(selection_anchor, caret);
 }
 
 void Node::remove_attr(std::string_view name) {

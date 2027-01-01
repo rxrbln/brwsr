@@ -66,6 +66,8 @@ struct FormEntry {
     bool file = false;
     std::string file_name, type;
 };
+// Without files and the values of custom elements, which only scripts have
+std::vector<FormEntry> form_entries_of(const Node& form, const Node* submitter, std::string_view charset);
 enum class FormEncoding : uint8_t { Url, Multipart, Plain };
 FormEncoding form_encoding(std::string_view enctype);
 // The text for the query of an address or the body of a request

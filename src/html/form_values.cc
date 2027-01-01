@@ -700,6 +700,15 @@ std::vector<FormItem> form_items(const Node& form, const Node* submitter, std::s
     return items;
 }
 
+std::vector<FormEntry> form_entries_of(const Node& form, const Node* submitter, std::string_view charset) {
+    std::vector<FormEntry> entries;
+    for (FormItem& item : form_items(form, submitter, charset)) {
+        if (!item.of) entries.push_back({std::move(item.name), std::move(item.value), false, {}, {}});
+        else if (item.of->tag == "input") entries.push_back({std::move(item.name), {}, true, {}, "application/octet-stream"}); // no file chosen
+    }
+    return entries;
+}
+
 FormEncoding form_encoding(std::string_view enctype) {
     return ascii_ieq(enctype, "multipart/form-data") ? FormEncoding::Multipart : ascii_ieq(enctype, "text/plain") ? FormEncoding::Plain : FormEncoding::Url;
 }

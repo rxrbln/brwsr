@@ -553,6 +553,7 @@ void test_field_selections_by_script() {
         CHECK(g == w);
     }
     CHECK(got.empty());
+    for (int n = 0; n < 5; ++n) b.js_engine().tick_timers(4.0); // the events of all these
     CHECK(b.js_engine().eval("var ev = [], i = document.body.appendChild(document.createElement('input')); i.value = 'hello'; for (const k of ['select', 'selectionchange']) document.addEventListener(k, e => ev.push(k[6] || 's', e.target === i, e.bubbles)); i.setSelectionRange(1, 3); ev.push('now')", nullptr));
     for (int n = 0; n < 5; ++n) b.js_engine().tick_timers(4.0);
     CHECK(b.js_engine().eval("i.setSelectionRange(1, 3); ev.join()", &res) && res == "now,i,true,true,s,true,true");

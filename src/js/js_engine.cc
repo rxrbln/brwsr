@@ -8578,6 +8578,10 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
+  const _fieldSelection = () => { // of the text field that has the focus
+    const el = G.document && G.document.activeElement;
+    return el ? _H.__brwsr_field_selection(el) : null;
+  };
   class Selection {
     constructor() {
       this._ranges = [];
@@ -8590,7 +8594,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     get anchorOffset() { return this._ranges.length ? (this._anchorNode ? this._anchorOffset : this._ranges[0].startOffset) : 0; }
     get focusNode() { return this._ranges.length ? (this._focusNode || this._ranges[0].endContainer) : null; }
     get focusOffset() { return this._ranges.length ? (this._focusNode ? this._focusOffset : this._ranges[0].endOffset) : 0; }
-    get type() { return this._ranges.length ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
+    get type() { const s = _fieldSelection(); return s ? (s[0] === s[1] ? 'Caret' : 'Range') : this._ranges.length ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
     getRangeAt(i) {
       const idx = i | 0;
       if (idx < 0 || idx >= this._ranges.length) throw new RangeError('IndexSizeError: Invalid range index');
@@ -8633,8 +8637,8 @@ constexpr const char* kWebApiPrelude = R"JS(
       return this._ranges.some(r => partial ? r.intersectsNode(node) : (r._isContained(node) || r.startContainer === node || r.endContainer === node));
     }
     toString() {
-      const el = G.document && G.document.activeElement, s = el && el.type !== 'password' && typeof _H.__brwsr_field_selection === 'function' && _H.__brwsr_field_selection(el);
-      return s ? el.value.slice(s[0], s[1]) : this._ranges.map(r => r.toString()).join('');
+      const el = G.document && G.document.activeElement, s = _fieldSelection();
+      return s ? (el.type === 'password' ? '' : el.value.slice(s[0], s[1])) : this._ranges.map(r => r.toString()).join('');
     }
   }
   const _windowSelection = new Selection();
@@ -19284,6 +19288,7 @@ void replace_children_with_text(DomBridge* br, Node* n, const std::string& text)
     detach_and_collect_ce_children(br, n, old_ce);
     untrack_children(br, n);
     n->set_text_content(text);
+    if (n->tag == "textarea" && !n->has_changed_value()) n->select_text(0, 0);
     live_lists_inserted(br, n, child_ptrs(n));
     mark_dom_mutated(br->doc, n, true, true);
     rec.added(child_ptrs(n));
@@ -28750,7 +28755,10 @@ void JsEngine::change_attribute(Node* n, std::string_view name, const std::strin
 }
 
 bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out) {
-    return form && host_call(_impl->of(form), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    if (!form) return false;
+    bool asked = false;
+    const bool listed = host_call(_impl->of(form), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        asked = true;
         JSVal roots[5] = {get_hook(&br, &rt, "__brwsr_form_entries"), JS_UNDEF, JS_NULL, JS_UNDEF, JS_UNDEF};
         GcFrame gf{rt.gcTop, roots, 5};
         rt.gcTop = &gf;
@@ -28775,6 +28783,9 @@ bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charse
         rt.gcTop = gf.prev;
         return listed;
     });
+    if (asked) return listed;
+    out = form_entries_of(*form, submitter, charset); // a document without scripts
+    return true;
 }
 
 void JsEngine::close_dialog_of(Node* form, Node* submitter) {
@@ -29699,8 +29710,7 @@ void JsEngine::form_was_reset(Node*) {}
 void JsEngine::close_dialog_of(Node*, Node*) {}
 void JsEngine::field_selected(Node*, bool) {}
 bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out) {
-    for (FormItem& item : form_items(*form, submitter, charset))
-        if (!item.of) out.push_back({std::move(item.name), std::move(item.value), false, {}, {}});
+    out = form_entries_of(*form, submitter, charset);
     return true;
 }
 void JsEngine::tick_timers(double, int64_t, bool) {}

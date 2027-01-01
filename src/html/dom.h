@@ -298,10 +298,12 @@ struct Node {
     Node* prev_element_sibling() const;
 
     // HTML5 form control helpers
+    bool has_changed_value() const { return _form_state && _form_state->value_dirty; }
     std::string get_control_value() const; // as it is shown
     std::string control_value() const; // as scripts and servers see it: none if the user typed something wrong
     void set_control_value(std::string_view v);
     void select_text(size_t anchor, size_t end);
+    void type_changed();
     void set_user_value(std::string_view v);
     void store_value(std::string v);
     void set_user_interacted();

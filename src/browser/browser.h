@@ -660,6 +660,7 @@ private:
     size_t field_position(Node* field, float x, float y); // what is at this place of the page
     void select_in_field(NodeRef field, size_t anchor, size_t caret);
     void reveal_caret(Node& field);
+    std::pair<size_t, size_t> field_unit_at(Node* field, float x, float y);
     void drag_in_field(float x, float y);
     bool edit_field(NodeRef field, size_t from, size_t to, std::string_view text, const char* input_type);
     void handle_field_key(NodeRef field, const InputEvent& ev);
