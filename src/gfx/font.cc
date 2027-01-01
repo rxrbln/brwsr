@@ -750,7 +750,7 @@ struct ProcessSysFontCache {
         bool attempted = false;
         std::shared_ptr<const PreparedFont> font;
     };
-    Slot slots[3][4];
+    Slot slots[3][5];
 };
 
 #ifndef BRWSR_KRNL
@@ -771,12 +771,14 @@ const char* const* sys_font_paths(int fam, int style) {
     static const char* const kMonB[] = {"/usr/share/fonts/DejaVuSansMono-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf", nullptr};
     static const char* const kMonI[] = {"/usr/share/fonts/DejaVuSansMono-Oblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf", nullptr};
     static const char* const kMonBI[] = {"/usr/share/fonts/DejaVuSansMono-BoldOblique.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf", nullptr};
-    static const char* const* const kTable[3][4] = {
-        {kSansR, kSansB, kSansI, kSansBI},
-        {kSerR,  kSerB,  kSerI,  kSerBI},
-        {kMonR,  kMonB,  kMonI,  kMonBI},
+    static const char* const kSansL[] = {"/usr/share/fonts/DejaVuSans-ExtraLight.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-ExtraLight.ttf", "/boot/fonts/DejaVuSans-ExtraLight.ttf", nullptr};
+    static const char* const kNone[] = {nullptr};
+    static const char* const* const kTable[3][5] = {
+        {kSansR, kSansB, kSansI, kSansBI, kSansL},
+        {kSerR,  kSerB,  kSerI,  kSerBI,  kNone},
+        {kMonR,  kMonB,  kMonI,  kMonBI,  kNone},
     };
-    return kTable[std::clamp(fam, 0, 2)][std::clamp(style, 0, 3)];
+    return kTable[std::clamp(fam, 0, 2)][std::clamp(style, 0, 4)];
 }
 
 std::vector<uint8_t> read_file(FILE* fp) {
@@ -807,7 +809,7 @@ std::vector<uint8_t> read_sys_font(int fam, int style) {
     wchar_t dir[MAX_PATH];
     const UINT len = GetWindowsDirectoryW(dir, MAX_PATH);
     FILE* native = nullptr;
-    if (len && len < MAX_PATH) {
+    if (len && len < MAX_PATH && style < 4) {
         const auto path = std::wstring(dir, len) + L"/Fonts/" +
                           names[std::clamp(fam, 0, 2)][std::clamp(style, 0, 3)];
         native = _wfopen(path.c_str(), L"rb");
@@ -885,8 +887,8 @@ struct FontEngine::Impl {
     bool       ft_init_attempted = false;
     std::vector<FT_Face> ft_faces;
 #endif
-    FaceRef sys_faces[3][4]; // sans, serif, mono in regular, bold, italic, bold italic
-    bool    sys_attempted[3][4]{};
+    FaceRef sys_faces[3][5]; // sans, serif, mono in regular, bold, italic, bold italic, light
+    bool    sys_attempted[3][5]{};
 
     struct WebFace {
         enum class State : uint8_t { Idle, Wanted, Loading, Loaded, Failed };
@@ -1093,11 +1095,13 @@ struct FontEngine::Impl {
     // Glyphs come in steps of 1/8 px, so that a zoom does not fill the cache
     static int to_glyph_px(float size_px) { return static_cast<int>(std::lround(std::clamp(size_px, kMinGlyphPx, kMaxGlyphPx) * 8.0f)) * 8; }
 
+    // The system fonts have up to three weights
+    static int system_weight(int weight) { return weight >= 600 ? 700 : weight < 400 ? 200 : 400; }
+
     static uint64_t make_face_px(FontFamily fam, int px, int weight, bool italic, uint64_t stack_sig) {
-        // Collapse weight to 400/700 for generic system fonts (stack_sig == 0) to maximize cache hits;
-        // preserve exact weight (1..1000) when web fonts are active in the stack.
+        // The exact weight counts only with a list of families
         const uint32_t w = (stack_sig == 0)
-            ? static_cast<uint32_t>(weight >= 600 ? 700 : 400)
+            ? static_cast<uint32_t>(system_weight(weight))
             : static_cast<uint32_t>(std::clamp(weight, 1, 1000));
         return static_cast<uint64_t>(static_cast<uint8_t>(fam)) << 36 | static_cast<uint64_t>(w) << 25 |
                static_cast<uint64_t>(italic ? 1u : 0u) << 24 | static_cast<uint64_t>(px);
@@ -1312,7 +1316,7 @@ struct FontEngine::Impl {
             for (const auto& name : families->names) {
                 if (FontFamily g{}; is_generic_font_name(name, g)) {
                     if (try_family(generic_name(g))) return out;
-                    if (const FaceRef& sys = system_face(g, weight >= 600, italic); sys && (out.gid = sys->file->glyph_index(cp))) {
+                    if (const FaceRef& sys = system_face(g, weight, italic); sys && (out.gid = sys->file->glyph_index(cp))) {
                         out.face = &sys;
                         return out;
                     }
@@ -1336,7 +1340,7 @@ struct FontEngine::Impl {
             }
         }
         if (try_family(generic_name(fam))) return out;
-        const FaceRef& sys = system_face(fam, weight >= 600, italic);
+        const FaceRef& sys = system_face(fam, weight, italic);
         if (sys) {
             out.face = &sys;
             out.gid = sys->file->glyph_index(cp);
@@ -1373,7 +1377,7 @@ struct FontEngine::Impl {
             for (const auto& name : families->names) {
                 if (FontFamily g{}; is_generic_font_name(name, g)) {
                     if (const FaceRef* f = of_family(generic_name(g))) return *f;
-                    if (const FaceRef& sys = system_face(g, weight >= 600, italic)) return sys;
+                    if (const FaceRef& sys = system_face(g, weight, italic)) return sys;
                 }
                 if (const FaceRef* f = of_family(name)) return *f;
                 WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic);
@@ -1381,7 +1385,7 @@ struct FontEngine::Impl {
             }
         }
         if (const FaceRef* f = of_family(generic_name(fam))) return *f;
-        return system_face(fam, weight >= 600, italic);
+        return system_face(fam, weight, italic);
     }
 
     const FaceRef& load_system_face(int f, int s) {
@@ -1403,8 +1407,8 @@ struct FontEngine::Impl {
         return sys_faces[f][s];
     }
 
-    const FaceRef& system_face(FontFamily fam, bool bold, bool italic) {
-        const int f = std::clamp(static_cast<int>(fam), 0, 2), s = (bold ? 1 : 0) | (italic ? 2 : 0);
+    const FaceRef& system_face(FontFamily fam, int weight, bool italic) {
+        const int f = std::clamp(static_cast<int>(fam), 0, 2), s = system_weight(weight) < 400 && !italic ? 4 : (weight >= 600 ? 1 : 0) | (italic ? 2 : 0);
         for (const auto& [family, style] : {std::pair{f, s}, std::pair{f, 0}}) {
             if (const FaceRef& face = load_system_face(family, style)) return face;
         }
@@ -2391,7 +2395,7 @@ uint64_t FontEngine::font_cache_key(FontFamily fam, int weight, bool italic,
 #endif
     const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
     const uint32_t w = (sig == 0)
-        ? static_cast<uint32_t>(weight >= 600 ? 700 : 400)
+        ? static_cast<uint32_t>(Impl::system_weight(weight))
         : static_cast<uint32_t>(std::clamp(weight, 1, 1000));
     uint64_t k = sig ^ (static_cast<uint64_t>(static_cast<uint8_t>(fam)) << 56) ^
                  (static_cast<uint64_t>(w) << 40) ^

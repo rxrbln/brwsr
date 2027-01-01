@@ -639,6 +639,17 @@ void test_font_lifetime() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// The generic family has the same faces as its font by name, a light one among them
+void test_light_system_font() {
+    Browser b(600, 400, true);
+    b.load_html("<!doctype html><style>p { font: 40px sans-serif; float: left; margin: 0 }</style>", Url::parse("https://light.test/"));
+    std::string out, err;
+    b.js_engine().eval("const width = (f, w) => { const p = document.createElement('p'); p.textContent = 'Hamburgefonstiv quick'; p.style.fontFamily = f; p.style.fontWeight = w; document.body.append(p); const r = p.getBoundingClientRect().width; p.remove(); return r };"
+                       "[100, 200, 300, 399, 400, 500, 700].filter(w => width('sans-serif', w) !== width('DejaVu Sans, sans-serif', w) || width('system-ui', w) !== width('Missing, sans-serif', w)).join()", &out, &err);
+    if (!out.empty()) std::fprintf(stderr, "  different at: %s %s\n", out.c_str(), err.c_str());
+    CHECK(out.empty() && err.empty());
+}
+
 // CSS Fonts 4 §7.6; values from Chromium
 void test_font_synthesis() {
     Browser b(300, 300, true);
@@ -1140,6 +1151,7 @@ void run_font_tests() {
     test_font_of_same_widths();
     test_font_sizes();
     test_font_synthesis();
+    test_light_system_font();
     test_frame_fonts();
     test_font_policies();
     test_font_lifetime();
