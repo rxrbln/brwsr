@@ -16,8 +16,8 @@ Line numbers move, search for the names.
 Costs are instructions of the whole process (M = million, G = billion) or seconds of a load without a window.
 
 ### Layout and styles
-- [ ] **Shared styles.** `ComputedStyle` has about 1.8 KB and is copied into every `LayoutBox`. The copies with their memory management are 25 to 35 % of a relayout; a table of 8,000 rows needs 303 MB. In work, first step: a shared reference. Then rare groups (grid, animation, mask, shadows, counters) behind copy-on-write pointers.
-- [ ] **Incremental layout.** Every change that may move something lays out the whole page: 14,000 instructions for each element, about 140 M for 10,000 elements, more than the time of a frame. Scripts that change and measure in turn suffer most. Comes after the shared styles, in steps, each compared box by box with a full layout.
+- [ ] **Rare groups of styles.** Boxes share the styles of their elements, but each element still has a whole `ComputedStyle` of 2.3 KB. Left: groups that few elements set (grid, clip-path, counters, pseudo-elements, transforms) behind copy-on-write pointers.
+- [ ] **Incremental layout.** Every change that may move something lays out the whole page: 14,000 instructions for each element, about 140 M for 10,000 elements, more than the time of a frame. Scripts that change and measure in turn suffer most. In steps, each compared box by box with a full layout.
 - [ ] [checked] Changes of `lang`, `dir`, `accesskey`, `draggable`, `onclick` and unknown attributes lay out the whole page, although no rule asks for them. Needs a list of the attributes that layout does read.
 - [ ] The cache of font metrics (512 entries) is emptied as a whole when it is full.
 - [ ] Limits that no saved page reached: 64 parsed sheets, 8 compiled rule sets, 24 connections (8 per origin), 128 timers per tick, frames of 16,384 px height, search for early files in the first 512 KB.
@@ -49,8 +49,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ## 2. Wrong or missing in pages
 
 ### Scripts and DOM
-- [ ] A script cannot navigate a frame of its own origin (`contentWindow.location.href = …`, `assign()`, `replace()`): the address changes, nothing is loaded. [fix written]
-- [ ] [checked] `window.open()` returns `null`: no new windows, no sign-in in popups. Into frames and windows that exist: [fix written].
+- [ ] [checked] `window.open()` returns `null`: no new windows, no sign-in in popups. Only frames and windows that exist are reached.
 - [ ] [checked] `alert()`, `confirm()`, `prompt()` and `print()` do nothing.
 - [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
 - [ ] [checked] `onclick` and other handlers run before all listeners, whatever was set first.
