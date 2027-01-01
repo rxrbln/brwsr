@@ -6165,8 +6165,6 @@ constexpr const char* kWebApiPrelude = R"JS(
   CharacterData.prototype.before = Element.prototype.before;
   CharacterData.prototype.after = Element.prototype.after;
   CharacterData.prototype.replaceWith = Element.prototype.replaceWith;
-  for (const k of ['nextElementSibling', 'previousElementSibling'])
-    Object.defineProperty(CharacterData.prototype, k, Object.getOwnPropertyDescriptor(Element.prototype, k));
   CharacterData.prototype.remove = function() {
     if (this.parentNode) this.parentNode.removeChild(this);
   };
@@ -18756,7 +18754,7 @@ void replace_children_with_text(DomBridge* br, Node* n, const std::string& text)
     if (had_slot && enc_sr_id) notify_slot_change_by_id(br, r, enc_sr_id);
 }
 
-void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject* el_proto, JSObject* html_proto) {
+void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject* el_proto, JSObject* html_proto, JSObject* data_proto) {
     JSRuntime* rt = b->rt;
     auto def_acc = [&](JSObject* obj, const char* name, JSNativeFn get_fn, JSNativeFn set_fn) {
         u32 pid = rt->internProp(name);
@@ -19450,19 +19448,21 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return (n && br) ? wrap_node(br, n->prev_sibling) : JS_NULL;
         }, nullptr);
 
-    def_acc(el_proto, "nextElementSibling",
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            auto* br = get_bridge(r);
-            return (n && br) ? wrap_node(br, n->next_element_sibling()) : JS_NULL;
-        }, nullptr);
+    for (JSObject* proto : {el_proto, data_proto}) {
+        def_acc(proto, "nextElementSibling",
+            [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+                Node* n = unwrap_node(r, th);
+                auto* br = get_bridge(r);
+                return (n && br) ? wrap_node(br, n->next_element_sibling()) : JS_NULL;
+            }, nullptr);
 
-    def_acc(el_proto, "previousElementSibling",
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            auto* br = get_bridge(r);
-            return (n && br) ? wrap_node(br, n->prev_element_sibling()) : JS_NULL;
-        }, nullptr);
+        def_acc(proto, "previousElementSibling",
+            [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+                Node* n = unwrap_node(r, th);
+                auto* br = get_bridge(r);
+                return (n && br) ? wrap_node(br, n->prev_element_sibling()) : JS_NULL;
+            }, nullptr);
+    }
 
     rt->setObjProp(el_proto, rt->internProp("__brwsr_raw_attrs"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         Node* n = unwrap_node(r, th);
@@ -25520,6 +25520,7 @@ void init_dom_bindings(DomBridge* b) {
 
     JSObject* node_proto = get_ctor_proto("Node");
     JSObject* el_proto = get_ctor_proto("Element");
+    JSObject* data_proto = get_ctor_proto("CharacterData");
     JSObject* html_proto = get_ctor_proto("HTMLElement");
     b->dom_token_list_proto = get_ctor_proto("DOMTokenList");
     b->style_proto = get_ctor_proto("CSSStyleDeclaration");
@@ -25549,7 +25550,7 @@ void init_dom_bindings(DomBridge* b) {
 
     // Install native DOM accessors & methods directly onto Node.prototype, Element.prototype,
     // and HTMLElement.prototype so standard prototype inspection & descriptor patching work cleanly.
-    install_native_dom_prototypes(b, node_proto, el_proto, html_proto);
+    install_native_dom_prototypes(b, node_proto, el_proto, html_proto, data_proto ? data_proto : el_proto);
     // Capture unpatched native DOM mutators in private internal_hooks so Document.prototype.write,
     // DOMParser, insertAdjacentHTML and createContextualFragment never re-enter
     // page-patched Element.prototype.innerHTML / Node.prototype.appendChild interceptors (e.g. airgap.js).
