@@ -2737,8 +2737,7 @@ struct LayoutCtx {
                 collect_matches(edge, matches);
                 if (!matches.empty()) return matches.front();
                 collect_matches(gl.name, matches);
-                if (!matches.empty()) return matches.front();
-                return 0;
+                return matches.empty() ? clamp_grid_line(static_cast<int64_t>(explicit_tracks) + 2) : matches.front(); // every implicit line has the name
             }
             collect_matches(gl.name, matches);
             if (gl.line > 0) {

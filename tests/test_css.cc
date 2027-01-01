@@ -6717,6 +6717,60 @@ g svg2 140,70,0 height:150px;max-height:70px;)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Grid 7.3: the strings of grid-template-areas
+void test_grid_area_strings() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}div{display:grid;width:300px;grid-template-columns:20px 1fr 30px;grid-template-rows:20px 30px 40px}i{grid-area:pick}b{grid-area:text}</style><div style="grid-template-areas:&quot;. . .&quot;&quot;.text.&quot;&quot;..pick pick&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;.pick.&quot;&quot;text text text&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;text...pick&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&#x27;text . pick&#x27; &#x27;text . pick&#x27;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;text pick&quot; &quot;pick text&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;text text&quot; &quot;pick&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;&quot; &quot;. pick&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;text pick&quot;&quot;text .&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:none"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;text/pick&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;tëxt pick&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&#x27;text&quot;pick&#x27;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;text pick pick&quot; &quot;. pick pick&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;text text .&quot; &quot;text . .&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;... text&quot; &quot;. pick&quot;"><b>t</b><i>p</i></div><div style="grid-template-areas:&quot;text	pick&quot;"><b>t</b><i>p</i></div><div style="grid-template:&quot;.text.&quot;30px&quot;pick..&quot;/50px 60px 70px"><b>t</b><i>p</i></div><div style="grid-template:&quot;.text.&quot;30px&quot;pick. .&quot;/50px 60px 70px"><b>t</b><i>p</i></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map(d=>[...d.children].map(e=>{const r=e.getBoundingClientRect(),q=d.getBoundingClientRect();return [r.x,r.y-q.y,r.width,r.height].map(v=>v.toFixed(0)).join()}).join(' ')+' '+d.offsetHeight+' '+CSS.supports('grid-template-areas',(d.getAttribute('style').match(/areas:(.*)/)||['','none'])[1])).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(20,20,250,30 20,50,280,40 90 true
+0,20,300,30 20,0,250,20 90 true
+0,0,20,20 270,0,30,20 90 true
+0,0,20,50 270,0,30,50 90 true
+291,90,9,20 291,90,9,20 110 false
+291,90,9,20 291,90,9,20 110 false
+291,90,9,20 291,90,9,20 110 false
+0,0,20,50 20,0,250,20 90 true
+291,90,9,20 291,90,9,20 110 true
+291,90,9,20 291,90,9,20 110 false
+295,90,5,20 20,0,245,20 110 true
+291,90,9,20 291,90,9,20 110 false
+0,0,20,20 20,0,280,50 90 true
+291,90,9,20 291,90,9,20 110 false
+20,0,250,20 20,20,250,30 90 true
+0,0,20,20 20,0,250,20 90 true
+291,90,9,20 291,90,9,20 110 true
+50,0,60,30 0,30,50,20 50 true)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// CSS Grid 8.3: a name that no line has is that of the implicit lines
+void test_unknown_grid_areas() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}div{display:grid;width:300px}.c{grid-template-columns:20px 30px}i,b,u{width:10px}</style>
+<div><i style="grid-area:foo">a</i><b style="grid-area:bar">b</b></div>
+<div class=c><i style="grid-area:foo">a</i><b style="grid-area:bar">b</b><u>c</u></div>
+<div class=c><i style="grid-column:foo">a</i><b style="grid-column:foo/span 2">b</b><u style="grid-column:1/foo">c</u></div>
+<div class=c><i style="grid-column:foo 2">a</i><b style="grid-column:span 2/foo">b</b><u style="grid-row:foo">c</u></div>
+<div class=c style="gap:4px"><i style="grid-column-start:foo">a</i><b style="grid-column-end:foo">b</b><u style="grid-column:foo/bar">c</u></div>
+<div class=c style="grid-auto-flow:column"><i style="grid-row:foo">a</i><b>b</b><u style="grid-area:x/y">c</u></div>
+<div class=c><i style="grid-column:auto/foo">a</i><b style="grid-column:foo/2">b</b><u style="grid-column:-1/foo">c</u></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map(d=>[...d.children].map(e=>{const r=e.getBoundingClientRect(),q=d.getBoundingClientRect();return [r.x,r.y-q.y].map(v=>v.toFixed(0)).join()}).join(' ')+' '+d.offsetHeight+' '+getComputedStyle(d).gridTemplateColumns).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(145,0 145,0 20 145px 155px
+170,20 170,20 0,0 40 20px 30px 120px 130px
+130,0 130,20 0,40 60 20px 30px 80px 90px 80px
+210,0 20,20 0,20 40 20px 30px 80px 80px 90px
+181,0 58,24 181,24 44 20px 30px 119px 119px
+0,20 20,0 170,20 40 20px 30px 120px 130px
+50,0 20,20 50,40 60 20px 30px 250px)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7033,6 +7087,8 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_unknown_grid_areas();
+    test_grid_area_strings();
     test_picture_limits();
     test_picture_by_height();
     test_textarea_scroll_size();

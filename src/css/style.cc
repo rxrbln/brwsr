@@ -2843,6 +2843,47 @@ bool known_keyword(PropId pid, std::string_view val) {
     }
 }
 
+// CSS Grid 2 7.3: a string for each row; a row of dots or a name is a cell. False if the rows differ in length or an area is no rectangle
+bool parse_grid_areas(std::string_view val, GridAreas& out) {
+    std::vector<std::vector<std::string_view>> rows;
+    const auto in_name = [](char c) { return is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '_' || c == '\\' || static_cast<unsigned char>(c) >= 0x80; };
+    for (size_t i = 0; i < val.size();) {
+        const char quote = val[i++];
+        if (is_ascii_space(quote)) continue;
+        if (quote != '"' && quote != '\'') return false;
+        std::vector<std::string_view> cells;
+        for (; i < val.size() && val[i] != quote;) {
+            const size_t start = i;
+            if (is_ascii_space(val[i])) { ++i; continue; }
+            if (val[i] == '.') while (i < val.size() && val[i] == '.') ++i;
+            else while (i < val.size() && in_name(val[i])) ++i;
+            if (i == start) return false;
+            cells.push_back(val.substr(start, i - start));
+        }
+        ++i;
+        if (cells.empty() || (!rows.empty() && rows[0].size() != cells.size())) return false;
+        rows.push_back(std::move(cells));
+    }
+    for (size_t r = 0; r < rows.size(); ++r) {
+        for (size_t c = 0; c < rows[r].size(); ++c) {
+            const std::string_view name = rows[r][c];
+            if (name[0] == '.') continue;
+            if (const auto known = out.find(std::string(name)); known != out.end()) {
+                const GridAreaRect& a = known->second;
+                const int y = static_cast<int>(r) + 1, x = static_cast<int>(c) + 1;
+                if (y < a.row_start || y >= a.row_start + a.row_span || x < a.col_start || x >= a.col_start + a.col_span) return false;
+                continue;
+            }
+            size_t right = c, below = r;
+            while (right < rows[r].size() && rows[r][right] == name) ++right;
+            while (below < rows.size() && rows[below][c] == name) ++below;
+            for (size_t y = r; y < below; ++y) for (size_t x = c; x < right; ++x) if (rows[y][x] != name) return false;
+            out.emplace(std::string(name), GridAreaRect{static_cast<int>(r) + 1, static_cast<int>(below - r), static_cast<int>(c) + 1, static_cast<int>(right - c)});
+        }
+    }
+    return !rows.empty();
+}
+
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
                 ExpansionBudget* budget = nullptr) {
@@ -4345,39 +4386,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::GridTemplateAreas: {
-        st.grid_areas.clear();
-        if (!ascii_ieq(val, "none")) {
-            int row = 1;
-            size_t i = 0, n = val.size();
-            while (i < n) {
-                while (i < n && val[i] != '"' && val[i] != '\'') ++i;
-                if (i >= n) break;
-                char q = val[i++];
-                size_t start = i;
-                while (i < n && val[i] != q) ++i;
-                std::string_view row_str = val.substr(start, i - start);
-                if (i < n) ++i;
-                int col = 1;
-                for (auto cell : split_ws(row_str)) {
-                    if (!cell.empty() && cell[0] != '.') {
-                        std::string name(cell);
-                        auto it = st.grid_areas.find(name);
-                        if (it == st.grid_areas.end()) {
-                            st.grid_areas.emplace(std::move(name), GridAreaRect{row, 1, col, 1});
-                        } else {
-                            int r_end = std::max(it->second.row_start + it->second.row_span, row + 1);
-                            int c_end = std::max(it->second.col_start + it->second.col_span, col + 1);
-                            it->second.row_start = std::min(it->second.row_start, row);
-                            it->second.col_start = std::min(it->second.col_start, col);
-                            it->second.row_span = r_end - it->second.row_start;
-                            it->second.col_span = c_end - it->second.col_start;
-                        }
-                    }
-                    ++col;
-                }
-                ++row;
-            }
-        }
+        GridAreas areas;
+        if (ascii_ieq(val, "none") || parse_grid_areas(val, areas)) st.grid_areas = std::move(areas);
         break;
     }
     case PropId::Grid:
@@ -4417,6 +4427,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         if (auto_size) part[0] += "auto";
         if (side == 0 && areas.empty() && !ascii_ieq(val, "none")) break;
+        if (GridAreas named; !areas.empty() && !parse_grid_areas(areas, named)) break;
         for (PropId id : {PropId::GridTemplateRows, PropId::GridTemplateColumns, PropId::GridTemplateAreas}) apply_css_wide_keyword(st, parent, id, CssWideKw::Initial);
         if (pid == PropId::Grid)
             for (PropId id : {PropId::GridAutoFlow, PropId::GridAutoColumns, PropId::GridAutoRows}) apply_css_wide_keyword(st, parent, id, CssWideKw::Initial);
@@ -7168,6 +7179,10 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     case PropId::Fill: {
         std::string text;
         return parse_svg_property("stroke", val, 16.0f, 16.0f, 1280.0f, 800.0f, text); // has the same values
+    }
+    case PropId::GridTemplateAreas: {
+        GridAreas areas;
+        return ascii_ieq(val, "none") || parse_grid_areas(val, areas);
     }
     case PropId::GridTemplateColumns:
     case PropId::GridTemplateRows: return val.find("masonry") == std::string_view::npos;
