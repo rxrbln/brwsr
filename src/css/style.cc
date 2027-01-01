@@ -5177,11 +5177,11 @@ void collect_shadow_styles(const Node* host, ShadowSheetStore& cache, const Medi
                 out_sheets.push_back(sheet.get());
             }
         } else if (is_css_style(*n) && (!n->has_attr("media") || eval_media_query(n->attr("media"), env))) {
-            add_css(n->text_content());
+            add_css(n->style_text());
         }
         return n->tag != "template" && n->tag != "style";
     });
-    for (const auto& css : host->shadow_css) add_css(css);
+    for (const auto& sheet : host->adopted_sheets) add_css(sheet->text());
 }
 
 struct RuleEntry {
@@ -5645,7 +5645,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
 
     std::vector<const Stylesheet*> own_shadow_sheets;
-    if (node->is_element() && (node->shadow_root || !node->shadow_css.empty())) {
+    if (node->is_element() && node->shadow_root) {
         collect_shadow_styles(node, shadow_cache, env, own_shadow_sheets, &deps);
         if (!own_shadow_sheets.empty()) host_sheets[node] = own_shadow_sheets;
     }
@@ -7011,7 +7011,7 @@ static void collect_light_doc_sheets(const Document& doc,
         const auto [n, in_shadow] = stack.back();
         stack.pop_back();
         if (!n) continue;
-        if (n->is_element() && n->tag == "style" && !n->has_attr("disabled")) {
+        if (n->is_element() && n->tag == "style") {
             (in_shadow ? shadow_styles : light_styles).push_back(n);
         }
         if (n->shadow_root) stack.emplace_back(n->shadow_root.get(), true);
@@ -7021,16 +7021,14 @@ static void collect_light_doc_sheets(const Document& doc,
     const auto hashes_of = [&](const std::vector<const Node*>& styles) {
         std::unordered_set<uint64_t> found;
         for (const Node* n : styles)
-            if (const uint64_t h = fnv1a_node_text(n); h != 0 && author_hashes.count(h)) found.insert(h);
+            if (const uint64_t h = n->sheet_rules && (n->sheet_rules->changed || n->sheet_rules->disabled) ? fnv1a_css_source(n->style_text()) : fnv1a_node_text(n); h != 0 && author_hashes.count(h)) found.insert(h);
         return found;
     };
     const std::unordered_set<uint64_t> shadow_hashes = hashes_of(shadow_styles);
     if (shadow_hashes.empty()) return pick();
     std::unordered_set<uint64_t> light_hashes = hashes_of(light_styles); // long texts: only when it matters
-    for (const auto& acss : doc.adopted_css) {
-        uint64_t h = fnv1a_css_source(acss);
-        if (h != 0) light_hashes.insert(h);
-    }
+    for (const auto& sheet : doc.adopted_sheets)
+        if (const uint64_t h = fnv1a_css_source(sheet->text()); h != 0) light_hashes.insert(h);
     for (size_t i = 0; i < author_sheets.size(); ++i) {
         const uint64_t h = author_sheets[i].source_hash;
         known.shadow_only[i] = h != 0 && shadow_hashes.count(h) && !light_hashes.count(h);

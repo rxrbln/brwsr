@@ -3797,7 +3797,7 @@ bool Browser::sync_stylesheets() {
         return std::string(prefix) + std::to_string(s.size()) + ":" + std::to_string(h);
     };
 
-    struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
+    struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; std::string base; };
     std::vector<SheetSlot> sheet_slots;
     std::unordered_map<std::string, HttpRequest> css_reqs;
 
@@ -3805,14 +3805,15 @@ bool Browser::sync_stylesheets() {
         if (node->is_element()) {
             // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
             if (node->tag == "noscript" || node->tag == "template") return false;
-            if (is_css_style(*node) && !node->has_attr("disabled")) {
+            if (is_css_style(*node)) {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
                     if (!csp_of(*node).allows_inline("style-src-elem", _js.element_nonce(*node), txt)) {
                         log_console("[security] Blocked inline <style> by CSP style-src");
                     } else {
+                        if (const SheetRules* changed = node->changed_sheet(txt)) txt = changed->text();
                         std::string k = fnv1a_key("inline:", txt);
-                        sheet_slots.push_back({true, std::move(txt), std::move(k)});
+                        sheet_slots.push_back({true, std::move(txt), std::move(k), {}});
                     }
                 }
             } else if (node->tag == "link" && node->has_attr("href") && !node->has_attr("disabled")) {
@@ -3828,8 +3829,11 @@ bool Browser::sync_stylesheets() {
                         if (!csp.allows("style-src-elem", ustr, _js.element_nonce(*node))) {
                             _failed_sheet_urls.insert(ustr);
                             log_console(std::string("[security] Blocked stylesheet by CSP style-src: ") + ustr);
+                        } else if (const SheetRules* changed = node->changed_sheet(node->attr("href"))) {
+                            std::string txt = changed->text(), k = fnv1a_key("changed:", txt) + ustr;
+                            sheet_slots.push_back({true, std::move(txt), std::move(k), ustr});
                         } else {
-                            sheet_slots.push_back({false, ustr, sheet_key(ustr, _doc->encoding)});
+                            sheet_slots.push_back({false, ustr, sheet_key(ustr, _doc->encoding), {}});
                             HttpRequest req = page_request(cu, RequestDestination::Style);
                             req.policy.referrer_policy = element_referrer_policy(*node, _referrer_policy);
                             req.policy.csp = redirect_csp(csp, RequestDestination::Style, _js.element_nonce(*node));
@@ -3846,11 +3850,8 @@ bool Browser::sync_stylesheets() {
     });
 
     // W3C CSSOM: document.adoptedStyleSheets apply after document stylesheets in cascade order
-    for (const auto& acss : _doc->adopted_css) {
-        if (!acss.empty()) {
-            sheet_slots.push_back({true, acss, fnv1a_key("adopted:", acss)});
-        }
-    }
+    for (const auto& sheet : _doc->adopted_sheets)
+        if (const std::string& css = sheet->text(); !css.empty()) sheet_slots.push_back({true, css, fnv1a_key("adopted:", css), {}});
 
     // Skip reparsing if the active stylesheet sequence is unchanged
     std::vector<std::string> new_keys;
@@ -3895,7 +3896,7 @@ bool Browser::sync_stylesheets() {
     // Ensure inline stylesheets are parsed and cached before @import expansion
     for (const auto& slot : sheet_slots) {
         if (slot.is_inline && !sheet_cache_get(slot.key)) {
-            sheet_cache_put(slot.key, parse_css(slot.text_or_url, menv, doc_base_str));
+            sheet_cache_put(slot.key, parse_css(slot.text_or_url, menv, slot.base.empty() ? doc_base_str : slot.base));
         }
     }
 
@@ -4013,7 +4014,7 @@ bool Browser::sync_shadow_sheets(const ResourceScope& scope, const MediaEnv& env
         walk_nodes(host->shadow_root.get(), false, [&](const Node* n) {
             if (!n->is_element()) return true;
             if (n->tag == "noscript" || n->tag == "template") return false;
-            if ((n->tag == "link" || is_css_style(*n)) && !n->has_attr("disabled") && (!n->has_attr("media") || eval_media_query(n->attr("media"), env))) found.push_back(n);
+            if (((n->tag == "link" && !n->has_attr("disabled")) || is_css_style(*n)) && (!n->has_attr("media") || eval_media_query(n->attr("media"), env))) found.push_back(n);
             return true;
         });
     }, false);
@@ -4039,7 +4040,7 @@ bool Browser::sync_shadow_sheets(const ResourceScope& scope, const MediaEnv& env
     };
     for (const Node* n : found) {
         if (n->tag == "style") {
-            const std::string text = n->text_content();
+            const std::string text = n->style_text();
             if (!may_import(text)) continue;
             std::string key = "style:" + text;
             if (want(*n, key)) parsed.try_emplace(std::move(key), parse_css(text, env, scope.base.str()));
@@ -4051,6 +4052,12 @@ bool Browser::sync_shadow_sheets(const ResourceScope& scope, const MediaEnv& env
         const Url url = Url::resolve(scope.base, n->attr("href"));
         if (!url.valid || !scoped_request(scope, url, RequestDestination::Style, RequestMode::NoCors, req)) {
             _failed_sheet_urls.insert(url.str());
+            continue;
+        }
+        if (const SheetRules* changed = n->changed_sheet(n->attr("href"))) {
+            const std::string text = changed->text(), address = req.url.str();
+            std::string key = "changed:" + address + " " + text;
+            if (want(*n, key)) parsed.try_emplace(std::move(key), parse_css(text, env, address));
             continue;
         }
         req.policy.referrer_policy = element_referrer_policy(*n, req.policy.referrer_policy);
@@ -6941,7 +6948,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
         return std::string(prefix) + std::to_string(s.size()) + ":" + std::to_string(h);
     };
 
-    struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
+    struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; std::string base; };
     std::vector<SheetSlot> slots;
     std::vector<HttpRequest> css_reqs;
     const uint32_t client_id = _js.responsible_document_id(*iframe_node->iframe_doc);
@@ -6950,12 +6957,13 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     walk_nodes(sdoc->root.get(), false, [&](Node* node) {
         if (node->is_element()) {
             if (node->tag == "noscript" || node->tag == "template") return false;
-            if (is_css_style(*node) && !node->has_attr("disabled")) {
+            if (is_css_style(*node)) {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
                     if (!csp_of(*node).allows_inline("style-src-elem", _js.element_nonce(*node), txt)) return true;
+                    if (const SheetRules* changed = node->changed_sheet(txt)) txt = changed->text();
                     std::string k = fnv1a_key("inline:", txt);
-                    slots.push_back({true, std::move(txt), std::move(k)});
+                    slots.push_back({true, std::move(txt), std::move(k), {}});
                 }
             } else if (node->tag == "link" && node->has_attr("href") && !node->has_attr("disabled")) {
                 std::string rel = ascii_lower(node->attr("rel"));
@@ -6967,7 +6975,12 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
                         HttpRequest req = page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, element_referrer_policy(*node, client_referrer_policy(client_id)));
                         if (!csp_admits(req, *node)) return true;
                         std::string ustr = req.url.str();
-                        slots.push_back({false, ustr, sheet_key(ustr, sdoc->encoding)});
+                        if (const SheetRules* changed = node->changed_sheet(node->attr("href"))) {
+                            std::string txt = changed->text(), k = fnv1a_key("changed:", txt) + ustr;
+                            slots.push_back({true, std::move(txt), std::move(k), ustr});
+                            return true;
+                        }
+                        slots.push_back({false, ustr, sheet_key(ustr, sdoc->encoding), {}});
                         css_reqs.push_back(std::move(req));
                         apply_crossorigin(css_reqs.back().policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                     }
@@ -6979,11 +6992,8 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
         return true;
     });
 
-    for (const auto& acss : sdoc->adopted_css) {
-        if (!acss.empty()) {
-            slots.push_back({true, acss, fnv1a_key("adopted:", acss)});
-        }
-    }
+    for (const auto& sheet : sdoc->adopted_sheets)
+        if (const std::string& css = sheet->text(); !css.empty()) slots.push_back({true, css, fnv1a_key("adopted:", css), {}});
 
     std::vector<std::string> new_keys;
     new_keys.reserve(slots.size());
@@ -7003,7 +7013,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     SheetMap parsed;
     for (const auto& slot : slots) {
         if (slot.is_inline) {
-            parsed.try_emplace(slot.key, parse_css(slot.text_or_url, menv, ibase_str));
+            parsed.try_emplace(slot.key, parse_css(slot.text_or_url, menv, slot.base.empty() ? ibase_str : slot.base));
         } else {
             auto it = css_res.find(slot.text_or_url);
             if (it != css_res.end() && it->second && it->second->ok() && !it->second->body.empty()) {

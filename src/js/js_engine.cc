@@ -9,6 +9,8 @@
 #include "core/thread_pool.h"
 #include "core/url.h"
 #include "css/computed_names.h"
+#include "css/rule_text.h"
+#include "css/rules.h"
 #include "css/css.h"
 #include "css/declaration_text.h"
 #include "css/invalidation.h"
@@ -252,6 +254,8 @@ struct DomBridge {
     float       dpr = 1.0f;
     bool        coarse_pointer = false;
     std::string user_agent;
+    std::unordered_map<uint32_t, std::weak_ptr<AdoptedSheet>> adopted_sheets; // by the number the prelude gave them
+    size_t      adopted_live = 64;
     bool        detached = false;
     bool        reporting_error = false;
     int         dispatch_depth = 0;
@@ -6042,143 +6046,6 @@ R"JS(
   }
   class DOMRect extends DOMRectReadOnly {}
 
-  // Constructable Stylesheets (W3C CSSOM)
-  function _makeCssRule(ruleText, parentSheet, onMutate) {
-    const raw = String(ruleText || '');
-    const t = raw.trim();
-    const gm = t.match(/^@(media|supports|layer|container|scope)\b([^{]*)\{([\s\S]*)\}$/i);
-    if (gm) {
-      const kind = gm[1].toLowerCase();
-      const cond = gm[2].trim();
-      const inner = gm[3].trim();
-      const subRules = [];
-      if (inner) subRules.push(_makeCssRule(inner, parentSheet, onMutate));
-      const mediaObj = {
-        get mediaText() { return cond; },
-        set mediaText(_) {},
-        appendMedium() {},
-        deleteMedium() {},
-        toString() { return cond; }
-      };
-      const gr = {
-        type: kind === 'media' ? 4 : (kind === 'supports' ? 12 : 0),
-        conditionText: cond,
-        media: mediaObj,
-        parentStyleSheet: parentSheet || null,
-        cssRules: subRules,
-        rules: subRules,
-        get cssText() {
-          const parts = [];
-          for (let i = 0; i < subRules.length; i++) {
-            if (subRules[i] && subRules[i].cssText) parts.push(String(subRules[i].cssText));
-          }
-          return '@' + kind + (cond ? ' ' + cond : '') + ' { ' + parts.join(' ') + ' }';
-        },
-        insertRule(sub, idx) {
-          const i = (idx === undefined) ? 0 : Math.max(0, Math.min(idx | 0, subRules.length));
-          const child = _makeCssRule(sub, parentSheet, onMutate);
-          child.parentRule = gr;
-          subRules.splice(i, 0, child);
-          if (onMutate) onMutate();
-          return i;
-        },
-        deleteRule(idx) {
-          const i = idx | 0;
-          if (i >= 0 && i < subRules.length) {
-            subRules.splice(i, 1);
-            if (onMutate) onMutate();
-          }
-        }
-      };
-      return gr;
-    }
-    const brace = t.indexOf('{');
-    if (brace > 0 && !t.startsWith('@') && t.endsWith('}') && t.indexOf('}') === t.length - 1) {
-      const rule = new CSSStyleRule();
-      rule.cssText = raw;
-      rule.selectorText = t.slice(0, brace).trim();
-      rule.style.cssText = t.slice(brace + 1, -1).trim();
-      rule.parentStyleSheet = parentSheet || null;
-      return rule;
-    }
-    return {
-      type: 1,
-      cssText: raw,
-      parentStyleSheet: parentSheet || null,
-      style: Object.create(null)
-    };
-  }
-  class CSSStyleSheet {
-    constructor(init) {
-      const o = init || {};
-      this.cssRules = [];
-      this.rules = this.cssRules;
-      this._disabled = !!o.disabled;
-      this.media = {
-        mediaText: o.media ? String(o.media) : '',
-        appendMedium() {},
-        deleteMedium() {},
-        toString() { return this.mediaText; }
-      };
-      this.ownerNode = null;
-      this.href = null;
-      this.title = null;
-      this.type = 'text/css';
-      this._cssText = '';
-      this._owners = new Set();
-    }
-    get disabled() { return this._disabled; }
-    set disabled(v) {
-      this._disabled = !!v;
-      this._notifyOwners();
-    }
-    _getCssText() {
-      if (this._disabled) return '';
-      if (this.cssRules.length > 0) {
-        const parts = [];
-        for (let i = 0; i < this.cssRules.length; i++) {
-          const r = this.cssRules[i];
-          if (r && r.cssText) parts.push(String(r.cssText));
-        }
-        return parts.join('\n');
-      }
-      return this._cssText || '';
-    }
-    _notifyOwners() {
-      for (const fn of this._owners) {
-        try { fn(); } catch (_) {}
-      }
-    }
-    replaceSync(css) {
-      this._cssText = String(css === undefined ? '' : css);
-      this.cssRules.length = 0;
-      const sync = () => { this._cssText = this._getCssText(); this._notifyOwners(); };
-      if (this._cssText) this.cssRules.push(_makeCssRule(this._cssText, this, sync));
-      this._notifyOwners();
-    }
-    replace(css) {
-      this.replaceSync(css);
-      return Promise.resolve(this);
-    }
-    insertRule(rule, index) {
-      const i = (index === undefined) ? 0 : Math.max(0, Math.min(index | 0, this.cssRules.length));
-      const sync = () => { this._cssText = this._getCssText(); this._notifyOwners(); };
-      this.cssRules.splice(i, 0, _makeCssRule(rule, this, sync));
-      this._cssText = this._getCssText();
-      this._notifyOwners();
-      return i;
-    }
-    deleteRule(index) {
-      const i = index | 0;
-      if (i >= 0 && i < this.cssRules.length) {
-        this.cssRules.splice(i, 1);
-        this._cssText = this._getCssText();
-        this._notifyOwners();
-      }
-    }
-  }
-  G.CSSStyleSheet = CSSStyleSheet;
-
   if (G.document) Object.setPrototypeOf(G.document, HTMLDocument.prototype);
 
   function toNode(x) {
@@ -6626,7 +6493,7 @@ R"JS(
     const flags = _H.__brwsr_shadow_flags(sr);
     return _setUpShadow(host, sr, flags & 2 ? 'closed' : 'open', !!(flags & 4));
   };
-  for (const name of ['host', 'mode', 'delegatesFocus', 'adoptedStyleSheets']) Object.defineProperty(ShadowRoot.prototype, name, {
+  for (const name of ['host', 'mode', 'delegatesFocus']) Object.defineProperty(ShadowRoot.prototype, name, {
     get() {
       const host = _H.__brwsr_shadow_host(this);
       if (!host || _shadowHosts.has(this)) return undefined;
@@ -6657,46 +6524,6 @@ R"JS(
     own('host', host);
     own('mode', mode);
     own('delegatesFocus', delegatesFocus);
-    let _adopted = [];
-    const _syncShadowCss = () => {
-      if (typeof _H.__brwsr_set_shadow_css !== 'function') return;
-      const texts = [];
-      for (let i = 0; i < _adopted.length; i++) {
-        const s = _adopted[i];
-        const t = s ? (typeof s._getCssText === 'function' ? s._getCssText() : (s.disabled ? '' : (s._cssText || ''))) : '';
-        if (t) texts.push(String(t));
-      }
-      _H.__brwsr_set_shadow_css(sr, texts);
-    };
-    const _wrapAdopted = (arr) => {
-      for (const m of ['push', 'pop', 'shift', 'unshift', 'splice']) {
-        const orig = Array.prototype[m];
-        Object.defineProperty(arr, m, {
-          value: function() {
-            const old = arr.slice();
-            const r = orig.apply(this, arguments);
-            for (const s of old) { if (s && s._owners) s._owners.delete(_syncShadowCss); }
-            for (const s of arr) { if (s && s._owners) s._owners.add(_syncShadowCss); }
-            _syncShadowCss();
-            return r;
-          },
-          writable: true,
-          configurable: true
-        });
-      }
-      return arr;
-    };
-    _adopted = _wrapAdopted(_adopted);
-    Object.defineProperty(sr, 'adoptedStyleSheets', {
-      get() { return _adopted; },
-      set(v) {
-        for (const s of _adopted) { if (s && s._owners) s._owners.delete(_syncShadowCss); }
-        _adopted = _wrapAdopted(Array.isArray(v) ? v.slice() : []);
-        for (const s of _adopted) { if (s && s._owners) s._owners.add(_syncShadowCss); }
-        _syncShadowCss();
-      },
-      configurable: true
-    });
     sr.getElementById = function(id) {
       return sr.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
     };
@@ -6704,138 +6531,9 @@ R"JS(
     return sr;
   };
 
-  // --- CSSOM <link> / <style> sheet getter ---
-  const _brwsrLinkCssCache = new Map();
-  function _splitTopLevelCssRules(cssText) {
-    const out = [];
-    if (!cssText || typeof cssText !== 'string') return out;
-    const len = cssText.length;
-    let i = 0;
-    let start = 0;
-    let depth = 0;
-    let inStr = 0;
-    while (i < len) {
-      const c = cssText.charCodeAt(i);
-      if (inStr) {
-        if (c === 92 /* \\ */) { i += 2; continue; }
-        if (c === inStr) inStr = 0;
-        i++;
-        continue;
-      }
-      if (c === 34 /* " */ || c === 39 /* ' */) { inStr = c; i++; continue; }
-      if (c === 47 /* / */ && i + 1 < len && cssText.charCodeAt(i + 1) === 42 /* * */) {
-        const end = cssText.indexOf('*/', i + 2);
-        if (end < 0) break;
-        i = end + 2;
-        continue;
-      }
-      if (c === 123 /* { */) {
-        depth++;
-      } else if (c === 125 /* } */) {
-        if (depth > 0) depth--;
-        if (depth === 0) {
-          const chunk = cssText.slice(start, i + 1).trim();
-          if (chunk) out.push(chunk);
-          start = i + 1;
-        }
-      } else if (c === 59 /* ; */ && depth === 0) {
-        const chunk = cssText.slice(start, i + 1).trim();
-        if (chunk) out.push(chunk);
-        start = i + 1;
-      }
-      i++;
-    }
-    if (out.length === 0) {
-      const rest = cssText.trim();
-      if (rest) out.push(rest);
-    }
-    return out;
-  }
-  const _sheetProp = {
-    get() {
-      const tag = this.localName;
-      const isStyle = tag === 'style';
-      const isStylesheetLink = tag === 'link' &&
-        String(_getAttribute(this, 'rel') || '').toLowerCase().split(/\s+/).indexOf('stylesheet') !== -1;
-      if (!isStyle && !isStylesheetLink) return null;
-      const curHref = isStylesheetLink ? _urlOf(this, 'href') : '';
-      if (this.__brwsr_sheet && (!isStylesheetLink || this.__brwsr_sheet_href === curHref)) {
-        return this.__brwsr_sheet;
-      }
-      const el = this;
-      const rules = [];
-      const syncStyleNode = () => {
-        if (!isStyle) return;
-        const parts = [];
-        for (let j = 0; j < rules.length; j++) {
-          if (rules[j] && rules[j].cssText) parts.push(String(rules[j].cssText));
-        }
-        el.textContent = parts.join('\n');
-      };
-      const mediaObj = {
-        get mediaText() { return _getAttribute(el, 'media') || ''; },
-        set mediaText(v) { _setAttribute(el, 'media', String(v || '')); },
-        appendMedium() {},
-        deleteMedium() {},
-        toString() { return _getAttribute(el, 'media') || ''; }
-      };
-      const sheetObj = {
-        cssRules: rules,
-        rules: rules,
-        get disabled() { return el.hasAttribute('disabled'); },
-        set disabled(v) {
-          if (v) el.setAttribute('disabled', '');
-          else el.removeAttribute('disabled');
-        },
-        ownerNode: el,
-        type: 'text/css',
-        get href() { return isStylesheetLink ? (_urlOf(el, 'href') || null) : null; },
-        get title() { return el.getAttribute('title') || null; },
-        media: mediaObj,
-        insertRule(rule, index) {
-          const i = (index === undefined) ? 0 : Math.max(0, Math.min(index | 0, rules.length));
-          rules.splice(i, 0, _makeCssRule(rule, sheetObj, syncStyleNode));
-          syncStyleNode();
-          return i;
-        },
-        deleteRule(index) {
-          const i = index | 0;
-          if (i >= 0 && i < rules.length) {
-            rules.splice(i, 1);
-            syncStyleNode();
-          }
-        }
-      };
-      if (isStyle) {
-        const initTxt = el.textContent || '';
-        const chunks = _splitTopLevelCssRules(initTxt);
-        for (let k = 0; k < chunks.length; k++) {
-          rules.push(_makeCssRule(chunks[k], sheetObj, syncStyleNode));
-        }
-      } else if (isStylesheetLink && curHref) {
-        let cssTxt = _brwsrLinkCssCache.get(curHref);
-        if (cssTxt === undefined && typeof _H.__brwsr_fetch_css_text === 'function') {
-          const fetched = _H.__brwsr_fetch_css_text(curHref);
-          if (typeof fetched === 'string' && fetched.length > 0) {
-            cssTxt = fetched;
-            _brwsrLinkCssCache.set(curHref, cssTxt);
-          }
-        }
-        if (typeof cssTxt === 'string' && cssTxt.length > 0) {
-          const chunks = _splitTopLevelCssRules(cssTxt);
-          for (let k = 0; k < chunks.length; k++) {
-            rules.push(_makeCssRule(chunks[k], sheetObj, null));
-          }
-        }
-      }
-      this.__brwsr_sheet = sheetObj;
-      this.__brwsr_sheet_href = curHref;
-      return sheetObj;
-    },
-    configurable: true
-  };
-  for (const C of [HTMLStyleElement, HTMLLinkElement]) Object.defineProperty(C.prototype, 'sheet', _sheetProp);
-
+)JS"
+#include "cssom.js.h"
+R"JS(
   // --- Layout geometry getters ---
   function _isShadowTreeConnected(el) {
     let cur = el;
@@ -7850,20 +7548,6 @@ R"JS(
   G.DOMPointReadOnly = DOMPointReadOnly; G.DOMPoint = DOMPoint;
   G.DOMMatrixReadOnly = DOMMatrixReadOnly; G.DOMMatrix = DOMMatrix; G.WebKitCSSMatrix = DOMMatrix;
   G.DOMQuad = DOMQuad;
-
-  class CSSRule { constructor() { this.cssText = ''; this.parentRule = null; this.parentStyleSheet = null; this.type = 0; } }
-  CSSRule.STYLE_RULE = 1; CSSRule.IMPORT_RULE = 3; CSSRule.MEDIA_RULE = 4; CSSRule.FONT_FACE_RULE = 5;
-  CSSRule.KEYFRAMES_RULE = 7; CSSRule.KEYFRAME_RULE = 8; CSSRule.SUPPORTS_RULE = 12;
-  class CSSStyleRule extends CSSRule { constructor() { super(); this.type = 1; this.selectorText = ''; this.style = new CSSStyleDeclaration(); } }
-  class CSSGroupingRule extends CSSRule { constructor() { super(); this.cssRules = []; } insertRule(r, i) { this.cssRules.splice(i|0, 0, r); return i|0; } deleteRule(i) { this.cssRules.splice(i|0, 1); } }
-  class CSSConditionRule extends CSSGroupingRule { constructor() { super(); this.conditionText = ''; } }
-  class CSSMediaRule extends CSSConditionRule { constructor() { super(); this.type = 4; this.media = []; } }
-  class CSSSupportsRule extends CSSConditionRule { constructor() { super(); this.type = 12; } }
-  class CSSKeyframesRule extends CSSRule { constructor() { super(); this.type = 7; this.name = ''; this.cssRules = []; } }
-  class CSSKeyframeRule extends CSSRule { constructor() { super(); this.type = 8; this.keyText = ''; this.style = new CSSStyleDeclaration(); } }
-  G.CSSRule = CSSRule; G.CSSStyleRule = CSSStyleRule; G.CSSGroupingRule = CSSGroupingRule;
-  G.CSSConditionRule = CSSConditionRule; G.CSSMediaRule = CSSMediaRule; G.CSSSupportsRule = CSSSupportsRule;
-  G.CSSKeyframesRule = CSSKeyframesRule; G.CSSKeyframeRule = CSSKeyframeRule;
 
   // Standard HTML/SVG element interface subclasses
   for (const nm of ['HTMLUnknownElement','HTMLSlotElement','HTMLUListElement','HTMLOListElement',
@@ -12685,46 +12369,6 @@ R"JS(
     doc.parentNode = null;
     doc.ownerDocument = null;
     doc.textContent = null;
-    let _docAdopted = [];
-    const _syncDocAdopted = () => {
-      if (typeof _H.__brwsr_set_doc_css !== 'function') return;
-      const texts = [];
-      for (let i = 0; i < _docAdopted.length; i++) {
-        const s = _docAdopted[i];
-        const t = s ? (typeof s._getCssText === 'function' ? s._getCssText() : (s.disabled ? '' : (s._cssText || ''))) : '';
-        if (t) texts.push(String(t));
-      }
-      _H.__brwsr_set_doc_css(texts);
-    };
-    const _wrapDocAdopted = (arr) => {
-      for (const m of ['push', 'pop', 'shift', 'unshift', 'splice']) {
-        const orig = Array.prototype[m];
-        Object.defineProperty(arr, m, {
-          value: function() {
-            const old = arr.slice();
-            const r = orig.apply(this, arguments);
-            for (const s of old) { if (s && s._owners) s._owners.delete(_syncDocAdopted); }
-            for (const s of arr) { if (s && s._owners) s._owners.add(_syncDocAdopted); }
-            _syncDocAdopted();
-            return r;
-          },
-          writable: true,
-          configurable: true
-        });
-      }
-      return arr;
-    };
-    _docAdopted = _wrapDocAdopted(_docAdopted);
-    Object.defineProperty(doc, 'adoptedStyleSheets', {
-      get() { return _docAdopted; },
-      set(v) {
-        for (const s of _docAdopted) { if (s && s._owners) s._owners.delete(_syncDocAdopted); }
-        _docAdopted = _wrapDocAdopted(Array.isArray(v) ? v.slice() : []);
-        for (const s of _docAdopted) { if (s && s._owners) s._owners.add(_syncDocAdopted); }
-        _syncDocAdopted();
-      },
-      configurable: true
-    });
     doc._readyState = 'interactive';
     doc.visibilityState = 'visible';
     doc.hidden = false;
@@ -18955,6 +18599,74 @@ static std::string collect_inner_text(const Node* root) {
     return out;
 }
 
+std::vector<std::string> string_list(JSRuntime* rt, JSVal array) {
+    std::vector<std::string> out;
+    for (u32 i = 0; isTag(array, TAG_ARR) && i < asPtr<JSArray>(array)->len; ++i) out.push_back(rt->toString(rt->arrGetAt(asPtr<JSArray>(array), i)));
+    return out;
+}
+
+// removed < 0: all
+void replace_rules(std::vector<std::string>& rules, double index, double removed, std::vector<std::string> texts) {
+    const size_t from = removed < 0 ? 0 : std::min(static_cast<size_t>(index), rules.size());
+    const size_t count = removed < 0 ? rules.size() : std::min(static_cast<size_t>(removed), rules.size() - from);
+    const auto at = rules.erase(rules.begin() + static_cast<ptrdiff_t>(from), rules.begin() + static_cast<ptrdiff_t>(from + count));
+    rules.insert(at, std::make_move_iterator(texts.begin()), std::make_move_iterator(texts.end()));
+}
+
+std::shared_ptr<AdoptedSheet> adopted_sheet(const DomBridge* b, double number) {
+    const auto it = b->adopted_sheets.find(static_cast<uint32_t>(number));
+    return it == b->adopted_sheets.end() ? nullptr : it->second.lock();
+}
+
+void adopted_by_changed(DomBridge* b, Node* user) {
+    if (user->is_document()) (user->owner_doc ? static_cast<Document*>(user->owner_doc) : b->doc)->mark_stylesheets_dirty();
+    else mark_dom_mutated(b->doc, user, true, true);
+}
+
+void adopted_sheet_changed(DomBridge* b, AdoptedSheet& sheet) {
+    if (!sheet.change()) return; // those who have it know already
+    std::erase_if(sheet.users, [&](uint32_t id) {
+        Node* user = id == b->doc->root->id ? b->doc->root.get() : find_node(b, id);
+        if (user) adopted_by_changed(b, user);
+        return !user;
+    });
+}
+
+JSVal adopt_sheets(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    DomBridge* b = get_bridge(rt);
+    Node* user = argc > 1 && isTag(a[1], TAG_ARR) ? unwrap_node(rt, a[0]) : nullptr;
+    if (user && user->shadow_host) user = user->shadow_host;
+    if (!b || !b->doc || !user) return JS_NULL;
+    Document* doc = user->owner_doc ? static_cast<Document*>(user->owner_doc) : b->doc;
+    AdoptedSheets sheets;
+    std::vector<uint32_t> unknown;
+    const JSArray* numbers = asPtr<JSArray>(a[1]);
+    for (u32 i = 0; i < numbers->len; ++i) {
+        const auto number = static_cast<uint32_t>(rt->toNumberVal(rt->arrGetAt(asPtr<JSArray>(a[1]), i)));
+        auto sheet = adopted_sheet(b, number);
+        if (!sheet) {
+            b->adopted_sheets[number] = sheet = std::make_shared<AdoptedSheet>();
+            unknown.push_back(number);
+        }
+        sheets.push_back(std::move(sheet));
+    }
+    AdoptedSheets& own = user->is_document() ? doc->adopted_sheets : user->adopted_sheets;
+    for (const auto& sheet : own) sheet->users.erase(static_cast<uint32_t>(user->id));
+    for (const auto& sheet : sheets) sheet->users.insert(static_cast<uint32_t>(user->id));
+    own = std::move(sheets);
+    if (b->adopted_sheets.size() > 2 * b->adopted_live) { // those that nobody has any more
+        std::erase_if(b->adopted_sheets, [](const auto& s) { return s.second.expired(); });
+        b->adopted_live = std::max<size_t>(64, b->adopted_sheets.size());
+    }
+    adopted_by_changed(b, user);
+    JSVal out = fromPtr(TAG_ARR, rt->newArray(0));
+    GcFrame gf{rt->gcTop, &out, 1};
+    rt->gcTop = &gf;
+    for (const uint32_t number : unknown) rt->arrAppend(asPtr<JSArray>(out), fromNum(number));
+    rt->gcTop = gf.prev;
+    return out;
+}
+
 std::vector<Node*> resolve_live_nodes(DomBridge* br, const std::vector<uint32_t>& ids) {
     std::vector<Node*> out;
     if (!br || ids.empty()) return out;
@@ -21434,26 +21146,87 @@ void init_dom_bindings(DomBridge* b) {
             if (pid != constructor && !r->propIsSym[pid] && !r->propNames[pid].starts_with("_")) attributes.enumerable = true;
         return JS_UNDEF;
     }, "__brwsr_interface"));
-    set_hook(b, rt, "__brwsr_set_shadow_css", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        Node* sr = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
-        NodeRef host_ref(sr ? sr->shadow_host : nullptr);
-        if (!br || !br->doc || !host_ref.get()) return JS_UNDEF;
-        std::vector<std::string> sheets;
-        if (argc > 1 && isTag(a[1], TAG_ARR)) {
-            JSArray* arr = asPtr<JSArray>(a[1]);
-            const u32 n = std::min<u32>(arr->len, 4096u);
-            for (u32 i = 0; i < n; ++i) {
-                std::string s = r->toString(r->arrGetAt(arr, i));
-                if (!s.empty()) sheets.push_back(std::move(s));
-            }
+    // cssom.js.h: text -> [head, block or null, ...]
+    set_hook(b, rt, "__brwsr_css_items", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const std::string text = argc > 0 && isTag(a[0], TAG_STR) ? r->toString(a[0]) : std::string();
+        const auto items = css_items(text, argc < 2 || !isTruthy(a[1]));
+        JSArray* out = r->newArray(static_cast<u32>(items.size() * 2));
+        JSVal roots[1] = {fromPtr(TAG_ARR, out)};
+        GcFrame gf{r->gcTop, roots, 1};
+        r->gcTop = &gf;
+        u32 n = 0;
+        for (const CssItem& item : items) {
+            r->arrSetAt(out, n++, fromPtr(TAG_STR, r->newString(std::string(item.head))));
+            r->arrSetAt(out, n++, item.has_block ? fromPtr(TAG_STR, r->newString(item.block)) : JS_NULL);
         }
-        Node* host = host_ref.get();
-        if (!br->doc || !host) return JS_UNDEF;
-        host->shadow_css = std::move(sheets);
-        mark_dom_mutated(br->doc, host, true, true);
+        r->gcTop = gf.prev;
+        return roots[0];
+    }, "__brwsr_css_items"));
+    set_hook(b, rt, "__brwsr_valid_selector", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc > 0 && isTag(a[0], TAG_STR) && is_valid_selector(r->toString(a[0]), argc > 1 && a[1] == JS_TRUE) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_valid_selector"));
+    // (kind, text): s selectors, n nested ones, m media queries, c a condition, p plain
+    set_hook(b, rt, "__brwsr_css_prelude", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 2) return JS_UNDEF;
+        const std::string kind = r->toString(a[0]), text = r->toString(a[1]);
+        const char k = kind.empty() ? 'p' : kind[0];
+        return fromPtr(TAG_STR, r->newString(k == 's' || k == 'n' ? selector_text(text, k == 'n') : k == 'm' ? media_text(text) : condition_text(text, k == 'p')));
+    }, "__brwsr_css_prelude"));
+    // Whether the sheet of the element is still the one made of this source; opens one if not
+    set_hook(b, rt, "__brwsr_sheet_open", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 1 && isTag(a[1], TAG_STR) ? unwrap_node(r, a[0]) : nullptr;
+        if (!n) return JS_FALSE;
+        std::string source = r->toString(a[1]);
+        if (n->sheet_rules && n->sheet_rules->source == source) return JS_TRUE;
+        n->sheet_rules = std::make_unique<SheetRules>();
+        n->sheet_rules->source = std::move(source);
+        return JS_FALSE;
+    }, "__brwsr_sheet_open"));
+    // (element, index, removed, texts): rules of its sheet changed; removed -1: these are all
+    set_hook(b, rt, "__brwsr_sheet_rules", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = argc > 3 && isTag(a[3], TAG_ARR) ? unwrap_node(r, a[0]) : nullptr;
+        if (!br || !br->doc || !n || !n->sheet_rules) return JS_UNDEF;
+        std::vector<std::string> texts = string_list(r, a[3]);
+        replace_rules(n->sheet_rules->rules, r->toNumberVal(a[1]), r->toNumberVal(a[2]), std::move(texts));
+        n->sheet_rules->changed = true;
+        (n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc)->mark_stylesheets_dirty();
         return JS_UNDEF;
-    }, "__brwsr_set_shadow_css"));
+    }, "__brwsr_sheet_rules"));
+    // (element, whether its sheet does not count)
+    set_hook(b, rt, "__brwsr_sheet_disable", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!br || !br->doc || !n || !n->sheet_rules || n->sheet_rules->disabled == isTruthy(a[1])) return JS_UNDEF;
+        n->sheet_rules->disabled = isTruthy(a[1]);
+        (n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc)->mark_stylesheets_dirty();
+        return JS_UNDEF;
+    }, "__brwsr_sheet_disable"));
+    // (number, index, removed, texts): rules of a constructed sheet; false if no document or shadow root has it
+    set_hook(b, rt, "__brwsr_adopted_rules", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 4 || !isTag(a[3], TAG_ARR)) return JS_FALSE;
+        std::vector<std::string> texts = string_list(r, a[3]);
+        const auto sheet = adopted_sheet(br, r->toNumberVal(a[0]));
+        if (!sheet) return JS_FALSE;
+        replace_rules(sheet->rules, r->toNumberVal(a[1]), r->toNumberVal(a[2]), std::move(texts));
+        adopted_sheet_changed(br, *sheet);
+        return JS_TRUE;
+    }, "__brwsr_adopted_rules"));
+    // (number, media, disabled)
+    set_hook(b, rt, "__brwsr_adopted_state", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 3) return JS_FALSE;
+        std::string media = r->toString(a[1]);
+        const auto sheet = adopted_sheet(br, r->toNumberVal(a[0]));
+        if (!sheet) return JS_FALSE;
+        sheet->media = std::move(media);
+        sheet->disabled = isTruthy(a[2]);
+        adopted_sheet_changed(br, *sheet);
+        return JS_TRUE;
+    }, "__brwsr_adopted_state"));
+    // (document or shadow root, numbers of its sheets); the numbers that are new here
+    set_hook(b, rt, "__brwsr_adopt", make_native_fn(rt, adopt_sheets, "__brwsr_adopt"));
     set_hook(b, rt, "__brwsr_css_text", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const auto* br = get_bridge(r);
         return fromPtr(TAG_STR, r->newString(argc ? declarations_text(style_declarations(r->toString(a[0]), br && br->doc && br->doc->quirks)) : std::string{}));
@@ -21471,23 +21244,6 @@ void init_dom_bindings(DomBridge* b) {
         }
         return fromPtr(TAG_STR, r->newString(done == PropertyRegistration::Known ? "InvalidModificationError" : "SyntaxError"));
     }, "__brwsr_register_property"));
-    set_hook(b, rt, "__brwsr_set_doc_css", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || !br->doc) return JS_UNDEF;
-        std::vector<std::string> sheets;
-        if (argc > 0 && isTag(a[0], TAG_ARR)) {
-            JSArray* arr = asPtr<JSArray>(a[0]);
-            const u32 n = std::min<u32>(arr->len, 4096u);
-            for (u32 i = 0; i < n; ++i) {
-                std::string s = r->toString(r->arrGetAt(arr, i));
-                if (!s.empty()) sheets.push_back(std::move(s));
-            }
-        }
-        if (!br->doc) return JS_UNDEF;
-        br->doc->adopted_css = std::move(sheets);
-        br->doc->mark_stylesheets_dirty();
-        return JS_UNDEF;
-    }, "__brwsr_set_doc_css"));
     set_hook(b, rt, "__brwsr_url_changed", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc < 5) return JS_FALSE;

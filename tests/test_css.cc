@@ -30,6 +30,12 @@ namespace {
 
 using namespace brwsr;
 
+void adopt(Node& host, const std::string& css) {
+    auto sheet = std::make_shared<AdoptedSheet>();
+    sheet->rules.push_back(css);
+    host.adopted_sheets.push_back(std::move(sheet));
+}
+
 #define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
 
 std::string repeat(std::string_view s, size_t n) {
@@ -315,7 +321,7 @@ void test_nesting_in_shadow_host() {
     host->shadow_root = p.doc->create_element("#document-fragment");
     host->shadow_root->shadow_host = host;
     Node* in = host->shadow_root->append_child(p.doc->create_element("p"));
-    host->shadow_css.push_back(":host { &:not(.off) { color: red } p { width: 5px } } .q, :host { &.on { height: 9px } }");
+    adopt(*host, ":host { &:not(.off) { color: red } p { width: 5px } } .q, :host { &.on { height: 9px } }");
     host->set_attr("class", "on");
     p.styles = compute_styles(*p.doc, p.sheets, 1280.0f, 800.0f);
     CHECK(p.red("h"));
@@ -809,7 +815,7 @@ void test_has_across_shadow_trees() {
             }
             n->shadow_root = p.doc->create_element("#document-fragment");
             n->shadow_root->shadow_host = n;
-            n->shadow_css.push_back(shadow);
+            adopt(*n, shadow);
             hosts.push_back(n);
             std::vector<Node*> nodes{n->shadow_root.get()};
             for (int j = 0; j < (large ? 5000 : 20); ++j) {
@@ -850,7 +856,7 @@ void test_has_across_shadow_trees() {
     Node* h = q.doc->get_element_by_id("h");
     h->shadow_root = q.doc->create_element("#document-fragment");
     h->shadow_root->shadow_host = h;
-    h->shadow_css.push_back(":host:is(.no :is(.no), :host) { color: red } :host(:is(.no :is(.no), :target)) { opacity: 0.5 }");
+    adopt(*h, ":host:is(.no :is(.no), :host) { color: red } :host(:is(.no :is(.no), :target)) { opacity: 0.5 }");
     q.doc->url_hash = "h";
     q.styles = compute_styles(*q.doc, q.sheets, 1280.0f, 800.0f);
     CHECK(q.red("h") && q["h"].width.is_auto());
@@ -1193,7 +1199,7 @@ void test_invalidation_in_shadow_trees() {
     Node* box = element(host->shadow_root.get(), "div", "");
     Node* slot = element(box, "slot", "");
     Node* tail = element(host->shadow_root.get(), "p", "");
-    host->shadow_css.push_back(":host(.on) p { width: 5px } ::slotted(.s) { width: 6px } .x ::slotted(p) { height: 7px }"
+    adopt(*host, ":host(.on) p { width: 5px } ::slotted(.s) { width: 6px } .x ::slotted(p) { height: 7px }"
                                ".c { color: red } .x + p { height: 8px } :host:has(~ .a) p { opacity: 0.5 }");
     p.styles.clear();
     auto change = [&](Node* n, const char* cls) {
@@ -7265,6 +7271,32 @@ r.push(o.filter(x=>x!='+f'&&x!='-f').join(),f.contentWindow.seen.join());return 
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// What a script changes in the sheet of a <link>, or of a <style> that imports one, counts in a shadow tree as well
+void test_changed_sheets_of_shadow_trees() {
+    Browser b(1280, 744, true);
+    b.load_html("<!DOCTYPE html><x-a id=h1></x-a><x-a id=h2></x-a>", Url::parse("https://css.test/"));
+    std::string got, e;
+    const auto expect = [&](const char* code, std::string_view want) {
+        for (int i = 0; i < 10 && (!i || got != want); ++i) {
+            b.update();
+            b.js_engine().eval(code, &got, &e);
+            b.tick_frame(false, 0.05f);
+        }
+        CHECK(got == want);
+        if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+    };
+    b.js_engine().eval(R"_(h1.attachShadow({mode:'open'}).innerHTML='<link rel=stylesheet href="data:text/css,p{width:3px}p{top:1px}"><p>x</p>';
+h2.attachShadow({mode:'open'}).innerHTML='<style>@import "data:text/css,p{width:4px}";p{top:2px}</style><p>x</p>';
+window.G=()=>[h1,h2].map(h=>{const c=getComputedStyle(h.shadowRoot.querySelector('p'));return [c.width,c.top,c.left].join()}).join(' ');window.S=h=>h.shadowRoot.styleSheets[0];0)_", &got, &e);
+    expect("G()", "3px,1px,auto 4px,2px,auto");
+    b.js_engine().eval("for(const h of [h1,h2]){S(h).insertRule('p{left:5px}',S(h).cssRules.length)}S(h1).deleteRule(0);S(h1).cssRules[0].style.top='7px';0", &got, &e);
+    expect("G().replace(/^[\\d.]+px/,'free')", "free,7px,5px 4px,2px,5px");
+    b.js_engine().eval("S(h1).disabled=S(h2).disabled=true;0", &got, &e);
+    expect("G().replace(/[\\d.]+px/g,'free')", "free,auto,auto free,auto,auto");
+    b.js_engine().eval("S(h1).disabled=S(h2).disabled=false;0", &got, &e);
+    expect("G().replace(/^[\\d.]+px/,'free')", "free,7px,5px 4px,2px,5px");
+}
+
 // CSS Shadow Parts 1: ::part(), exportparts, the order of the trees in the cascade, and what a change restyles
 void test_shadow_parts() {
     Browser b(1280, 744, true);
@@ -8011,6 +8043,7 @@ void run_css_tests() {
     test_ends_of_sheets();
     test_shadow_parts();
     test_sheets_of_all_trees();
+    test_changed_sheets_of_shadow_trees();
     test_import_layers();
     test_border_image_values();
     test_elliptical_radius_values();

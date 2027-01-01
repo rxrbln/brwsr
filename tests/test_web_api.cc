@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "css/rules.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
 
@@ -846,6 +847,170 @@ void test_event_fields() {
                    "lone.addEventListener('z', (e) => up.push(e.composedPath().length)); inner.dispatchEvent(new Event('z', { bubbles: true })); up.join()", "2"));
 }
 
+void test_css_items() {
+    const auto items = brwsr::css_items("/* a{} */ @import url(x;y.css); a[title='}']{ color: red; b{} } <!-- @media (a) { p{ x:y } ");
+    CHECK((items.size()) == 3u);
+    if (items.size() != 3) return;
+    CHECK((std::string(items[0].head)) == "@import url(x;y.css)");
+    CHECK(!items[0].has_block);
+    CHECK((std::string(items[1].head)) == "a[title='}']");
+    CHECK((items[1].block) == " color: red; b{} ");
+    CHECK((std::string(items[2].head)) == "@media (a)");
+    CHECK((items[2].block) == " p{ x:y } "); // closed at the end
+    CHECK(brwsr::css_items("a{\"").front().has_block);
+    CHECK(brwsr::css_items(" ;; /*").empty());
+}
+
+// Also in groups and nested, where a selector can begin with a combinator
+void test_invalid_rules_inside() {
+    Page p("<html><head><style id=s>@layer b{:-moz-x{top:1px} .d:bar{top:1px} a{top:0} > b{top:0}} @media all{::-moz-foo{top:0} b{top:0} &.c{top:0}} "
+           "u{> i{top:0} :bar{top:0} & .x{top:0} + p, ~ q{top:0} @media all{:bar{top:0} > s{top:0}}} @scope (.k){> i{top:0} :bar{top:0} :scope{top:0}}</style></head><body></body></html>");
+    CHECK(p.expect("var names = (r) => [...r.cssRules].map((x) => x.cssRules && x.cssRules.length ? (x.selectorText || '') + '(' + names(x) + ')' : x.selectorText).join('|'); names(document.getElementById('s').sheet)",
+                   "(a)|(b|&.c)|u(& > i|& .x|& + p, & ~ q|(& > s))|(> i|:scope)"));
+    CHECK(p.expect("const g = document.getElementById('s').sheet.cssRules, no = (r, t) => { try { r.insertRule(t); return 'in'; } catch (e) { return e.name; } };"
+                   "[no(g[0], ':bar{}'), no(g[0], '> i{}'), no(g[2], ':bar{}'), no(g[2], '> i{}'), no(g[0], 'i{}')].join()", "SyntaxError,SyntaxError,SyntaxError,in,in"));
+}
+
+// The text of an @import rule is written anew: no comments, always url("")
+void test_import_rule_text() {
+    Page p("<html><head><style>/*c*/@import url(\"i.css\");\n@import \"j.css\" /*d*/ screen;@import url(k.css) layer(a) print;</style></head><body></body></html>");
+    CHECK(p.expect("[...document.styleSheets[0].cssRules].map((r) => r.cssText + r.href + r.media.mediaText).join('|')",
+                   "@import url(\"i.css\");i.css|@import url(\"j.css\") screen;j.cssscreen|@import url(\"k.css\") layer(a) print;k.cssprint"));
+}
+
+void test_css_rules() {
+    Page p("<html><head><style id=s>@import url('a.css') screen; @layer base, x; a{color:red} @media (min-width: 1px) { .a{ color:red } .b{ top:0 } }"
+           "@supports (display: grid) { .c{ left:0 } } @layer base { .d{ left:0 } } @container box (width > 1px) { .e{ left:0 } }"
+           "@font-face { font-family: F; src: url(f.woff) } @keyframes k { from { top:0 } 50%, to { top:1px } } @unknown { }</style></head><body></body></html>");
+    p.eval("var sh = document.getElementById('s').sheet, r = sh.cssRules, fails = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } };");
+    CHECK(p.expect("[...r].map((x) => x.constructor.name + x.type).join()",
+                   "CSSImportRule3,CSSLayerStatementRule0,CSSStyleRule1,CSSMediaRule4,CSSSupportsRule12,CSSLayerBlockRule0,CSSContainerRule0,CSSFontFaceRule5,CSSKeyframesRule7"));
+    CHECK(p.expect("[r[0].href, r[0].media.mediaText, r[1].nameList.length, r[2].selectorText, r[2].style.color].join('|')", "a.css|screen|2|a|red"));
+    CHECK(p.expect("[r[3].conditionText, r[3].media.mediaText, r[3].cssRules.length, r[3].cssRules[1].selectorText, r[3].cssRules[0].parentRule === r[3], r[3].cssRules[0].parentStyleSheet === sh].join('|')",
+                   "(min-width: 1px)|(min-width: 1px)|2|.b|true|true"));
+    CHECK(p.expect("[r[4].conditionText, r[5].name, r[6].containerName, r[6].containerQuery].join('|')", "(display: grid)|base|box|(width > 1px)"));
+    CHECK(p.expect("[r[7].style.fontFamily, r[7].style.getPropertyValue('src'), r[8].name, r[8].cssRules[1].keyText, r[8].findRule('from').style.top].join('|')", "F|url(f.woff)|k|50%, 100%|0px"));
+    CHECK(p.expect("r[2].cssText + r[3].cssText", "a { color: red; }@media (min-width: 1px) {\n  .a { color: red; }\n  .b { top: 0px; }\n}"));
+    CHECK(p.expect("[r[3] instanceof CSSConditionRule, r[3] instanceof CSSGroupingRule, r[3] instanceof CSSRule, r.item(99), r === sh.cssRules, CSSRule.MEDIA_RULE].join()", "true,true,true,,true,4"));
+    CHECK(p.expect("[r[3].insertRule('.n{top:1px}', 1), r[3].cssRules.length, r[3].cssRules[1].selectorText, r[3].deleteRule(0), r[3].cssRules[0].selectorText].join('|')", "1|3|.n||.n"));
+    CHECK(p.expect("[() => sh.insertRule('a{}', 99), () => sh.insertRule('a{', r.length), () => sh.insertRule('a{} b{}'), () => sh.insertRule('a..b{}'), () => sh.insertRule(''), () => sh.deleteRule(99),"
+                   " () => sh.insertRule('@import \"b.css\";', 5), () => sh.replaceSync('')].map(fails).join()",
+                   "IndexSizeError,none,SyntaxError,SyntaxError,SyntaxError,IndexSizeError,HierarchyRequestError,NotAllowedError"));
+    CHECK(p.expect("const gone = r[r.length - 1]; sh.deleteRule(r.length - 1); [gone.parentStyleSheet, gone.type].join()", ",1"));
+    // another text is another sheet, as is the element put in again
+    CHECK(p.expect("const el = document.getElementById('s'); el.textContent = 'b{}'; const a = el.sheet; el.remove(); const none = el.sheet; document.head.append(el);"
+                   "[a !== sh, a.cssRules.length, none, el.sheet !== a, el.sheet === el.sheet].join()", "true,1,,true,true"));
+}
+
+std::string style_of(const Page& p) {
+    const brwsr::Node* n = p.doc->get_element_by_id("s");
+    return n ? n->style_text() : "";
+}
+
+// What scripts change in a sheet counts, and the text of the element stays
+void test_css_rules_apply() {
+    Page p("<html><head><style id=s>#a{color:rgb(1,1,1)} @media all { #b{color:rgb(1,1,1)} }</style></head><body><p id=a></p><p id=b></p></body></html>");
+    p.eval("var s = document.getElementById('s'), sh = s.sheet, color = (id) => getComputedStyle(document.getElementById(id)).color;");
+    CHECK(p.expect("sh.insertRule('#a{color:rgb(2,2,2)}', 2); sh.cssRules[1].cssRules[0].style.color = 'rgb(3, 3, 3)'; s.textContent.length", "56"));
+    const std::string css = style_of(p);
+    CHECK(css.find("#a{color:rgb(2,2,2)}") != std::string::npos);
+    CHECK(css.find("rgb(3, 3, 3)") != std::string::npos);
+    CHECK(css.find("#a{color:rgb(1,1,1)}") != std::string::npos);
+    p.eval("sh.cssRules[0].selectorText = '#c'; sh.deleteRule(2)");
+    CHECK(style_of(p).find("#a") == std::string::npos);
+    p.eval("s.textContent = '#d{}'");
+    CHECK((style_of(p)) == "#d{}");
+}
+
+// CSSOM 6.4, 6.6 and 4.2: selectors, conditions and rules have one form. The wanted texts are those of Chromium
+void test_css_texts() {
+    Page p("<html><body></body></html>");
+    p.eval("var rule = (css) => { const s = new CSSStyleSheet(); s.replaceSync(css); return s.cssRules; }, sel = (t) => { const r = rule(t + '{}')[0]; return r ? r.selectorText : 'none'; };"
+           "var media = (t) => rule('@media ' + t + '{}')[0].media.mediaText, all = (css) => [...rule(css)].map((r) => r.cssText).join(' | ');");
+    static constexpr const char* kSelectors[][2] = {
+        {"a>b", "a > b"}, {"a   b , c", "a b, c"}, {"DIV.A", "div.A"}, {"a:BEFORE", "a::before"}, {"a~b+c", "a ~ b + c"}, {"[type=text]", "[type=\"text\"]"},
+        {"[a='b' i]", "[a=\"b\" i]"}, {"[a|=b]", "[a|=\"b\"]"}, {"[*|a]", "[*|a]"}, {"*|*", "*"}, {"*.a", ".a"}, {"*:hover", ":hover"}, {"*>*", "* > *"},
+        {"li:nth-child( 2n + 1 )", "li:nth-child(2n+1)"}, {"li:nth-child(odd)", "li:nth-child(2n+1)"}, {"li:nth-child(even of .a,.b)", "li:nth-child(2n of .a, .b)"},
+        {"li:nth-child( +3n - 2 )", "li:nth-child(3n-2)"}, {"li:nth-child(-n+3)", "li:nth-child(-n+3)"}, {":is(a,b>c)", ":is(a, b > c)"}, {":not( .x )", ":not(.x)"},
+        {".a\\\\:b", ".a\\:b"}, {"#\\\\31 0", "#\\31 0"}, {"html:lang( de )", "html:lang(de)"}, {":has(> a)", ":has(> a)"}, {"html>/**/body", "html > body"}, {":NOT(a)", ":not(a)"}};
+    for (const auto& [text, want] : kSelectors) CHECK(p.expect((std::string("sel(\"") + text + "\")").c_str(), want));
+    static constexpr const char* kMedia[][2] = {
+        {"SCREEN and (MIN-WIDTH:10px)", "screen and (min-width: 10px)"}, {"(min-width:1px) and (max-width:2px),print", "(min-width: 1px) and (max-width: 2px), print"},
+        {"(width>=40rem)", "(width >= 40rem)"}, {"(400px<=width<=700px)", "(400px <= width <= 700px)"}, {"screen,,print", "screen, not all, print"},
+        {"screen and (min-aspect-ratio:16/9)", "screen and (min-aspect-ratio: 16 / 9)"}, {"all and (min-width:1px)", "(min-width: 1px)"}, {"screen and(min-width:1px)", "not all"},
+        {"( min-width : 1.50em )", "(min-width: 1.5em)"}, {"not all", "not all"}, {"not (hover)", "not (hover)"}};
+    for (const auto& [text, want] : kMedia) CHECK(p.expect((std::string("media('") + text + "')").c_str(), want));
+    CHECK(p.expect("all('a{color:red;margin:0 auto!important} @media print{a{color:red}b{}} @media print{@media screen{a{}}}')",
+                   "a { color: red; margin: 0px auto !important; } | @media print {\n  a { color: red; }\n  b { }\n} | @media print {\n  @media screen {\n  a { }\n}\n}"));
+    CHECK(p.expect("all('a{color:red;&:hover{color:blue}b{}>c{}}')", "a {\n  color: red;\n  &:hover { color: blue; }\n  & b { }\n  & > c { }\n}"));
+    CHECK(p.expect("all('@layer a,b;@keyframes k{from{top:0}50%,to{top:1px}}@container n (width>1px){a{}}@scope (.a>.b) to (.c){d{}}')",
+                   "@layer a, b; | @keyframes k { \n  0% { top: 0px; }\n  50%, 100% { top: 1px; }\n} | @container n (width > 1px) {\n  a { }\n} | @scope (.a > .b) to (.c) {\n  d { }\n}"));
+    CHECK(p.expect("all('@font-face{font-family:\"X Y\";src:url(a.woff) format(\"woff\"),local(Z)}@font-face{}@namespace p url(u);')", "@font-face { font-family: \"X Y\"; src: url(\"a.woff\") format(\"woff\"), local(\"Z\"); } | @font-face { }"));
+    // Broken rules are not there, and what they swallow neither
+    CHECK(p.expect("all('.c::foo{} .d:bar{} @nothing x{} ; f{} }a{} b{} @layer a b{} @keyframes{} @property x{} @import \"late.css\"; c{x:(; } d{}')", "b { } | c { x: (; } d{}); }"));
+    CHECK(p.expect("[CSSRule, CSSStyleRule, MediaList].map((C) => { try { new C(); } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError"));
+}
+
+void test_adopted_sheets() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("[document, document.createElement('p').attachShadow({ mode: 'open' })].map((o) => ('adoptedStyleSheets' in Object.getPrototypeOf(o)) + '' + Object.hasOwn(o, 'adoptedStyleSheets')).join()", "truefalse,truefalse"));
+    p.eval("var c = new CSSStyleSheet({ media: 'print' }); document.adoptedStyleSheets = [c]; c.replaceSync('@import \"x.css\"; a{top:0}'); c.insertRule('b{top:0}', 1);");
+    CHECK(p.expect("[c.cssRules.length, c.ownerNode, c.media.mediaText].join()", "2,,print"));
+    const auto css = [&] {
+        std::string all;
+        for (const auto& sheet : p.doc->adopted_sheets) all += sheet->text();
+        return all;
+    };
+    CHECK(css().starts_with("@media print{a{top:0}"));
+    p.eval("c.media.mediaText = ''; document.adoptedStyleSheets.push(new CSSStyleSheet())");
+    CHECK(css() == "a{top:0}\nb{top:0}\n");
+    CHECK(p.expect("const st = document.createElement('style'); document.body.append(st); try { document.adoptedStyleSheets = [st.sheet]; } catch (e) { e.name }", "NotAllowedError"));
+    CHECK(p.expect("c.replace('i{}').then((x) => { window.same = x === c; }); c.disabled = true; c.cssRules[0].selectorText", "i"));
+    CHECK(css().empty());
+    // The list checks what is put into it
+    CHECK(p.expect("document.adoptedStyleSheets = []; var l = document.adoptedStyleSheets, put = (f) => { try { return f(); } catch (e) { return e.name; } }; l[0] = c; l.push(new CSSStyleSheet()); l.reverse();"
+                   "[put(() => l[1] === c), put(() => l.push(5)), l.length, put(() => { l[0] = {}; }), l.pop() === c, l.splice(0, 1).length, l.length, l === document.adoptedStyleSheets, Array.isArray(l), put(() => { document.adoptedStyleSheets = [c, 1]; })].join()",
+                   "true,TypeError,2,TypeError,true,1,0,true,true,TypeError"));
+    CHECK(p.doc->adopted_sheets.empty());
+}
+
+// One copy for all who adopted it, and each insertRule() costs the same
+void test_shared_sheet() {
+    brwsr::Browser b(300, 200, true);
+    b.load_html("<body></body>", brwsr::Url::parse("https://example.test/"));
+    const auto run = [&](const char* code) { std::string res, err; return b.js_engine().eval(code, &res, &err) ? res : err; };
+    run("var c = new CSSStyleSheet(), hosts = []; for (let i = 0; i < 300; i++) { const h = document.body.appendChild(document.createElement('div')); h.attachShadow({ mode: 'open' }).innerHTML = '<p>x</p>'; h.shadowRoot.adoptedStyleSheets = [c]; hosts.push(h); }"
+           "var color = (i) => getComputedStyle(hosts[i].shadowRoot.firstChild).color, fill = (n) => { for (let i = 0; i < n; i++) c.insertRule('.k' + i + '{top:0}', c.cssRules.length); };");
+    CHECK(run("const a = color(0); c.insertRule('p{color:rgb(1,2,3)}'); const b = [color(0), color(299)]; c.cssRules[0].style.color = 'rgb(4, 5, 6)'; b.push(color(0), color(299)); c.disabled = true; b.push(color(7)); c.disabled = false; c.media.mediaText = 'print'; b.push(color(7)); c.media.mediaText = ''; b.push(color(7)); [a, ...b].join(';')") == "rgb(0, 0, 0);rgb(1, 2, 3);rgb(1, 2, 3);rgb(4, 5, 6);rgb(4, 5, 6);rgb(0, 0, 0);rgb(0, 0, 0);rgb(4, 5, 6)");
+    CHECK(run("hosts[0].shadowRoot.adoptedStyleSheets = []; c.replaceSync('p{color:rgb(7,7,7)}'); [color(0), color(1)].join(';')") == "rgb(0, 0, 0);rgb(7, 7, 7)");
+    CHECK(run("for (const h of hosts) h.shadowRoot.adoptedStyleSheets = []; c.insertRule('p{color:rgb(8,8,8)}', 1); hosts[5].shadowRoot.adoptedStyleSheets = [c, c]; color(5)") == "rgb(8, 8, 8)");
+    run("for (const h of hosts) h.shadowRoot.adoptedStyleSheets = [c];");
+    const auto ms = [&](const char* code) {
+        const auto t0 = std::chrono::steady_clock::now();
+        run(code);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    const double few = std::max(1.0, ms("fill(1000)")), many = ms("fill(8000)"); // 8 times as long, 64 when each sends all
+    CHECK(many < 24 * few);
+}
+
+// CSSOM 6.1: `disabled` belongs to the sheet; the values are those of Chromium
+void test_disabled_sheets() {
+    brwsr::Browser b(300, 200, true);
+    b.load_html("<!doctype html><style disabled id=s>#a{width:5px}</style><div id=a></div>", brwsr::Url::parse("https://example.test/"));
+    std::string res;
+    const auto same = [&](const char* code, const char* want) {
+        std::string err;
+        if (!b.js_engine().eval(code, &res, &err)) res = err;
+        if (res != want) std::fprintf(stderr, "  got: %s\n", res.c_str());
+        return res == want;
+    };
+    CHECK(same("var w = () => getComputedStyle(a).width, k = s.sheet, o = [w(), s.disabled]; s.removeAttribute('disabled'); k.disabled = true; o.push(w(), s.disabled, s.hasAttribute('disabled'));"
+               "k.insertRule('#a{width:6px}', 1); o.push(w()); s.disabled = false; o.push(w()); o.join()", "5px,false,284px,true,false,284px,6px"));
+    CHECK(same("s.textContent = '#a{width:1px}'; [k.ownerNode, s.sheet.ownerNode === s, k.cssRules.length, w()].join()", ",true,2,1px"));
+    CHECK(same("const ks = new CSSStyleSheet(); ks.replaceSync('@media print{} @keyframes k{from{top:0}}'); [ks.cssRules[0].media[0], ks.cssRules[0].media[1], ks.cssRules[1][0].keyText].join()", "print,,0%"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -879,8 +1044,17 @@ void run_web_api_tests() {
     test_restyle_inside_changed_host();
     test_form_named_properties();
     test_type_property();
+    test_invalid_rules_inside();
+    test_import_rule_text();
     test_worker_options();
     test_worker_scope();
     test_canvas_to_blob();
     test_event_fields();
+    test_css_items();
+    test_css_rules();
+    test_css_rules_apply();
+    test_css_texts();
+    test_adopted_sheets();
+    test_shared_sheet();
+    test_disabled_sheets();
 }

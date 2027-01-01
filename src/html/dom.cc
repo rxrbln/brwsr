@@ -525,6 +525,33 @@ static bool has_name(const Node& n) {
     return std::any_of(n.attrs.begin(), n.attrs.end(), [](const auto& a) { return a.first == "id" || a.first == "name"; });
 }
 
+std::string SheetRules::text() const {
+    std::string out;
+    if (disabled) return out;
+    for (const auto& r : rules) (out += r) += '\n';
+    return out;
+}
+
+const std::string& AdoptedSheet::text() const {
+    if (!_read) {
+        _text.clear();
+        if (!disabled) for (const auto& r : rules) (_text += r) += '\n';
+        if (!media.empty() && !_text.empty()) _text = "@media " + media + "{" + _text + "}";
+        _read = true;
+    }
+    return _text;
+}
+
+bool AdoptedSheet::change() {
+    return std::exchange(_read, false);
+}
+
+std::string Node::style_text() const {
+    std::string source = text_content();
+    const SheetRules* changed = changed_sheet(source);
+    return changed ? changed->text() : source;
+}
+
 void Node::set_connected_recursive(bool val) {
     std::vector<Node*> work;
     bool policies = false;
@@ -535,6 +562,7 @@ void Node::set_connected_recursive(bool val) {
     for (Node* n = this;;) {
         if (n->connected != val) {
             n->connected = val;
+            if (!val) n->sheet_rules.reset();
             if (val) {
                 note_script(n);
                 meet_policies(*n);

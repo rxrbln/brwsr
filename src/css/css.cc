@@ -2820,8 +2820,9 @@ bool eval_media_query(std::string_view mq, float vw, float vh) {
     return eval_media_query(mq, MediaEnv{vw, vh, 1.0f, false});
 }
 
-bool is_valid_selector(std::string_view input) {
-    const std::string_view s = trim_view(input);
+bool is_valid_selector(std::string_view input, bool nested) {
+    const std::string anchored = nested ? anchor_relative_selectors(input, "&", true) : std::string();
+    const std::string_view s = trim_view(nested ? anchored : input);
     if (s.empty()) return false;
     // `a`, `.a` and `#a` need no parser
     size_t pos = s[0] == '.' || s[0] == '#';

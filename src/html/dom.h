@@ -156,6 +156,29 @@ struct ShadowSheetStore;
 struct Stylesheet;
 
 enum class InputType : uint8_t;
+// CSSOM: the open sheet of a <style> or <link>, dropped when the element leaves the document
+struct SheetRules {
+    std::string source; // text or address the sheet was made of
+    std::vector<std::string> rules;
+    bool changed = false;  // `rules` count, not the source
+    bool disabled = false; // by a script, there is no text then
+    std::string text() const;
+};
+
+// A constructed sheet, one for all the documents and shadow roots that adopt it
+struct AdoptedSheet {
+    std::vector<std::string> rules;
+    std::string media;
+    bool disabled = false;
+    std::unordered_set<uint32_t> users; // node ids: documents, and hosts of shadow roots
+    const std::string& text() const;    // empty when it does not count
+    bool change();                      // false if nobody has read the text since the last change
+private:
+    mutable std::string _text;
+    mutable bool _read = false;
+};
+using AdoptedSheets = std::vector<std::shared_ptr<AdoptedSheet>>;
+
 struct FormControlState {
     std::string value;
     bool value_dirty = false;
@@ -234,6 +257,7 @@ struct Node {
     std::unique_ptr<CustomElementState> custom;
     // Selection in the value of a text field, in bytes: where it began, and its other end with the caret
     uint32_t selection_anchor = 0, caret = 0;
+    std::unique_ptr<SheetRules> sheet_rules;
 
     // Shadow DOM v1 & HTML <template> content (DOM Living Standard)
     Node* shadow_host = nullptr; // non-null on a ShadowRoot node (points to its host element)
@@ -243,7 +267,7 @@ struct Node {
     // On a ShadowRoot that the parser made from <template shadowrootmode>
     bool shadow_declared = false, shadow_closed = false, shadow_delegates_focus = false;
     std::unique_ptr<Node> template_content;
-    std::vector<std::string> shadow_css; // CSS text from shadowRoot.adoptedStyleSheets
+    AdoptedSheets adopted_sheets; // of its shadow root
 
     // Live pixel backing shared by <canvas> (2D/WebGL), <video> frames, and <iframe> snapshots
     std::shared_ptr<Image> media_image;
@@ -276,6 +300,12 @@ struct Node {
     bool is_root_or_body() const { return is_root_element() || (is_element() && tag == "body" && parent && parent->is_root_element()); }
 
     ~Node();
+
+    // The sheet as changed by scripts, null as long as `source` is what counts
+    const SheetRules* changed_sheet(std::string_view source) const {
+        return sheet_rules && (sheet_rules->changed || sheet_rules->disabled) && sheet_rules->source == source ? sheet_rules.get() : nullptr;
+    }
+    std::string style_text() const; // CSS of a <style>
 
     const std::string* find_attr(std::string_view name) const;
     const std::string* find_attr_lower(std::string_view lower_name) const;
@@ -449,8 +479,8 @@ struct Document {
     std::vector<NodeRef> inserted_media; // <audio> and <video> that came in, or got a <source>, and have to load
     std::vector<NodeRef> removed_media;  // that have to pause
     std::unordered_set<std::string> defined_custom_elements;
-    std::vector<std::string> adopted_css; // CSS text from document.adoptedStyleSheets
     std::string referrer;                 // document.referrer
+    AdoptedSheets adopted_sheets;
     std::string url_hash;                 // URL fragment (without leading '#') for :target
     // Selectors of the rules last applied; decide what a change restyles (css/invalidation.h)
     mutable std::shared_ptr<SelectorDeps> selector_deps;
