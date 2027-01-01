@@ -1330,6 +1330,14 @@ struct LayoutCtx {
     // Appends text with its white space collapsed; CSS Text 3 4.1.1: also with that of the pieces before
     static std::string inline_text(std::string_view text, const ComputedStyle& st, const std::vector<InlinePiece>& out) {
         std::string txt = !collapses_spaces(st) ? std::string(text)
+    // CSS 2.1 10.8.1: with a normal line height, also the fonts that stand in for missing characters make room
+    void add_text_extent(std::string_view text, const ComputedStyle& st, float& above, float& below) const {
+        if (st.line_height_px >= 0.0f || st.line_height >= 0.0f || st.font_size <= 0.0f || is_ascii(text)) return;
+        const TextExtent e = fonts.extent(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+        above = std::max(above, e.above);
+        below = std::max(below, e.below);
+    }
+
                         : st.white_space == WhiteSpace::PreLine ? collapse_spaces_keep_newlines(text) : collapse_whitespace(text);
         if (collapses_spaces(st) && !txt.empty() && txt.front() == ' ') {
             for (size_t i = out.size(); i-- > 0;) {
@@ -1837,6 +1845,7 @@ struct LayoutCtx {
         bool can_break = false; // before the next token
         // Words go on through inline elements, so the breaks are those of the whole text
         std::string all;
+                    add_text_extent(word, st, prev.above, prev.below);
         if (std::any_of(pieces.begin(), pieces.end(), [](const InlinePiece& p) { return p.kind == Kind::Text && !is_ascii(p.text); }))
             for (const InlinePiece& p : pieces) all += p.kind == Kind::Text ? std::string_view(p.text) : p.kind == Kind::Box ? "\xEF\xBF\xBC" : p.kind == Kind::Br ? "\n" : "";
         const TextBreaks breaks(all);
@@ -1845,6 +1854,7 @@ struct LayoutCtx {
             if (p.kind == Kind::Text) {
                 const ComputedStyle& st = *p.style;
                 const float space_w = space_width(st);
+            add_text_extent(word, st, it.above, it.below);
                 for (size_t i = 0; i < p.text.size();) {
                     bool after = false;
                     const size_t end = next_token(p.text, i, st, after, breaks, base);

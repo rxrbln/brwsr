@@ -92,6 +92,15 @@ struct FontFaceDecl {
     bool operator==(const FontFaceDecl&) const = default;
 };
 
+// How far text reaches over and under its baseline, with the line gap
+struct TextExtent {
+    float above = 0.0f, below = 0.0f;
+    void add(const TextExtent& o) {
+        above = above > o.above ? above : o.above;
+        below = below > o.below ? below : o.below;
+    }
+};
+
 class FontEngine {
 public:
     FontEngine();
@@ -102,6 +111,9 @@ public:
 
     FontMetrics metrics(FontFamily family, float size_px, int weight, bool italic,
                         const FontFamilyList* families = nullptr);
+    // The largest extent of the fonts that the characters beyond ASCII come from
+    TextExtent extent(std::string_view text, FontFamily family, float size_px, int weight, bool italic,
+                      const FontFamilyList* families = nullptr);
     const GlyphBitmap& glyph(uint32_t codepoint, FontFamily family, float size_px, int weight, bool italic,
                              const FontFamilyList* families = nullptr);
     std::shared_ptr<const GlyphBitmap> glyph_shared(uint32_t codepoint, FontFamily family,

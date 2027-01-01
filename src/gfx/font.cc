@@ -999,6 +999,19 @@ struct FontEngine::Impl {
     // Read-mostly FontMetrics cache keyed by FaceSizeKey
     std::unordered_map<FaceSizeKey, FontMetrics, FaceSizeKeyHash> metrics_cache;
 
+    // The extent of the font of each character that was asked for, in pages of 256
+    struct ExtentTable {
+        static constexpr uint32_t kUnknown = ~0u;
+        std::vector<TextExtent> fonts;
+        std::unordered_map<uint32_t, std::vector<uint32_t>> pages;
+
+        uint32_t find(uint32_t cp) const {
+            const auto page = pages.find(cp >> 8);
+            return page == pages.end() ? kUnknown : page->second[cp & 255u];
+        }
+    };
+    std::unordered_map<FaceSizeKey, ExtentTable, FaceSizeKeyHash> extent_cache;
+
     // Advances and kerning of the ASCII characters in one style, complete when it is made
     struct AsciiMetricsTable {
         float advance[128]{};
@@ -1744,6 +1757,57 @@ FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool 
     if (_impl->metrics_cache.size() >= 512u) _impl->metrics_cache.clear();
     _impl->metrics_cache.emplace(key, m);
     return m;
+}
+
+TextExtent FontEngine::extent(std::string_view text, FontFamily fam, float size_px, int weight, bool italic, const FontFamilyList* families) {
+    const int px = Impl::to_px(size_px);
+#ifndef BRWSR_KRNL
+    // False if a character is not in the table yet
+    const auto read = [&](const Impl::ExtentTable& table, TextExtent& out) {
+        bool all = true;
+        utf8::decode(text.data(), text.size(), [&](uint32_t cp) {
+            if (cp < 128u || cp == utf8::kInvalid || !all) return;
+            const uint32_t font = table.find(cp);
+            all = font != Impl::ExtentTable::kUnknown;
+            if (all) out.add(table.fonts[font]);
+        });
+        return all;
+    };
+    {
+        std::shared_lock<std::shared_mutex> slk(_impl->mu);
+        const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
+        const auto it = _impl->extent_cache.find({sig, Impl::make_face_px(fam, px, weight, italic, sig)});
+        TextExtent out;
+        if (it != _impl->extent_cache.end() && read(it->second, out)) return out;
+    }
+    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
+#endif
+    const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
+    const Impl::FaceSizeKey key{sig, Impl::make_face_px(fam, px, weight, italic, sig)};
+    if (_impl->extent_cache.size() >= 512u && !_impl->extent_cache.count(key)) _impl->extent_cache.clear();
+    Impl::ExtentTable& table = _impl->extent_cache[key];
+    TextExtent all;
+    utf8::decode(text.data(), text.size(), [&](uint32_t cp) {
+        if (cp < 128u || cp == utf8::kInvalid) return;
+        if (const uint32_t font = table.find(cp); font != Impl::ExtentTable::kUnknown) return all.add(table.fonts[font]);
+        TextExtent own;
+        const Impl::Resolved r = _impl->resolve_locked(cp, fam, families, weight, italic, px, false);
+        if (r.gid && !default_ignorable(cp)) {
+            float ascent = 0.0f, descent = 0.0f, gap = 0.0f;
+            (*r.face)->file->vmetrics(Impl::em(px), ascent, descent, gap);
+            const float half = std::max(0.0f, std::round(gap)) * 0.5f;
+            own = {std::round(ascent) + half, std::round(descent) + half};
+        }
+        all.add(own);
+        if (r.pending) return;
+        const auto known = std::find_if(table.fonts.begin(), table.fonts.end(), [&](const TextExtent& e) { return e.above == own.above && e.below == own.below; });
+        const auto index = static_cast<uint32_t>(known - table.fonts.begin());
+        if (known == table.fonts.end()) table.fonts.push_back(own);
+        auto& page = table.pages[cp >> 8];
+        if (page.empty()) page.assign(256, Impl::ExtentTable::kUnknown);
+        page[cp & 255u] = index;
+    });
+    return all;
 }
 
 std::shared_ptr<const GlyphBitmap> FontEngine::glyph_shared(uint32_t cp, FontFamily fam,
