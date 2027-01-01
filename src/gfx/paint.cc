@@ -1355,7 +1355,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
     const bool pushed_clip_path = push_clip_path_if_any(box, out);
 
     // The backdrop is everything painted so far, so it is blurred before the layer of the box starts.
-    if (st.visible && st.backdrop_blur > 0.5f && !box.border_box.empty()) {
+    if (st.visible && st.backdrop_blur > 0.0f && !box.border_box.empty()) {
         const Rect& bb = box.border_box;
         DrawCmd cmd;
         cmd.op = DrawOp::BackdropBlur;

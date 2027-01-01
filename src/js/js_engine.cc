@@ -92,6 +92,10 @@ static void describe_eval_error(JSRuntime& rt, std::string_view source, std::str
 namespace {
 
 struct DomBridge;
+
+// Functions and the proxies of functions
+bool is_callable(JSVal v) { return isTag(v, TAG_FUNC) || JSRuntime::isCallableTarget(v); }
+
 bool validate_controls(DomBridge& br, JSRuntime& rt, Node* of, bool report);
 bool fire_submit_event(DomBridge& br, JSRuntime& rt, Node* form, Node* submitter);
 
@@ -257,6 +261,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::weak_ptr<AdoptedSheet>> adopted_sheets; // by the number the prelude gave them
     size_t      adopted_live = 64;
     bool        detached = false;
+    std::vector<ResourceTiming> resources; // of its documents, not yet known to the scripts
     bool        reporting_error = false;
     int         dispatch_depth = 0;
     struct FetchFailState {
@@ -375,6 +380,7 @@ struct DomBridge {
     JsEngine::FocusHandler*  focus_handler = nullptr;
     JsEngine::SubmitHandler* submit_handler = nullptr;
     JsEngine::InvalidHandler* invalid_handler = nullptr;
+    JsEngine::LeaveHandler* leave_handler = nullptr;
     PointerCaptures* pointers = nullptr;
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::FrameNavigateHandler* frame_navigate_handler = nullptr;
@@ -585,11 +591,18 @@ struct EngineState {
     std::vector<uint32_t> external_scripts; // the documents whose scripts with an address, or modules, run now
     std::function<bool(const Node&, std::string_view, std::string_view)> script_policy;
     NodeRef current_script;
+    struct InlineScript {
+        uint32_t document = 0;
+        SourcePlace place;
+    };
+    std::optional<InlineScript> inline_script; // whose text is evaluated next
     DomBridge* running = nullptr; // whose scripts run now
     DomBridge* page = nullptr;    // null between the pages
     double task_limit_ms = 60000.0;
+    double fetch_patience_ms = std::numeric_limits<double>::infinity();
     uint64_t layout_serial = 1; // raised by each layout and scrolling
     FrameRouter<RuntimeState> runtimes;
+    std::shared_ptr<ResourceLog> resources; // finished requests, for the performance objects
     RealmHub hub;
     std::unordered_map<uint32_t, FrameWindow> windows; // by number, which is never used twice
     std::unordered_map<uint32_t, uint32_t> window_number; // by the node id of the iframe element, while that is in a page
@@ -888,6 +901,12 @@ static std::string iframe_effective_url(const DomBridge* b, const Node* iframe, 
     }
     if (!url_override.empty()) return std::string(url_override);
     return "about:blank";
+}
+
+// What document.URL says; document_url() has the address of its origin
+static std::string document_address(const DomBridge* b, uint32_t id) {
+    const auto frame = b->iframe_root_to_el.find(id);
+    return id && id != b->root_document && frame != b->iframe_root_to_el.end() && frame->second ? iframe_effective_url(b, frame->second) : b->url;
 }
 
 static uint32_t blank_document_owner(const DomBridge* b, const Node* iframe);
@@ -2241,6 +2260,26 @@ private:
     JSVal      _v[5] = { JS_NULL, JS_NULL, JS_NULL, JS_NULL, JS_NULL }; // added, removed, prev, next, target
     GcFrame    _gf{};
 };
+
+Node* window_element(const EngineState& e, uint32_t window);
+
+// Tells the frames in a part of the tree that goes away, before it does. Runs scripts: call it before anything points into the tree
+bool leave_frames(DomBridge* br, Node* n, bool itself = true) {
+    if (!br || !n || !n->connected || !br->leave_handler || !*br->leave_handler) return false;
+    const auto inside = [&](const Node* f) {
+        for (const Node* up = itself || f != n ? f : nullptr; up; up = up->parent ? up->parent : up->shadow_host) if (up == n) return true;
+        return false;
+    };
+    const auto& windows = br->engine->windows;
+    if (std::none_of(windows.begin(), windows.end(), [&](const auto& kv) { return inside(window_element(*br->engine, kv.first)); })) return false;
+    std::vector<NodeRef> frames;
+    walk_nodes(n, true, [&](Node* f) {
+        if (f->iframe_doc && inside(f)) frames.emplace_back(f);
+        return true;
+    }, false);
+    for (const NodeRef& f : frames) if (f && f->connected) (*br->leave_handler)(*f);
+    return true;
+}
 
 // Moves n from its parent to detached_nodes
 bool detach_to_bridge(DomBridge* br, Node* n) {
@@ -3803,6 +3842,50 @@ template <typename F> [[gnu::noinline]] void run_guarded(JSRuntime& rt, DomBridg
 
 void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message = nullptr);
 
+// The name of a text in the places of its errors, and where it starts in the file of that name
+struct SourceStart {
+    std::string file;
+    SourcePlace place{1, 1};
+};
+
+// Of the document if the markup has the text; what scripts insert has no file
+SourceStart start_in(const DomBridge* b, uint32_t document, SourcePlace place) {
+    if (!place.line) return {};
+    return {document_address(b, document), place};
+}
+
+SourceStart next_start(const DomBridge* b, std::string_view url) {
+    const auto script = std::exchange(b->engine->inline_script, std::nullopt);
+    return script ? start_in(b, script->document, script->place) : SourceStart{std::string(url)};
+}
+
+// The part of `src` from `at` on starts at `place`
+void place_source(JSRuntime& rt, const std::shared_ptr<const std::string>& src, size_t at, SourcePlace place) {
+    if (!src || (!at && place.line == 1 && place.column == 1)) return;
+    JSRuntime::SourceLines lines{src, {{}, {static_cast<u32>(at), place.line, place.column}}};
+    JSRuntime::SourceLines::Mark m = lines.marks.back();
+    JSRuntime::SourceLines::walk(*src, m, static_cast<u32>(src->size()), &lines.marks);
+    rt.sourceLines.insert_or_assign(src.get(), std::move(lines));
+}
+
+// The same for an error of the parser; the part starts with the line `first`
+void place_syntax_error(JSRuntime& rt, u32 first, SourcePlace place) {
+    auto& t = rt.throwPlace;
+    if (t.proto || t.line < first || !isTag(rt.thrownVal, TAG_OBJ)) return;
+    const auto text = [&] { return "\n    at " + t.url + ':' + std::to_string(t.line) + ':' + std::to_string(t.column); };
+    const std::string was = text();
+    if (t.line == first) t.column += place.column - 1;
+    t.line += place.line - first;
+    JSObject* error = asPtr<JSObject>(rt.thrownVal);
+    const JSVal old = rt.getObjProp(error, rt.propStack);
+    if (!isTag(old, TAG_STR)) return;
+    std::string stack(strView(asPtr<JSString>(old)));
+    if (const size_t i = stack.find(was); i != std::string::npos) {
+        stack.replace(i, was.size(), text());
+        rt.setHiddenProp(error, rt.propStack, fromPtr(TAG_STR, rt.newString(stack)));
+    }
+}
+
 #include "events.h"
 
 [[gnu::noinline]] void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
@@ -3833,6 +3916,10 @@ JSVal call_onerror(JSRuntime& rt, JSVal fn, JSVal window, JSObject* ev) {
 // script_message: of a <script> whose error the page may not read; empty if it may, the console has it already
 void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message) {
     const bool muted = script_message && *script_message;
+    std::string file;
+    u32 line = 0, column = 0;
+    const bool placed = !muted && rt.errorPlace(err_val, file, line, column);
+    if (file == "<anonymous>") file.clear();
     if (muted) err_val = JS_NULL;
     JSVal roots[5] = { err_val, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF }; // err, msg, ev; of a frame: element, window
     GcFrame gf{rt.gcTop, roots, 5};
@@ -3853,7 +3940,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     const uint32_t document = br->worker ? 0 : running_document_id(&rt, br);
     const auto frame = br->iframe_root_to_el.find(document);
     const bool in_frame = document && document != br->root_document && frame != br->iframe_root_to_el.end() && frame->second;
-    const std::string source = muted ? std::string() : in_frame ? document_url(br, document) : br->url;
+    const std::string source = muted ? std::string() : placed ? file : in_frame ? document_address(br, document) : br->url;
     roots[1] = fromPtr(TAG_STR, rt.newString(msg_str));
 
     JSObject* ev = new_event(*br, event_proto(*br, "ErrorEvent"), "error", kEventCancelable);
@@ -3861,8 +3948,8 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     rt.setObjProp(ev, br->pid_ev_target, rt.globalThisVal);
     rt.setObjProp(ev, event_key(br, "message"), roots[1]);
     rt.setObjProp(ev, event_key(br, "filename"), fromPtr(TAG_STR, rt.newString(source)));
-    rt.setObjProp(ev, event_key(br, "lineno"), fromNum(0.0));
-    rt.setObjProp(ev, event_key(br, "colno"), fromNum(0.0));
+    rt.setObjProp(ev, event_key(br, "lineno"), fromNum(line));
+    rt.setObjProp(ev, event_key(br, "colno"), fromNum(column));
     rt.setObjProp(ev, event_key(br, "error"), roots[0]);
 
     if (in_frame) {
@@ -3876,46 +3963,11 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
         rt.errTop = ef.prev;
     }
 
-    // Invoke window.onerror(message, source, lineno, colno, error) if set
-    ErrFrame handler_frame;
-    rt.pushErrFrame(handler_frame);
-    if (!in_frame && setjmp(handler_frame.env) == 0) {
-        const JSVal onerr = rt.getProp(rt.globalThisVal, rt.internProp("onerror"));
-        if (isTag(onerr, TAG_FUNC) && call_onerror(rt, onerr, rt.globalThisVal, ev) == JS_TRUE) rt.setObjProp(ev, br->pid_ev_defaultPrevented, JS_TRUE);
-    }
-    rt.errTop = handler_frame.prev;
-
-    // Dispatch 'error' event to window addEventListener('error', ...) listeners
-    if (!br->detached && !in_frame) {
-        std::vector<JSVal> fns; // function and context in turn
-        if (auto mit = br->listeners_by_node.find(kWinNodeId); mit != br->listeners_by_node.end()) {
-            for (const auto& [seq, l] : mit->second) {
-                if (l->type == "error") fns.insert(fns.end(), {l->fn, l->als});
-            }
-        }
-        if (!fns.empty()) {
-            GcFrame gf_fns{rt.gcTop, fns.data(), fns.size()};
-            rt.gcTop = &gf_fns;
-            for (size_t i = 0; i < fns.size(); i += 2) {
-                const JSVal fn = fns[i];
-                if (br->detached || isTruthy(rt.getObjProp(ev, br->pid_ev_stopImm))) break;
-                ContextScope context(rt, fns[i + 1]);
-                ErrFrame ef;
-                rt.pushErrFrame(ef);
-                if (setjmp(ef.env) == 0) {
-                    if (isTag(fn, TAG_FUNC)) rt.call(fn, rt.globalThisVal, &roots[2], 1);
-                    rt.errTop = ef.prev;
-                } else {
-                    rt.errTop = ef.prev;
-                }
-            }
-            rt.gcTop = gf_fns.prev;
-        }
-    }
+    if (!br->detached && !in_frame) dispatch_event_internal(br, kWinNodeId, roots[2], false);
 
     const bool handled = br->detached || isTruthy(rt.getObjProp(ev, br->pid_ev_defaultPrevented));
     if (br->worker && !handled) { // goes on to the Worker object
-        JSVal args[4] = {roots[1], fromPtr(TAG_STR, rt.newString(source)), fromNum(0), fromNum(0)};
+        JSVal args[4] = {roots[1], fromPtr(TAG_STR, rt.newString(source)), fromNum(line), fromNum(column)};
         GcFrame gf_args{rt.gcTop, args, 4};
         rt.gcTop = &gf_args;
         const JSVal fn = get_hook(br, &rt, "__brwsr_worker_failed");
@@ -3976,12 +4028,12 @@ void publish_unhandled_rejection(JSRuntime* rt, DomBridge* br, JSObject* pObj, J
     ErrFrame ef;
     rt->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
-        if (isTag(listener, TAG_FUNC)) {
+        if (is_callable(listener)) {
             rt->call(listener, this_val, &ev_arg, 1);
             handled = true;
         } else if (isTag(listener, TAG_OBJ)) {
             JSVal he = rt->getProp(listener, rt->internProp("handleEvent"));
-            if (isTag(he, TAG_FUNC)) {
+            if (is_callable(he)) {
                 rt->call(he, listener, &ev_arg, 1);
                 handled = true;
             }
@@ -4016,8 +4068,8 @@ struct HandlerShape {
 
 // Evaluates to function(document, form, element) that returns the handler; `own`: global object of a frame. Its names are searched in the
 // element, its form and its document, and then in the window (HTML 8.1.8.1, "get the current value of the event handler").
-JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std::string& code, HandlerShape shape, JSVal own) {
-    std::string key = type;
+JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std::string& code, HandlerShape shape, JSVal own, SourcePlace place) {
+    std::string key = type + std::to_string(place.line) + ':' + std::to_string(place.column) + ':';
     for (bool flag : {shape.form, shape.on_error, shape.window}) key += flag ? '1' : '0';
     key += code;
     JSRuntime* rt = b->rt;
@@ -4033,11 +4085,14 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std
         prog->list[0]->a->kind != AstKind::Func)
         rt->throwSyntaxError("Event handler is not a function body");
     const std::string scopes = shape.window ? "" : std::string("with(__brwsr_d)") + (shape.form ? "with(__brwsr_f)" : "") + "with(__brwsr_e)";
-    wrapped = "(function(__brwsr_d,__brwsr_f,__brwsr_e){" + scopes + "return " + handler + "})";
+    wrapped = "(function(__brwsr_d,__brwsr_f,__brwsr_e){" + scopes + "return ";
+    const size_t at = wrapped.size() + handler.size() - code.size() - 2;
+    wrapped += handler + "})";
     Parser scope_parser(wrapped, rt);
     prog = scope_parser.parseProgram();
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(prog, true);
+    place_source(*rt, p->sourceBuf, at, place);
     rt->compileReferrer = outer;
     rt->compileScope = outer_scope;
     if (!scope) b->inline_protos.emplace(key, p); // a frame has few handlers, and goes away
@@ -4091,14 +4146,22 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
         rt->arrAppend(asPtr<JSArray>(roots[2]), doc_key);
         rt->setObjProp(asPtr<JSObject>(roots[1]), pid, roots[2]);
         bool compiled = false;
+        const auto noted = doc ? doc->script_places.find(n->id) : decltype(doc->script_places.end()){};
+        const SourceStart start = doc && doc->root && noted != doc->script_places.end() ? start_in(b, static_cast<uint32_t>(doc->root->id), noted->second) : SourceStart{};
+        const std::string outer_file = std::exchange(rt->currentParseFile, start.file);
         run_guarded(*rt, *b, [&] {
-            JSProto* p = compile_inline_handler(b, attr, code, shape, roots[3]);
+            JSProto* p = compile_inline_handler(b, attr, code, shape, roots[3], start.place);
+            rt->currentParseFile = outer_file;
             JSVal fn = rt->runFunc(rt->newClosure(p), frame ? roots[3] : rt->globalThisVal, nullptr, 0);
             rt->arrDefineElem(asPtr<JSArray>(roots[2]), 1, rt->call(fn, JS_UNDEF, &roots[4], 3));
             compiled = true;
         });
+        rt->currentParseFile = outer_file;
         // Once for each element, and it stays null
-        if (!compiled) report_uncaught_error(*rt, rt->thrownVal);
+        if (!compiled) {
+            place_syntax_error(*rt, 2, start.place);
+            report_uncaught_error(*rt, rt->thrownVal);
+        }
     }
     JSVal fn = rt->arrGetAt(asPtr<JSArray>(roots[2]), 1);
     rt->gcTop = gf.prev;
@@ -4305,7 +4368,9 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     bool is_iframe_event = false;
     JSVal& target_val = roots[1];
     if (start_nid == kWinNodeId) {
-        target_val = rt->globalThisVal;
+        // HTML "fire a page transition event": with the legacy target override flag
+        const bool shown = ev_type == "load" || ev_type == "pageshow" || ev_type == "pagehide" || ev_type == "unload";
+        target_val = shown && b->doc_obj && isTruthy(rt->getObjProp(ev, b->pid_ev_trusted)) ? fromPtr(TAG_OBJ, b->doc_obj) : rt->globalThisVal;
         rt->alsContext = JS_UNDEF;
     } else if (start_nid == kDocNodeId) {
         target_val = fromPtr(TAG_OBJ, b->doc_obj);
@@ -4403,16 +4468,16 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     } else if (!has_any_listener) {
         for (uint32_t pnid : path) {
             if (pnid == kWinNodeId) {
-                if (isTag(rt->getProp(rt->globalThisVal, pid_idl), TAG_FUNC)) {
+                if (is_callable(rt->getProp(rt->globalThisVal, pid_idl))) {
                     has_any_listener = true; break;
                 }
             } else if (pnid == kDocNodeId) {
-                if (b->doc_obj && isTag(rt->getProp(fromPtr(TAG_OBJ, b->doc_obj), pid_idl), TAG_FUNC)) {
+                if (b->doc_obj && is_callable(rt->getProp(fromPtr(TAG_OBJ, b->doc_obj), pid_idl))) {
                     has_any_listener = true; break;
                 }
             } else {
                 if (auto wit = b->node_wrappers.find(pnid); wit != b->node_wrappers.end() && wit->second &&
-                    isTag(get_idl_handler(b, wit->second, pid_idl), TAG_FUNC)) {
+                    is_callable(get_idl_handler(b, wit->second, pid_idl))) {
                     has_any_listener = true; break;
                 }
                 if (Node* nd = find_node(b, pnid); nd && nd->is_element() && nd->has_attr(on_attr_name)) {
@@ -4532,7 +4597,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         if (!capture) {
             if (isTag(this_val, TAG_OBJ)) {
                 JSVal v = get_idl_handler(b, asPtr<JSObject>(this_val), pid_idl);
-                if (isTag(v, TAG_FUNC)) idl_fn = v;
+                if (is_callable(v)) idl_fn = v;
                 else if (v == JS_NULL && nid != kWinNodeId) idl_fn = JS_NULL; // attribute handler was cleared
             }
             if (idl_fn == JS_UNDEF) {
@@ -4544,7 +4609,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             }
         }
 
-        if (fns.empty() && !isTag(idl_fn, TAG_FUNC) && attr_code.empty()) {
+        if (fns.empty() && !is_callable(idl_fn) && attr_code.empty()) {
             pop_local();
             return true;
         }
@@ -4557,16 +4622,16 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         rt->setObjProp(ev, pid_phase, fromNum(static_cast<double>(phase)));
         rt->setObjProp(ev, pid_curr, this_val);
 
-        if (isTag(idl_fn, TAG_FUNC) || !attr_code.empty()) {
+        if (is_callable(idl_fn) || !attr_code.empty()) {
             const bool passive = default_passive(b, nid, ev_type);
             if (passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
             const ListenerTime time(*rt, own_ms);
             ErrFrame ef;
             rt->pushErrFrame(ef);
             if (setjmp(ef.env) == 0) {
-                local_roots[2] = isTag(idl_fn, TAG_FUNC) ? idl_fn
+                local_roots[2] = is_callable(idl_fn) ? idl_fn
                     : inline_handler(b, attr_node, on_attr_name, attr_code);
-                if (isTag(local_roots[2], TAG_FUNC)) {
+                if (is_callable(local_roots[2])) {
                     const bool is_report = nid == kWinNodeId && ev_type == "error" && instance_of_event(*b, ev, "ErrorEvent");
                     JSVal ret = is_report ? call_onerror(*rt, local_roots[2], this_val, ev) : rt->call(local_roots[2], this_val, &roots[0], 1);
                     if (ret == (is_report ? JS_TRUE : JS_FALSE) && !passive && (is_report || nid != kWinNodeId || ev_type != "error") && ev_type != "beforeunload" &&
@@ -5342,73 +5407,60 @@ R"JS(
     }
   }
   const _urlOf = (el, name) => _hasAttribute(el, name) ? _H.__brwsr_link_url(el, name) : '';
+  const _decodes = new WeakMap(); // the promises of decode(), each for one source
+  const _hasImageSource = (el) => !!(_getAttribute(el, 'src') || _getAttribute(el, 'srcset')) || !!(el.parentNode && el.parentNode.localName === 'picture');
+  const _settleDecodes = _H.__brwsr_img_settled = (el, ok) => {
+    const list = _decodes.get(el), version = _H.__brwsr_img_state(el, 'version'), rest = [];
+    if (!list) return;
+    for (const d of list) {
+      if (d.version === version && ok === undefined && _hasImageSource(el)) rest.push(d);
+      else if (d.version === version && ok) d.resolve();
+      else d.reject(new G.DOMException('The source image cannot be decoded.', 'EncodingError'));
+    }
+    if (rest.length) _decodes.set(el, rest); else _decodes.delete(el);
+  };
+  const _loadImage = _H.__brwsr_img_start = (el, url) => {
+    const gen = (el._brwsr_img_gen = (el._brwsr_img_gen || 0) + 1);
+    _settleDecodes(el);
+    const res = _H.__brwsr_load_img(el, url);
+    if (Array.isArray(res) && res[1] === -1) return; // on its way: notify_image_loaded() completes it
+    const ok = Array.isArray(res) && !!res[0];
+    _H.__brwsr_img_state(el, 'settle');
+    Promise.resolve().then(() => {
+      if (el._brwsr_img_gen !== gen) return;
+      _settleDecodes(el, ok);
+      try { el.dispatchEvent(_own('Event', ok ? 'load' : 'error')); } catch (_) {}
+    });
+  };
   class HTMLImageElement extends HTMLElement {
     get src() { return _urlOf(this, 'src'); }
     set src(v) {
       const s = (v === null || v === undefined) ? '' : String(v);
       _setAttribute(this, 'src', s);
-      const gen = (this._brwsr_img_gen = (this._brwsr_img_gen || 0) + 1);
-      if (!s) {
-        this._brwsr_img_complete = false;
-        this._brwsr_img_w = 0;
-        this._brwsr_img_h = 0;
-        return;
-      }
-      // The browser selects the source and tells when it is there
-      if (this.isConnected && (this.hasAttribute('srcset') || (this.parentNode && this.parentNode.localName === 'picture'))) {
-        this._brwsr_img_complete = false;
-        this._brwsr_img_w = this._brwsr_img_h = 0;
-        return;
-      }
-      let ok = false;
-      let w = 0, h = 0;
-      if (typeof _H.__brwsr_load_img === 'function') {
-        const res = _H.__brwsr_load_img(this, s);
-        if (Array.isArray(res)) {
-          if (res[1] === -1) {
-            // Remote image fetch queued asynchronously; notify_image_loaded will complete it.
-            this._brwsr_img_complete = false;
-            this._brwsr_img_w = 0;
-            this._brwsr_img_h = 0;
-            return;
-          }
-          ok = !!res[0];
-          w = (res[1] | 0) || 0;
-          h = (res[2] | 0) || 0;
-        }
-      }
-      this._brwsr_img_complete = true;
-      this._brwsr_img_w = ok ? w : 0;
-      this._brwsr_img_h = ok ? h : 0;
-      const self = this;
-      Promise.resolve().then(() => {
-        if (self._brwsr_img_gen !== gen) return;
-        try { self.dispatchEvent(_own('Event', ok ? 'load' : 'error')); } catch (_) {}
-      });
+      _H.__brwsr_img_state(this, 'restart'); // also with the same address
+      // With these the browser selects the source and tells when it is there
+      if (_hasAttribute(this, 'srcset') || (this.parentNode && this.parentNode.localName === 'picture')) _settleDecodes(this);
+      else _loadImage(this, s);
     }
     get complete() {
-      if (this._brwsr_img_complete) return true;
-      if (typeof _H.__brwsr_img_dims === 'function' && _H.__brwsr_img_dims(this)) return true;
-      return !_hasAttribute(this, 'src') || _getAttribute(this, 'src') === '';
+      return (!_getAttribute(this, 'src') && !_getAttribute(this, 'srcset')) || _H.__brwsr_img_state(this, 'settled');
     }
     get naturalWidth() {
-      if (this._brwsr_img_w) return this._brwsr_img_w;
-      if (typeof _H.__brwsr_img_dims === 'function') {
-        const d = _H.__brwsr_img_dims(this);
-        if (d) return d[0] | 0;
-      }
-      return 0;
+      const d = _H.__brwsr_img_dims(this);
+      return d ? d[0] | 0 : 0;
     }
     get naturalHeight() {
-      if (this._brwsr_img_h) return this._brwsr_img_h;
-      if (typeof _H.__brwsr_img_dims === 'function') {
-        const d = _H.__brwsr_img_dims(this);
-        if (d) return d[1] | 0;
-      }
-      return 0;
+      const d = _H.__brwsr_img_dims(this);
+      return d ? d[1] | 0 : 0;
     }
     get currentSrc() { return _urlOf(this, 'src'); }
-    decode() { return Promise.resolve(); }
+    decode() {
+      return new Promise((resolve, reject) => {
+        const list = _decodes.get(this) || [], settled = _H.__brwsr_img_state(this, 'settled');
+        _decodes.set(this, [...list, { version: _H.__brwsr_img_state(this, 'await'), resolve, reject }]);
+        if (settled || !_hasImageSource(this)) _settleDecodes(this, settled && this.naturalWidth > 0);
+      });
+    }
   }
   // A control can have the name of any member of its form, so these are not read from the form here
   const _listedControls = (form) => [..._H.__brwsr_form_controls(form)].filter((el) => el.localName !== 'img' && !(el.localName === 'input' && /^image$/i.test(el.getAttribute('type') || '')));
@@ -8644,16 +8696,7 @@ R"JS(
     }
     _faceUpdate(el);
   }
-  function _reportCeError(e) {
-    try {
-      if (typeof G.ErrorEvent === 'function' && typeof G.dispatchEvent === 'function') {
-        G.dispatchEvent(_own('ErrorEvent', 'error', {
-          message: 'Uncaught ' + String(e), cancelable: true,
-          error: e
-        }));
-      }
-    } catch (_) {}
-  }
+  function _reportCeError(e) { _H.__brwsr_report(e); }
   // HTML5 §8.1.7.3.6 reportError(e)
   _H.__brwsr_reported_errors = [];
   G.reportError = function(e) {
@@ -9628,18 +9671,6 @@ R"JS(
     }
   });
   Navigator.prototype.javaEnabled = function() { return false; };
-  Navigator.prototype.sendBeacon = function(url, _data) {
-    if (url === undefined || url === null) return false;
-    const s = String(url).trim();
-    if (!s) return false;
-    try {
-      const base = (G.document && G.document.baseURI) || _loc.href || 'http://localhost/';
-      const parsed = new G.URL(s, base);
-      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-    } catch (_) {
-      return false;
-    }
-  };
   G.navigator = Object.create(Navigator.prototype);
 
   // --- Per-iframe Window Proxy factory (for live scripted <iframe>s) ---
@@ -9779,21 +9810,6 @@ R"JS(
     _frameListeners.set(d, () => { for (const [type, list] of iListeners) for (const entry of list.slice()) own.removeEventListener(type, entry.fn, entry.capture); });
     const _capture = (opts) => !!(opts && typeof opts === "object" ? opts.capture : opts);
     const _iPassive = (k) => k === 'wheel' || k === 'mousewheel' || k === 'touchstart' || k === 'touchmove'; // by default
-    const _iPerfNowBase = () => (G.performance && G.performance.now) ? G.performance.now() : 0;
-    const _iOrigin = _iPerfNowBase();
-    const _iPerf = {
-      get timeOrigin() { return ((G.performance && G.performance.timeOrigin) || Date.now()) + _iOrigin; },
-      now() { return Math.max(0, _iPerfNowBase() - _iOrigin); },
-      mark(n, o) { return G.performance ? G.performance.mark(n, o) : undefined; },
-      measure(n, s, e) { return G.performance ? G.performance.measure(n, s, e) : undefined; },
-      getEntries() { return G.performance ? G.performance.getEntries() : []; },
-      getEntriesByName(n, t) { return G.performance ? G.performance.getEntriesByName(n, t) : []; },
-      getEntriesByType(t) { return G.performance ? G.performance.getEntriesByType(t) : []; },
-      clearMarks(n) { if (G.performance) G.performance.clearMarks(n); },
-      clearMeasures(n) { if (G.performance) G.performance.clearMeasures(n); },
-      get timing() { return G.performance ? G.performance.timing : {}; },
-      get navigation() { return G.performance ? G.performance.navigation : {}; }
-    };
     const iCe = new CustomElementRegistry(d);
     d._brwsr_ce_registry = iCe;
     const docId = _nodeId(d);
@@ -9810,7 +9826,7 @@ R"JS(
       document: d,
       location: ilocObj,
       history: iHist,
-      performance: _iPerf,
+      performance: null,
       customElements: iCe,
       setTimeout(cb, delay) {
         const args = [];
@@ -9841,7 +9857,7 @@ R"JS(
         if (typeof cb !== 'function') return 0;
         const wrapped = _job(cb);
         const hostRaf = _H.__brwsr_host_raf;
-        return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(_iPerf.now())), true);
+        return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(line.now())), true);
       },
       cancelAnimationFrame(id) { return _sys.cancelAnimationFrame(id); },
       parent: G,
@@ -9886,7 +9902,7 @@ R"JS(
         if (!ev) return true;
         const k = String(ev.type || '');
         const phase = ev.eventPhase; // 0: sent to the window itself
-        if (!phase) { _H.__brwsr_event_sent(ev); _evSet(ev, 'target', iwinProxy); }
+        if (!phase) { _H.__brwsr_event_sent(ev); _evSet(ev, 'target', ev.isTrusted && /^(load|unload|pageshow|pagehide)$/.test(k) ? d : iwinProxy); }
         _evSet(ev, 'currentTarget', iwinProxy);
         const prevCtx = _setDocument(docId);
         try {
@@ -9901,7 +9917,7 @@ R"JS(
           if (typeof onProp === 'function') {
             _evSet(ev, 'inPassive', _iPassive(k));
             const report = k === 'error' && ev instanceof G.ErrorEvent;
-            try { if ((report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev)) === report) ev.preventDefault(); } catch (_) {}
+            try { if ((report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev)) === report) ev.preventDefault(); } catch (e) { _H.__brwsr_report(e); }
           }
           const arr = iListeners.get(k);
           if (arr) {
@@ -9929,6 +9945,9 @@ R"JS(
       }
     };
     own._brwsr_own = own;
+    const line = new _Timeline(own, _clockNow());
+    _frameLines.set(own, line);
+    own.performance = _newPerformance(line);
     const child = (prop) => _windowChild(_windowNumber(iframe), prop), isIndex = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
     const replaceable = (name, get, enumerable) => Object.defineProperty(own, name, {
       get, set(value) { Object.defineProperty(own, name, { value, writable: true, enumerable, configurable: true }); }, enumerable, configurable: true });
@@ -10126,15 +10145,120 @@ R"JS(
   G.matchMedia = function matchMedia(query) { return new MediaQueryList(_mediaLists, String(query)); };
 
   // --- performance: User Timing 3, Performance Timeline and Navigation Timing 2 ---
-  const _perfNow = G.performance.now.bind(G.performance);
-  const _timeOrigin = Date.now() - _perfNow();
-  const _perfEntries = [], _perfObservers = new Set();
+  const _clockNow = G.performance.now.bind(G.performance);
+  const _timeOrigin = Date.now() - _clockNow();
   const _perfError = (name, text) => new G.DOMException(text, name);
-  const _entryValues = new WeakMap();
-  class PerformanceEntry {
-    constructor(name, entryType, startTime, duration) {
-      _entryValues.set(this, { name: String(name || ''), entryType: String(entryType || ''), startTime: Number(startTime) || 0, duration: Number(duration) || 0 });
+  const _pageSteps = ['domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
+  // What the performance object of a window shows. Times are in ms from `start` on the clock of the page; a step at 0 has not happened
+  class _Timeline {
+    constructor(win, start) {
+      this.win = win; this.start = start; this.origin = _timeOrigin + start;
+      this.entries = []; this.observers = new Set(); this.steps = {}; this.navType = 0; this.navEntry = null;
+      this.resources = 0; this.room = 250; this.waiting = []; // Resource Timing 4.4: its buffer, and what did not fit
+      for (const k of _pageSteps) this.steps[k] = 0;
     }
+    now() { return Math.max(0, _clockNow() - this.start); }
+    queue(entry) {
+      for (const obs of this.observers) if (obs._types.has(entry.entryType)) obs._record(entry);
+    }
+    add(entry) {
+      this.entries.push(entry);
+      this.queue(entry);
+      return entry;
+    }
+    navigation() {
+      if (!this.navEntry && !_H.__brwsr_worker_port) {
+        const v = { name: String(this.win.location.href), entryType: 'navigation', startTime: 0, duration: 0 };
+        for (const k of _fetchSteps) v[k] = 0; // all of it was over when the clock of the page started
+        Object.assign(v, { initiatorType: 'navigation', nextHopProtocol: '', deliveryType: '', responseStatus: 0, serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[this.navType], redirectCount: 0 }, this.steps);
+        this.entries.unshift(this.navEntry = _newEntry(PerformanceNavigationTiming, v));
+      }
+      return this.navEntry;
+    }
+    addResource(entry) {
+      this.queue(entry);
+      if (!this.waiting.length && this.resources < this.room) {
+        this.entries.push(entry);
+        this.resources++;
+      } else if (this.waiting.push(entry) === 1) _sys.setTimeout(() => this.bufferFull(), 0);
+    }
+    bufferFull() {
+      while (this.waiting.length) {
+        const before = this.waiting.length;
+        if (this.resources >= this.room) this.win.performance.dispatchEvent(_own('Event', 'resourcetimingbufferfull'));
+        while (this.waiting.length && this.resources < this.room) {
+          this.entries.push(this.waiting.shift());
+          this.resources++;
+        }
+        if (this.waiting.length >= before) this.waiting = []; // nobody made room
+      }
+    }
+    find(fits) {
+      _takeResources();
+      this.navigation();
+      return this.entries.filter(fits).sort((a, b) => a.startTime - b.startTime);
+    }
+    clear(type, name) {
+      name = name === undefined ? undefined : String(name);
+      this.entries = this.entries.filter((e) => e.entryType !== type || (name !== undefined && e.name !== name));
+    }
+    step(name) {
+      const type = _navTypes.indexOf(name);
+      if (type >= 0) {
+        this.navType = type;
+        return;
+      }
+      if (name.endsWith('paint')) return void this.add(_newEntry(PerformancePaintTiming, { name, entryType: 'paint', startTime: this.now(), duration: 0 }));
+      const entry = this.navigation(), v = _entryValues.get(entry);
+      this.steps[name] = v[name] = Math.max(this.now(), Number.MIN_VALUE);
+      if (name !== 'loadEventEnd') return;
+      v.duration = v.loadEventEnd;
+      this.queue(entry);
+    }
+  }
+  const _pageLine = new _Timeline(G, 0), _frameLines = new WeakMap(); // global object of a frame -> its timeline
+  const _serverTimings = (text) => (text.match(/(?:"(?:\\.|[^"\\])*"|[^",])+/g) || []).map((item) => {
+    const [name, ...params] = (item.match(/(?:"(?:\\.|[^"\\])*"|[^";])+/g) || ['']).map((s) => s.trim());
+    const v = { name, duration: 0, description: '' }, seen = new Set();
+    for (const param of params) {
+      const [, key, value] = /^([^=]*)=?(.*)$/s.exec(param), k = key.trim().toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const plain = value.trim().replace(/^"(.*)"$/s, '$1').replace(/\\(.)/gs, '$1');
+      if (k === 'dur') v.duration = Number(plain) || 0;
+      else if (k === 'desc') v.description = plain;
+    }
+    return _newEntry(PerformanceServerTiming, v);
+  }).filter((t) => t.name);
+  // The requests that ended, each for the window that made it
+  const _takeResources = _H.__brwsr_take_resources = () => {
+    for (const [iframe, name, initiatorType, nextHopProtocol, timings, start, end, ...rest] of _H.__brwsr_resources() || []) {
+      const frame = iframe && _iframeState.get(iframe), line = frame ? _frameLines.get(frame.own) : iframe ? null : _pageLine;
+      if (!line) continue;
+      const at = (t) => t && Math.max(0, t - line.start), [cached] = rest.splice(-1);
+      const v = { name, entryType: 'resource', startTime: at(start), duration: Math.max(0, end - start), initiatorType, nextHopProtocol, deliveryType: cached ? 'cache' : '', workerStart: 0 };
+      ['redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'secureConnectionStart', 'connectEnd', 'requestStart', 'responseStart'].forEach((k, i) => { v[k] = at(rest[i]); });
+      ['transferSize', 'encodedBodySize', 'decodedBodySize', 'responseStatus'].forEach((k, i) => { v[k] = rest[10 + i]; });
+      v.responseEnd = at(end);
+      v.serverTiming = Object.freeze(_serverTimings(timings));
+      line.addResource(_newEntry(PerformanceResourceTiming, v));
+    }
+  };
+  const _lineHere = () => _frameLines.get(_H.__brwsr_frame_global()) || _pageLine;
+  const _lineOf = (o) => {
+    const line = o._line;
+    if (!line) throw new TypeError('Illegal invocation');
+    return line;
+  };
+
+  const _entryValues = new WeakMap(), _makesEntry = {};
+  const _newEntry = (C, values) => {
+    const entry = new C(_makesEntry);
+    _entryValues.set(entry, values);
+    return entry;
+  };
+  class PerformanceEntry {
+    constructor(key) { if (key !== _makesEntry) throw new TypeError('Illegal constructor'); }
     toJSON() { return Object.assign({}, _entryValues.get(this)); }
   }
   const _entryProps = (C, names) => {
@@ -10144,51 +10268,52 @@ R"JS(
     });
   };
   _entryProps(PerformanceEntry, ['name', 'entryType', 'startTime', 'duration']);
-  // When a step of the load happened, in ms from the time origin; 0: not yet
-  const _pageSteps = { domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0, loadEventStart: 0, loadEventEnd: 0 };
   const _beforePage = ['fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd'];
   const _navTypes = ['navigate', 'reload', 'back_forward'];
-  let _navType = 0;
   class PerformanceTiming {
     toJSON() { const o = {}; for (const k in this) if (k !== 'toJSON') o[k] = this[k]; return o; }
   }
-  const _atStep = (name, get) => Object.defineProperty(PerformanceTiming.prototype, name, { get, enumerable: true, configurable: true });
-  const _navStart = Math.floor(_timeOrigin);
-  for (const k of ['navigationStart', ..._beforePage, 'domLoading']) _atStep(k, () => _navStart);
+  const _atStep = (name, get) => Object.defineProperty(PerformanceTiming.prototype, name, { get() { return get(_lineOf(this)); }, enumerable: true, configurable: true });
+  for (const k of ['navigationStart', ..._beforePage, 'domLoading']) _atStep(k, (line) => Math.floor(line.origin));
   for (const k of ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'secureConnectionStart']) _atStep(k, () => 0);
-  for (const k in _pageSteps) _atStep(k, () => _pageSteps[k] && Math.floor(_timeOrigin + _pageSteps[k]));
+  for (const k of _pageSteps) _atStep(k, (line) => line.steps[k] && Math.floor(line.origin + line.steps[k]));
   class PerformanceNavigation {
-    get type() { return _navType; }
+    get type() { return _lineOf(this).navType; }
     get redirectCount() { return 0; }
-    toJSON() { return { type: _navType, redirectCount: 0 }; }
+    toJSON() { return { type: this.type, redirectCount: 0 }; }
   }
   Object.assign(PerformanceNavigation, { TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 });
+  const _isStep = (name) => !_H.__brwsr_worker_port && name in PerformanceTiming.prototype && name !== 'toJSON' && name !== 'constructor';
 
   // A mark by its name, a step of PerformanceTiming, or a time
-  const _markTime = (mark) => {
+  const _markTime = (line, mark) => {
     if (typeof mark !== 'string') {
       const t = Number(mark);
       if (!isFinite(t)) throw new TypeError('The time is not a finite number.');
       if (t < 0) throw new TypeError("'" + t + "' is a negative time.");
       return t;
     }
-    if (!_H.__brwsr_worker_port && mark in PerformanceTiming.prototype && mark !== 'toJSON' && mark !== 'constructor') {
+    if (_isStep(mark)) {
       if (mark === 'navigationStart') return 0;
-      const t = _perfTiming[mark];
+      const t = line.win.performance.timing[mark];
       if (!t) throw _perfError('InvalidAccessError', "'" + mark + "' has not happened yet.");
-      return t - _navStart;
+      return t - Math.floor(line.origin);
     }
-    for (let i = _perfEntries.length - 1; i >= 0; i--) if (_perfEntries[i].entryType === 'mark' && _perfEntries[i].name === mark) return _perfEntries[i].startTime;
+    for (let i = line.entries.length - 1; i >= 0; i--) if (line.entries[i].entryType === 'mark' && line.entries[i].name === mark) return line.entries[i].startTime;
     throw _perfError('SyntaxError', "The mark '" + mark + "' does not exist.");
   };
   const _detail = (o) => o && o.detail !== undefined && o.detail !== null ? G.structuredClone(o.detail) : null;
+  const _markValues = (line, args) => {
+    if (args.length === 0) throw new TypeError('1 argument required, but only 0 present.');
+    const name = String(args[0]), options = args[1];
+    if (_isStep(name)) throw _perfError('SyntaxError', "'" + name + "' is a name of PerformanceTiming.");
+    const time = options ? options.startTime : undefined;
+    return { name, entryType: 'mark', startTime: time !== undefined ? _markTime(line, Number(time)) : line.now(), duration: 0, detail: _detail(options) };
+  };
   class PerformanceMark extends PerformanceEntry {
     constructor(name, options) {
-      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
-      name = String(name);
-      if (!_H.__brwsr_worker_port && name in PerformanceTiming.prototype && name !== 'toJSON' && name !== 'constructor') throw _perfError('SyntaxError', "'" + name + "' is a name of PerformanceTiming.");
-      super(name, 'mark', options && options.startTime !== undefined ? _markTime(Number(options.startTime)) : _perfNow(), 0);
-      _entryValues.get(this).detail = _detail(options);
+      super(_makesEntry);
+      if (name !== _makesEntry) _entryValues.set(this, _markValues(_lineHere(), arguments));
     }
   }
   class PerformanceMeasure extends PerformanceEntry {}
@@ -10196,63 +10321,44 @@ R"JS(
   _entryProps(PerformanceMeasure, ['detail']);
   class PerformancePaintTiming extends PerformanceEntry {}
   class PerformanceResourceTiming extends PerformanceEntry {}
-  class PerformanceNavigationTiming extends PerformanceResourceTiming {
-    constructor() {
-      super(G.location ? String(G.location.href) : '', 'navigation', 0, 0);
-      const v = _entryValues.get(this);
-      for (const k of _fetchSteps) v[k] = 0; // all of it was over when the clock of the page started
-      Object.assign(v, { initiatorType: 'navigation', nextHopProtocol: '', serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[_navType], redirectCount: 0 }, _pageSteps);
-    }
-  }
+  class PerformanceNavigationTiming extends PerformanceResourceTiming {}
   const _fetchSteps = ['workerStart', 'redirectStart', 'redirectEnd', 'secureConnectionStart', ..._beforePage, 'transferSize', 'encodedBodySize', 'decodedBodySize'];
-  _entryProps(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'serverTiming', ..._fetchSteps]);
-  _entryProps(PerformanceNavigationTiming, ['unloadEventStart', 'unloadEventEnd', 'type', 'redirectCount', ...Object.keys(_pageSteps)]);
-  const _queueEntry = (entry) => {
-    for (const obs of _perfObservers) if (obs._types.has(entry.entryType)) obs._record(entry);
+  _entryProps(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'deliveryType', 'responseStatus', 'serverTiming', ..._fetchSteps]);
+  class PerformanceServerTiming {
+    constructor(key) { if (key !== _makesEntry) throw new TypeError('Illegal constructor'); }
+    toJSON() { return Object.assign({}, _entryValues.get(this)); }
+  }
+  _entryProps(PerformanceServerTiming, ['name', 'duration', 'description']);
+  _entryProps(PerformanceNavigationTiming, ['unloadEventStart', 'unloadEventEnd', 'type', 'redirectCount', ..._pageSteps]);
+  // HTML "unload a document"
+  const _leave = (doc, tell) => {
+    tell(_own('PageTransitionEvent', 'pagehide', { bubbles: true, cancelable: true }));
+    doc._left = true; // until its scripts are done
+    _H.__brwsr_dispatch.call(doc, _own('Event', 'visibilitychange', { bubbles: true }));
+    tell(_own('Event', 'unload'));
+    doc._left = false; // a frame that comes back within the same script keeps its document
   };
-  const _addEntry = (entry) => {
-    _perfEntries.push(entry);
-    _queueEntry(entry);
-    return entry;
-  };
-  let _navEntry = null;
-  const _navigation = () => {
-    if (!_navEntry && !_H.__brwsr_worker_port) _perfEntries.unshift(_navEntry = new PerformanceNavigationTiming());
-    return _navEntry;
-  };
-  _H.__brwsr_page_step = function(name) {
-    const type = _navTypes.indexOf(name);
-    if (type >= 0) {
-      _navType = type;
+  _H.__brwsr_page_step = (name, iframe) => {
+    const frame = iframe && _iframeState.get(iframe);
+    if (name === 'leave') {
+      if (!iframe) _leave(G.document, (e) => _H.__brwsr_dispatch.call(G, e));
+      else if (frame) _leave(frame.doc, (e) => frame.win.dispatchEvent(e));
       return;
     }
-    if (name.endsWith('paint')) return void _addEntry(new PerformancePaintTiming(name, 'paint', _perfNow(), 0));
-    const entry = _navigation(), v = _entryValues.get(entry);
-    _pageSteps[name] = v[name] = Math.max(_perfNow(), Number.MIN_VALUE);
-    if (name !== 'loadEventEnd') return;
-    v.duration = v.loadEventEnd;
-    _queueEntry(entry);
-  };
-  const _timeline = (fits) => {
-    _navigation();
-    return _perfEntries.filter(fits).sort((a, b) => a.startTime - b.startTime);
-  };
-  const _clearEntries = (type, name) => {
-    name = name === undefined ? undefined : String(name);
-    const keep = _perfEntries.filter((e) => e.entryType !== type || (name !== undefined && e.name !== name));
-    _perfEntries.length = 0;
-    for (const e of keep) _perfEntries.push(e);
+    if (!iframe) _pageLine.step(name);
+    else if (frame) _frameLines.get(frame.own).step(name);
   };
   class Performance extends G.EventTarget {
-    getEntries() { return _timeline(() => true); }
-    getEntriesByType(t) { t = String(t); return _timeline((e) => e.entryType === t); }
-    getEntriesByName(n, t) { n = String(n); return _timeline((e) => e.name === n && (t === undefined || e.entryType === String(t))); }
+    getEntries() { return _lineOf(this).find(() => true); }
+    getEntriesByType(t) { t = String(t); return _lineOf(this).find((e) => e.entryType === t); }
+    getEntriesByName(n, t) { n = String(n); return _lineOf(this).find((e) => e.name === n && (t === undefined || e.entryType === String(t))); }
     mark(name, options) {
-      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
-      return _addEntry(new PerformanceMark(name, options));
+      const line = _lineOf(this);
+      return line.add(_newEntry(PerformanceMark, _markValues(line, arguments)));
     }
     measure(name, start, end) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
+      const line = _lineOf(this), time = (mark) => _markTime(line, mark);
       const o = start !== null && typeof start === 'object' ? start : null, has = (k) => o && o[k] !== undefined;
       const options = has('start') || has('end') || has('duration') || has('detail');
       if (options) {
@@ -10260,26 +10366,38 @@ R"JS(
         if (!has('start') && !has('end')) throw new TypeError('A start or an end is needed.');
         if (has('start') && has('end') && has('duration')) throw new TypeError('A start, an end and a duration do not go together.');
       }
-      const to = end !== undefined ? _markTime(end) : options && has('end') ? _markTime(o.end)
-        : options && has('start') && has('duration') ? _markTime(o.start) + _markTime(Number(o.duration)) : _perfNow();
-      const from = options ? (has('start') ? _markTime(o.start) : has('duration') ? to - _markTime(Number(o.duration)) : 0)
-        : start !== undefined && start !== null && !o ? _markTime(start) : 0;
-      const entry = new PerformanceMeasure(name, 'measure', from, to - from);
-      _entryValues.get(entry).detail = options ? _detail(o) : null;
-      return _addEntry(entry);
+      const to = end !== undefined ? time(end) : options && has('end') ? time(o.end)
+        : options && has('start') && has('duration') ? time(o.start) + time(Number(o.duration)) : line.now();
+      const from = options ? (has('start') ? time(o.start) : has('duration') ? to - time(Number(o.duration)) : 0)
+        : start !== undefined && start !== null && !o ? time(start) : 0;
+      return line.add(_newEntry(PerformanceMeasure, { name: String(name), entryType: 'measure', startTime: from, duration: to - from, detail: options ? _detail(o) : null }));
     }
-    clearMarks(name) { _clearEntries('mark', name); }
-    clearMeasures(name) { _clearEntries('measure', name); }
-    setResourceTimingBufferSize() {}
-    clearResourceTimings() {}
-    get timeOrigin() { return _timeOrigin; }
-    now() { return _perfNow(); }
-    toJSON() { return _H.__brwsr_worker_port ? { timeOrigin: _timeOrigin } : { timeOrigin: _timeOrigin, timing: _perfTiming.toJSON(), navigation: _perfNavigation.toJSON() }; }
+    clearMarks(name) { _lineOf(this).clear('mark', name); }
+    clearMeasures(name) { _lineOf(this).clear('measure', name); }
+    setResourceTimingBufferSize(size) {
+      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
+      _lineOf(this).room = size >>> 0;
+    }
+    clearResourceTimings() {
+      const line = _lineOf(this);
+      _takeResources();
+      line.clear('resource');
+      line.resources = 0;
+    }
+    get timeOrigin() { return _lineOf(this).origin; }
+    now() { return this === _perf ? _clockNow() : _lineOf(this).now(); }
+    toJSON() { return _H.__brwsr_worker_port ? { timeOrigin: this.timeOrigin } : { timeOrigin: this.timeOrigin, timing: this.timing.toJSON(), navigation: this.navigation.toJSON() }; }
   }
-  const _perfTiming = new PerformanceTiming(), _perfNavigation = new PerformanceNavigation();
-  const _perf = Object.create(Performance.prototype);
-  if (!_H.__brwsr_worker_port) for (const [name, value] of [['timing', _perfTiming], ['navigation', _perfNavigation]])
-    Object.defineProperty(Performance.prototype, name, { get() { return value; }, enumerable: true, configurable: true });
+  _handlerAttributes(Performance.prototype, ['resourcetimingbufferfull']);
+  const _newPerformance = (line) => {
+    const make = (C) => { const o = Object.create(C.prototype); o._line = line; return o; };
+    const perf = make(Performance);
+    perf._timing = make(PerformanceTiming); perf._navigation = make(PerformanceNavigation);
+    return perf;
+  };
+  if (!_H.__brwsr_worker_port) for (const [name, get] of [['timing', function() { _lineOf(this); return this._timing; }], ['navigation', function() { _lineOf(this); return this._navigation; }]])
+    Object.defineProperty(Performance.prototype, name, { get, enumerable: true, configurable: true });
+  const _perf = _newPerformance(_pageLine);
   class PerformanceObserverEntryList {
     #entries;
     constructor(entries) { this.#entries = entries; }
@@ -10287,7 +10405,7 @@ R"JS(
     getEntriesByType(t) { return this.#entries.filter((e) => e.entryType === String(t)); }
     getEntriesByName(n, t) { return this.#entries.filter((e) => e.name === String(n) && (t === undefined || e.entryType === String(t))); }
   }
-  const _observable = Object.freeze(['mark', 'measure', ...(_H.__brwsr_worker_port ? [] : ['navigation', 'paint'])]);
+  const _observable = Object.freeze(['mark', 'measure', ...(_H.__brwsr_worker_port ? [] : ['navigation', 'paint', 'resource'])]);
   class PerformanceObserver {
     #cb;
     #records = [];
@@ -10297,6 +10415,7 @@ R"JS(
       if (typeof cb !== 'function') throw new TypeError('PerformanceObserver needs a callback function');
       this.#cb = _bindContext(cb);
       this._types = new Set();
+      this._line = _lineHere();
     }
     static get supportedEntryTypes() { return _observable; }
     _record(entry) {
@@ -10320,17 +10439,18 @@ R"JS(
       if (types.length === 0) return;
       if (many) this._types = new Set(types);
       else this._types.add(types[0]);
-      _perfObservers.add(this);
-      if (one && o.buffered) for (const e of _timeline((e) => e.entryType === types[0] && (e !== _navEntry || e.loadEventEnd > 0))) this._record(e);
+      const line = this._line;
+      line.observers.add(this);
+      if (one && o.buffered) for (const e of line.find((e) => e.entryType === types[0] && (e !== line.navEntry || e.loadEventEnd > 0))) this._record(e);
     }
     disconnect() {
-      _perfObservers.delete(this);
+      this._line.observers.delete(this);
       this._types.clear();
       this.#records = [];
     }
     takeRecords() { return this.#records.splice(0); }
   }
-  Object.assign(G, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformancePaintTiming, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceTiming, PerformanceNavigation,
+  Object.assign(G, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformancePaintTiming, PerformanceResourceTiming, PerformanceServerTiming, PerformanceNavigationTiming, PerformanceTiming, PerformanceNavigation,
     PerformanceObserverEntryList, PerformanceObserver, Performance, performance: _perf });
 
   // Materialize & bind Web platform globals onto window/globalThis
@@ -11921,6 +12041,22 @@ R"JS(
     });
   };
 
+  // Beacon 3.1: the server gets it also if the page goes away. All that are on their way have 64 KiB together
+  let _beaconBytes = 0;
+  if (!_H.__brwsr_worker_port) G.Navigator.prototype.sendBeacon = function sendBeacon(url, data = null) {
+    if (arguments.length === 0) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present.");
+    let to;
+    try { to = new URL(String(url), _apiBase()); } catch (_) { throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': The URL argument is ill-formed or unsupported."); }
+    if (!/^https?:$/.test(to.protocol)) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).");
+    if (_isStream(data)) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': sendBeacon cannot have a ReadableStream body.");
+    const hdrs = [], text = _serializeBody(data, hdrs), body = typeof text === 'string' ? _H.__brwsr_utf8_to_bytes(text) : text, size = body.length;
+    if (_beaconBytes + size > 65536) return false;
+    _beaconBytes += size;
+    const simple = hdrs.every(([, type]) => /^\s*(?:application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)\s*(?:;|$)/i.test(type));
+    _startRequest('POST', to.href, hdrs, body, { mode: simple ? 'no-cors' : 'cors', credentials: 'include', keepalive: true, initiator: 'beacon' }, () => { _beaconBytes -= size; });
+    return true;
+  };
+
   const _dispatch = _H.__brwsr_dispatch;
   class XMLHttpRequestEventTarget extends G.EventTarget {}
   _handlerAttributes(XMLHttpRequestEventTarget.prototype, ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend']);
@@ -12113,7 +12249,7 @@ R"JS(
         if (!stale()) this.#fire('load', size, total);
         if (!stale()) this.#fire('loadend', size, total);
       };
-      const opts = { credentials: x.credentials ? 'include' : 'same-origin' };
+      const opts = { credentials: x.credentials ? 'include' : 'same-origin', initiator: 'xmlhttprequest' };
       if (!x.async) {
         const r = local();
         finish(r !== undefined ? r : _H.__brwsr_fetch(x.method, url, headers, data, opts));
@@ -12331,8 +12467,8 @@ R"JS(
       },
       URL: _docConstant('URL', (d) => d === doc ? locationObj.href : d._frameLocation ? d._frameLocation.href : d._url || 'about:blank'),
       documentURI: _docConstant('URL', (d) => d === doc ? locationObj.href : d._frameLocation ? d._frameLocation.href : d._url || 'about:blank'),
-      visibilityState: { get() { return this._defaultView ? 'visible' : 'hidden'; }, enumerable: true, configurable: true },
-      hidden: { get() { return !this._defaultView; }, enumerable: true, configurable: true },
+      visibilityState: { get() { return this.hidden ? 'hidden' : 'visible'; }, enumerable: true, configurable: true },
+      hidden: { get() { return !this._defaultView || !!this._left; }, enumerable: true, configurable: true },
       baseURI: {
         get() {
           try {
@@ -13710,7 +13846,13 @@ constexpr const char* kLazyCanvas2D = R"JS(
   G.ImageData = ImageData;
   _H.__brwsr_cloneable(ImageData, ['width', 'height', 'data', 'colorSpace'].map((n) => _hidden + n));
 
-  class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
+  class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {
+    constructor(canvas, node) {
+      super(node);
+      this._offscreen = canvas;
+    }
+    get canvas() { return this._offscreen; }
+  }
   class OffscreenCanvas extends G.EventTarget {
     constructor(w, h) {
       super();
@@ -13741,7 +13883,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
       if (t === '2d') {
         if (this._brwsr_ctx_type && this._brwsr_ctx_type !== '2d') return null;
         if (!this._brwsr_ctx2d) {
-          this._brwsr_ctx2d = new OffscreenCanvasRenderingContext2D(target);
+          this._brwsr_ctx2d = new OffscreenCanvasRenderingContext2D(this, target);
           this._brwsr_ctx_type = '2d';
         }
         return this._brwsr_ctx2d;
@@ -18163,6 +18305,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
 [[gnu::noinline]] JSVal eval_wrapped_module(DomBridge* b, std::string_view src, const std::string& resolved_url,
                                             bool cache_in_map, JSVal* out_eval_ret, JSVal own) {
     JSRuntime* rt = b->rt;
+    const SourceStart start = next_start(b, resolved_url);
     JSVal roots[8] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, own};
     GcFrame gf{rt->gcTop, roots, 8};
     rt->gcTop = &gf;
@@ -18198,7 +18341,9 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
     roots[4] = fromPtr(TAG_FUNC, mod_esm_cl);
 
     std::string prev_parse_file = rt->currentParseFile;
-    rt->currentParseFile = resolved_url;
+    rt->currentParseFile = start.file;
+    const u32 outer_referrer = std::exchange(rt->compileReferrer, rt->internProp(resolved_url));
+    volatile bool parsing = true;
 
     ErrFrame ef;
     rt->pushErrFrame(ef);
@@ -18270,7 +18415,10 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
         Compiler comp(*rt);
         JSProto* p = comp.compileProgram(prog, true);
         rt->compileScope = outer_scope;
+        rt->compileReferrer = outer_referrer;
         rt->currentParseFile = prev_parse_file;
+        place_source(*rt, p->sourceBuf, prefix.size(), start.place);
+        parsing = false;
         JSClosure* cl = rt->newClosure(p);
         roots[3] = fromPtr(TAG_FUNC, cl);
         JSVal fn = rt->runFunc(cl, isTag(roots[7], TAG_OBJ) ? roots[7] : rt->globalThisVal, nullptr, 0); // `this` is where its names are
@@ -18295,6 +18443,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
     } else {
         rt->errTop = ef.prev;
         rt->currentParseFile = prev_parse_file;
+        if (parsing) place_syntax_error(*rt, 2, start.place);
         roots[3] = rt->thrownVal;
         if (cache_in_map && b->module_cache && isTag(roots[1], TAG_OBJ)) {
             JSObject* mobj = asPtr<JSObject>(roots[1]);
@@ -18597,6 +18746,7 @@ JSVal remove_child(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
     Node* parent = this_node(r, th);
     Node* child = node_arg(r, a, argc, 0);
     auto* br = get_bridge(r);
+    if (child && child->parent == parent) leave_frames(br, child);
     if (!child || child->parent != parent)
         r->throwVal(makeDomError(r, "NotFoundError", "The node to be removed is not a child of this node"));
     Node* enc_sr = slot_shadow_root(parent, child);
@@ -18839,6 +18989,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             if (!br || !n0 || n0->type == NodeType::DocumentType || argc == 0) return JS_UNDEF;
             const uint32_t nid = n0->id;
             std::string text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
+            leave_frames(br, find_node(br, nid), false);
             Node* n = find_node(br, nid);
             if (!n || !br->doc) return JS_UNDEF;
             if (n->type == NodeType::Text || n->type == NodeType::Comment)
@@ -18860,6 +19011,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             if (!br || !n0 || argc == 0) return JS_UNDEF;
             const uint32_t nid = n0->id;
             std::string text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
+            leave_frames(br, find_node(br, nid), false);
             Node* n = find_node(br, nid);
             if (!n || !br->doc) return JS_UNDEF;
             if (n->type == NodeType::Text || n->type == NodeType::Comment)
@@ -18883,6 +19035,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             const uint32_t host_nid = n0->id;
             // Convert JS argument FIRST (toString() may mutate/destroy the DOM re-entrantly)
             const std::string html = r->toString(a[0]);
+            leave_frames(br, find_node(br, host_nid), false);
             Node* n = find_node(br, host_nid);
             if (!n || !br->doc) return JS_UNDEF;
             Document* target_doc = n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc;
@@ -18967,6 +19120,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             const uint32_t nid = n0->id;
             // Convert JS argument FIRST (toString() may re-entrantly mutate/destroy the DOM)
             const std::string html = r->toString(a[0]);
+            leave_frames(br, find_node(br, nid));
             Node* n = find_node(br, nid);
             if (!n || !n->parent || !br->doc) return JS_UNDEF;
             Node* parent = n->parent;
@@ -19519,6 +19673,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (!old) r->throwVal(makeDomError(r, "NotFoundError", "The node to be replaced is not a child of this node"));
         check_insertion(r, parent, nw, old, old);
         if (nw == old) return a[1];
+        if (leave_frames(br, old)) check_insertion(r, parent, nw, old, old);
         const uint32_t parent_id = parent->id;
         const bool track_ce = br->has_custom_elements && br->doc != nullptr;
         const bool was_frag = is_fragment(nw);
@@ -19571,6 +19726,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     rt->setObjProp(el_proto, rt->internProp("remove"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = unwrap_node(r, th);
+        if (n && n->parent) leave_frames(br, n);
         if (br && n && n->parent) {
             Node* old_parent = n->parent;
             Node* enc_sr = slot_shadow_root(old_parent, n);
@@ -19799,7 +19955,7 @@ JSVal start_timer(JSRuntime* rt, const JSVal* a, u32 argc, bool repeat) {
     tm.fn = a[0];
     GcFrame gf{rt->gcTop, &tm.fn, 1};
     rt->gcTop = &gf;
-    if (!isTag(a[0], TAG_FUNC)) {
+    if (!is_callable(a[0])) {
         tm.fn = fromPtr(TAG_STR, rt->newString(rt->toString(a[0])));
         JSClosure* run = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
             const JSVal text = r->curNativeCl->upvals[0]->val, maker = r->curNativeCl->upvals[1]->val;
@@ -19971,6 +20127,42 @@ std::string bytes_of_header(std::string_view text) {
     return out;
 }
 
+// Gives the finished requests to the runtimes of the documents that made them
+void sort_resources(const EngineState& state) {
+    if (!state.resources) return;
+    for (ResourceTiming& t : state.resources->take())
+        if (DomBridge* b = t.document ? state.bridge_of(t.document) : state.page) b->resources.push_back(std::move(t));
+}
+
+// What an entry of the timeline is made of, its times on the clock of performance.now(). 0: no such step, or not to be seen
+JSVal resource_values(JSRuntime* rt, DomBridge* b, const ResourceTiming& t) {
+    const double to_page = vmNowMs() - rt->startTimeMs - steady_ms();
+    const auto at = [&](double ms) { return fromNum(ms > 0 ? std::max(ms + to_page, std::numeric_limits<double>::min()) : 0.0); };
+    const FetchSteps& s = t.steps;
+    const double from = t.detailed ? t.fetch_start : 0.0;
+    const bool connected = from > 0 && s.connect_end > 0 && s.lookup_start >= from, secure = t.url.starts_with("https:");
+    const double request = std::max(from, s.request_start), response = std::max(request, s.response_start);
+    const uint64_t sent = !t.detailed || t.cache == CacheUse::Local ? 0 : 300 + (t.cache == CacheUse::Validated ? 0 : t.encoded_size);
+
+    JSVal roots[2] = {fromPtr(TAG_ARR, rt->newArray(0)), JS_UNDEF};
+    GcFrame gf{rt->gcTop, roots, 2};
+    rt->gcTop = &gf;
+    const auto add = [&](JSVal v) {
+        roots[1] = v;
+        rt->arrAppend(asPtr<JSArray>(roots[0]), v);
+    };
+    const auto frame = t.document == b->root_document ? b->iframe_root_to_el.end() : b->iframe_root_to_el.find(t.document);
+    add(frame != b->iframe_root_to_el.end() && frame->second ? wrap_node(b, frame->second) : JS_NULL);
+    for (const std::string& text : {t.url, t.initiator, t.detailed ? s.protocol : std::string(), t.server_timing}) add(fromPtr(TAG_STR, rt->newString(text)));
+    for (const double ms : {t.start, t.end, t.redirect_end > 0 ? t.start : 0.0, t.redirect_end, t.fetch_start,
+                            connected ? s.lookup_start : from, connected ? s.lookup_end : from, connected ? s.connect_start : from,
+                            !secure ? 0.0 : connected ? s.secure_start : from, connected ? s.connect_end : from, request, response}) add(at(ms));
+    for (const double n : {static_cast<double>(sent), static_cast<double>(t.encoded_size), static_cast<double>(t.decoded_size), static_cast<double>(t.status),
+                           t.detailed && t.cache != CacheUse::None ? 1.0 : 0.0}) add(fromNum(n));
+    rt->gcTop = gf.prev;
+    return roots[0];
+}
+
 // (method, url, headers, body, options) of the fetch hooks
 JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* a, u32 argc) {
     JsHttpRequest req;
@@ -19999,7 +20191,7 @@ JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* 
     if (argc >= 5 && isTag(a[4], TAG_OBJ)) {
         req.keepalive = isTruthy(r->getProp(a[4], r->internProp("keepalive")));
         for (auto [name, field] : {std::pair<const char*, std::string*>{"mode", &req.mode},
-                                   {"credentials", &req.credentials}, {"redirect", &req.redirect}}) {
+                                   {"credentials", &req.credentials}, {"redirect", &req.redirect}, {"initiator", &req.initiator}}) {
             JSVal v = r->getProp(a[4], r->internProp(name));
             if (isTag(v, TAG_STR)) *field = r->toString(v);
         }
@@ -23498,6 +23690,7 @@ void init_dom_bindings(DomBridge* b) {
         if (ok && br->doc) {
             if (Node* live = n_ref.get()) mark_dom_mutated(br->doc, live, false, true);
         }
+        if (Node* live = n_ref.get(); live && !ok && w >= 0) live->media_image.reset();
         JSArray* arr = r->newArray(3);
         arr->data[0] = ok ? JS_TRUE : JS_FALSE;
         arr->data[1] = fromNum(static_cast<double>(w));
@@ -23594,6 +23787,19 @@ void init_dom_bindings(DomBridge* b) {
         r->gcTop = gf.prev;
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_create_image_bitmap"));
+    set_hook(b, rt, "__brwsr_img_state", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n) return JS_UNDEF;
+        const std::string op = r->toString(a[1]);
+        if (op == "settled") return n->img_settled ? JS_TRUE : JS_FALSE;
+        if (op == "settle") n->img_settled = true;
+        if (op == "restart") ++n->img_version, n->img_settled = false;
+        if (op == "await") {
+            n->img_awaited = true;
+            if (n->connected && !n->img_settled && n->owner_doc) n->owner_doc->resources_dirty = true; // one that is not displayed is wanted now
+        }
+        return fromNum(n->img_version);
+    }, "__brwsr_img_state"));
     set_hook(b, rt, "__brwsr_img_dims", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         Node* n = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (n && n->tag == "img" && n->img_failed) {
@@ -23623,6 +23829,20 @@ void init_dom_bindings(DomBridge* b) {
         note_fetch_result(br, fail_key, ok);
         return ok ? make_http_response(r, res) : JS_NULL;
     }, "__brwsr_fetch"));
+    set_hook(b, rt, "__brwsr_resources", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        if (br && br->engine) sort_resources(*br->engine);
+        if (!br || br->resources.empty()) return JS_NULL;
+        JSVal roots[2] = {fromPtr(TAG_ARR, r->newArray(0)), JS_UNDEF};
+        GcFrame gf{r->gcTop, roots, 2};
+        r->gcTop = &gf;
+        for (const ResourceTiming& t : std::exchange(br->resources, {})) {
+            roots[1] = resource_values(r, br, t);
+            r->arrAppend(asPtr<JSArray>(roots[0]), roots[1]);
+        }
+        r->gcTop = gf.prev;
+        return roots[0];
+    }, "__brwsr_resources"));
     // Same arguments and done(response or null), called from a later tick. Returns a handle, 0 if refused, null without a transport.
     set_hook(b, rt, "__brwsr_fetch_start", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -23667,7 +23887,7 @@ void init_dom_bindings(DomBridge* b) {
 
     // The function in the context of the caller, whoever calls it later
     set_hook(b, rt, "__brwsr_bind_context", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        return argc > 0 && isTag(a[0], TAG_FUNC) ? bind_context(r, a[0]) : JS_UNDEF;
+        return argc > 0 && is_callable(a[0]) ? bind_context(r, a[0]) : JS_UNDEF;
     }, "__brwsr_bind_context"));
 
     // Enters the context of a document (its root node id, undefined = the page) and returns the previous one
@@ -23699,7 +23919,7 @@ void init_dom_bindings(DomBridge* b) {
 
     set_hook(b, rt, "__brwsr_request_frame", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || argc == 0 || !isTag(a[0], TAG_FUNC)) return fromNum(0.0);
+        if (!br || argc == 0 || !is_callable(a[0])) return fromNum(0.0);
         const uint32_t id = br->next_frame_id++;
         br->frame_callbacks.push_back({id, a[0], r->alsContext, 0});
         return fromNum(static_cast<double>(id));
@@ -23975,7 +24195,17 @@ void init_dom_bindings(DomBridge* b) {
 
     // (something is observed, and has to be looked at in the next frame)
     set_hook(b, rt, "__brwsr_report", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        report_uncaught_error(*r, argc ? a[0] : JS_UNDEF);
+        const JSVal error = argc ? a[0] : JS_UNDEF;
+        std::string file;
+        u32 line, column;
+        if (!r->errorPlace(error, file, line, column)) { // then it counts as thrown where this was called
+            r->thrownVal = error;
+            r->throwPlace = {};
+            const auto frames = r->framesNow(SIZE_MAX);
+            const auto f = std::find_if(frames.begin(), frames.end(), [](const auto& at) { return at.proto && !at.proto->isHostScript; });
+            if (f != frames.end()) r->throwPlace.proto = f->proto, r->throwPlace.off = f->off;
+        }
+        report_uncaught_error(*r, error);
         return JS_UNDEF;
     }, "__brwsr_report"));
     set_hook(b, rt, "__brwsr_observing", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -25229,6 +25459,7 @@ struct JsEngine::Impl {
     JsEngine::FocusHandler  focus_handler;
     JsEngine::SubmitHandler submit_handler;
     JsEngine::InvalidHandler invalid_handler;
+    JsEngine::LeaveHandler leave_handler;
     PointerCaptures pointers;
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::FrameNavigateHandler frame_navigate_handler;
@@ -25620,6 +25851,7 @@ void JsEngine::set_focus_handler(FocusHandler fn) {
     _impl->focus_handler = std::move(fn);
 }
 
+void JsEngine::set_leave_handler(LeaveHandler fn) { _impl->leave_handler = std::move(fn); }
 void JsEngine::set_invalid_handler(InvalidHandler fn) { _impl->invalid_handler = std::move(fn); }
 
 void JsEngine::set_submit_handler(SubmitHandler fn) {
@@ -25853,36 +26085,6 @@ void JsEngine::set_image_loader_handler(ImageLoaderHandler fn) {
     _impl->image_loader = std::move(fn);
 }
 
-void JsEngine::notify_image_loaded(uint32_t node_id, std::string_view expected_src, std::shared_ptr<Image> img, bool ok) {
-    if (node_id == 0) return;
-    DomBridge* b = nullptr;
-    Node* n = nullptr;
-    _impl->runtimes.each([&](RuntimeState& st) {
-        if (n || st.bridge.detached || !st.bridge.rt) return;
-        if (Node* found = find_node(&st.bridge, node_id)) {
-            b = &st.bridge;
-            n = found;
-        }
-    });
-    if (!b || !b->rt || !n || !n->is_element()) return;
-    if (!expected_src.empty() && n->attr("src") != expected_src) return;
-    if (ok && img) n->media_image = img;
-    auto it = b->node_wrappers.find(n->id);
-    if (it != b->node_wrappers.end() && it->second) {
-        JSRuntime* r = b->rt;
-        JSObject* o = it->second;
-        JSVal ov = fromPtr(TAG_OBJ, o);
-        GcFrame gf{r->gcTop, &ov, 1};
-        r->gcTop = &gf;
-        r->setObjProp(o, hidden_prop(*r, "brwsr_img_complete"), JS_TRUE);
-        const double density = n->img_density > 0.0f ? static_cast<double>(n->img_density) : 1.0;
-        r->setObjProp(o, hidden_prop(*r, "brwsr_img_w"), fromNum(ok && img ? std::round(img->width / density) : 0.0));
-        r->setObjProp(o, hidden_prop(*r, "brwsr_img_h"), fromNum(ok && img ? std::round(img->height / density) : 0.0));
-        r->gcTop = gf.prev;
-    }
-    dispatch_event(n, ok ? "load" : "error");
-}
-
 bool JsEngine::awaits_event(const Node* node, std::string_view type) const {
     const auto state = _impl->of(node);
     if (!state || !state->rt || !node) return false;
@@ -25895,7 +26097,7 @@ bool JsEngine::awaits_event(const Node* node, std::string_view type) const {
     if (node->has_attr("on" + std::string(type)) || listens(node->id, true) || listens(kDocNodeId, false)) return true;
     if (const auto it = b.node_wrappers.find(node->id); it != b.node_wrappers.end() && it->second) {
         const JSVal handler = b.rt->getProp(fromPtr(TAG_OBJ, it->second), hidden_prop(*b.rt, "on_" + std::string(type)));
-        if (isTag(handler, TAG_FUNC)) return true;
+        if (is_callable(handler)) return true;
     }
     for (const Node* p = node->parent; p; p = p->parent) if (listens(p->id, false)) return true;
     return false;
@@ -25968,6 +26170,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.focus_handler = &focus_handler;
     st->bridge.submit_handler = &submit_handler;
     st->bridge.invalid_handler = &invalid_handler;
+    st->bridge.leave_handler = &leave_handler;
     st->bridge.pointers = &pointers;
     st->bridge.navigate_handler = &navigate_handler;
     st->bridge.frame_navigate_handler = &frame_navigate_handler;
@@ -26162,8 +26365,14 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
 #else
     const double exec_budget_ms = std::clamp(6000.0 + static_cast<double>(code_size) * 0.001, 6000.0, 18000.0);
 #endif
-    std::string prev_parse_file = rt_ptr->currentParseFile;
-    if (!script_url.empty()) rt_ptr->currentParseFile.assign(script_url.data(), script_url.size());
+    const std::string outer_file = rt_ptr->currentParseFile;
+    const u32 outer_referrer = rt_ptr->compileReferrer;
+    const SourceStart start = next_start(&state->bridge, script_url);
+    if (!script_url.empty()) {
+        rt_ptr->currentParseFile = start.file;
+        rt_ptr->compileReferrer = rt_ptr->internProp(script_url); // where import() starts from
+    }
+    volatile bool parsing = true;
     // A VM throw longjmps to ef, skipping destructors inside the success branch.
     // Save the outer budget before setjmp, but start timing only after compilation.
     ScopedExecDeadline deadline(*rt_ptr);
@@ -26178,6 +26387,10 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         Compiler comp(*rt_ptr);
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
         rt_ptr->compileScope = outer_scope;
+        rt_ptr->compileReferrer = outer_referrer;
+        rt_ptr->currentParseFile = outer_file;
+        place_source(*rt_ptr, p->sourceBuf, 0, start.place);
+        parsing = false;
         JSClosure* cl = rt_ptr->newClosure(p);
         JSVal res = JS_UNDEF;
         GcFrame res_gf{rt_ptr->gcTop, &res, 1};
@@ -26204,7 +26417,6 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         rt_ptr->jitEnabled = previous_jit;
 #endif
         rt_ptr->errTop = ef.prev;
-        rt_ptr->currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
         return true;
     } else {
@@ -26213,7 +26425,8 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         rt_ptr->jitEnabled = previous_jit;
 #endif
         rt_ptr->errTop = ef.prev;
-        rt_ptr->currentParseFile = std::move(prev_parse_file);
+        rt_ptr->currentParseFile = outer_file;
+        if (parsing) place_syntax_error(*rt_ptr, 1, start.place);
         sync_dirty_webgl(&state->bridge);
         if (out_error) describe_eval_error(*rt_ptr, script_url, *out_error);
         return false;
@@ -26538,8 +26751,8 @@ bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target
     if (target && target->owner_doc && target->owner_doc != br.doc) return true; // listeners of the frame's window are not known here
 
     const u32 pid_idl = cached_on_event_pid(br, rt, event_type);
-    if (isTag(rt.getProp(rt.globalThisVal, pid_idl), TAG_FUNC)) return true;
-    if (br.doc_obj && isTag(rt.getProp(fromPtr(TAG_OBJ, br.doc_obj), pid_idl), TAG_FUNC)) return true;
+    if (is_callable(rt.getProp(rt.globalThisVal, pid_idl))) return true;
+    if (br.doc_obj && is_callable(rt.getProp(fromPtr(TAG_OBJ, br.doc_obj), pid_idl))) return true;
 
     char on_buf[64];
     std::string on_heap;
@@ -26564,7 +26777,7 @@ bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target
         if (!br.node_wrappers.empty()) {
             if (auto wit = br.node_wrappers.find(cur->id);
                 wit != br.node_wrappers.end() && wit->second &&
-                isTag(get_idl_handler(&br, wit->second, pid_idl), TAG_FUNC)) {
+                is_callable(get_idl_handler(&br, wit->second, pid_idl))) {
                 return true;
             }
         }
@@ -26991,12 +27204,54 @@ void JsEngine::settle_play(Node* media, std::string_view error) {
     });
 }
 
+// `value`, or the text if there is one, goes to a hook for an image
+template <typename State> static void image_call(const std::shared_ptr<State> state, Node* img, const char* hook, JSVal value, const std::string_view* text = nullptr) {
+    host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[3] = {get_hook(&br, &rt, hook), wrap_node(&br, img), value};
+        if (!isTag(roots[0], TAG_FUNC)) return false;
+        GcFrame gf{rt.gcTop, roots, 3};
+        rt.gcTop = &gf;
+        if (text) roots[2] = fromPtr(TAG_STR, rt.newString(*text));
+        rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
+        rt.drainMicrotasks();
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
+void JsEngine::notify_image_loaded(uint32_t node_id, std::shared_ptr<Image> img, bool ok) {
+    Node* n = nullptr;
+    _impl->runtimes.each([&](RuntimeState& st) {
+        if (!n && !st.bridge.detached && st.bridge.rt) n = find_node(&st.bridge, node_id);
+    });
+    if (!n || !n->is_element()) return;
+    if (ok && img) n->media_image = img;
+    else if (!n->connected) n->media_image.reset();
+    n->img_settled = true;
+    const NodeRef ref(n);
+    if (n->img_awaited) image_call(_impl->of(n), n, "__brwsr_img_settled", ok ? JS_TRUE : JS_FALSE);
+    if (ref) dispatch_event(ref, ok ? "load" : "error");
+}
+
+void JsEngine::load_image(Node* img, std::string_view url) { image_call(_impl->of(img), img, "__brwsr_img_start", JS_UNDEF, &url); }
+
+void JsEngine::drop_image_waits(Node* img) { image_call(_impl->of(img), img, "__brwsr_img_settled", JS_UNDEF); }
+
 void JsEngine::set_markup_handlers(MarkupHandlers handlers) { _impl->state.markup = std::move(handlers); }
 
 void JsEngine::note_external_script(const Document* doc, bool runs) {
     auto& external = _impl->state.external_scripts;
     if (runs) external.push_back(doc && doc->root ? static_cast<uint32_t>(doc->root->id) : 0u);
     else external.pop_back();
+}
+
+void JsEngine::note_start(const Node* script) {
+    auto& starts = _impl->state.inline_script;
+    starts.reset();
+    if (!script || script->has_attr("src") || !script->owner_doc || !script->owner_doc->root) return;
+    const auto& places = script->owner_doc->script_places;
+    const auto it = places.find(script->id);
+    starts = {static_cast<uint32_t>(script->owner_doc->root->id), it != places.end() ? it->second : SourcePlace{}};
 }
 
 void JsEngine::empty_document(Document& doc) {
@@ -27342,13 +27597,19 @@ void JsEngine::form_was_reset(Node* form) {
     });
 }
 
-void JsEngine::page_step(std::string_view step) {
-    host_call(_impl->runtimes.page(), 1000.0, false, [&](DomBridge& br, JSRuntime& rt) {
-        JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_page_step"), JS_UNDEF};
-        GcFrame gf{rt.gcTop, roots, 2};
+void JsEngine::page_step(std::string_view step, Node* iframe) {
+    if (iframe && !iframe->iframe_doc) return;
+    const auto state = iframe ? _impl->of(iframe->iframe_doc->root.get()) : _impl->runtimes.page();
+    if (!state || !state->rt) return;
+    if (iframe && state->bridge.doc == iframe->iframe_doc.get()) iframe = nullptr; // the page of its own runtime
+    host_call(state, 1000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_page_step"), JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 3};
         rt.gcTop = &gf;
         roots[1] = fromPtr(TAG_STR, rt.newString(step));
-        if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 1);
+        if (iframe) roots[2] = wrap_node(&br, iframe);
+        if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
+        if (step == "leave" && rt.callDepth == 0) rt.drainMicrotasks();
         rt.gcTop = gf.prev;
         return true;
     });
@@ -27639,7 +27900,7 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     br.frame_running.swap(br.frame_callbacks);
     for (size_t i = 0; i < br.frame_running.size() && !br.detached; ++i) {
         JSVal v[3] = { br.frame_running[i].fn, fromNum(ts), rt.alsContext };
-        if (!isTag(v[0], TAG_FUNC)) continue; // cancelled by an earlier callback
+        if (!is_callable(v[0])) continue; // cancelled by an earlier callback
         GcFrame gf{rt.gcTop, v, 3};
         rt.gcTop = &gf;
         ScopedExecDeadline guard(rt, 60000.0);
@@ -27666,12 +27927,25 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     return out;
 }
 
+// Shows the finished requests to the performance objects of this runtime and their observers
+void deliver_resources(JSRuntime& rt, DomBridge& br) {
+    if (br.engine) sort_resources(*br.engine);
+    if (br.resources.empty() || br.detached) return;
+    run_guarded(rt, br, [&] {
+        if (const JSVal take = get_hook(&br, &rt, "__brwsr_take_resources"); isTag(take, TAG_FUNC)) rt.call(take, rt.globalThisVal, nullptr, 0);
+    });
+    br.resources.clear();
+}
+
 // Hands finished requests to their scripts; waits up to wait_ms for the first one. False: the host gives up waiting.
-bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms) {
+bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = nullptr) {
     if (br.fetch_waiters.empty()) return true;
     if (!br.http_transport || !br.http_transport->poll) return false;
     std::vector<JsHttpCompletion> done;
+    const double start = vmNowMs();
     const bool go_on = br.http_transport->poll(br.runtime_id, done, wait_ms);
+    if (patience) *patience = std::max(0.0, *patience - (vmNowMs() - start)); // without what the callbacks take
+    if (!done.empty()) deliver_resources(rt, br);
     for (auto& c : done) {
         if (br.detached) return false;
         auto it = br.fetch_waiters.find(c.handle);
@@ -27697,7 +27971,7 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms) {
 double fetch_wait_ms(const DomBridge& br, double now) {
     double wait = 0.0;
     for (const auto& kv : br.fetch_waiters) wait = std::max(wait, kv.second.start_ms + kFetchWaitMs - now);
-    return wait;
+    return std::min(wait, br.engine->fetch_patience_ms);
 }
 
 } // namespace
@@ -27739,6 +28013,8 @@ bool JsEngine::has_pending_work() const {
 
 void JsEngine::set_start_script(std::string code) { _impl->start_script = std::move(code); }
 void JsEngine::set_task_limit(double ms) { _impl->state.task_limit_ms = ms; }
+void JsEngine::set_resource_log(std::shared_ptr<ResourceLog> log) { _impl->state.resources = std::move(log); }
+void JsEngine::set_fetch_patience(double ms) { _impl->state.fetch_patience_ms = ms; }
 
 double JsEngine::page_time_ms() const {
     const auto page = _impl->runtimes.page();
@@ -27983,7 +28259,8 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 if (frames) due = std::min(due, br.next_frame_ms);
                 const double wait = std::max(0.0, due - now_ms);
                 if (fetch_wait > 0.0) {
-                    if (!poll_fetches(rt, br, static_cast<int>(std::ceil(std::min({wait, fetch_wait, loop_deadline - now_ms}))))) break;
+                    const bool go_on = poll_fetches(rt, br, static_cast<int>(std::ceil(std::min({wait, fetch_wait, loop_deadline - now_ms}))), &br.engine->fetch_patience_ms);
+                    if (!go_on) break;
                     continue;
                 }
                 if (wait > remaining) {
@@ -28050,6 +28327,14 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames
 void JsEngine::Impl::tick(double advance_ms, int64_t budget_ms, bool run_frames) {
     const auto all = runtimes.next_turn();
     if (all.empty()) return;
+    sort_resources(state);
+    for (const auto& st : all) {
+        if (st->bridge.resources.empty()) continue;
+        host_call(st, 1000.0, false, [](DomBridge& br, JSRuntime& rt) {
+            deliver_resources(rt, br);
+            return true;
+        });
+    }
     storage.flush();
     if (storage.has_events()) {
         const auto events = storage.take_events();
@@ -28122,6 +28407,7 @@ void JsEngine::set_session(std::shared_ptr<SessionAreas>) {}
 void JsEngine::set_http_transport(JsHttpTransport) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
+void JsEngine::set_leave_handler(LeaveHandler) {}
 void JsEngine::set_invalid_handler(InvalidHandler) {}
 void JsEngine::pointer_down(const NodeRef&, const DomPointerEvent&) {}
 NodeRef JsEngine::pointer_target(const NodeRef& hit, const DomPointerEvent&) { return hit; }
@@ -28168,7 +28454,9 @@ void JsEngine::set_recorder_chunk_handler(RecorderChunkHandler) {}
 void JsEngine::set_rtc_offer_handler(RtcOfferHandler) {}
 void JsEngine::set_rtc_answer_handler(RtcAnswerHandler) {}
 void JsEngine::set_image_loader_handler(ImageLoaderHandler) {}
-void JsEngine::notify_image_loaded(uint32_t, std::string_view, std::shared_ptr<Image>, bool) {}
+void JsEngine::notify_image_loaded(uint32_t, std::shared_ptr<Image>, bool) {}
+void JsEngine::load_image(Node*, std::string_view) {}
+void JsEngine::drop_image_waits(Node*) {}
 bool JsEngine::awaits_event(const Node*, std::string_view) const { return false; }
 void JsEngine::set_clipboard_read_handler(ClipboardReadHandler) {}
 void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}
@@ -28198,6 +28486,7 @@ Node* JsEngine::current_script() const { return nullptr; }
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
 void JsEngine::set_markup_handlers(MarkupHandlers) {}
 void JsEngine::note_external_script(const Document*, bool) {}
+void JsEngine::note_start(const Node*) {}
 void JsEngine::empty_document(Document& doc) { doc.root->clear_children(); }
 void JsEngine::markup_added(Document&, const ParsedNodes&) {}
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)>) {}
@@ -28224,7 +28513,7 @@ void JsEngine::begin_drag_session(const Node*, std::string_view, std::string_vie
 bool JsEngine::dispatch_drag_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
 void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
-void JsEngine::page_step(std::string_view) {}
+void JsEngine::page_step(std::string_view, Node*) {}
 void JsEngine::form_was_reset(Node*) {}
 void JsEngine::close_dialog_of(Node*, Node*) {}
 void JsEngine::field_selected(Node*, bool) {}
@@ -28237,6 +28526,8 @@ void JsEngine::set_virtual_time(bool) {}
 double JsEngine::page_time_ms() const { return 0.0; }
 void JsEngine::set_start_script(std::string) {}
 void JsEngine::set_task_limit(double) {}
+void JsEngine::set_resource_log(std::shared_ptr<ResourceLog>) {}
+void JsEngine::set_fetch_patience(double) {}
 void JsEngine::tree_changed_by_host() {}
 void JsEngine::run_animation_frame() {}
 double JsEngine::next_wakeup_ms() const { return -1.0; }

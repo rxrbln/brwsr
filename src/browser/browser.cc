@@ -49,14 +49,7 @@ namespace {
 
 // Skip known third-party ad/analytics scripts that stall page loads without contributing UI
 bool is_tracker_host(std::string_view host) {
-    static constexpr std::string_view kSkip[] = {
-        "googletagmanager.com", "google-analytics.com", "doubleclick.net",
-        "googlesyndication.com", "adservice.google", "scorecardresearch.com",
-        "quantserve.com", "facebook.net", "connect.facebook.net", "chartbeat.com",
-        "ioam.de", "ivwbox.de", "wt-eu02.net", "consentmanager.net", "sourcepoint",
-        "criteo.", "outbrain.", "taboola.", "amazon-adsystem.", "adsafeprotected.",
-    };
-    for (auto s : kSkip)
+    for (auto s : kBlockedHosts)
         if (host.find(s) != std::string_view::npos) return true;
     return false;
 }
@@ -283,6 +276,7 @@ constexpr int64_t kInitialLoadScriptBudgetMs = 45000;
 constexpr int64_t kInitialLoadIframeBudgetMs = 6000;
 constexpr int64_t kLoadTickMs = 16;
 constexpr int64_t kLoadEventWaitMs = 5000; // of a headless navigation; the event itself can come later
+constexpr double  kLoadFetchPatienceMs = 6000.0; // idle time for requests after the load event of a headless navigation
 constexpr int64_t kPerIframeScriptBudgetMs   = 8000;
 constexpr int     kMaxInitialNavHops         = 3;
 
@@ -555,6 +549,29 @@ Browser::~Browser() {
     }
 #endif
     close_document();
+}
+
+// HTML "navigate": a document that is being unloaded goes nowhere else
+bool Browser::is_leaving(const Document* doc) const {
+    while (doc && !doc->leaving) {
+        const Node* frame = containing_frame(doc);
+        doc = frame ? frame->owner_doc : nullptr;
+    }
+    return doc;
+}
+
+void Browser::leave_document(Node* frame) {
+    const std::shared_ptr<Document> inner = frame ? frame->iframe_doc : nullptr;
+    Document* doc = frame ? inner.get() : _doc.get();
+    if (!doc || !doc->root || !_js.available() || std::exchange(doc->leaving, true)) return;
+    _js.page_step("leave", frame);
+    std::vector<NodeRef> frames;
+    if (doc->_has_iframes) walk_nodes(doc->root.get(), false, [&](Node* n) {
+        if (n->iframe_doc) frames.emplace_back(n);
+        return true;
+    });
+    for (const NodeRef& f : frames) if (f && f->connected && f->owner_doc == doc) leave_document(f);
+    doc->leaving = false;
 }
 
 void Browser::close_document() {
@@ -1074,7 +1091,7 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
     }
     if (!may_frame(frame, client, nav.url)) return;
     FrameNavigation fn;
-    fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client, nav.referrer_policy.value_or(client_referrer_policy(client_document)));
+    fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client, nav.referrer_policy.value_or(client_referrer_policy(client_document)), client_document);
     fn.req.policy.csp = redirect_csp(csp_of(frame), RequestDestination::Iframe);
     if (nav.kind == PendingNavigation::Kind::PostForm) {
         fn.req.method = "POST";
@@ -1088,10 +1105,25 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
     _pending_interactive_iframes = true;
 }
 
+// Resource Timing 4.3: the name of the element that asks, as far as the kind of the resource tells it
+static const char* initiator_of(RequestDestination dest) {
+    switch (dest) {
+    case RequestDestination::Script: return "script";
+    case RequestDestination::Style: return "link";
+    case RequestDestination::Image: return "img";
+    case RequestDestination::Font: return "css";
+    case RequestDestination::Iframe: return "iframe";
+    case RequestDestination::Audio: return "audio";
+    case RequestDestination::Video: return "video";
+    default: return "other";
+    }
+}
+
 HttpRequest Browser::page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
-                                  ReferrerPolicy referrer_policy) {
+                                  ReferrerPolicy referrer_policy, uint32_t document) {
     HttpRequest req;
     req.url = url;
+    req.report = {_resources, document, initiator_of(dest)};
     RequestPolicy& pol = req.policy;
     pol.origin = document_origin(client);
     // Cookies of a frame are first-party only while the frame belongs to the site in the address bar
@@ -1194,7 +1226,9 @@ bool Browser::prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpReq
     if (req.mode == "no-cors") mode = RequestMode::NoCors;
     else if (req.mode == "same-origin") mode = RequestMode::SameOrigin;
     else if (req.mode != "cors") return false;
-    out = page_request(u, RequestDestination::Empty, mode, client, client_referrer_policy(req.client_document));
+    out = page_request(u, RequestDestination::Empty, mode, client, client_referrer_policy(req.client_document), req.document);
+    if (req.worker) out.report = {};
+    else out.report.initiator = req.initiator;
     if (req.credentials == "include") out.policy.credentials = CredentialsMode::Include;
     else if (req.credentials == "same-origin") out.policy.credentials = CredentialsMode::SameOrigin;
     else if (req.credentials == "omit") out.policy.credentials = CredentialsMode::Omit;
@@ -1308,6 +1342,7 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
 
 bool Browser::load_html(std::string_view html, const Url& base_url, std::string_view csp_header,
                         ReferrerPolicy referrer_policy, Encoding encoding, std::string_view referrer) {
+    leave_document(nullptr);
     _pending_nav = {};
     _referrer = referrer;
     _current_url = base_url;
@@ -1371,6 +1406,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _attempted_image_keys.clear();
     _failed_image_urls.clear();
     _pending_async_images.clear();
+    _image_loads.clear();
     _pending_async_fonts.clear();
     _requested_fonts.clear();
     _pending_async_scripts.clear();
@@ -1421,7 +1457,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         const Url& client = client_url(_js.active_document_id());
         if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
         HttpRequest mreq = page_request(u, RequestDestination::Script, RequestMode::Cors, client,
-                                            client_referrer_policy(_js.active_document_id()));
+                                        client_referrer_policy(_js.active_document_id()), _js.active_document_id());
         // Module imports are initiated by an already-authorized module script (non-parser-inserted for 'strict-dynamic').
         if (!csp_admits(csp, mreq, {}, false)) return false;
         auto res = _http.fetch_shared(mreq);
@@ -1443,7 +1479,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!csp.allows("script-src-elem", u.str(), {}, false)) continue;
             if (u.scheme == "http" || u.scheme == "https" || u.scheme == "file" || u.scheme == "data") {
                 to_fetch.push_back(page_request(u, RequestDestination::Script, RequestMode::Cors, client,
-                                            client_referrer_policy(_js.active_document_id())));
+                                                client_referrer_policy(_js.active_document_id()), 0u));
+                to_fetch.back().report = {}; // that is for the import itself
                 to_fetch.back().policy.csp = redirect_csp(csp, RequestDestination::Script, {}, false);
             }
         }
@@ -1481,7 +1518,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (script || worker) {
             out = page_request(u, worker ? RequestDestination::Worker : RequestDestination::Script, worker ? RequestMode::SameOrigin : module ? RequestMode::Cors : RequestMode::NoCors,
-                               client, client_referrer_policy(req.client_document));
+                               client, client_referrer_policy(req.client_document), req.document);
+            if (req.worker) out.report = {}; // the timeline of a Worker does not show requests
             if (worker) out.policy.credentials = CredentialsMode::SameOrigin;
             if (req.worker) apply_worker_client(*req.worker, out.policy);
             out.policy.csp = policy;
@@ -1611,6 +1649,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (dialog && !target->has_attr("autofocus")) inside = focus_delegate(*target, true);
         if (inside || can_focus(target)) focus_node(inside ? inside : target);
     });
+    _js.set_leave_handler([this](Node& frame) { leave_document(&frame); });
     _js.set_invalid_handler([this](Node* control, const std::string& message) {
         const NodeRef keep = control;
         if (can_focus(control)) focus_node(control);
@@ -1619,7 +1658,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_submit_handler([this](Node* form, Node* submitter) {
         // Defer form submission until the active JS call unwinds (HTML5 §7.4.2):
         // tearing down _js/_doc synchronously inside rivr would UAF the active JSRuntime.
-        submit_form(form, submitter, false, true);
+        if (!is_leaving(form->owner_doc)) submit_form(form, submitter, false, true);
     });
     _js.set_url_handler([this](std::string_view url, bool replace, bool fragment, uint32_t state_key) {
         const Url to = Url::parse(url);
@@ -1638,6 +1677,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_frame_handlers([this](Node& frame, std::string_view url, bool, bool reload) {
         const uint32_t client = _js.active_document_id();
+        if (is_leaving(frame.iframe_doc ? frame.iframe_doc.get() : frame.owner_doc)) return;
         if (!script_may_navigate_frame(client, frame)) return log_console("[security] Blocked navigation of a frame by another one");
         PendingNavigation nav;
         nav.kind = PendingNavigation::Kind::Get;
@@ -1656,6 +1696,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_frame_fragment_handler([this](Node& frame, const std::string& fragment) { show_in_frame(frame, fragment); });
     _js.set_history_handlers({[this](int delta) {
+        if (is_leaving(_doc.get())) return;
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
         if (_pending_nav.kind != PendingNavigation::Kind::Traverse) {
             if (has_pending_navigation() && delta != 0) return;
@@ -1667,6 +1708,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         else _pending_nav.steps.push_back(delta);
     }, [this]() { return std::max(1, static_cast<int>(_history.size())); }});
     _js.set_navigate_handler([this](std::string_view url, bool replace, bool reload_flag) {
+        if (is_leaving(_doc.get())) return;
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
         if (reload_flag) {
             _pending_nav = {};
@@ -1701,7 +1743,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!ref || !(mp = ensure_media_player(n))) return {};
             if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
             const bool ok = mp->play() && !mp->play_waiting;
-            const bool failed = !ok && mp->network_state == 3;
+            const bool failed = !ok && mp->network_state == 3 && n->has_attr("src"); // with a list it waits for the next <source>
             if (failed) mp->play_waiting = false;
             mp->sync_node_ui(n);
             if (_doc) _doc->dirty_paint = true;
@@ -2483,6 +2525,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         std::string key(trimmed);
         const ResourceScope scope = resource_scope(img_node);
         ImageCache& images = *scope.images;
+        if (img_node) _image_loads.erase(img_node->id);
         auto it = images.find(key);
         if (it != images.end() && it->second && it->second->has_content()) {
             if (img_node) img_node->media_image = it->second;
@@ -2507,6 +2550,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         HttpRequest img_req;
         if (!image_request(scope, trimmed, img_node, false, img_req)) return false;
+        if (!img_node) img_req.report.initiator = "img";
         const Url& u = img_req.url;
         std::string ukey = u.str();
         auto it2 = images.find(ukey);
@@ -2537,6 +2581,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             // lazy images or analytics pixels never block the main JS thread.
             uint64_t fid = _http.fetch_async_shared(img_req, 6);
             if (fid != 0) {
+                if (img_node) _image_loads[img_node->id] = fid;
                 _pending_async_images[fid] = PendingImageFetch{key, ukey, scope.frame, img_node ? img_node->id : 0u,
                                                                !img_node || !ascii_ieq(img_node->attr("loading"), "lazy")};
                 out_w = -1;
@@ -2567,6 +2612,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_user_agent(_http.user_agent());
     if (!_tabs.empty()) _js.set_session(_tabs[static_cast<size_t>(_active_tab)].session);
+    _js.set_resource_log(_resources = std::make_shared<ResourceLog>());
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),
@@ -2685,6 +2731,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (try_flush_initial_nav()) return true;
     }
 
+    // All steps from here on share it: some requests never end, and pages repeat them
+    struct FetchPatience {
+        JsEngine& js;
+        explicit FetchPatience(JsEngine& j) : js(j) { js.set_fetch_patience(kLoadFetchPatienceMs); }
+        ~FetchPatience() { js.set_fetch_patience(std::numeric_limits<double>::infinity()); }
+    } const patience(_js);
+
     static constexpr double kSettleSteps[] = { 100.0, 200.0, 1050.0 };
     const int64_t settle_deadline = mono_ms() + 6000;
     for (double step_ms : kSettleSteps) {
@@ -2781,7 +2834,7 @@ int64_t Browser::load_tick_budget_ms() const {
 bool Browser::load_event_delayed() const {
     const auto open = [](const auto& parser) { return parser && parser->opened(); }; // until document.close()
     return !_pending_async_scripts.empty() || _pending_interactive_iframes || open(_parser) ||
-           std::any_of(_iframes.begin(), _iframes.end(), [&](const auto& kv) { return open(kv.second.parser); }) ||
+           std::any_of(_iframes.begin(), _iframes.end(), [&](const auto& kv) { return kv.second.load_waits || open(kv.second.parser); }) ||
            std::any_of(_pending_async_images.begin(), _pending_async_images.end(), [](const auto& kv) { return kv.second.delays_load; });
 }
 
@@ -2795,6 +2848,8 @@ void Browser::end_parsing() {
 
 // The document is complete once nothing delays its load event any more
 void Browser::finish_document_load() {
+    start_loose_images();
+    finish_frames();
     if (!_load_event_pending || load_event_delayed()) return;
     if (fire_image_events() && (load_event_delayed() || has_pending_navigation())) return; // the pictures tell first
     _load_event_pending = false;
@@ -3023,7 +3078,7 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
         std::string k = u.str();
         if (!seen_res.insert(k).second) return false;
         const RequestMode mode = cors ? RequestMode::Cors : RequestMode::NoCors;
-        HttpRequest req = page_request(u, dest, mode, client, referrer_policy_or(extract_attr(attrs, "referrerpolicy"), referrer_policy));
+        HttpRequest req = page_request(u, dest, mode, client, referrer_policy_or(extract_attr(attrs, "referrerpolicy"), referrer_policy), 0u);
         req.policy.csp = redirect_csp(csp, dest);
         bool has_crossorigin = false;
         const std::string_view crossorigin = extract_attr(attrs, "crossorigin", &has_crossorigin);
@@ -4005,6 +4060,7 @@ bool Browser::add_with_imports(const std::vector<std::string>& keys, const Resou
                 }
                 if (!get(found) && !_failed_sheet_urls.count(url.str())) {
                     if (!sheet->base_url.empty()) req.policy.referrer = sheet->base_url;
+                    req.report.initiator = "css";
                     requests.push_back(std::move(req));
                     wanted.push_back({found, url.str(), around(*sheet)});
                 }
@@ -4241,7 +4297,7 @@ bool Browser::scoped_request(const ResourceScope& scope, Url url, RequestDestina
     const DocumentCsp& csp = scope.doc ? csp_of(*scope.doc) : csp_of(0u);
     csp.upgrade(url);
     if (!is_url_allowed_from(client, url) || !is_pna_allowed(client, url) || is_tracker_host(url.host)) return false;
-    req = scope.frame ? page_request(url, dest, mode, client, client_referrer_policy(scope.client)) : page_request(url, dest, mode);
+    req = scope.frame ? page_request(url, dest, mode, client, client_referrer_policy(scope.client), scope.doc ? static_cast<uint32_t>(scope.doc->root->id) : 0u) : page_request(url, dest, mode);
     return csp_admits(csp, req);
 }
 
@@ -4259,7 +4315,8 @@ static std::string_view object_image(const Node& n) {
 
 bool Browser::image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req) {
     if (!scoped_request(scope, Url::resolve(scope.base, raw), RequestDestination::Image, RequestMode::NoCors, req)) return false;
-    if (img) req.policy.referrer_policy = element_referrer_policy(*img, req.policy.referrer_policy);
+    if (img) req.policy.referrer_policy = element_referrer_policy(*img, req.policy.referrer_policy), req.report.initiator = img->tag;
+    else req.report.initiator = "css";
     if (img) apply_crossorigin(req.policy, img->has_attr("crossorigin"), img->attr("crossorigin"));
     else if (mask) apply_crossorigin(req.policy, true, "");
     return true;
@@ -4379,17 +4436,10 @@ void Browser::collect_visible_images() {
     if (_doc && _doc->root) collect_images(resource_scope(0u));
 }
 
-void Browser::collect_images(const ResourceScope& scope) {
-    ImageCache& images = *scope.images;
-    std::unordered_set<std::string>& attempted = *scope.attempted;
-    const MediaEnv menv = scope.env;
+// The address that an <img> or <a-img> shows, by its <picture>, srcset and src
+Browser::SrcsetPick Browser::select_source(Node* node, const MediaEnv& menv) {
     const float target_w = std::min(2400.0f, menv.vw * menv.dpr);
     const float target_dpr = menv.dpr;
-
-    struct SrcsetPick {
-        std::string url;
-        float density = 1.0f;
-    };
 
     auto is_tiny_gif_placeholder = [](std::string_view u) -> bool {
         return ascii_istarts_with(u, "data:image/gif;base64,") && u.size() < 96;
@@ -4523,24 +4573,26 @@ void Browser::collect_images(const ResourceScope& scope) {
         return {};
     };
 
-    auto select_source = [&](Node* node) {
-        SrcsetPick pick;
-        if (node->tag == "img") pick = pick_picture_src(node);
-        if (pick.url.empty()) {
-            std::string_view fallback_src = trim_view(node->attr("src"));
-            if (fallback_src.empty()) fallback_src = node->attr("data-src");
-            const char* set = node->has_attr("srcset") ? "srcset" : "data-srcset";
-            if (node->has_attr(set)) pick = pick_srcset_url(node->attr(set), fallback_src, node->attr("sizes"));
-            if (pick.url.empty() && !fallback_src.empty()) pick = {std::string(fallback_src), 1.0f};
-        }
-        if (node->tag == "img") {
-            node->img_density = pick.density;
-            if (!pick.url.empty() && pick.url != node->attr("src")) node->set_attr("data-resolved-src", pick.url);
-            else if (node->has_attr("data-resolved-src")) node->remove_attr("data-resolved-src");
-        }
-        return pick;
-    };
+    SrcsetPick pick;
+    if (node->tag == "img") pick = pick_picture_src(node);
+    if (pick.url.empty()) {
+        std::string_view fallback_src = trim_view(node->attr("src"));
+        if (fallback_src.empty()) fallback_src = node->attr("data-src");
+        const char* set = node->has_attr("srcset") ? "srcset" : "data-srcset";
+        if (node->has_attr(set)) pick = pick_srcset_url(node->attr(set), fallback_src, node->attr("sizes"));
+        if (pick.url.empty() && !fallback_src.empty()) pick = {std::string(fallback_src), 1.0f};
+    }
+    if (node->tag == "img") {
+        node->img_density = pick.density;
+        if (!pick.url.empty() && pick.url != node->attr("src")) node->set_attr("data-resolved-src", pick.url);
+        else if (node->has_attr("data-resolved-src")) node->remove_attr("data-resolved-src");
+    }
+    return pick;
+}
 
+void Browser::collect_images(const ResourceScope& scope) {
+    ImageCache& images = *scope.images;
+    std::unordered_set<std::string>& attempted = *scope.attempted;
     std::vector<std::pair<std::string, HttpRequest>> img_reqs;
     std::unordered_set<std::string> seen_keys;
     std::unordered_set<std::string> lazy_keys;
@@ -4559,7 +4611,10 @@ void Browser::collect_images(const ResourceScope& scope) {
         if (!lazy) lazy_keys.erase(raw);
         if (attempted.count(raw) || seen_keys.count(raw)) return;
         HttpRequest req;
-        if (!image_request(scope, raw, img, mask, req)) return;
+        if (!image_request(scope, raw, img, mask, req)) {
+            attempted.insert(raw); // refused: its error event is due
+            return;
+        }
         const Url& iu = req.url;
         std::string ukey = iu.str();
         if (!allow_remote_imgs && (iu.scheme == "http" || iu.scheme == "https")) {
@@ -4599,7 +4654,7 @@ void Browser::collect_images(const ResourceScope& scope) {
                     if (pseudo && pseudo->display != Display::None) queue_fills(*pseudo);
             }
             if (node->tag == "img" || node->tag == "a-img") {
-                const SrcsetPick pick = select_source(node);
+                const SrcsetPick pick = select_source(node, scope.env);
                 bool skip_placeholder = (node->tag == "img" && ascii_istarts_with(pick.url, "data:image/svg+xml") &&
                                          node->parent && node->parent->is_element() && node->parent->tag == "a-img" &&
                                          node->parent->has_attr("src"));
@@ -4642,8 +4697,8 @@ void Browser::collect_images(const ResourceScope& scope) {
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
         if (!node->is_element()) return true;
         if (node->tag == "noscript" || node->tag == "template") return false;
-        if (node->tag != "img" || !_js.awaits_event(node, "load")) return true;
-        const std::string url = select_source(node).url;
+        if (node->tag != "img" || !(node->img_awaited || _js.awaits_event(node, "load"))) return true;
+        const std::string url = select_source(node, scope.env).url;
         if (images.count(url) || attempted.count(url) || seen_keys.count(url)) return true;
         if (!scope.frame && ascii_ieq(node->attr("loading"), "lazy") && !_headless) return true;
         queue_img(url, node);
@@ -4711,7 +4766,44 @@ void Browser::collect_images(const ResourceScope& scope) {
     collect_svg_files(scope);
 }
 
+// Images outside of the document: the collection of resources does not see them
+void Browser::start_loose_images() {
+    if (!_doc) return;
+    std::vector<NodeRef> changed = std::exchange(_doc->image_changes, {});
+    for (const auto& kv : _iframes) {
+        if (!kv.second.doc_keepalive || kv.second.doc_keepalive->image_changes.empty()) continue;
+        const auto list = std::exchange(kv.second.doc_keepalive->image_changes, {});
+        changed.insert(changed.end(), list.begin(), list.end());
+    }
+    const auto inert = [](const Node* n) { // in a <template> or <noscript>
+        for (; n; n = n->parent) if (n->template_host || n->tag == "template" || n->tag == "noscript") return true;
+        return false;
+    };
+    for (const NodeRef& n : changed) {
+        if (!n || !_doc) continue;
+        const ResourceScope scope = resource_scope(n);
+        if (scope.doc != n->owner_doc || inert(n)) continue;
+        if (n->connected) {
+            if (!n->img_announced) _image_loads.erase(n->id); // what the src property started is not its source any more
+            if (n->img_awaited) _js.drop_image_waits(n);
+            continue;
+        }
+        const bool in_picture = n->parent && n->parent->tag == "picture";
+        const bool has_source = in_picture || !trim_view(n->attr("src")).empty() || !trim_view(n->attr("srcset")).empty(); // not data-src
+        const std::string url = has_source ? select_source(n, scope.env).url : std::string();
+        if (n->img_announced == image_url_hash(url)) continue;
+        _image_loads.erase(n->id);
+        if (!url.empty() || n->has_attr("src")) {
+            _js.load_image(n, url);
+        } else {
+            n->media_image.reset();
+            if (n->img_awaited) _js.drop_image_waits(n);
+        }
+    }
+}
+
 bool Browser::drain_async_fetches() {
+    start_loose_images();
     bool any_download_done = false;
     if (_bg_downloads) {
         std::vector<DownloadRecord> bg_done;
@@ -4761,10 +4853,6 @@ bool Browser::drain_async_fetches() {
         uint32_t frame = 0;
         std::string svg_file = {}; // URL of a file for <use>
     };
-    struct FailedJsImg {
-        uint32_t node_id = 0;
-        std::string raw_key;
-    };
     struct PendingFontPrepare {
         std::string url;
         std::shared_ptr<const HttpResponse> resp;
@@ -4785,7 +4873,7 @@ bool Browser::drain_async_fetches() {
     };
 
     std::vector<PendingDecode> jobs;
-    std::vector<FailedJsImg> failed_js_imgs;
+    std::vector<uint32_t> failed_js_imgs;
     std::vector<PendingFontPrepare> font_jobs;
     std::vector<ReadyAsyncScript> ready_scripts;
     std::vector<ReadyAsyncMedia> ready_media;
@@ -4863,6 +4951,8 @@ bool Browser::drain_async_fetches() {
         if (pit == _pending_async_images.end()) continue;
         PendingImageFetch pif = std::move(pit->second);
         _pending_async_images.erase(pit);
+        if (const auto last = _image_loads.find(pif.js_node_id); last != _image_loads.end() && last->second == cf.id) _image_loads.erase(last);
+        else pif.js_node_id = 0; // it has another source by now
         const bool svg_file = pif.raw_key.starts_with(kSvgFileKey);
         if (eff.ok() && !eff.body.empty() && (!svg_file || is_svg_file_type(eff.content_type))) {
             std::string file_url = svg_file ? eff.final_url.str() : std::string();
@@ -4875,7 +4965,7 @@ bool Browser::drain_async_fetches() {
         } else {
             if (!pif.resolved_url.empty()) _failed_image_urls.insert(pif.resolved_url);
             _image_events_due = true;
-            if (pif.js_node_id != 0) failed_js_imgs.push_back({pif.js_node_id, std::move(pif.raw_key)});
+            if (pif.js_node_id != 0) failed_js_imgs.push_back(pif.js_node_id);
         }
     }
 
@@ -4926,7 +5016,7 @@ bool Browser::drain_async_fetches() {
             cross_nav_img_put(j.resolved_url, j.decoded);
             (*scope.images)[j.resolved_url] = (*scope.images)[j.raw_key] = j.decoded;
             new_in_frames.insert(j.frame);
-            if (j.js_node_id != 0) _js.notify_image_loaded(j.js_node_id, j.raw_key, std::move(j.decoded), true);
+            if (j.js_node_id != 0) _js.notify_image_loaded(j.js_node_id, std::move(j.decoded), true);
         } else if (j.decoded) {
             if (j.decoded->is_animated()) _has_animated_images = true;
             cross_nav_img_put(j.resolved_url, j.decoded);
@@ -4938,19 +5028,17 @@ bool Browser::drain_async_fetches() {
             std::shared_ptr<Image> notify_img = j.decoded;
             _images[j.raw_key] = std::move(j.decoded);
             if (j.js_node_id != 0) {
-                _js.notify_image_loaded(j.js_node_id, j.raw_key, std::move(notify_img), true);
+                _js.notify_image_loaded(j.js_node_id, std::move(notify_img), true);
             }
             any_new = true;
         } else {
             if (!j.resolved_url.empty()) _failed_image_urls.insert(j.resolved_url);
             if (j.js_node_id != 0) {
-                _js.notify_image_loaded(j.js_node_id, j.raw_key, nullptr, false);
+                _js.notify_image_loaded(j.js_node_id, nullptr, false);
             }
         }
     }
-    for (const auto& fj : failed_js_imgs) {
-        _js.notify_image_loaded(fj.node_id, fj.raw_key, nullptr, false);
-    }
+    for (const uint32_t id : failed_js_imgs) _js.notify_image_loaded(id, nullptr, false);
     for (const uint32_t frame : new_in_frames) {
         const ResourceScope scope = resource_scope(frame);
         if (!scope.doc || !_doc) continue;
@@ -5300,7 +5388,7 @@ void Browser::show_preview(std::string_view html, Encoding encoding) {
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
     _sheets_synced = _fonts_synced = _layout_notified = false;
-    for (auto& [id, image] : _pending_async_images) image.js_node_id = 0;
+    _image_loads.clear();
 }
 
 void Browser::read_meta(const Node& meta) {
@@ -5486,10 +5574,11 @@ bool Browser::run_opened_document(uint32_t frame_id, int64_t deadline_ms) {
     }
     (frame_id ? _iframes.at(frame_id).parser : _parser).reset();
     const auto shown = [&] { return !frame_id || shown_frame(frame_id, inner.get()); };
-    if (frame_id) _js.set_ready_state(shown_frame(frame_id, inner.get()), "interactive");
+    if (frame_id) become_interactive(frame_id, inner.get());
     else end_parsing();
     if (shown()) run(false);
-    if (shown()) _js.dispatch_event(doc.root.get(), "DOMContentLoaded");
+    if (shown() && frame_id) dispatch_content_loaded(frame_id, inner.get());
+    else if (shown()) _js.dispatch_event(doc.root.get(), "DOMContentLoaded");
     return shown();
 }
 
@@ -6616,15 +6705,16 @@ void Browser::note_first_paint() {
 }
 
 // Tells the page about each <img> whose picture came or failed (HTML 4.8.4.3.5). new Image() reports by itself.
-bool Browser::fire_image_events() {
+bool Browser::fire_image_events(std::optional<uint32_t> only) {
     if (!_image_events_due || !_doc || !_doc->root) return false;
-    _image_events_due = false;
+    if (!only) _image_events_due = false;
     std::set<std::pair<uint32_t, std::string_view>> pending;
     for (const auto& [id, fetch] : _pending_async_images) pending.emplace(fetch.frame, fetch.raw_key);
     struct Event { NodeRef node; std::shared_ptr<Image> image; };
     std::vector<Event> events;
     bool changed = false;
-    for (const ResourceScope& scope : resource_scopes()) {
+    for (const ResourceScope& scope : only ? std::vector{resource_scope(*only)} : resource_scopes()) {
+        if (!scope.doc) continue;
         walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
             if (!node->is_element()) return true;
             std::string_view url = object_image(*node);
@@ -6635,6 +6725,11 @@ bool Browser::fire_image_events() {
             const std::string file = node->tag == "use" ? svg_file_key(scope.base, svg_href(node)) : std::string();
             if (node->tag == "use") url = file;
             const uint32_t hash = image_url_hash(url);
+            if (url.empty() && node->tag == "img" && node->has_attr("src") && !(node->img_settled && node->img_announced == hash)) { // HTML 4.8.4.3.5, step 10
+                node->img_announced = hash;
+                events.push_back({node, nullptr});
+                return true;
+            }
             if (url.empty() || (node->tag == "use" && node->img_announced == hash)) return true;
             const std::string key(url);
             const auto it = scope.images->find(key);
@@ -6658,7 +6753,7 @@ bool Browser::fire_image_events() {
     for (Event& e : events) {
         const bool ok = e.image != nullptr;
         if (e.node && _doc && e.node->tag != "img") _js.dispatch_event(e.node, ok ? "load" : "error");
-        else if (e.node && _doc) _js.notify_image_loaded(e.node->id, {}, std::move(e.image), ok);
+        else if (e.node && _doc) _js.notify_image_loaded(e.node->id, std::move(e.image), ok);
     }
     return changed || !events.empty();
 }
@@ -7184,7 +7279,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
                 if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), menv))) {
                     Url cu = Url::resolve(ibase, node->attr("href"));
                     if (is_url_allowed_from(client, cu) && !is_tracker_host(cu.host)) {
-                        HttpRequest req = page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, element_referrer_policy(*node, client_referrer_policy(client_id)));
+                        HttpRequest req = page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, element_referrer_policy(*node, client_referrer_policy(client_id)), static_cast<uint32_t>(iframe_node->iframe_doc->root->id));
                         if (!csp_admits(req, *node)) return true;
                         std::string ustr = req.url.str();
                         if (const SheetRules* changed = node->changed_sheet(node->attr("href"))) {
@@ -7306,7 +7401,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (!allow_remote && (su.scheme == "http" || su.scheme == "https")) continue;
             if (is_url_allowed_from(client, su) && !is_tracker_host(su.host)) {
                 HttpRequest req = page_request(su, RequestDestination::Script, s.is_module ? RequestMode::Cors : RequestMode::NoCors, client,
-                                               element_referrer_policy(*sc, client_referrer_policy(client_id)));
+                                               element_referrer_policy(*sc, client_referrer_policy(client_id)), static_cast<uint32_t>(doc->root->id));
                 if (!csp_admits(req, *sc)) continue;
                 script_urls[sc->id] = req.url.str();
                 sc_reqs.push_back(std::move(req));
@@ -7622,7 +7717,7 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
         for (PendingFrame& item : host.pending) {
             if (!item.need_fetch || item.navigated || (item.priority >= 2) != hidden) continue;
             reqs.push_back(page_request(item.url, RequestDestination::Iframe, RequestMode::Navigate, client,
-                                        element_referrer_policy(*item.node, client_referrer_policy(scope.client))));
+                                        element_referrer_policy(*item.node, client_referrer_policy(scope.client)), host.doc ? static_cast<uint32_t>(host.doc->root->id) : 0u));
             reqs.back().policy.csp = redirect_csp(csp_of(*item.node), RequestDestination::Iframe);
             frames.push_back(&item);
         }
@@ -7708,6 +7803,7 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
             if (const auto cit = res->headers.find("content-security-policy"); cit != res->headers.end()) item.csp = cit->second;
         }
     }
+    if (item.node) leave_document(item.node);
     Node* n = item.node;
     if (!n || !in_page(*n)) return false;
     auto sdoc = std::make_unique<Document>();
@@ -7775,9 +7871,9 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
 
     const int64_t script_deadline = item.need_fetch ? deadline : mono_ms() + kPerIframeScriptBudgetMs;
     run_frame_markup(id, script_deadline, allow_remote || !item.need_fetch);
-    if (Node* shown = shown_frame(id, doc.get())) _js.set_ready_state(shown, "interactive");
+    become_interactive(id, doc.get());
     run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
-    if (shown_frame(id, doc.get())) _js.dispatch_event(doc->root.get(), "DOMContentLoaded");
+    dispatch_content_loaded(id, doc.get());
     run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
     return shown_frame(id, doc.get());
 }
@@ -7788,9 +7884,23 @@ Node* Browser::shown_frame(uint32_t id, const Document* doc) const {
     return n && n->iframe_doc.get() == doc && doc->root && _iframes.count(id) && in_page(*n) ? n : nullptr;
 }
 
+void Browser::become_interactive(uint32_t frame, const Document* doc) {
+    if (Node* n = shown_frame(frame, doc)) _js.page_step("domInteractive", n), _js.set_ready_state(n, "interactive");
+}
+
+void Browser::dispatch_content_loaded(uint32_t frame, const Document* doc) {
+    Node* n = shown_frame(frame, doc);
+    if (!n) return;
+    _js.page_step("domContentLoadedEventStart", n);
+    _js.dispatch_event(doc->root.get(), "DOMContentLoaded");
+    if ((n = shown_frame(frame, doc))) _js.page_step("domContentLoadedEventEnd", n);
+}
+
 void Browser::finish_frame(const FrameHost& host) {
-    if (Node* n = shown_frame(host.frame, host.doc.get())) _js.set_ready_state(n, "complete");
-    if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_iframe_window_event(n, "load");
+    const auto shown = [&] { return shown_frame(host.frame, host.doc.get()); };
+    if (Node* n = shown()) _js.page_step("domComplete", n), _js.set_ready_state(n, "complete");
+    if (Node* n = shown()) _js.page_step("loadEventStart", n), _js.dispatch_iframe_window_event(n, "load");
+    if (Node* n = shown()) _js.page_step("loadEventEnd", n);
     if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_event(n, "load");
     // Drawn again with what the scripts did
     if (Node* n = shown_frame(host.frame, host.doc.get())) {
@@ -7837,11 +7947,49 @@ void Browser::load_iframes(bool allow_remote) {
         } else {
             const FrameHost done = std::move(host);
             hosts.pop_back();
-            if (done.loads) finish_frame(done);
+            if (!done.loads || !shown_frame(done.frame, done.doc.get())) continue;
+            _iframes.at(done.frame).load_waits = true;
+            done.doc->resources_dirty = true; // again with the styles of what its scripts did
+            collect_images(resource_scope(done.frame));
+            finish_frames();
         }
     }
     if (loaded && !_initial_load_done) _iframe_load_ms += mono_ms() - start;
     render_dirty_iframes();
+}
+
+// The load event of a frame comes after those of its images and frames
+void Browser::finish_frames() {
+    const auto waits = [&] {
+        std::vector<uint32_t> ids;
+        for (const auto& [id, st] : _iframes) if (st.load_waits) ids.push_back(id);
+        return ids;
+    };
+    for (std::vector<uint32_t> waiting; _doc && !(waiting = waits()).empty() && !has_any_pending_navigation();) {
+        std::unordered_set<uint32_t> held;
+        const auto hold = [&](uint32_t frame) { // and those around it
+            for (const Node* n = _doc->find_by_node_id(frame); n && held.insert(n->id).second; n = containing_frame(n->owner_doc)) {}
+        };
+        for (const auto& [id, image] : _pending_async_images) if (image.frame && image.delays_load) hold(image.frame);
+        for (const uint32_t id : waiting)
+            if (const Node* n = _doc->find_by_node_id(id)) if (const Node* around = containing_frame(n->owner_doc)) hold(around->id);
+        std::vector<Node*> ready;
+        for (const uint32_t id : waiting) {
+            Node* n = _doc->find_by_node_id(id);
+            if (!n) _iframes.at(id).load_waits = false;
+            else if (!held.count(id)) ready.push_back(n);
+        }
+        if (ready.empty()) return;
+        const auto first = *std::min_element(ready.begin(), ready.end(), [](const Node* a, const Node* b) { return a->id < b->id; });
+        FrameHost host;
+        host.frame = first->id;
+        if (fire_image_events(host.frame)) continue; // its handlers may have started others
+        const auto it = _iframes.find(host.frame);
+        if (it == _iframes.end()) continue;
+        it->second.load_waits = false;
+        host.doc = it->second.doc_keepalive;
+        finish_frame(host);
+    }
 }
 
 // Lays out from the page inwards, for the sizes, and draws from the inside outwards: a frame is a picture in what is around it
@@ -7934,7 +8082,7 @@ void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
     const auto add = [&](const NodeRef& n) { if (n) ids.push_back(n->id); };
     const auto add_waiting = [&](const Document& d) {
         for (const auto& s : d.inserted_scripts) add(s.node);
-        for (const auto* list : {&d.inserted_media, &d.removed_media}) for (const NodeRef& n : *list) add(n);
+        for (const auto* list : {&d.inserted_media, &d.removed_media, &d.image_changes}) for (const NodeRef& n : *list) add(n);
     };
     if (_doc) add_waiting(*_doc);
     for (const auto& kv : _iframes)
@@ -7943,9 +8091,12 @@ void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
     add(_js.current_script());
     for (const auto& kv : _pending_async_scripts) ids.push_back(kv.second.node_id);
     for (const auto& kv : _pending_async_media) ids.push_back(kv.second.node_id);
+    for (const auto& kv : _image_loads) ids.push_back(kv.first);
     for (const auto& kv : _attached_streams) ids.push_back(kv.first);
+    // One whose sources all failed waits for the page to add another
+    const auto no_source = [](const MediaElementPlayer& p) { return p.network_state == 3 && !p.failed_sources.empty() && p.sources_told == p.failed_sources.size(); };
     for (const auto& kv : _media_players)
-        if (kv.second && (!kv.second->paused || kv.second->play_waiting || (kv.second->is_live_stream() && kv.second->ready_state == 0 && kv.second->network_state == 2))) ids.push_back(kv.first);
+        if (kv.second && (!kv.second->paused || (kv.second->play_waiting && !no_source(*kv.second)) || (kv.second->is_live_stream() && kv.second->ready_state == 0 && kv.second->network_state == 2))) ids.push_back(kv.first);
     for (const NodeRef& n : {_dnd.candidate, _dnd.source, _dnd.current_target}) add(n);
     for (const auto& t : _touches) add(t.target);
     for (const NodeRef& n : _script_links) add(n);
@@ -7988,7 +8139,7 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
     const uint32_t client_id = node_document_id(*node);
     const Url& client = client_url(client_id);
     HttpRequest req = page_request(Url::resolve(base, raw), node->tag == "audio" ? RequestDestination::Audio : RequestDestination::Video, RequestMode::NoCors,
-                                   client, client_referrer_policy(client_id));
+                                   client, client_referrer_policy(client_id), node->owner_doc && node->owner_doc != _doc.get() ? static_cast<uint32_t>(node->owner_doc->root->id) : 0u);
     const Url& u = req.url;
     const std::string ustr = u.str();
     // HTML 4.8.11.5: a <source> that fails hands over to the next one
@@ -8241,7 +8392,6 @@ bool Browser::tick_media_players(float dt_sec) {
             if (source != n->children.end()) _js.dispatch_event(source->get(), "error");
         }
         if (player && refused) load_media_element(n, {}, !_headless); // a stream: what it has is known late
-        if ((player = player_of(n)) && from_list && player->network_state == 3 && std::exchange(player->play_waiting, false)) _js.settle_play(n, "NotSupportedError");
         if (!(player = player_of(n))) continue;
         const int prev_ready = player->ready_state;
         bool timeupdate = false, ended = false;
@@ -13501,6 +13651,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 
 bool Browser::has_active_work() const {
     if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
+    if (_doc && (!_doc->image_changes.empty() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& kv) { return kv.second.doc_keepalive && !kv.second.doc_keepalive->image_changes.empty(); }))) return true;
     if ((_fonts.wants_fonts() || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;
     if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||

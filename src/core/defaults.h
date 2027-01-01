@@ -50,6 +50,15 @@ inline constexpr const char* kHomePage = "about:home"; // of a new window or tab
 inline constexpr const char* kNewTabTitle = "New Tab";
 inline constexpr int kWindowWidth = 1280, kWindowHeight = 800;
 
+// Parts of host names that are never asked: advertising and counting. Consent services are not, pages wait for the answer
+inline constexpr std::string_view kBlockedHosts[] = {
+    "googletagmanager.com", "google-analytics.com", "doubleclick.net",
+    "googlesyndication.com", "adservice.google", "scorecardresearch.com",
+    "quantserve.com", "facebook.net", "connect.facebook.net", "chartbeat.com",
+    "ioam.de", "ivwbox.de", "wt-eu02.net",
+    "criteo.", "outbrain.", "taboola.", "amazon-adsystem.", "adsafeprotected.",
+};
+
 // "en-US,en;q=0.9": each language after the first weighs a tenth less, as in Chrome
 inline std::string accept_language(std::string_view languages = BRWSR_LANGUAGES) {
     std::string out;

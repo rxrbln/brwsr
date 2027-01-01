@@ -1333,7 +1333,7 @@ struct GlRenderer::Impl {
                 const Rect r = view.snap(view.map(cmd.rect));
                 if (use_gpu && visible(r, clips.back())) {
                     const float s = view.scale * view.stretch;
-                    gpu_accel.draw_backdrop_blur(view.bounds(r), clips.back(), cmd.blur * s * 0.5f, cmd.effective_radii().scaled(s), cmd.opacity);
+                    gpu_accel.draw_backdrop_blur(view.bounds(r), clips.back(), cmd.blur * s, cmd.effective_radii().scaled(s), cmd.opacity);
                 }
                 break;
             }

@@ -41,7 +41,10 @@ R"JS(
         const d = e.data;
         if (d.length === 1) { this.dispatchEvent(_own('MessageEvent', 'message', { data: d[0], ports: e.ports })); return; }
         const error = _own('ErrorEvent', 'error', { message: d[0], filename: d[1], lineno: d[2], colno: d[3], cancelable: true });
-        if (this.dispatchEvent(error)) console.error(d[0] + ' (' + d[1] + ')');
+        const again = _own('ErrorEvent', 'error', { message: d[0], filename: d[1], lineno: d[2], colno: d[3], error: null, cancelable: true });
+        if (!this.dispatchEvent(error) || !(_H.__brwsr_frame_global() || G).dispatchEvent(again)) return;
+        if (_H.__brwsr_worker_port) _H.__brwsr_worker_failed(...d);
+        else console.error(d[0] + ' (' + d[1] + ')');
       };
       port.onmessageerror = () => this.dispatchEvent(_own('MessageEvent', 'messageerror'));
     }

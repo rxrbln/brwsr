@@ -1193,6 +1193,37 @@ void test_fetch_runtimes() {
     CHECK(a.expect("log.join()", "a,a2"));
 }
 
+// Requests without an answer, which the page repeats, do not hold virtual time each time
+void test_fetch_patience() {
+    FakeTransport net;
+    Page p("<html><body></body></html>", false);
+    auto transport = net.transport();
+    int waited = 0;
+    transport.poll = [&, poll = transport.poll](uint64_t runtime, std::vector<brwsr::JsHttpCompletion>& out, int wait_ms) {
+        const bool go_on = poll(runtime, out, wait_ms);
+        if (!out.empty() || wait_ms <= 0) return go_on;
+        if (net.pending.count(1)) net.finish(1, "answer");
+        const int ms = std::min(wait_ms, 20);
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        waited += ms;
+        return go_on;
+    };
+    p.js.set_http_transport(std::move(transport));
+    p.js.set_virtual_time(true);
+    p.js.set_fetch_patience(100.0);
+    p.eval("var log = []; fetch('/a').then(r => r.text()).then(t => log.push(t)); setTimeout(() => log.push('timer'), 50000);"
+           "(function again() { fetch('/open').catch(() => 0); setTimeout(again, 9000); })()");
+    p.js.tick_timers(60000.0);
+    CHECK(p.expect("log.join()", "answer,timer"));
+    CHECK(net.all.size() >= 7 && waited >= 60 && waited <= 100);
+
+    // Without the limit the clock waits again
+    const int before = waited;
+    p.js.set_fetch_patience(std::numeric_limits<double>::infinity());
+    p.js.tick_timers(10.0, 60);
+    CHECK(waited > before);
+}
+
 void test_fetch_over_http() {
     std::atomic<bool> stop{false};
     std::atomic<int> running{0}, peak{0};
@@ -1395,6 +1426,7 @@ void run_jsrt_tests() {
     test_async_xhr();
     test_fetch_context_and_teardown();
     test_fetch_runtimes();
+    test_fetch_patience();
     test_fetch_over_http();
     run_fetch_queue_tests();
 }

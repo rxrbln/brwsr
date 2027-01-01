@@ -6,6 +6,7 @@
 #include "html/tree_builder.h"
 #include "html/xml_entities.h"
 #include "core/str.h"
+#include "core/text.h"
 
 #include <algorithm>
 #include <cstring>
@@ -124,6 +125,49 @@ struct HtmlParser {
         } while (cr != std::string_view::npos);
         storage.append(text);
         return storage;
+    }
+
+    bool places = false;  // notes the script_places of the document
+    SourcePlace here{1, 1}; // at `counted`
+    size_t counted = 0;
+    size_t written = 0, written_end = 0; // what document.write() added, which has no place
+
+    void count_to(size_t end) {
+        while (counted < end) {
+            const size_t stop = std::min(src.substr(0, end).find_first_of("\r\n", counted), end);
+            here.column += static_cast<uint32_t>(utf16_length(src.substr(counted, stop - counted)));
+            if ((counted = stop) == end) break;
+            if (src.substr(counted, 2) == "\r\n") ++counted;
+            ++counted;
+            here = {here.line + 1, 1};
+        }
+    }
+
+    // Of pos
+    SourcePlace place() {
+        if (counted <= written && pos > written) {
+            count_to(written);
+            if (pos < written_end) return {};
+            counted = written_end;
+        }
+        count_to(pos);
+        return here;
+    }
+
+    // document.write() puts `size` bytes before those at `at`, which is not before pos
+    void add_written(size_t at, size_t size) {
+        if (!places) return;
+        if (pos >= written_end) {
+            place(); // leaves the part before
+            written = written_end = at;
+        }
+        written_end += size;
+    }
+
+    void note_place(const Node& elem) {
+        const bool inline_script = elem.tag == "script" && !elem.has_attr("src");
+        if (!inline_script && std::none_of(elem.attrs.begin(), elem.attrs.end(), [](const auto& a) { return a.first.starts_with("on"); })) return;
+        if (const SourcePlace at = place(); at.line) doc.script_places[elem.id] = at;
     }
 
     bool stops = false;   // after scripts that the document noted and at custom elements
@@ -537,6 +581,7 @@ struct HtmlParser {
             if (!self_closing) open.push_back(inserted);
             return;
         }
+        if (places) note_place(*elem);
         const std::string tag = elem->tag;
         read_text(tree.start_tag(std::move(elem), self_closing), tag);
     }
@@ -724,7 +769,7 @@ void tokenize_for_test(std::string_view html) {
 std::unique_ptr<Document> parse_html(std::string_view html, bool scripting) {
     auto doc = std::make_unique<Document>();
     doc->quirks = true; // until a doctype says otherwise
-    HtmlParser parser{.doc = *doc, .src = html, .scripting = scripting};
+    HtmlParser parser{.doc = *doc, .src = html, .scripting = scripting, .places = true};
     parser.tree.start_document();
     parser.run();
     parser.tree.end();
@@ -738,7 +783,7 @@ struct DocumentParser::State {
 DocumentParser::DocumentParser(Document& doc, std::string html, bool scripting)
     : _state(new State{{.doc = doc, .src = {}, .scripting = scripting}}), _text(std::move(html)) {
     doc.quirks = true; // until a doctype says otherwise
-    _state->parser.stops = true;
+    _state->parser.stops = _state->parser.places = true;
     _state->parser.tree.noting = true;
     _state->parser.tree.start_document();
 }
@@ -767,7 +812,10 @@ ParsedNodes DocumentParser::take_added() { return _state->parser.tree.take_added
 bool DocumentParser::next() { return !_done && read(_text.size()); }
 
 void DocumentParser::write(std::string_view text) {
-    if (takes_text()) _text.insert(place(), text.data(), text.size());
+    if (!takes_text()) return;
+    _state->parser.src = _text;
+    _state->parser.add_written(place(), text.size());
+    _text.insert(place(), text.data(), text.size());
 }
 
 bool DocumentParser::next_written() { return !_done && read(place()); }

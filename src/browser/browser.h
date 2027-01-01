@@ -382,6 +382,8 @@ private:
 
     // Drops the document after everything that points into it: scripts, layout, styles, frames, node handles.
     void close_document();
+    bool is_leaving(const Document* doc) const;
+    void leave_document(Node* frame); // tells the scripts in it and in its frames; null = the page
     void apply_device_user_agent();
     void update_viewport_metrics();
     void sync_js_visual_viewport();
@@ -431,6 +433,7 @@ private:
     bool load_event_delayed() const;
     void end_parsing();
     void finish_document_load();
+    void finish_frames();
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only = false);
     void flush_iframe_layout_if_dirty(Node* target_node, bool styles_only = false);
@@ -441,6 +444,8 @@ private:
     void collect_frames(FrameHost& host, int64_t deadline, bool allow_remote);
     bool start_frame(PendingFrame& item, int64_t deadline, bool allow_remote);
     bool start_script_frame(PendingFrame& item, int64_t deadline, bool allow_remote);
+    void become_interactive(uint32_t frame, const Document* doc);
+    void dispatch_content_loaded(uint32_t frame, const Document* doc);
     void finish_frame(const FrameHost& host);
     Node* shown_frame(uint32_t id, const Document* doc) const;
     bool shown_around(uint32_t frame, const Url& url) const;
@@ -471,12 +476,18 @@ private:
     bool image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req);
     void attach_images(const ResourceScope& scope);
     void collect_svg_files(const ResourceScope& scope);
+    struct SrcsetPick {
+        std::string url;
+        float density = 1.0f;
+    };
+    static SrcsetPick select_source(Node* node, const MediaEnv& menv);
     void collect_images(const ResourceScope& scope);
+    void start_loose_images();
     void collect_visible_images();
     bool wants_update() const;
     void trim_images();
     void finish_initial_load();
-    bool fire_image_events();
+    bool fire_image_events(std::optional<uint32_t> only = {}); // the frame, 0 = the page
     bool drain_async_fetches();
     void run_scripts(Node* node, bool blocking_only = false); // those that the parser waits for, or all
     void open_document(std::unique_ptr<Document> doc, Encoding encoding);
@@ -897,6 +908,7 @@ private:
         bool sheets_came = false; // since the last restyle
         size_t sheet_events_seen = 0;
         bool load_event = false; // a blank document with an address fires it once
+        bool load_waits = false; // its document was read, load follows its images and frames
         bool retry_truncated_layout = false; // see _retry_truncated_layout
         bool scroll_to_fragment = false;     // at the next layout
         float scroll_y = 0.0f;
@@ -934,11 +946,11 @@ private:
     void lay_out_frame(Node& frame, IframeState& st);
     void draw_frame(Node& frame, IframeState& st);
 
-    // `client` is the URL of the document that causes the request
+    // `client` is the URL of the document that causes the request, `document` its root node id (0 = the page)
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
-                             ReferrerPolicy referrer_policy);
+                             ReferrerPolicy referrer_policy, uint32_t document);
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode = RequestMode::NoCors) {
-        return page_request(url, dest, mode, _current_url, _referrer_policy);
+        return page_request(url, dest, mode, _current_url, _referrer_policy, 0u);
     }
     static RequestPolicy navigation_policy(const Url& client, ReferrerPolicy referrer_policy);
     // fetch() and XHR of a script; fetch_for_page() in between checks the policy
@@ -1014,6 +1026,7 @@ private:
     std::shared_ptr<DisplayList> _page_dl = std::make_shared<DisplayList>();
     std::shared_ptr<DisplayList> _paint_seen; // by note_first_paint()
     bool _first_paint = false, _first_content = false;
+    std::shared_ptr<ResourceLog> _resources; // the requests of this page that ended
     uint64_t _dl_gen = 0;
     std::vector<DrawCmd> _chrome_cmds;
     std::shared_ptr<const DisplayList> _page_dl_snap;
@@ -1092,6 +1105,7 @@ private:
     std::unordered_map<uint32_t, DocumentPolicies> _frame_csps;
     std::unordered_map<uint32_t, Url> _frame_urls; // kept while timers of replaced documents run
     std::unordered_map<uint64_t, PendingImageFetch> _pending_async_images;
+    std::unordered_map<uint32_t, uint64_t> _image_loads; // <img> node of a script to its last fetch
     std::unordered_map<uint64_t, std::string> _pending_async_fonts; // URLs
     std::unordered_map<uint64_t, PendingScriptFetch> _pending_async_scripts;
     std::unordered_map<uint64_t, PendingMediaFetch> _pending_async_media;

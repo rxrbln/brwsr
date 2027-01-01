@@ -234,7 +234,10 @@ struct Node {
     uint32_t form_mark = 0;     // of a control that the parser gave to a <form> that is not around it, and of this form
     uint32_t meta_policies = UINT32_MAX; // of a script or sheet: so many of the <meta> policies came before it, and only they apply
     uint32_t img_announced = 0; // hash of the URL whose load or error event went to this <img>
+    uint32_t img_version = 0;   // of an <img>: goes up with each new source
     bool img_failed = false;    // the picture of this <img> could not be had
+    bool img_settled = false;   // it came or failed: HTMLImageElement.complete
+    bool img_awaited = false;   // by decode()
 
     std::string tag;       // name for Element / DocumentType
     std::string text;      // data for Text / Comment
@@ -418,6 +421,11 @@ void associate_form(Node& control, Node& form);
 
 bool is_js_mime_type(std::string_view type); // also true for the empty one
 
+// A place in the text of a document: lines and columns count from 1, columns in UTF-16 units. 0: not known
+struct SourcePlace {
+    uint32_t line = 0, column = 0;
+};
+
 struct Document {
     // Element-id index declared before `root` so `root` tears down first
     uint64_t _names_gen = 1; // raised when an element with an id or a name joins, leaves or changes
@@ -431,6 +439,7 @@ struct Document {
     mutable std::unordered_map<std::string, Node*, StringViewHash, StringViewEq> _id_map;
     mutable std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq> _id_counts;
     mutable bool _id_map_valid = false;
+    bool leaving = false; // its scripts hear that it goes away
     bool _has_iframes = false;
     mutable bool _base_known = false; // _base is current; cleared when a <base> or its href changes
     mutable Node* _base = nullptr;
@@ -450,6 +459,8 @@ struct Document {
     std::unique_ptr<Node> root;
     Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8
     bool quirks = false; // HTML quirks mode
+    // The places right after the start tags of inline scripts and of elements with on... attributes, by node id
+    std::unordered_map<uint32_t, SourcePlace> script_places;
     // Set for everything, or only since the style sheets changed: then their rules tell which elements that can concern
     class SheetsFlag {
     public:
@@ -501,6 +512,7 @@ struct Document {
     uint32_t policy_count = 0;                    // all that came so far
     std::vector<NodeRef> inserted_media; // <audio> and <video> that came in, or got a <source>, and have to load
     std::vector<NodeRef> removed_media;  // that have to pause
+    std::vector<NodeRef> image_changes;  // <img> with a new source, and those that came into a tree outside of the document
     std::unordered_set<std::string> defined_custom_elements;
     std::string referrer;                 // document.referrer
     AdoptedSheets adopted_sheets;

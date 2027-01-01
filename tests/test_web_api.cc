@@ -7,9 +7,11 @@
 #include "html/parser.h"
 #include "js/js_engine.h"
 
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
@@ -79,6 +81,20 @@ void test_timer_arguments() {
     std::string res;
     for (int i = 0; i < 20; ++i) b.tick_frame(false, 1.0f / 60.0f);
     CHECK(b.js_engine().eval("got", &res) && res == "frame");
+}
+
+// Web IDL: the proxy of a function is a function too
+void test_proxies_as_callbacks() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("var o = [], P = (name, f = () => {}) => new Proxy(function() { o.push(name + ' ' + [...arguments].map((a) => a && a.type || typeof a)); return f(); }, {});"
+                   "setTimeout(P('timeout'), 1, 1); const iv = setInterval(P('interval', () => clearInterval(iv)), 1); setTimeout(new Proxy(P('twice'), {}), 1); requestAnimationFrame(P('frame'));"
+                   "document.body.onclick = P('handler', () => false); document.body.addEventListener('click', P('listener')); document.body.addEventListener('click', { handleEvent: P('object') });"
+                   "onclick = P('window'); const e = new MouseEvent('click', { bubbles: true, cancelable: true }); document.body.dispatchEvent(e); o.push(e.defaultPrevented);"
+                   "const c = new AbortController(); c.signal.onabort = P('attribute'); c.signal.addEventListener('abort', P('target')); c.abort(); o.splice(0).join()",
+                   "handler click,listener click,object click,window click,true,attribute abort,target abort"));
+    for (int i = 0; i < 5; ++i) p.js.tick_timers(20.0);
+    for (int i = 0; i < 3; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); p.js.run_animation_frame(); }
+    CHECK(p.expect("o.sort().join()", "frame number,interval ,timeout number,twice "));
 }
 
 // In an element like <script> innerHTML is text, whatever it looks like
@@ -561,6 +577,32 @@ ob.observe({ type: 'mark', buffered: true }); P.mark('c'); P.measure('no'); ob.o
                "0,0,toJSON+name+entryType+startTime+duration,true,navigate,navigation,TypeError"));
 }
 
+// HR Time 5: each window has its own clock and timeline
+void test_performance_of_frames() {
+    brwsr::Browser b(400, 300, true);
+    b.load_html("<!doctype html><body><script>var seen = [], from = []; new PerformanceObserver((l) => l.getEntries().forEach((e) => seen.push('page ' + e.name))).observe({ type: 'mark' }); performance.mark('outer');</script>"
+                "<iframe id=f srcdoc=\"<script>new PerformanceObserver((l) => l.getEntries().forEach((e) => parent.seen.push('frame ' + e.name))).observe({ entryTypes: ['mark', 'navigation'] });"
+                "parent.from.push(performance.now() < parent.performance.now(), performance.mark('inner') instanceof PerformanceMark, new PerformanceMark('x').startTime <= performance.now(), performance.measure('m', 'inner').startTime >= 0);</script>\"></iframe>",
+                brwsr::Url::parse("https://example.com/app/"));
+    for (int i = 0; i < 4; ++i) b.tick_frame(false, 0.02f);
+    const auto is = [&](const char* code, const std::string& want) {
+        std::string res, err;
+        if (!b.js_engine().eval(code, &res, &err)) res = "error: " + err;
+        if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+        return res == want;
+    };
+    CHECK(is("var P = performance, F = f.contentWindow.performance, names = (p) => p.getEntries().filter((e) => e.entryType !== 'paint').map((e) => e.entryType + ' ' + e.name).join(); from.join()", "true,true,true,true"));
+    CHECK(is("names(P)", "navigation https://example.com/app/,mark outer"));
+    CHECK(is("names(F)", "navigation about:srcdoc,mark inner,measure m"));
+    CHECK(is("seen.sort().join()", "frame about:srcdoc,frame inner,page outer"));
+    CHECK(is("[F instanceof Performance, F.timeOrigin > P.timeOrigin, Math.abs(F.timeOrigin + F.now() - P.timeOrigin - P.now()) < 50, F.timing !== P.timing, F.timing.navigationStart >= P.timing.navigationStart].join()", "true,true,true,true,true"));
+    CHECK(is("var n = F.getEntriesByType('navigation')[0]; [n.domInteractive > 0, n.domInteractive <= n.domContentLoadedEventStart, n.domContentLoadedEventStart <= n.domContentLoadedEventEnd, n.domContentLoadedEventEnd <= n.domComplete,"
+             "n.domComplete <= n.loadEventStart, n.loadEventStart <= n.loadEventEnd, n.duration === n.loadEventEnd, F.timing.loadEventEnd >= F.timing.domInteractive].join()", "true,true,true,true,true,true,true,true"));
+    CHECK(is("F.clearMarks(); [F.getEntriesByType('mark').length, P.getEntriesByType('mark').length].join()", "0,1"));
+    CHECK(is("[() => new PerformanceEntry('a', 'b'), () => new PerformanceNavigationTiming(), () => Performance.prototype.now.call({}), () => Performance.prototype.timeOrigin].map((f) => { try { f(); return 'none'; } catch (e) { return e.name; } }).join()",
+             "TypeError,TypeError,TypeError,TypeError"));
+}
+
 // Paint Timing 4.1: a background is a paint, a text is content
 void test_paint_entries() {
     brwsr::Browser b(400, 300, true);
@@ -577,7 +619,7 @@ void test_paint_entries() {
     CHECK(is("var before = list(); d.style.background = 'red'; before", ""));
     CHECK(is("before = list(); d.textContent = 'x'; before", "first-paint true true 0"));
     CHECK(is("before = list(); d.textContent = 'y'; before", "first-paint true true 0,first-contentful-paint true true 0"));
-    CHECK(is("[performance.getEntriesByType('paint').length, seen, PerformanceObserver.supportedEntryTypes].join()", "2,first-paint,first-contentful-paint,mark,measure,navigation,paint"));
+    CHECK(is("[performance.getEntriesByType('paint').length, seen, PerformanceObserver.supportedEntryTypes].join()", "2,first-paint,first-contentful-paint,mark,measure,navigation,paint,resource"));
     b.load_html("<!doctype html><body>text</body>", brwsr::Url::parse("https://example.com/b"));
     CHECK(is("performance.getEntriesByType('paint').map((e) => e.name).join()", "first-paint,first-contentful-paint"));
 }
@@ -965,6 +1007,7 @@ void test_worker_scope() {
     CHECK(result("run('postMessage(1); throw new Error(\"bad\")'); run('self.onerror = () => true; throw 1'); run('onmessage = () => x.y').postMessage(0); new Worker('blob:none').onerror = (e) => { got.push(e.constructor.name); setTimeout(() => got.sort(), 100); }",
                  "1|Event|error Uncaught Error: bad|error Uncaught ReferenceError: x is not defined"));
     CHECK(result("const w = run('onmessage = () => postMessage(1)'); w.postMessage(0); w.terminate(); w.postMessage(0)", ""));
+    CHECK(result("run('const c = new OffscreenCanvas(3, 2), x = c.getContext(\"2d\"); postMessage([x.canvas === c, x.canvas.width, x.getImageData(0, 0, x.canvas.width, x.canvas.height).data.length].join())')", "true,3,24"));
     CHECK(result("run('const c = new OffscreenCanvas(2, 2), x = c.getContext(\"2d\"); x.fillStyle = \"#102030\"; x.fillRect(0, 0, 2, 2); postMessage(x.getImageData(1, 1, 1, 1).data.join()); c.convertToBlob().then((b) => postMessage(b.type + (b.size > 50)))')",
                  "16,32,48,255|image/pngtrue"));
     CHECK(result("run('fetch(\"' + blob('text') + '\").then((r) => r.text()).then((t) => { postMessage(t); const x = new XMLHttpRequest(); x.open(\"GET\", \"data:,xhr\"); x.onload = () => postMessage(x.responseText); x.send(); })')", "text|xhr"));
@@ -1061,6 +1104,9 @@ void test_lists_of_nodes() {
     // A name goes to the first element that has it, and leaves with it
     CHECK(p.expect("var e = document.createElement('i'), a = c.a; e.id = 'a'; d.prepend(e); const r = [c.a === e, c.length]; e.remove(); r.push(c.a === a, c.length); a.id = 'z'; r.push(c.a, c.z === a, q.length); r.join()", "true,4,true,3,,true,3"));
     CHECK(p.expect("const g = f.elements.r; [g instanceof RadioNodeList, String(g), g.length, g.value, f.r.value, f.elements.x === f[0]].join()", "true,[object RadioNodeList],2,2,2,true"));
+    // Its setter checks the button with that value, other names become own properties
+    CHECK(p.expect("const g = f.elements.r, seen = () => o.push(f[1].checked, f[2].checked), o = []; g.value = '1'; seen(); g['val' + 'ue'] = '2'; seen(); Reflect.set(g, 'value', 1); seen(); strict(g, 'value', '2'); seen();"
+                   "g.value = 'none'; o.push(g.value, Object.hasOwn(g, 'value')); g.zz = 6; o.push(g.zz, Object.hasOwn(g, 'zz')); o.join()", "true,false,false,true,true,false,false,true,2,false,6,true"));
     CHECK(p.expect("const t = s.options; t[2] = new Option('3'); t.add(new Option('4')); const m = [t.length, s.length, t.item(3).text, t.selectedIndex, t.constructor === HTMLOptionsCollection]; t.length = 1; m.push(s.length); m.join()", "4,4,4,0,true,1"));
 }
 
@@ -1324,6 +1370,7 @@ void run_web_api_tests() {
     if (!brwsr::JsEngine().available()) return;
     test_console();
     test_timer_arguments();
+    test_proxies_as_callbacks();
     test_raw_text_markup();
     test_immediate_scripts();
     test_element_interfaces();
@@ -1346,6 +1393,7 @@ void run_web_api_tests() {
     test_svg_names();
     test_attribute_and_text_nodes();
     test_performance();
+    test_performance_of_frames();
     test_dynamic_import();
     test_element_internals();
     test_paint_entries();

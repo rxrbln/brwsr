@@ -10,6 +10,7 @@
 #include "html/dom.h"
 #include "html/form_values.h"
 #include "html/parser.h"
+#include "net/resource_log.h"
 
 #include <cmath>
 #include <functional>
@@ -43,6 +44,7 @@ struct JsHttpRequest {
     std::string redirect = "follow";         // "error", "manual"
     // "script", "worker" (the script of a Worker), "importscripts": loaded by the engine itself, not visible to scripts
     std::string destination;
+    std::string initiator = "fetch";         // for the performance timeline; "xmlhttprequest"
     std::string nonce;                       // of the script element, for CSP
     uint32_t client_document = 0; // root node id of the frame document whose address and origin count, 0 = the page
     uint32_t document = 0;        // of the one that asks itself, maybe a blank one of it: its policies hold
@@ -136,6 +138,7 @@ public:
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
     using FocusHandler = std::function<void(Node* target, bool dialog)>; // dialog: it opens, and what is inside comes first
     using InvalidHandler = std::function<void(Node* control, const std::string& message)>;
+    using LeaveHandler = std::function<void(Node& frame)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
     using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
     // The page changed its address without a load; `fragment`: it went to a place in the page
@@ -283,6 +286,7 @@ public:
     void set_session(std::shared_ptr<SessionAreas> session);
     void set_focus_handler(FocusHandler fn);
     void set_submit_handler(SubmitHandler fn);
+    void set_leave_handler(LeaveHandler fn); // a script removes a frame: its documents are told first
     void set_invalid_handler(InvalidHandler fn); // the first control that is not valid gets the focus and its message
     void set_navigate_handler(NavigateHandler fn);
     void set_url_handler(UrlHandler fn);
@@ -323,7 +327,9 @@ public:
     void set_image_loader_handler(ImageLoaderHandler fn);
     // Whether the page listens for `type` on the node, or on the way to it
     bool awaits_event(const Node* node, std::string_view type) const;
-    void notify_image_loaded(uint32_t node_id, std::string_view expected_src, std::shared_ptr<Image> img, bool ok);
+    void notify_image_loaded(uint32_t node_id, std::shared_ptr<Image> img, bool ok);
+    void load_image(Node* img, std::string_view url); // as its src property does
+    void drop_image_waits(Node* img);                 // decode() of the sources before this one
     void set_clipboard_read_handler(ClipboardReadHandler fn);
     void set_clipboard_write_handler(ClipboardWriteHandler fn);
     void set_fullscreen_handler(FullscreenHandler fn);
@@ -385,11 +391,13 @@ public:
     void set_current_script(Node* script_node);
     Node* current_script() const;
     void note_external_script(const Document* doc, bool runs);
+    void note_start(const Node* script); // of the text that is evaluated next
     // While it lives this script runs: one with an address, or a module, does not open its document with write()
     class RunningScript {
     public:
         RunningScript(JsEngine& js, Node* script, bool module) : _js(js), _around(js.current_script()), _external(script && (module || script->has_attr("src"))) {
             _js.set_current_script(module ? nullptr : script);
+            _js.note_start(script);
             if (_external) _js.note_external_script(script->owner_doc, true);
         }
         ~RunningScript() {
@@ -478,8 +486,8 @@ public:
         return !t || dispatch_input_event(t.get(), type, info);
     }
     bool dispatch_window_event(std::string_view event_type);
-    // For performance.timing: a step of the load now, or before them "reload" or "back_forward"
-    void page_step(std::string_view step);
+    // For performance.timing of the page or a frame: a step of the load now, or before them "reload" or "back_forward"
+    void page_step(std::string_view step, Node* iframe = nullptr);
     void form_was_reset(Node* form); // tells its custom elements
     void change_attribute(Node* n, std::string_view name, const std::string_view* value); // as by a script; null removes it
     // Call after the host itself inserted or removed nodes: updates the live collections scripts hold
@@ -492,6 +500,9 @@ public:
     void set_start_script(std::string code);
     // Ends a script that runs longer without a pause; 60 s by default
     void set_task_limit(double ms);
+    void set_resource_log(std::shared_ptr<ResourceLog> log); // of the page that is attached
+    // How long virtual time may still stand idle for requests, all of them together; no limit by default
+    void set_fetch_patience(double ms);
     // run_frames: also run animation frames which become due; callers of run_animation_frame() pass false.
     void tick_timers(double advance_ms = 0.0, int64_t budget_ms = 0, bool run_frames = true);
     // requestAnimationFrame callbacks, once per rendered frame before style and layout

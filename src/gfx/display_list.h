@@ -117,7 +117,7 @@ struct DrawCmd {
     BorderStyle border_style = BorderStyle::Solid;
 
     // Shadow params
-    float  blur = 0.0f;
+    float  blur = 0.0f; // of a shadow twice the standard deviation, of a backdrop the deviation itself
     float  shadow_dx = 0.0f;
     float  shadow_dy = 0.0f;
     float  shadow_spread = 0.0f;

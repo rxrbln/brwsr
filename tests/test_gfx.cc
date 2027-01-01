@@ -394,6 +394,15 @@ void test_huge_blur() {
     }
 }
 
+// The length in blur() is the standard deviation for filter and backdrop-filter, here as Chromium draws an edge
+void test_blur_strength() {
+    for (const char* how : {"<div style=\"background:linear-gradient(90deg,#000 50%,#fff 50%);width:200px;height:200px\"><div style=\"height:200px;backdrop-filter:blur(10px)\"></div></div>",
+                            "<div style=\"background:linear-gradient(90deg,#000 50%,#fff 50%);width:200px;height:200px;filter:blur(10px)\"></div>"}) {
+        Page p(how);
+        for (const auto& [x, v] : {std::pair{80, 5}, {90, 42}, {100, 133}, {110, 218}, {120, 251}}) CHECK(p.is(x, 100, v, v, v, 5));
+    }
+}
+
 void test_gl_huge_blur(Both& t) {
     for (float blur : {1e6f, 1e9f, 1e12f}) {
         DisplayList dl;
@@ -911,7 +920,7 @@ void random_commands(Rng& g, std::vector<DrawCmd>& out, int count, int depth, co
             c.rect.h = c.font_size * 1.2f;
             break;
         case 4: c.op = DrawOp::Image; c.image = img; break;
-        case 5: c.op = DrawOp::BackdropBlur; c.blur = g.real(1, 24); break;
+        case 5: c.op = DrawOp::BackdropBlur; c.blur = g.real(0.5f, 12); break;
         case 6:
             DisplayList::push_clip_into(out, {c.rect.x, c.rect.y, 200, 300}, c.radius);
             random_commands(g, out, 3, depth - 1, img);
@@ -991,10 +1000,10 @@ void border_commands(Rng& g, std::vector<DrawCmd>& out) {
     DrawCmd c;
     c.op = DrawOp::BackdropBlur;
     c.rect = place(g.real(-20, 60), 512.0f + g.real(0, 6), g.real(200, 300), g.real(70, 120));
-    c.blur = g.real(40, 80);
+    c.blur = g.real(20, 40);
     out.push_back(c);
     c.rect = place(g.real(-20, 60), g.real(420, 490), g.real(200, 300), g.real(100, 140));
-    c.blur = g.real(6, 16);
+    c.blur = g.real(3, 8);
     const bool clipped = g.upto(2) != 0;
     if (clipped) DisplayList::push_clip_into(out, place(-20, 400, 320, g.real(106, 112)), 0.0f);
     out.push_back(c);
@@ -1179,11 +1188,11 @@ void test_backdrop_chain() {
         DrawCmd c;
         c.op = DrawOp::BackdropBlur;
         c.rect = {0, 513, 100, 87};
-        c.blur = 39;
+        c.blur = 19.5f;
         dl.cmds.push_back(c);
         if (clipped) DisplayList::push_clip_into(dl.cmds, {0, 400, 100, 110}, 0.0f);
         c.rect = second;
-        c.blur = 12;
+        c.blur = 6;
         dl.cmds.push_back(c);
         if (clipped) DisplayList::pop_clip_into(dl.cmds);
         TileCache kept, fresh;
@@ -1216,7 +1225,7 @@ void test_backdrop_band_seam() {
     DrawCmd c;
     c.op = DrawOp::BackdropBlur;
     c.rect = {0, 460, 100, 100};
-    c.blur = 20;
+    c.blur = 10;
     dl.cmds.push_back(c);
     TileCache tc;
     tc.prepare(dl, fonts, 100, 0, 1024, 1, 0);
@@ -3220,6 +3229,7 @@ void run_gfx_tests() {
     test_half_pixels();
     test_blur_grid();
     test_shared_layers();
+    test_blur_strength();
     test_backdrop_chain();
     test_backdrop_band_seam();
     test_svg_clip_from_style();
