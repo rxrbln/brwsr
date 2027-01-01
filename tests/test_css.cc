@@ -5533,6 +5533,35 @@ void test_svg_text() {
     }
 }
 
+// What an <svg> with overflow: visible draws outside of its box
+void test_open_svg() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;background:#fff}svg{position:absolute;top:20px;width:40px;height:40px;background:#eee}</style><svg style="left:20px" viewBox="0 0 10 10"><rect x=-3 y=4 width=16 height=2 fill="red"/></svg><svg style="left:120px;overflow:visible" viewBox="0 0 10 10"><rect x=-3 y=4 width=16 height=2 fill="red"/></svg><svg overflow=visible style="left:220px" viewBox="0 0 10 10"><rect x=-3 y=4 width=16 height=2 fill="red"/></svg><svg style="left:320px;border-radius:50%" viewBox="0 0 10 10"><rect width=10 height=10 fill="red"/></svg><svg style="left:420px;border-radius:50%;overflow:visible;padding:5px" viewBox="0 0 10 10"><rect width=10 height=10 fill="red"/></svg><svg style="left:520px;overflow:visible" viewBox="0 0 10 10"><circle cx=5 cy=5 r=7 fill=none stroke=red /><text x=8 y=9 font-size=6>text</text></svg>
+<svg style="left:620px;padding:8px;border:2px solid" viewBox="0 0 10 10"><rect x=-3 y=4 width=16 height=2 fill="red"/></svg><svg style="left:20px;top:100px;" viewBox="0 0 10 10"><svg x=5 y=5 width=5 height=5><rect width=10 height=2 fill=red /></svg></svg><svg style="left:120px;top:100px;" viewBox="0 0 10 10"><svg x=2 y=2 width=5 height=5 overflow=visible><rect width=7 height=2 fill=red /></svg></svg><svg style="left:220px;top:100px;" viewBox="0 0 10 10"><svg x=2 y=2 width=5 height=5 style="overflow:visible"><rect width=7 height=2 fill=red /></svg></svg>)_", Url::parse("https://css.test/"));
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    // Every seventh pixel of some rows: red, white, grey, black, ? for an edge
+    const std::pair<int, std::string_view> rows[] = {{12, "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww?rrr?wwwwwwwwwwwwwwwwwwwwwww"},
+                                                         {24, "wwwggggggwwwwwwwwggggggwwwwwwwwwgggggwwwwwwwwwwrrr?wwwwwwwwwwwggggwwwwwwwwggggggrwwwwwwwwggggggggwwwwww"},
+                                                         {39, "wwwrrrrrrwwwwwwwrrrrrrrrrwwwwwrrrrrrrrrwwwwwwwrrrrrrwwwwwwwwgrrrrrrwwwwwwrgg?????r??wwwwwggggggggwwwwww"},
+                                                         {42, "wwwrrrrrrwwwwwwwrrrrrrrrrwwwwwrrrrrrrrrwwwwwwwrrrrr?wwwwwwwwgrrrrrrwwwwwwrgg??????????wwwggggggggwwwwww"},
+                                                         {50, "wwwggggggwwwwwwwwggggggwwwwwwwwwgggggwwwwwwwwwrrrrrwwwwwwwwwgrrrrrrwwwwwwrgg????????????wgrrrrrrgwwwwww"},
+                                                         {63, "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwrrrrrrwwwwwwwwrwwwrwwwwwwwwwggggggggwwwwww"},
+                                                         {75, "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwggggggggwwwwww"},
+                                                         {109, "wwwggggggwwwwwwwwgrrrrgwwwwwwwwwgrrrrwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"},
+                                                         {122, "wwwgggrrrwwwwwwwwggggggwwwwwwwwwgggggwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww"}};
+    for (const auto& [y, want] : rows) {
+        std::string got;
+        for (size_t i = 0; i < want.size(); ++i) {
+            const uint8_t* p = sw.pixels() + (static_cast<size_t>(y) * static_cast<size_t>(sw.width()) + 2u + i * 7u) * 4u;
+            const int lo = std::min({p[0], p[1], p[2]}), hi = std::max({p[0], p[1], p[2]});
+            got += want[i] == '?' ? '?' : p[0] > 240 && p[1] < 15 ? 'r' : lo > 250 ? 'w' : hi < 10 ? 'k' : lo == 238 && hi == 238 ? 'g' : '-';
+        }
+        CHECK(got == want);
+        if (got != want) std::fprintf(stderr, "  row %d\n  %s\n  %s\n", y, got.c_str(), std::string(want).c_str());
+    }
+}
+
 // The height that aspect-ratio gives to grid and flex boxes
 void test_ratio_in_boxes() {
     Browser b(1280, 744, true);
@@ -5556,6 +5585,52 @@ gaspect-ratio:30/1 50 50px 0 50
 gaspect-ratio:30/1;min-height:0 10 50px 0 50
 gbox-sizing:border-box;padding:10px;max-height:150px 150 130px 65 20
 gmax-height:100px 100 100px 25 50)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// Automatic minimum size of images, fields and <svg> in flex boxes
+void test_replaced_in_flex() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px Arial}div{display:flex;width:16px;height:16px;margin:0 0 10px 100px}div>*{width:24px;height:24px;border:0;padding:0}</style>
+<div><svg viewBox="0 0 24 24"></svg></div><div><svg></svg></div><div><svg width=24 height=24 viewBox="0 0 24 24"></svg></div><div><svg width=24 height=24 viewBox="0 0 24 24" style="width:auto;height:auto"></svg></div><div><svg viewBox="0 0 24 24" style="height:auto"></svg></div><div><svg viewBox="0 0 24 24" style="width:auto"></svg></div><div><svg viewBox="0 0 24 24" style="width:auto;height:auto"></svg></div>
+<div><img></div><div><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div><div><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'/>"></div><div><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 50 50'/>"></div><div><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'/>" style="width:auto"></div><div><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='50'/>"></div>
+<div><canvas></canvas></div><div><canvas width=5 height=5></canvas></div><div><video></video></div><div><iframe></iframe></div><div><input></div><div><button>abcdefgh</button></div><div><select><option>abcdefgh</select></div><div><textarea></textarea></div><div><progress></progress></div>
+<div style="flex-direction:column"><svg viewBox="0 0 24 24"></svg></div><div style="flex-direction:column"><img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'/>"></div><div style="flex-direction:column"><svg width=24 height=24></svg></div><div style="flex-direction:column"><svg viewBox="0 0 24 24" style="height:auto"></svg></div>
+<div><svg viewBox="0 0 24 24" style="min-width:20px"></svg></div><div><svg viewBox="0 0 24 24" style="width:150%"></svg></div><div><svg width=24 height=24 style="max-width:100%"></svg></div><div><svg width=24 height=24 style="width:1.5em"></svg></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div>*')].map((e,i)=>{const r=e.getBoundingClientRect();return i+' '+e.localName+' '+r.width.toFixed(1)+' '+r.height.toFixed(1)}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 svg 16.0 24.0
+1 svg 16.0 24.0
+2 svg 16.0 24.0
+3 svg 16.0 16.0
+4 svg 16.0 16.0
+5 svg 16.0 24.0
+6 svg 16.0 16.0
+7 img 16.0 24.0
+8 img 24.0 24.0
+9 img 24.0 24.0
+10 img 24.0 24.0
+11 img 24.0 24.0
+12 img 16.0 24.0
+13 canvas 24.0 24.0
+14 canvas 24.0 24.0
+15 video 24.0 24.0
+16 iframe 24.0 24.0
+17 input 24.0 24.0
+18 button 24.0 24.0
+19 select 24.0 24.0
+20 textarea 16.0 24.0
+21 progress 16.0 24.0
+22 svg 24.0 16.0
+23 img 24.0 24.0
+24 svg 24.0 16.0
+25 svg 24.0 16.0
+26 svg 20.0 24.0
+27 svg 16.0 24.0
+28 svg 16.0 24.0
+29 svg 16.0 24.0)_";
     CHECK(got == want);
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
@@ -5942,7 +6017,9 @@ void run_css_tests() {
     test_nowrap_ends();
     test_indent_by_content();
     test_pseudo_inheritance();
+    test_replaced_in_flex();
     test_ratio_in_boxes();
+    test_open_svg();
     test_svg_text();
     test_slotted_text();
     test_field_text();

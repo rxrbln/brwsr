@@ -103,6 +103,13 @@ void accumulate_subtree_bounds(const LayoutBox& box, bool stop_at_positioned,
         y0 = std::min(y0, r.y);
         x1 = std::max(x1, r.x + r.w);
         y1 = std::max(y1, r.y + r.h);
+        if (box.image) {
+            const Rect p = box.picture_rect();
+            x0 = std::min(x0, p.x);
+            y0 = std::min(y0, p.y);
+            x1 = std::max(x1, p.x + p.w);
+            y1 = std::max(y1, p.y + p.h);
+        }
     }
     const bool pfg = is_flex_or_grid_container(box);
     for (const auto& ch : box.children) {
@@ -898,13 +905,15 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         if (box.node && box.node->tag == "canvas" && draw_img == box.node->media_image) draw_img->published = true;
         DrawCmd cmd;
         cmd.op = DrawOp::Image;
-        cmd.rect = cb;
+        const bool beyond = draw_img == box.image && draw_img->svg_reach != SvgReach{};
+        cmd.rect = beyond ? box.picture_rect() : cb;
         cmd.image = std::move(draw_img);
         const float density = box.node && box.node->tag == "img" ? std::max(1e-3f, box.node->img_density) : 1.0f;
         cmd.object = fit_object(st, cb, static_cast<float>(cmd.image->width) / density, static_cast<float>(cmd.image->height) / density, cmd.image->natural);
         if (const Rect& o = cmd.object.empty() ? cb : cmd.object; cmd.image->svg_doc) cmd.image = svg_at_size(cmd.image, o.w, o.h);
+        if (beyond) cmd.object = cmd.rect;
         cmd.opacity = op;
-        cmd.radii = {
+        if (!(box.node && box.node->tag == "svg" && st.overflow_x == Overflow::Visible)) cmd.radii = {
             std::max(0.0f, radii.tl - std::max(st.border_top, st.border_left)),
             std::max(0.0f, radii.tr - std::max(st.border_top, st.border_right)),
             std::max(0.0f, radii.br - std::max(st.border_bottom, st.border_right)),

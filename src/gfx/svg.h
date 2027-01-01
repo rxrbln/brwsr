@@ -23,8 +23,13 @@ size_t svg_picture_bytes();
 void fit_svg_picture(float& w, float& h);
 
 // Rasterizes an inline <svg> DOM subtree into an RGBA8 Image for a box of this size. Very large ones get fewer pixels.
+// An open one is as large as what it draws, see Image::svg_reach.
 bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
-                        Image& out, FontEngine* fonts = nullptr, const std::shared_ptr<const CustomPropMap>& vars = nullptr, bool as_image = false);
+                        Image& out, FontEngine* fonts = nullptr, const std::shared_ptr<const CustomPropMap>& vars = nullptr, bool as_image = false, bool open = false);
+
+// How far an <svg> with overflow: visible draws beyond its box
+SvgReach svg_reach(const Node* svg_node, int target_w, int target_h, const SvgColors& colors, FontEngine* fonts,
+                   const std::shared_ptr<const CustomPropMap>& vars);
 
 // Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,

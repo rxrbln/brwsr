@@ -115,6 +115,7 @@ struct LayoutBox {
     // The element drawn on top; with `all` every one there from the top to the bottom, and no result
     const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f, std::vector<const Node*>* all = nullptr) const;
     const LayoutBox* find_box(const Node* target) const;
+    Rect picture_rect() const; // the content box, and how far an open <svg> draws beyond it
     void attach_fill_images(const ImageCache& images);
     // Where the content is, also outside of the box
     Rect content_extent() const;

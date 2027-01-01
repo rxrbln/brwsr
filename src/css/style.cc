@@ -6081,6 +6081,7 @@ constexpr std::string_view kUaCss = R"CSS(
         fieldset { margin: 0 2px; border: 2px groove #efefef; padding: .35em .75em .625em; }
         legend { padding: 0 2px; }
         img, svg, video, canvas, iframe, progress, meter { display: inline-block; }
+        svg, foreignobject { overflow: hidden; }
         progress, meter { box-sizing: border-box; width: 10em; height: 1em; vertical-align: -.2em; }
         meter { width: 5em; }
         video { object-fit: contain; }

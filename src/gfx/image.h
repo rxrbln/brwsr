@@ -39,10 +39,17 @@ struct SvgColors {
     bool  operator==(const SvgColors&) const = default;
 };
 
+// How far the picture of an <svg> with overflow: visible goes beyond its box, in pixels
+struct SvgReach {
+    int left = 0, top = 0, right = 0, bottom = 0;
+    bool operator==(const SvgReach&) const = default;
+};
+
 struct DeferredSvgSpec {
     std::shared_ptr<const Node> node; // deep-cloned detached <svg> subtree (owner_doc == nullptr)
     int         target_w = 0;
     int         target_h = 0;
+    bool        open = false; // overflow: visible
     SvgColors   colors;
     std::shared_ptr<const CustomPropMap> vars;
 };
@@ -104,6 +111,7 @@ struct Image {
     uint64_t gl_tex_version = 0;    // tracks GPU texture sync for glTexSubImage2D
     uint64_t gl_mip_version = 0;    // gl_tex_version + 1 for which the mip levels were built
     NaturalSize natural;
+    SvgReach svg_reach;
     bool     published = false;      // a display list holds it: a canvas must continue on a copy (page thread only)
     std::atomic<bool> has_deferred_svg{false}; // true while deferred_svg awaits materialization
     std::shared_ptr<const DeferredSvgSpec> deferred_svg; // guarded by pixels_mu when has_deferred_svg is set
@@ -154,6 +162,7 @@ struct Image {
         gl_tex_version = 0;
         gl_mip_version = 0;
         natural = o.natural;
+        svg_reach = o.svg_reach;
         deferred_svg = o.deferred_svg;
         svg_doc = o.svg_doc;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
@@ -187,6 +196,7 @@ struct Image {
         gl_tex_version = 0;
         gl_mip_version = 0;
         natural = o.natural;
+        svg_reach = o.svg_reach;
         deferred_svg = o.deferred_svg;
         svg_doc = o.svg_doc;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
@@ -211,6 +221,7 @@ struct Image {
           gl_tex_version(o.gl_tex_version),
           gl_mip_version(o.gl_mip_version),
           natural(o.natural),
+          svg_reach(o.svg_reach),
           has_deferred_svg(o.has_deferred_svg.load(std::memory_order_relaxed)),
           deferred_svg(std::move(o.deferred_svg)),
           svg_doc(std::move(o.svg_doc)) {
@@ -254,6 +265,7 @@ struct Image {
         gl_tex_version = o.gl_tex_version;
         gl_mip_version = o.gl_mip_version;
         natural = o.natural;
+        svg_reach = o.svg_reach;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_relaxed), std::memory_order_relaxed);
         deferred_svg = std::move(o.deferred_svg);
         svg_doc = std::move(o.svg_doc);

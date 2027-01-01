@@ -2052,94 +2052,209 @@ void fit_svg_picture(float& w, float& h) {
     h = static_cast<float>(k < 1.0 ? std::max(1.0, std::floor(dh * k)) : dh);
 }
 
-bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
-                        Image& out, FontEngine* fonts, const std::shared_ptr<const CustomPropMap>& vars, bool as_image) {
-    if (!svg_node || !svg_node->is_element()) return false;
+namespace {
 
-    float vbx = 0, vby = 0, vbw = 0, vbh = 0;
-    bool has_vb = svg_node->has_attr("viewbox") && parse_viewbox(svg_node->attr("viewbox"), vbx, vby, vbw, vbh);
-    if (!has_vb) {
-        for (const auto& ch : svg_node->children) {
-            if (ch->is_element() && ch->tag == "g" && ch->has_attr("viewbox") &&
-                parse_viewbox(ch->attr("viewbox"), vbx, vby, vbw, vbh)) {
-                has_vb = true;
-                break;
+struct Bounds {
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    bool empty() const { return x1 < x0 || y1 < y0; }
+    void add(const Bounds& o) { x0 = std::min(x0, o.x0), y0 = std::min(y0, o.y0), x1 = std::max(x1, o.x1), y1 = std::max(y1, o.y1); }
+    void cut(const Bounds& o) { x0 = std::max(x0, o.x0), y0 = std::max(y0, o.y0), x1 = std::min(x1, o.x1), y1 = std::min(y1, o.y1); }
+    void grow(float dx, float dy) { x0 -= dx, y0 -= dy, x1 += dx, y1 += dy; }
+};
+
+// The geometry of a subtree in pixels; empty if it has no bounds
+Bounds shape_bounds(const Node* n, const Mat2D& xf, SvgContext& ctx, bool is_ref_root) {
+    bool bounded = true, any = false;
+    Bounds b;
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    estimate_svg_bbox_rec(n, xf, ctx, bounded, any, x0, y0, x1, y1, 0.0f, is_ref_root, 1.0f);
+    if (bounded && any) b = {x0, y0, x1, y1};
+    return b;
+}
+
+// What a subtree paints, with strokes, clips and the usual room of filters
+Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx, bool is_ref_root) {
+    Bounds all;
+    if (!n->is_element() || stack_low() || (!ctx.active.empty() && !ctx.may_repeat(n))) return all;
+    const bool group = n->tag == "g" || n->tag == "a" || n->tag == "switch" || n->tag == "svg" || (is_ref_root && n->tag == "symbol");
+    const bool shape = n->tag == "path" || n->tag == "rect" || n->tag == "circle" || n->tag == "ellipse" || n->tag == "line" ||
+                       n->tag == "polygon" || n->tag == "polyline" || n->tag == "text" || n->tag == "image";
+    if (!group && !shape && n->tag != "use") return all;
+    SvgEffects fx;
+    apply_svg_style(n, st, ctx, fx);
+    if (fx.display_none || fx.opacity <= 0.001f) return all;
+    Mat2D m = xf.mul(own_transform(n, ctx));
+    const Mat2D own = m;
+    const auto cut_by_port = [&](const Rect& port, const Mat2D& at) {
+        const std::vector<Subpath> edge = rect_poly(port, at);
+        Bounds b;
+        for (const auto& [x, y] : edge[0].pts) b.add(Bounds{x, y, x, y});
+        all.cut(b);
+    };
+    SvgViewport viewport(ctx);
+    if (shape) {
+        if (!st.visible || (!st.has_fill && !st.has_stroke && n->tag != "image")) return all;
+        all = shape_bounds(n, xf, ctx, is_ref_root);
+        const float more = 1.0f + (st.has_stroke ? st.stroke_w * m.scale_factor() : 0.0f);
+        if (!all.empty()) all.grow(more, more);
+    } else if (n->tag == "use") {
+        const Node* ref = ctx.find_by_id(extract_ref_id(n->has_attr("href") ? n->attr("href") : n->attr("xlink:href")));
+        if (const ActiveRef followed(ctx, ref, n); ref && followed.ok) {
+            const bool framed = ref->tag == "symbol" || ref->tag == "svg";
+            m = m.mul(Mat2D{1, 0, 0, 1, svg_length(n, "x", ctx), svg_length(n, "y", ctx)});
+            if (ref->tag == "svg") m = m.mul(Mat2D{1, 0, 0, 1, svg_length(ref, "x", ctx), svg_length(ref, "y", ctx)});
+            const Mat2D at = m;
+            if (framed) m = m.mul(viewport.enter(ref, n));
+            all = painted_bounds(ref, m, st, ctx, true);
+            SvgEffects of;
+            SvgStyle inner = st;
+            if (framed) apply_svg_style(ref, inner, ctx, of);
+            if (framed && !of.open) cut_by_port(viewport.port, at);
+        }
+    } else {
+        if (n->tag == "svg" && n != ctx.svg_root && !is_ref_root) {
+            m = m.mul(Mat2D{1, 0, 0, 1, svg_length(n, "x", ctx), svg_length(n, "y", ctx)});
+            const Mat2D at = m;
+            m = m.mul(viewport.enter(n, nullptr));
+            for (const auto& ch : n->children) all.add(painted_bounds(ch.get(), m, st, ctx, false));
+            if (!fx.open) cut_by_port(viewport.port, at);
+        } else {
+            for (const auto& ch : n->children) all.add(painted_bounds(ch.get(), m, st, ctx, false));
+        }
+    }
+    if (all.empty()) return all;
+    if (!fx.filter.empty()) all.grow((all.x1 - all.x0) * 0.1f, (all.y1 - all.y0) * 0.1f);
+    if (const Node* cp = fx.clip_path.empty() ? nullptr : ctx.find_by_id(fx.clip_path); cp && cp->tag == "clippath") {
+        const bool of_box = ascii_ieq(trim_view(cp->attr("clippathunits")), "objectBoundingBox");
+        all.cut(shape_bounds(cp, of_box ? own.mul(box_units(object_bbox(n, own, ctx))) : own, ctx, true));
+    }
+    return all;
+}
+
+// The size of a picture, and what painting starts with
+struct SvgPicture {
+    int w = 0, h = 0;
+    SvgReach reach;
+    NaturalSize natural;
+    Mat2D xf;
+    SvgStyle style;
+    SvgContext ctx;
+
+    bool set_up(const Node* svg_node, int target_w, int target_h, const SvgColors& colors, FontEngine* fonts,
+                const std::shared_ptr<const CustomPropMap>& vars, bool as_image, bool open) {
+        if (!svg_node || !svg_node->is_element()) return false;
+        float vbx = 0, vby = 0, vbw = 0, vbh = 0;
+        bool has_vb = svg_node->has_attr("viewbox") && parse_viewbox(svg_node->attr("viewbox"), vbx, vby, vbw, vbh);
+        if (!has_vb) {
+            for (const auto& ch : svg_node->children) {
+                if (ch->is_element() && ch->tag == "g" && ch->has_attr("viewbox") &&
+                    parse_viewbox(ch->attr("viewbox"), vbx, vby, vbw, vbh)) {
+                    has_vb = true;
+                    break;
+                }
             }
         }
-    }
 
-    float attr_w = 0, attr_h = 0;
-    bool has_aw = svg_node->has_attr("width") && parse_svg_px_length(svg_node->attr("width"), attr_w);
-    bool has_ah = svg_node->has_attr("height") && parse_svg_px_length(svg_node->attr("height"), attr_h);
+        float attr_w = 0, attr_h = 0;
+        bool has_aw = svg_node->has_attr("width") && parse_svg_px_length(svg_node->attr("width"), attr_w);
+        bool has_ah = svg_node->has_attr("height") && parse_svg_px_length(svg_node->attr("height"), attr_h);
 
-    NaturalSize natural{has_aw, has_ah, has_aw && has_ah};
-    const float vb_ratio = has_vb && ascii_lower(trim_view(svg_node->attr("preserveaspectratio"))).find("none") == std::string::npos ? vbw / vbh : 0.0f;
-    if (as_image && !natural.ratio) { // CSS Images 3, 5.2, with 300x150 for what is missing
-        natural.ratio = vb_ratio > 0.0f;
-        if (natural.ratio && !has_aw && !has_ah) {
-            attr_w = std::min(300.0f, 150.0f * vb_ratio);
-            attr_h = attr_w / vb_ratio;
-        } else {
-            if (!has_aw) attr_w = natural.ratio ? attr_h * vb_ratio : 300.0f;
-            if (!has_ah) attr_h = natural.ratio ? attr_w / vb_ratio : 150.0f;
-            natural.w = natural.h = natural.ratio;
+        natural = {has_aw, has_ah, has_aw && has_ah};
+        const float vb_ratio = has_vb && ascii_lower(trim_view(svg_node->attr("preserveaspectratio"))).find("none") == std::string::npos ? vbw / vbh : 0.0f;
+        if (as_image && !natural.ratio) { // CSS Images 3, 5.2, with 300x150 for what is missing
+            natural.ratio = vb_ratio > 0.0f;
+            if (natural.ratio && !has_aw && !has_ah) {
+                attr_w = std::min(300.0f, 150.0f * vb_ratio);
+                attr_h = attr_w / vb_ratio;
+            } else {
+                if (!has_aw) attr_w = natural.ratio ? attr_h * vb_ratio : 300.0f;
+                if (!has_ah) attr_h = natural.ratio ? attr_w / vb_ratio : 150.0f;
+                natural.w = natural.h = natural.ratio;
+            }
+            natural.w |= has_aw;
+            natural.h |= has_ah;
         }
-        natural.w |= has_aw;
-        natural.h |= has_ah;
+
+        if (!has_vb) { // user units are pixels of the box; a picture with a size of its own is scaled
+            vbw = has_aw && (as_image || target_w <= 0) ? attr_w : target_w > 0 ? static_cast<float>(target_w) : as_image ? attr_w : 24.0f;
+            vbh = has_ah && (as_image || target_h <= 0) ? attr_h : target_h > 0 ? static_cast<float>(target_h) : as_image ? attr_h : 24.0f;
+        }
+
+        float fw = static_cast<float>(target_w), fh = static_cast<float>(target_h);
+        if (target_w <= 0 && target_h <= 0 && as_image) {
+            fw = attr_w;
+            fh = attr_h;
+        } else if (target_w <= 0 && target_h <= 0) {
+            fw = has_aw ? attr_w : has_ah && has_vb ? attr_h * vbw / vbh : vbw;
+            fh = has_ah ? attr_h : has_aw && has_vb ? attr_w * vbh / vbw : vbh;
+        } else if (target_h <= 0) {
+            fh = fw * vbh / vbw;
+        } else if (target_w <= 0) {
+            fw = fh * vbw / vbh;
+        }
+        fit_svg_picture(fw, fh);
+        w = static_cast<int>(fw);
+        h = static_cast<int>(fh);
+
+        // The sizes of a picture stand in for a viewBox that it does not have, and are stretched
+        const std::string_view par = as_image && !has_vb ? std::string_view("none") : std::string_view(svg_node->attr("preserveaspectratio"));
+        const Rect at = aspect_fit(par, {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)}, vbw, vbh);
+        const float sx = at.w / vbw, sy = at.h / vbh;
+        xf = Mat2D{sx, 0, 0, sy, at.x - vbx * sx, at.y - vby * sy};
+
+        ctx.svg_root = svg_node;
+        ctx.fonts = fonts;
+        ctx.has_box = !as_image;
+        ctx.values = colors.values.p.get();
+        ctx.vars = vars;
+        ctx.vb_w = vbw;
+        ctx.vb_h = vbh;
+        ctx.canvas_px = static_cast<int64_t>(w) * h;
+        const Node* dr = svg_node;
+        while (dr->parent) dr = dr->parent;
+        ctx.doc_root = dr;
+        ctx.index_tree(svg_node, true);
+
+        style.vars = vars;
+        style.current_color = colors.current;
+        style.fill = colors.fill_is_current ? colors.current : colors.fill;
+        style.has_fill = !style.fill.transparent();
+        style.fill_is_current = colors.fill_is_current;
+        if (!open || w != target_w || h != target_h) return true;
+        // Beyond the box as far as there is memory for it
+        const Bounds all = painted_bounds(svg_node, xf, style, ctx, false);
+        ctx.repeated = 0;
+        ctx.bbox_visits = 0;
+        if (all.empty()) return true;
+        const auto beyond = [](float v) { return static_cast<int>(std::ceil(std::clamp(v, 0.0f, 1e6f))); };
+        reach = {beyond(-all.x0), beyond(-all.y0), beyond(all.x1 - fw), beyond(all.y1 - fh)};
+        const auto fits = [&] {
+            const float aw = static_cast<float>(w + reach.left + reach.right), ah = static_cast<float>(h + reach.top + reach.bottom);
+            float pw = aw, ph = ah;
+            fit_svg_picture(pw, ph);
+            return pw == aw && ph == ah;
+        };
+        while (reach != SvgReach{} && !fits()) reach = {reach.left / 2, reach.top / 2, reach.right / 2, reach.bottom / 2};
+        w += reach.left + reach.right;
+        h += reach.top + reach.bottom;
+        xf = Mat2D{1, 0, 0, 1, static_cast<float>(reach.left), static_cast<float>(reach.top)}.mul(xf);
+        ctx.canvas_px = static_cast<int64_t>(w) * h;
+        return true;
     }
+};
 
-    if (!has_vb) { // user units are pixels of the box; a picture with a size of its own is scaled
-        vbw = has_aw && (as_image || target_w <= 0) ? attr_w : target_w > 0 ? static_cast<float>(target_w) : as_image ? attr_w : 24.0f;
-        vbh = has_ah && (as_image || target_h <= 0) ? attr_h : target_h > 0 ? static_cast<float>(target_h) : as_image ? attr_h : 24.0f;
-    }
+} // namespace
 
-    float fw = static_cast<float>(target_w), fh = static_cast<float>(target_h);
-    if (target_w <= 0 && target_h <= 0 && as_image) {
-        fw = attr_w;
-        fh = attr_h;
-    } else if (target_w <= 0 && target_h <= 0) {
-        fw = has_aw ? attr_w : has_ah && has_vb ? attr_h * vbw / vbh : vbw;
-        fh = has_ah ? attr_h : has_aw && has_vb ? attr_w * vbh / vbw : vbh;
-    } else if (target_h <= 0) {
-        fh = fw * vbh / vbw;
-    } else if (target_w <= 0) {
-        fw = fh * vbw / vbh;
-    }
-    fit_svg_picture(fw, fh);
-    const int w = static_cast<int>(fw), h = static_cast<int>(fh);
-
-    out.width = w;
-    out.height = h;
-    out.natural = natural;
-    out.rgba.assign(static_cast<size_t>(w) * h * 4u, 0);
-
-    // The sizes of a picture stand in for a viewBox that it does not have, and are stretched
-    const std::string_view par = as_image && !has_vb ? std::string_view("none") : std::string_view(svg_node->attr("preserveaspectratio"));
-    const Rect at = aspect_fit(par, {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)}, vbw, vbh);
-    const float sx = at.w / vbw, sy = at.h / vbh;
-    const Mat2D root_xf{sx, 0, 0, sy, at.x - vbx * sx, at.y - vby * sy};
-
-    SvgContext ctx;
-    ctx.svg_root = svg_node;
-    ctx.fonts = fonts;
-    ctx.has_box = !as_image;
-    ctx.values = colors.values.p.get();
-    ctx.vars = vars;
-    ctx.vb_w = vbw;
-    ctx.vb_h = vbh;
-    ctx.canvas_px = static_cast<int64_t>(w) * h;
-    const Node* dr = svg_node;
-    while (dr->parent) dr = dr->parent;
-    ctx.doc_root = dr;
-    ctx.index_tree(svg_node, true);
-
-    SvgStyle root_st;
-    root_st.vars = vars;
-    root_st.current_color = colors.current;
-    root_st.fill = colors.fill_is_current ? colors.current : colors.fill;
-    root_st.has_fill = !root_st.fill.transparent();
-    root_st.fill_is_current = colors.fill_is_current;
-    render_svg_rec(svg_node, root_xf, root_st, ctx, out.rgba.data(), w, h);
+bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
+                        Image& out, FontEngine* fonts, const std::shared_ptr<const CustomPropMap>& vars, bool as_image, bool open) {
+    SvgPicture p;
+    if (!p.set_up(svg_node, target_w, target_h, colors, fonts, vars, as_image, open)) return false;
+    out.width = p.w;
+    out.height = p.h;
+    out.svg_reach = p.reach;
+    out.natural = p.natural;
+    out.rgba.assign(static_cast<size_t>(p.w) * static_cast<size_t>(p.h) * 4u, 0);
+    render_svg_rec(svg_node, p.xf, p.style, p.ctx, out.rgba.data(), p.w, p.h);
     return true;
 }
 
@@ -2173,6 +2288,12 @@ std::shared_ptr<Image> draw_svg_mask(const SvgMaskUse& use, FontEngine* fonts, R
     out->height = b.y1 - b.y0;
     at = {static_cast<float>(b.x0) / k, static_cast<float>(b.y0) / k, static_cast<float>(out->width) / k, static_cast<float>(out->height) / k};
     return out;
+}
+
+SvgReach svg_reach(const Node* svg_node, int target_w, int target_h, const SvgColors& colors, FontEngine* fonts,
+                   const std::shared_ptr<const CustomPropMap>& vars) {
+    SvgPicture p;
+    return p.set_up(svg_node, target_w, target_h, colors, fonts, vars, false, true) ? p.reach : SvgReach{};
 }
 
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,
