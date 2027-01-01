@@ -112,6 +112,52 @@ std::string page_text(const HttpResponse& res, const Url& url, Encoding& encodin
     return text;
 }
 
+std::string html_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        switch (c) {
+        case '&':  out += "&amp;"; break;
+        case '<':  out += "&lt;"; break;
+        case '>':  out += "&gt;"; break;
+        case '"':  out += "&quot;"; break;
+        case '\'': out += "&#39;"; break;
+        default:   out.push_back(c); break;
+        }
+    }
+    return out;
+}
+
+// The type that decides how a document shows a response: an unknown one is guessed by the signatures of the MIME Sniffing standard
+std::string document_type(const HttpResponse& res) {
+    const std::string type = extract_mime_essence(res.content_type);
+    if (!type.empty() && type != "unknown/unknown" && type != "application/unknown" && type != "*/*") return type;
+    std::string_view s = bytes_of(res);
+    static constexpr std::pair<std::string_view, const char*> kPictures[] = {
+        {"GIF87a", "image/gif"}, {"GIF89a", "image/gif"}, {"\x89PNG\r\n\x1a\n", "image/png"}, {"\xff\xd8\xff", "image/jpeg"}, {"BM", "image/bmp"}, {{"\0\0\1\0", 4}, "image/x-icon"}};
+    for (const auto& [mark, name] : kPictures) if (s.starts_with(mark)) return name;
+    if (s.starts_with("RIFF") && s.substr(std::min<size_t>(8, s.size())).starts_with("WEBPVP")) return "image/webp";
+    if (has_nosniff(res.headers)) return "text/plain"; // never to a type that runs scripts
+    s.remove_prefix(std::min(s.find_first_not_of("\t\n\f\r "), s.size()));
+    if (s.starts_with("<!--")) return "text/html";
+    static constexpr std::string_view kTags[] = {"<!doctype html", "<html", "<head", "<script", "<iframe", "<h1", "<div", "<font", "<table", "<a", "<style", "<title", "<b", "<body", "<br", "<p"};
+    for (const std::string_view tag : kTags)
+        if (s.size() > tag.size() && ascii_ieq(s.substr(0, tag.size()), tag) && (s[tag.size()] == ' ' || s[tag.size()] == '>')) return "text/html";
+    return "text/plain";
+}
+
+bool is_bitmap_type(std::string_view type) { return type.starts_with("image/") && type != "image/svg+xml"; }
+
+// Markup for the document that shows a response: what is no markup by its type is never read as such
+std::string page_markup(const HttpResponse& res, const Url& url, Encoding& encoding, Encoding around = Encoding::None) {
+    const std::string type = url.scheme == "about" ? "text/html" : document_type(res);
+    if (type == "text/html" || type == "application/xhtml+xml" || type == "image/svg+xml") return page_text(res, url, encoding, around);
+    const std::string head = "<!doctype html><html><head><title>" + html_escape(url.str()) + "</title></head>";
+    if (is_bitmap_type(type)) return head + "<body style=\"margin:0\"><img src=\"" + html_escape(url.str()) + "\"></body></html>";
+    const std::string text = page_text(res, url, encoding, around);
+    return head + "<body><pre>" + (text.starts_with('\n') ? "\n" : "") + html_escape(text) + "</pre></body></html>"; // the first line end after <pre> is dropped
+}
+
 std::string script_text(const HttpResponse& res, const Node* script, const Document& doc, bool is_module) {
     if (is_module) return decode_text(bytes_of(res), Encoding::Utf8);
     return script_text(bytes_of(res), res.content_type, script ? script->attr("charset") : std::string_view(), doc.encoding);
@@ -167,22 +213,6 @@ void apply_crossorigin(RequestPolicy& policy, bool present, std::string_view val
     if (!present) return;
     policy.mode = RequestMode::Cors;
     policy.credentials = ascii_ieq(trim_view(value), "use-credentials") ? CredentialsMode::Include : CredentialsMode::SameOrigin;
-}
-
-std::string html_escape(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        switch (c) {
-        case '&':  out += "&amp;"; break;
-        case '<':  out += "&lt;"; break;
-        case '>':  out += "&gt;"; break;
-        case '"':  out += "&quot;"; break;
-        case '\'': out += "&#39;"; break;
-        default:   out.push_back(c); break;
-        }
-    }
-    return out;
 }
 
 // Without image/avif: palette and intra block copy of AV1 come out wrong
@@ -1149,25 +1179,11 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
         _history[static_cast<size_t>(_history_idx)] = final_u;
     }
 
-    std::string html;
     Encoding encoding = Encoding::None;
-    if (ascii_lower(res.content_type).find("text/html") == std::string::npos &&
-        ascii_lower(res.content_type).find("xhtml") == std::string::npos &&
-        !res.content_type.empty() && final_u.scheme != "about") {
-        html = "<!doctype html><html><head><title>" + html_escape(final_u.str()) + "</title></head><body><pre>";
-        for (const char c : page_text(res, final_u, encoding)) {
-            if (c == '<') html += "&lt;";
-            else if (c == '>') html += "&gt;";
-            else if (c == '&') html += "&amp;";
-            else html.push_back(c);
-        }
-        html += "</pre></body></html>";
-    } else {
-        html = page_text(res, final_u, encoding);
-    }
+    const std::string html = page_markup(res, final_u, encoding);
 
     std::string csp_hdr;
-    if (auto cit = res.headers.find("content-security-policy"); cit != res.headers.end()) {
+    if (auto cit = res.headers.find("content-security-policy"); cit != res.headers.end() && !is_bitmap_type(document_type(res))) { // the document around a picture is ours
         csp_hdr = cit->second;
     }
     ReferrerPolicy ref_pol = ReferrerPolicy::StrictOriginWhenCrossOrigin;
@@ -6638,7 +6654,7 @@ void Browser::load_iframes(bool allow_remote) {
                 continue;
             }
             const bool same_origin = _current_url.valid && item.sandbox.allows("allow-same-origin") && item.sub_url.origin() == _current_url.origin();
-            item.sub_html = page_text(*it->second, item.sub_url, item.encoding, same_origin ? _doc->encoding : Encoding::None);
+            item.sub_html = page_markup(*it->second, item.sub_url, item.encoding, same_origin ? _doc->encoding : Encoding::None);
             if (auto rit = it->second->headers.find("referrer-policy"); rit != it->second->headers.end())
                 item.referrer_policy = parse_referrer_policy(rit->second);
         }
@@ -10591,7 +10607,7 @@ bool Browser::flush_pending_navigation() {
             post_csp = cit->second;
         }
         Encoding encoding = Encoding::None;
-        const std::string html = page_text(res, final_u, encoding);
+        const std::string html = page_markup(res, final_u, encoding);
         load_html(html, final_u, post_csp, ReferrerPolicy::StrictOriginWhenCrossOrigin, encoding);
         return true;
     }

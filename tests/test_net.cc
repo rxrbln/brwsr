@@ -2600,6 +2600,77 @@ void test_worker_waits() {
     CHECK(got.find("\ngone slow") == std::string::npos && got.find("\nframe slow") == std::string::npos);
 }
 
+// Text with markup in it stays text: on the page, in a frame and as the answer to a form
+void test_text_documents() {
+    TestServer srv([](const std::string& req) {
+        const std::string body = "{\"a\":\"<script>top.postMessage('ran', '*'); console.log('ran')</script>&amp;\"}";
+        const auto sent = [&](const char* type) { return http_ok(body, std::string("Content-Type: ") + type + "\r\n"); };
+        if (req.find(" /json ") != std::string::npos) return sent("application/json");
+        if (req.find(" /text ") != std::string::npos) return sent("Text/Plain; charset=utf-8");
+        return html("<iframe src=/json></iframe><iframe src=/text></iframe><form id=f method=post action=/json></form>"
+                    "<script>onmessage = (e) => console.log(e.data); onload = () => console.log([...document.querySelectorAll('iframe')].map((f) => f.contentDocument.body.textContent.length + f.contentDocument.body.firstChild.localName).join());</script>");
+    });
+    const auto shows_text = [](Browser& b) {
+        std::string res;
+        return b.js_engine().eval("document.body.children.length + document.body.firstChild.localName + document.body.textContent", &res) &&
+               res == "1pre{\"a\":\"<script>top.postMessage('ran', '*'); console.log('ran')</script>&amp;\"}";
+    };
+    Browser b(400, 300, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/text")) && shows_text(b));
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "pre\n");
+    CHECK(line_in(got, "77pre,77pre") && got.find("ran") == std::string::npos);
+    b.js_engine().eval("f.submit()");
+    for (int i = 0; i < 200 && !shows_text(b); ++i) b.tick_frame(true, 0.016f);
+    CHECK(shows_text(b));
+}
+
+// One rule for the page and for frames: the Content-Type decides, a missing one is guessed, and with nosniff never as HTML
+void test_document_types() {
+    static constexpr struct { const char* path; const char* headers; const char* body; const char* shown; } kCases[] = {
+        {"/xml", "Content-Type: application/xml\r\n", "<a><script>1</script></a>", "pre"},
+        {"/xhtml", "Content-Type: application/xhtml+xml\r\n", "<html><body><i>x</i></body></html>", "i"},
+        {"/svg", "Content-Type: image/svg+xml\r\n", "<svg xmlns='http://www.w3.org/2000/svg'></svg>", "svg"},
+        {"/gif", "Content-Type: image/gif\r\nContent-Security-Policy: default-src 'none'\r\n", "GIF89a", "img"},
+        {"/untyped-gif", "", "GIF89a<i>", "img"},
+        {"/untyped", "", " \n<!DOCTYPE HTML><i>x</i>", "i"},
+        {"/untyped-text", "", "x <i>x</i>", "pre"},
+        {"/unknown", "Content-Type: */*\r\n", "<p>x</p>", "p"},
+        {"/broken", "Content-Type: text\r\n", "<html><i>x</i>", "i"},
+        {"/nosniff", "X-Content-Type-Options: nosniff\r\n", "<html><i>x</i>", "pre"},
+        {"/plain", "Content-Type: text/plain\r\nX-Content-Type-Options: nosniff\r\n", "<html><i>x</i>", "pre"},
+        {"/html", "Content-Type: text/html; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\n", "<i>x</i>", "i"},
+    };
+    TestServer srv([](const std::string& req) {
+        for (const auto& c : kCases) if (req.find(" " + std::string(c.path) + " ") != std::string::npos) return http_ok(c.body, c.headers);
+        const std::string svg = "<svg xmlns='http://www.w3.org/2000/svg' id='s'><script>document.title = 'ran'</script></svg>";
+        if (req.find(" /svg-script ") != std::string::npos) return http_ok(svg, "Content-Type: image/svg+xml\r\n");
+        if (req.find(" /svg-policy ") != std::string::npos) return http_ok(svg, "Content-Type: image/svg+xml\r\nContent-Security-Policy: script-src 'none'\r\n");
+        std::string frames;
+        for (const auto& c : kCases) frames += "<iframe src=" + std::string(c.path) + "></iframe>";
+        return html(frames);
+    });
+    Browser b(400, 300, true);
+    if (!b.js_engine().available()) return;
+    const auto check = [&](const char* path, const std::string& document, const char* want) {
+        std::string got;
+        b.js_engine().eval(document + ".body.firstElementChild.localName", &got);
+        if (got != want) std::fprintf(stderr, "  %s in %s: got %s, want %s\n", path, document.c_str(), got.c_str(), want);
+        CHECK(got == want);
+    };
+    for (const auto& c : kCases) {
+        b.navigate(srv.url(c.path));
+        check(c.path, "document", c.shown);
+    }
+    std::string title; // an SVG image is a document of the server, with its policy
+    CHECK(b.navigate(srv.url("/svg-policy")) && b.js_engine().eval("document.querySelector('svg').id + document.title", &title) && title == "s");
+    CHECK(b.navigate(srv.url("/svg-script")) && b.js_engine().eval("document.querySelector('svg').id + document.title", &title) && title == "sran");
+    CHECK(b.navigate(srv.url("/all")));
+    for (int i = 0; i < 20; ++i) b.tick_frame(true, 0.016f);
+    for (size_t i = 0; i < std::size(kCases); ++i) check(kCases[i].path, "frames[" + std::to_string(i) + "].document", kCases[i].shown);
+}
+
 // The document that is still loaded counts, not the attributes that the page changes around it
 void test_frame_keeps_origin() {
     std::string other_url;
@@ -3668,6 +3739,8 @@ void run_net_tests() {
     test_frame_origin();
     test_frame_access_by_caller();
     test_nested_frames();
+    test_text_documents();
+    test_document_types();
     test_frame_keeps_origin();
     test_no_internal_names();
     test_broadcast_channel_origins();
