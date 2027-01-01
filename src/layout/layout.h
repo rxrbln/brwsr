@@ -24,6 +24,7 @@ struct InlineRun {
     const Node* node = nullptr;
     std::string text;
     Rect        rect;            // as high as the line height
+    float       from_x = 0.0f, from_y = 0.0f; // before LayoutBox::shift
     float       text_h = 0.0f;   // of the font, in the middle of it; 0 = all
     Color       color;
     Color       background;
@@ -92,6 +93,9 @@ struct LayoutBox {
 
     Rect border_box;
     Rect content_box;
+    // Of a box that was kept and moved: where its layout had put it, and the sum of all moves since. Each place is made from these,
+    // as the roundings of float would add up otherwise
+    struct Shift { float border_x = 0.0f, border_y = 0.0f, content_x = 0.0f, content_y = 0.0f; double dx = 0.0, dy = 0.0; bool on = false; } shift;
     float pad_t = 0, pad_r = 0, pad_b = 0, pad_l = 0;
     float mar_t = 0, mar_r = 0, mar_b = 0, mar_l = 0;
     MarginSet top_mar, bot_mar; // with those of the children that meet them
@@ -232,7 +236,7 @@ void undecorated(ComputedStyle& s); // for the parts of an inline element around
 // `fresh` tells if one of them had no size before
 bool update_containers(Document& doc, const LayoutBox& root, bool& fresh);
 
-// The first place where the layouts differ, positions by more than 0.01px; empty if none
+// The first place where the layouts differ, positions by more than 0.01px and the steps of a float there; empty if none
 std::string layout_difference(const LayoutBox& a, const LayoutBox& b);
 
 // `last`: the previous layout in a view of the same size, with the same fonts and images. What did not change since then is
