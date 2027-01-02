@@ -5846,6 +5846,17 @@ using ShadowRuleCache = std::unordered_map<uint64_t, std::vector<std::unique_ptr
 
 // The pseudo-elements with a style of their own
 constexpr size_t pseudo_index(PseudoElement pe) { return static_cast<size_t>(pe) - static_cast<size_t>(PseudoElement::Before); }
+constexpr size_t part_of(PseudoElement pe) { // kElement for those that do not move
+    switch (pe) {
+    case PseudoElement::Marker: return kMarker;
+    case PseudoElement::Before: return kBefore;
+    case PseudoElement::Backdrop: return kBackdrop;
+    case PseudoElement::FileButton: return kFileButton;
+    case PseudoElement::Placeholder: return kPlaceholder;
+    case PseudoElement::After: return kAfter;
+    default: return kElement;
+    }
+}
 constexpr size_t kStyledPseudos = pseudo_index(PseudoElement::Scrollbar) + 1;
 constexpr bool is_styled_pseudo(PseudoElement pe) { return pe != PseudoElement::None && pseudo_index(pe) < kStyledPseudos; }
 
@@ -6130,7 +6141,13 @@ struct StyleWalker {
     std::vector<Restyled>* restyled = nullptr; // children that were styled without their parent
     bool boxless_too = false;      // ::before and ::after have a style also if they make no box
     StartingStyles* starting = nullptr;    // gets the styles where transitions of new elements start
-    ComputedStyle* starting_out = nullptr; // set: the rules of @starting-style count, and the style goes there
+    // Set: the next node gets another style, which goes here and changes nothing else
+    struct Apart {
+        ComputedStyle out;
+        const ComputedStyle* own; // that its parts inherit from
+        bool starting;            // the rules of @starting-style count
+    };
+    Apart* apart = nullptr;
     bool starting_rules = false;           // there are some for the element
     std::deque<ComputedStyle> sprite_styles = {};
     std::unordered_map<const Node*, TreeRules> tree_rules = {}; // by host, null is the document
@@ -6168,8 +6185,12 @@ struct StyleWalker {
     // Whether the blocks around a rule let it count for an element
     bool in_force(const Node* node, const StyleRule& rule, float root_font) {
         if (!in_containers(node, nullptr, rule.containers, root_font)) return false;
+        return in_time(rule);
+    }
+    // Those of @starting-style count only for the style where a transition starts
+    bool in_time(const StyleRule& rule) {
         starting_rules |= rule.starting;
-        return !rule.starting || starting_out;
+        return !rule.starting || (apart && apart->starting);
     }
     void unit_sizes(const Node* node, const ComputedStyle* own, float& w, float& h) const;
 };
@@ -6244,7 +6265,7 @@ void StyleWalker::match_parts(const Node* node, const TreeRules& own, float root
             uint32_t scope_prox = UINT32_MAX;
             if (!rule.scopes.empty() && !matches_rule_scopes(host, rule.scopes, scope_root, scope_prox, doc_hash)) continue;
             if (!matches_part_selector(node, host, sel, scope_root, tree.shadow_host, e.pe, doc_hash)) continue;
-            if (e.pe == PseudoElement::None ? !in_force(node, rule, root_font) : rule.starting) continue;
+            if (e.pe == PseudoElement::None ? !in_force(node, rule, root_font) : !in_time(rule)) continue;
             (e.pe == PseudoElement::None ? found.own : found.pseudo[pseudo_index(e.pe)]).push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
             any = true;
         }
@@ -6390,7 +6411,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     const auto& rule_index = *rules.index;
     const Node* const shadow_host = rules.shadow_host;
     const bool alone = std::exchange(self_only, false), kids = node->dirty_style_kids;
-    if (node->owner_doc && node->owner_doc->awaits_style(node)) {
+    if (!apart && node->owner_doc && node->owner_doc->awaits_style(node)) {
         Node& n = const_cast<Node&>(*node);
         n.dirty_style_subtree = n.dirty_style_self = n.dirty_style_kids = false;
     }
@@ -6504,7 +6525,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 bool ok = matches_selector_ex(node, sel, scope_root, shadow_host, e.pe, doc_hash, sib_info);
                 if (!ok) continue;
-                if (e.pe == PseudoElement::None ? !in_force(node, rule, root_font) : rule.starting) continue;
+                if (e.pe == PseudoElement::None ? !in_force(node, rule, root_font) : !in_time(rule)) continue;
                 if (e.pe == PseudoElement::None)
                     scratch.hits_none.push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
                 else
@@ -7105,14 +7126,15 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_font_list(st, env);
         set_animation_tree(st, matched);
         if (st.anchor && !st.anchor->tries.empty()) set_position_tries(st, matched);
-        if (!starting_out && st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) {
+        if (!apart && st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) {
             if (const SvgFont font(st); !node->svg_font || !node->svg_font->same(font)) {
                 node->svg_font = std::make_shared<const SvgFont>(font);
                 if (node->owner_doc) node->owner_doc->svg_changed(node);
             }
         }
-        if (!starting_out && (node->svg_mask || (svg_part && st.mask))) note_svg_mask(*node, st, svg_part);
-        if ((st.display != Display::None || boxless_too) && !sprites && !starting_out) {
+        if (!apart && (node->svg_mask || (svg_part && st.mask))) note_svg_mask(*node, st, svg_part);
+        const bool has_box = st.display != Display::None || boxless_too;
+        if (has_box && !sprites && !apart) {
             if (rule_index.has_counters || !st.counters->reset.empty() || !st.counters->increment.empty() || !st.counters->set.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
@@ -7120,14 +7142,16 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
             if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
             node->shows_alt = show_missing_picture(*node, st, parent);
-
+        }
+        if ((has_box || stays_shown(st)) && !sprites) {
+            const ComputedStyle& own = apart ? *apart->own : st;
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
             // The element itself is a container for them
-            unit_scope.own = &st;
+            unit_scope.own = &own;
             for (size_t i = 0; i < kStyledPseudos; ++i) {
                 auto& hits = scratch.hits_pseudo[i];
                 const auto show = [&](std::vector<RuleHit>& of, const TreeRules& tree, uint32_t context) {
-                    of.erase(std::remove_if(of.begin(), of.end(), [&](const auto& h) { return !in_containers(node, &st, (*tree.sheets)[h.sheet_idx]->rules[h.rule_idx].containers, root_font); }), of.end());
+                    of.erase(std::remove_if(of.begin(), of.end(), [&](const auto& h) { return !in_containers(node, &own, (*tree.sheets)[h.sheet_idx]->rules[h.rule_idx].containers, root_font); }), of.end());
                     emit_hits(of, matched_pseudo[i], tree, context);
                 };
                 show(hits, rules, MatchedDecl::kOwnTree);
@@ -7143,16 +7167,16 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 auto ps = std::make_shared<ComputedStyle>();
                 ps->min_width = Length::auto_len();
                 ps->min_height = Length::auto_len();
-                inherit_style(*ps, st);
+                inherit_style(*ps, own);
                 if (pe == PseudoElement::Placeholder) ps->color = kPlaceholderColor;
                 if (pe == PseudoElement::Marker) ps->white_space = WhiteSpace::Pre, ps->text_transform = TextTransform::None;
-                ps->custom_props = inherit_custom_props(&st, root_custom_props);
+                ps->custom_props = inherit_custom_props(&own, root_custom_props);
                 begin_borders(*ps);
-                start_over(*ps, &st, pseudo_reset);
-                resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget, custom_memo,
-                                     pe == PseudoElement::Before ? animated_of(1) : pe == PseudoElement::After ? animated_of(2) : nullptr);
-                const std::unique_ptr<ComputedStyle> own_zoomed = enter_zoom(*ps, &st, pdecls);
-                const ComputedStyle* const from = own_zoomed ? own_zoomed.get() : &st;
+                start_over(*ps, &own, pseudo_reset);
+                const size_t part = part_of(pe);
+                resolve_custom_props(*ps, &own, pdecls, reg_props, root_font, vw, vh, budget, custom_memo, part ? animated_of(part) : nullptr);
+                const std::unique_ptr<ComputedStyle> own_zoomed = enter_zoom(*ps, &own, pdecls);
+                const ComputedStyle* const from = own_zoomed ? own_zoomed.get() : &own;
                 const LengthScale use_own_zoom(ps->zoom);
                 ContainerUnits units = unit_scope;
                 units.style = ps.get();
@@ -7177,21 +7201,22 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 finalize_borders(*ps, env);
                 finalize_overflow(*ps);
-                finalize_old_box(*ps, &st);
+                finalize_old_box(*ps, &own);
                 finalize_line_height(*ps);
                 finalize_clip(*ps);
                 finalize_font_list(*ps, env);
                 set_animation_tree(*ps, pdecls);
                 if (ps->display == Display::Inline && node->tag == "input" && ascii_ieq(node->attr("type"), "range")) ps->display = Display::InlineBlock; // beside the track
                 if (pe == PseudoElement::FileButton) ps->native_frame = system_frame(*ps, pdecls, true);
+                if (apart) return ps;
                 if (pe == PseudoElement::Marker) {
                     set_content(pcontent_expr, node, *ps, root_font, &ComputedStyle::marker_style);
                     ps->display = ascii_ieq(trim_view(pcontent_expr), "none") ? Display::None : Display::Inline;
                 }
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
-                if (ps->display == Display::None && !keep) return nullptr;
+                if (ps->display == Display::None && !keep && !stays_shown(*ps)) return nullptr;
                 const auto place = pe == PseudoElement::Before ? &ComputedStyle::before_style : &ComputedStyle::after_style;
-                if (rule_index.has_counters || !ps->counters->reset.empty() || !ps->counters->increment.empty() || !ps->counters->set.empty()) {
+                if (ps->display != Display::None && has_box && (rule_index.has_counters || !ps->counters->reset.empty() || !ps->counters->increment.empty() || !ps->counters->set.empty())) {
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
                     if (!pcontent_expr.empty())
@@ -7205,7 +7230,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             const auto set_pseudo = [&](auto part, PseudoElement pe) { if (auto ps = build_pseudo(pe)) st.pseudos.edit().*part = std::move(ps); };
             if (node->tag == "input" || node->tag == "textarea") set_pseudo(&PseudoStyles::placeholder, PseudoElement::Placeholder);
             set_pseudo(&PseudoStyles::first_letter, PseudoElement::FirstLetter);
-            if (st.display == Display::ListItem) st.marker_style = build_pseudo(PseudoElement::Marker);
+            if (own.display == Display::ListItem) st.marker_style = build_pseudo(PseudoElement::Marker);
             if (node->top_layer) set_pseudo(&PseudoStyles::backdrop, PseudoElement::Backdrop);
             if (node->tag == "input" && ascii_ieq(node->attr("type"), "file")) set_pseudo(&PseudoStyles::file_button, PseudoElement::FileButton);
             if (const auto bar = st.scrollbar_colors || st.scrollbar_width != ScrollbarWidth::Auto ? nullptr : build_pseudo(PseudoElement::Scrollbar)) { // the standard has precedence
@@ -7223,16 +7248,25 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.display = Display::Block;
     }
 
-    if (starting_out) {
-        *starting_out = std::move(st);
+    if (apart) {
+        apart->out = std::move(st);
         return;
     }
-    if (starting && starting_rules && !sprites && st.transition.p && st.display != Display::None && !starting->was_shown(node, out)) {
-        ComputedStyle from;
-        starting_out = &from;
-        style_node(node, parent, outer_root_font, rules, parent_saves, above, slotted_chain, sib_info);
-        starting_out = nullptr;
-        starting->of.insert_or_assign(node, std::move(from));
+    if (starting && starting_rules && !sprites && st.display != Display::None) {
+        // For the parts with a transition that were not shown
+        bool fresh[kStyleParts] = {}, any = false;
+        for (size_t i = 0; i < kStyleParts; ++i) {
+            const ComputedStyle* const s = part_style(st, i);
+            any |= fresh[i] = s && s->transition.p && s->display != Display::None && !starting->shown(node, i, out);
+        }
+        if (any) {
+            Apart from{{}, &st, true};
+            apart = &from;
+            style_node(node, parent, outer_root_font, rules, parent_saves, above, slotted_chain, sib_info);
+            apart = nullptr;
+            for (size_t i = 1; i < kStyleParts; ++i) if (!fresh[i]) set_part_style(from.out, i, nullptr);
+            starting->of.insert_or_assign(node, StartingStyle{std::move(from.out), fresh[kElement]});
+        }
     }
 
     if (sprites) {
@@ -8329,6 +8363,24 @@ StyleMap compute_boxless_pseudos(const Document& doc, const Node* n, const std::
     return out;
 }
 
+ComputedStyle compute_parts(const Document& doc, const Node* n, const std::vector<Stylesheet>& author_sheets, const MediaEnv& env, StyleMap& styles, const ComputedStyle& own, float root_font, StyleRuleCache* cache) {
+    std::vector<const Stylesheet*> all;
+    build_light_doc_sheets(doc, author_sheets, all);
+    const auto compiled = get_or_build_compiled(all, cache);
+    ScopedMatchMemo match_memo;
+    const std::string target = target_id(doc);
+    StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, target,
+                       sync_selector_deps(doc, all, compiled, false), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}};
+    StyleWalker::Apart parts{{}, &own, false};
+    walker.apart = &parts;
+    AncestorFilterPtr above;
+    const TreeRules rules = rules_at(walker, doc, n, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
+    std::vector<CounterSave> saves;
+    const auto around = styles.find(flat_parent(n));
+    walker.style_node(n, around != styles.end() ? &around->second : nullptr, root_font, rules, saves, above, nullptr, nullptr);
+    return std::move(parts.out);
+}
+
 const Node* flat_parent(const Node* n) {
     if (n->parent && n->parent->shadow_root)
         if (const Node* slot = find_assigned_slot(n->parent, n)) return slot;
@@ -8877,6 +8929,53 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     if (!got.valid) return;
     if (got.named) out_generic = got.generic;
     out_stack = std::move(got.stack);
+}
+
+const ComputedStyle* part_style(const ComputedStyle& st, size_t part) {
+    switch (part) {
+    case kElement: return &st;
+    case kMarker: return st.marker_style.get();
+    case kBefore: return st.before_style.get();
+    case kBackdrop: return st.pseudos->backdrop.get();
+    case kFileButton: return st.pseudos->file_button.get();
+    case kPlaceholder: return st.pseudos->placeholder.get();
+    case kAfter: return st.after_style.get();
+    default: return nullptr;
+    }
+}
+
+void set_part_style(ComputedStyle& st, size_t part, std::shared_ptr<ComputedStyle> style) {
+    if (part == kElement || part_style(st, part) == style.get()) return;
+    if (part == kMarker) st.marker_style = std::move(style);
+    else if (part == kBefore) st.before_style = std::move(style);
+    else if (part == kAfter) st.after_style = std::move(style);
+    else st.pseudos.edit().*(part == kBackdrop ? &PseudoStyles::backdrop : part == kFileButton ? &PseudoStyles::file_button : &PseudoStyles::placeholder) = std::move(style);
+}
+
+const char* part_name(size_t part) {
+    static constexpr const char* kNames[kStyleParts] = {"", "::marker", "::before", "::backdrop", "::file-selector-button", "::placeholder", "::after"};
+    return kNames[part];
+}
+
+size_t part_named(std::string_view pseudo) {
+    size_t part = kStyleParts;
+    while (--part && !ascii_ieq(pseudo, part_name(part))) {}
+    return part;
+}
+
+bool has_transitions(const ComputedStyle& st) {
+    for (size_t i = 0; i < kStyleParts; ++i) if (const ComputedStyle* const s = part_style(st, i); s && s->transition.p) return true;
+    return false;
+}
+
+bool stays_shown(const ComputedStyle& st) {
+    if (!st.transition.p) return false;
+    const TransitionStyle& list = *st.transition.p;
+    const auto lasts = [&](size_t i) {
+        return AnimationStyle::at(list.discrete, i, false) && std::max(0.0, AnimationStyle::at(list.durations, i, 0.0)) + AnimationStyle::at(list.delays, i, 0.0) > 0.0;
+    };
+    for (size_t i = list.properties.size(); i-- > 0;) if (list.properties[i] == "display" || list.properties[i] == "all") return lasts(i);
+    return list.properties.empty() && lasts(0);
 }
 
 bool takes_lengths(PropId id) { return length_use(id) != LengthUse::Other; }

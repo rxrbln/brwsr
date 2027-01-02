@@ -12,14 +12,11 @@ namespace brwsr {
 
 namespace {
 
-enum Part : size_t { kElement, kBefore, kAfter };
-
-const ComputedStyle* part_style(const ComputedStyle& st, size_t part) {
-    return part == kElement ? &st : part == kBefore ? st.before_style.get() : st.after_style.get();
-}
+// Those of form controls are elements of a shadow tree, which script does not see
+constexpr bool is_part_of_control(size_t part) { return part == kFileButton || part == kPlaceholder; }
 
 bool wants_animation(const ComputedStyle& st) {
-    for (const size_t part : {kElement, kBefore, kAfter}) if (const ComputedStyle* s = part_style(st, part); s && s->animation) return true;
+    for (size_t part = 0; part < kStyleParts; ++part) if (const ComputedStyle* s = part_style(st, part); s && s->animation) return true;
     return false;
 }
 
@@ -74,8 +71,15 @@ const AnimationStyle& Page::times_of(const AnimatedPart& part, const RunningAnim
 // The style of the element as it would be without its animations
 ComputedStyle Page::unanimated_style(const Node* n, const ComputedStyle& shown) const {
     ComputedStyle st = shown;
-    if (const auto it = _animations.find(n); it != _animations.end() && it->second.parts[kElement])
-        reset_animated(st, it->second.parts[kElement]->base, it->second.parts[kElement]->fields);
+    const auto it = _animations.find(n);
+    if (it == _animations.end()) return st;
+    for (size_t part = 0; part < kStyleParts; ++part) {
+        const AnimatedPart* const a = it->second.parts[part].get();
+        if (!a || !part_style(st, part)) continue;
+        const auto own = part ? std::make_shared<ComputedStyle>(*part_style(st, part)) : nullptr;
+        reset_animated(part ? *own : st, a->base, a->fields);
+        if (part) set_part_style(st, part, own);
+    }
     return st;
 }
 
@@ -330,8 +334,8 @@ void Page::stop_animations(const Node* n) {
 }
 
 void Page::note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due) {
-    if (r.script || (type == std::string_view("animationcancel") && r.told != AnimationMoment::Phase::Active)) return;
-    _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, r.name, elapsed, due, part == kElement ? "" : part == kBefore ? "::before" : "::after"});
+    if (r.script || is_part_of_control(part) || (type == std::string_view("animationcancel") && r.told != AnimationMoment::Phase::Active)) return;
+    _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, r.name, elapsed, due, part_name(part)});
 }
 
 // CSS Scoping 3.3: a name is looked up in the tree of the rule that has it and then in those around it. Blink
@@ -369,7 +373,7 @@ bool Page::is_svg_part(const Node* n, const StyleMap& styles) {
 void Page::note_svg_values(const Node* n, const StyleMap& styles) {
     FieldSet fields;
     if (const auto it = _animations.find(n); it != _animations.end() && it->second.parts[kElement]) fields = it->second.parts[kElement]->fields;
-    if (const auto it = _transitions.find(n); it != _transitions.end()) for (const auto& t : it->second) fields |= FieldSet::of(t.first);
+    if (const auto it = _transitions.find(n); it != _transitions.end()) for (const auto& t : it->second.parts[kElement]) fields |= FieldSet::of(t.first);
     const auto sit = styles.find(n);
     if (!fields || sit == styles.end() || !is_svg_part(n, styles)) {
         if (n->svg_shown && n->owner_doc) n->owner_doc->svg_changed(n);
@@ -440,9 +444,13 @@ bool Page::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTre
     for (const Node* p = parent_of(n); p; p = parent_of(p)) ++e.depth;
     const Node* parent = parent_of(n);
     const auto pit = parent ? at.styles->find(parent) : at.styles->end();
-    const ComputedStyle before = st;
+    ComputedStyle before = st;
 
     for (size_t i = 0; i < std::size(e.parts); ++i) {
+        if (i == kElement + 1 && inherited_values_differ(before, st)) { // the parts inherit what is shown
+            follow_parts(n, st, at, false);
+            for (size_t k = i; k < kStyleParts; ++k) if (const ComputedStyle* const s = part_style(st, k)) set_part_style(before, k, std::make_shared<ComputedStyle>(*s));
+        }
         std::unique_ptr<AnimatedPart>& part = e.parts[i];
         const ComputedStyle* base = part_style(before, i);
         std::vector<RunningAnimation> old;
@@ -450,7 +458,7 @@ bool Page::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTre
         std::vector<uint64_t> scripts;
         if (base && scripted != _script_animated.end())
             for (const uint64_t id : scripted->second)
-                if (_script_animations.find(id)->second.pseudo == (i == kElement ? "" : i == kBefore ? "::before" : "::after")) scripts.push_back(id);
+                if (_script_animations.find(id)->second.pseudo == part_name(i)) scripts.push_back(id);
         if (base && (base->animation || !scripts.empty())) {
             if (!part) part = std::make_unique<AnimatedPart>();
             part->base = *base;
@@ -511,7 +519,7 @@ bool Page::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTre
         } else {
             auto ps = std::make_shared<ComputedStyle>(*base);
             sample_animations(*part, *ps, root_font, at.env);
-            (i == kBefore ? st.before_style : st.after_style) = std::move(ps);
+            set_part_style(st, i, std::move(ps));
         }
     }
     const Color color = st.color;
@@ -573,8 +581,7 @@ void Page::note_animation_progress(const Node* n, size_t part_index, const Anima
 }
 
 // Shows new opacity and transforms without layout. Boxes that are only translated are moved by move_animated_boxes().
-bool Page::show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st, const LayoutBox& layout, std::vector<BoxMove>& moves) {
-    LayoutBox* box = const_cast<LayoutBox*>(layout.find_box(n));
+bool Page::show_effects(LayoutBox* box, const ComputedStyle& old, const ComputedStyle& st, std::vector<BoxMove>& moves) {
     if (!box || box->inline_fragment || box->next_part || !same_transform(box->style, old)) return false;
     if (!same_transform(old, st)) {
         const Rect& r = box->border_box;
@@ -659,7 +666,7 @@ void Page::show_animated_svg(AnimationTick& t, const Node* n, const ComputedStyl
 void Page::show_animated_effects(AnimationTick& t, const Node* n, const ComputedStyle& st) {
     if (st.opacity == _old_effects.opacity && same_transform(st, _old_effects)) return;
     t.changed = true;
-    t.keep_layout = t.keep_layout && show_effects(n, _old_effects, st, *t.at.layout, t.moves);
+    t.keep_layout = t.keep_layout && show_effects(const_cast<LayoutBox*>(t.at.layout->find_box(n)), _old_effects, st, t.moves);
 }
 
 void Page::note_placed(EffectWatch& watch, const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
@@ -681,6 +688,32 @@ void Page::show_animated(AnimationTick& t, const Node* n, const ComputedStyle& o
     t.keep_layout = t.keep_layout && !t.at.frame && show_animated_style(n, old, t.repaint, t.moves);
     set_animated_color(n, color, t.recolored, *t.at.styles);
     if (inherited_values_differ(old, st)) restyle_children(n);
+}
+
+// What only the box of a pseudo-element shows needs no layout
+bool Page::show_part(LayoutBox* box, const ComputedStyle& old, const ComputedStyle& st, std::vector<BoxMove>& moves) {
+    if (!box || box->inline_fragment || box->next_part) return false;
+    ComputedStyle rest = old;
+    copy_effects(rest, st);
+    rest.background = st.background;
+    // Its text has copies of the other paint values
+    const bool empty = st.content.empty() && !st.content_parts && rest.bg == st.bg && rest.mask == st.mask && rest.border_image == st.border_image && !rest.refers_to_svg() && !st.refers_to_svg();
+    const StyleChange change = compare_styles(rest, st);
+    if (change == StyleChange::Layout || (change == StyleChange::Paint && !empty) || !show_effects(box, old, st, moves)) return false;
+    ComputedStyle& own = box->style.edit();
+    if (change == StyleChange::Paint) copy_paint_style(own, st);
+    own.background = st.background;
+    return true;
+}
+
+void Page::show_animated_part(AnimationTick& t, const Node* n, size_t part, ComputedStyle& st, std::shared_ptr<ComputedStyle> next) {
+    const ComputedStyle old = *part_style(st, part);
+    if (*next == old) return;
+    const bool after = part == kAfter, generated = after || part == kBefore;
+    if (_on_gpu && generated && !same_place(old, *next)) (t.at.frame ? _iframes.find(t.at.frame)->second.watch : _effect_watch).placed(n->id, after ? LayoutBox::After : LayoutBox::Before);
+    t.changed = true;
+    t.keep_layout = t.keep_layout && generated && show_part(const_cast<LayoutBox*>(t.at.layout->find_generated(n, after)), old, *next, t.moves);
+    set_part_style(st, part, std::move(next));
 }
 
 bool Page::finish_ticks(std::vector<AnimationTick>& ticks) {
@@ -751,16 +784,15 @@ bool Page::tick_css_animations(float dt_sec, double at_ms) {
                 copy_effects(_old_effects, st);
                 sample(st);
                 show_animated_effects(tick, n, st);
-            } else if (moved) {
+            } else if (moved && i == kElement) {
                 const ComputedStyle old = st;
-                if (i == kElement) {
-                    sample(st);
-                } else {
-                    auto ps = std::make_shared<ComputedStyle>(*shown);
-                    sample(*ps);
-                    if (*ps != *shown) (i == kBefore ? st.before_style : st.after_style) = std::move(ps);
-                }
+                sample(st);
+                if (inherited_values_differ(old, st)) follow_parts(n, st, tick.at, true);
                 show_animated(tick, n, old, st);
+            } else if (moved) {
+                auto next = std::make_shared<ComputedStyle>(*shown);
+                sample(*next);
+                show_animated_part(tick, n, i, st, std::move(next));
             }
             for (RunningAnimation& r : part->running) note_animation_progress(n, i, *part, r);
         }
@@ -820,28 +852,31 @@ void Page::pass_load_time(double ms, int64_t budget_ms) {
     step_in_document();
 }
 
-void Page::note_transition_event(const Node* n, size_t field, const char* type, double elapsed, double due) {
-    _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, std::string(field_name(field)), elapsed, due, ""});
+void Page::note_transition_event(const Node* n, size_t part, size_t field, const char* type, double elapsed, double due) {
+    if (!is_part_of_control(part)) _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, std::string(field_name(field)), elapsed, due, part_name(part)});
 }
 
-bool Page::is_in_transition(const Node* n, std::string_view property) const {
+void Page::cancel_transition(const Node* n, size_t part, size_t field, const RunningTransition& t) {
+    if (t.told_run) note_transition_event(n, part, field, "transitioncancel", std::clamp(passed_of(t), 0.0, t.duration), _anim_time_sec);
+    note_style_animation_end(n, t.number, true);
+}
+
+bool Page::is_in_transition(const Node* n, size_t part, std::string_view property) const {
     const auto it = _transitions.find(n);
-    if (it == _transitions.end()) return false;
-    if (it->second.empty()) return false;
-    const FieldSet fields = transition_fields(property, *it->second.begin()->second.to);
-    return std::any_of(it->second.begin(), it->second.end(), [&](const auto& t) { return fields.has(t.first); });
+    if (it == _transitions.end() || it->second.parts[part].empty()) return false;
+    const PartTransitions& running = it->second.parts[part];
+    const FieldSet fields = transition_fields(property, *running.begin()->second.to);
+    return std::any_of(running.begin(), running.end(), [&](const auto& t) { return fields.has(t.first); });
 }
 
-// Whether an element that gets display: none is still shown for a time (CSS Transitions 2, 3.1)
-static bool stays_shown(const TransitionStyle& list) {
-    for (size_t i = list.properties.size(); i-- > 0;) {
-        if (list.properties[i] != "display" && list.properties[i] != "all") continue;
-        return AnimationStyle::at(list.discrete, i, false) && std::max(0.0, AnimationStyle::at(list.durations, i, 0.0)) + AnimationStyle::at(list.delays, i, 0.0) > 0.0;
-    }
-    return list.properties.empty() && !list.discrete.empty() && list.discrete[0] && !list.durations.empty() && list.durations[0] + AnimationStyle::at(list.delays, 0, 0.0) > 0.0;
+// Each side with the size of its own font
+static std::shared_ptr<const ComputedStyle> with_lengths_in_px(const ComputedStyle& s) {
+    auto own = std::make_shared<ComputedStyle>(s);
+    font_lengths_in_px(*own);
+    return own;
 }
 
-// Starts, keeps, turns or ends the transitions of an element after a restyle (CSS Transitions 1, 3)
+// Starts, keeps, turns or ends the transitions of an element and its parts after a restyle (CSS Transitions 1, 3)
 void Page::update_transitions_of(const Node* n, const ComputedStyle& before, OldStyles& shown_before, Recolored& recolored,
                                     std::vector<const Node*>& inheriting, const StyleScope& at) {
     const auto sit = at.styles->find(n);
@@ -850,23 +885,46 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
         running = std::move(it->second);
         _transitions.erase(it);
     }
-    const auto cancel = [&](const std::pair<const size_t, RunningTransition>& t) {
-        note_transition_event(n, t.first, "transitioncancel", std::clamp(passed_of(t.second), 0.0, t.second.duration), _anim_time_sec);
-        note_style_animation_end(n, t.second.number, true);
-    };
-    const bool gone = sit != at.styles->end() && sit->second.display == Display::None;
-    if (sit == at.styles->end() || before.display == Display::None || (gone && !(sit->second.transition.p && stays_shown(*sit->second.transition.p)))) {
-        for (const auto& t : running) cancel(t);
-        return;
+    const bool gone = sit == at.styles->end() || sit->second.display == Display::None;
+    const bool moves = sit != at.styles->end() && before.display != Display::None && (!gone || stays_shown(sit->second));
+    std::shared_ptr<const ComputedStyle> after;
+    for (size_t part = 0; part < kStyleParts; ++part) {
+        const ComputedStyle *const was = part_style(before, part), *const now = moves ? part_style(sit->second, part) : nullptr;
+        if (now && was && was->display != Display::None && (now->display != Display::None || stays_shown(*now))) {
+            if (running.parts[part].empty() && !now->transition) continue;
+            const std::shared_ptr<const ComputedStyle> goal = with_lengths_in_px(*now);
+            if (part == kElement) after = goal;
+            turn_transitions(n, part, *was, goal, running.parts[part], at);
+            continue;
+        }
+        for (const auto& [field, t] : running.parts[part]) cancel_transition(n, part, field, t);
+        running.parts[part].clear();
     }
+    if (running.empty()) return;
+    if (at.layout) shown_before.emplace(n, before);
     ComputedStyle& st = at.styles->edit(n);
-    // Each side with the size of its own font
-    const auto in_px = [](const ComputedStyle& s) {
-        auto own = std::make_shared<ComputedStyle>(s);
-        font_lengths_in_px(*own);
-        return std::shared_ptr<const ComputedStyle>(std::move(own));
-    };
-    const std::shared_ptr<const ComputedStyle> after = in_px(st), from = in_px(before);
+    const float root_font = root_font_size(at);
+    const bool own = !running.parts[kElement].empty();
+    if (own) show_transitions(st, running.parts[kElement], root_font, at.env);
+    for (size_t part = 1; part < kStyleParts; ++part) {
+        if (running.parts[part].empty()) continue;
+        auto shown = std::make_shared<ComputedStyle>(*part_style(st, part));
+        show_transitions(*shown, running.parts[part], root_font, at.env);
+        set_part_style(st, part, std::move(shown));
+    }
+    _transitions[n] = std::move(running);
+    if (!own) return;
+    const bool inherits = inherited_values_differ(*after, st);
+    if (inherits) follow_parts(n, st, at, false);
+    const Color color = st.color;
+    st.color = after->color;
+    set_animated_color(n, color, recolored, *at.styles);
+    if (gone && st.display != Display::None) n->not_shown = false; // what is inside gets its styles again
+    if (gone ? st.display != Display::None : inherits) inheriting.push_back(n);
+}
+
+void Page::turn_transitions(const Node* n, size_t part, const ComputedStyle& before, const std::shared_ptr<const ComputedStyle>& after, PartTransitions& running, const StyleScope& at) {
+    const std::shared_ptr<const ComputedStyle> from = with_lengths_in_px(before);
     static const TransitionStyle none;
     const TransitionStyle& list = after->transition.p ? *after->transition.p : none;
     std::vector<FieldSet> covers; // by the items of the list
@@ -904,7 +962,7 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
             if (delay < 0.0) delay *= t.shortened;
         }
         if (was_running) {
-            cancel(*old);
+            cancel_transition(n, part, field, old->second);
             running.erase(old);
         }
         if (!starts) continue;
@@ -913,25 +971,41 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
         t.start = _anim_time_sec + delay;
         t.delay = delay;
         t.skipped = std::clamp(-delay, 0.0, t.duration);
-        note_transition_event(n, field, "transitionrun", std::clamp(-delay, 0.0, t.duration), _anim_time_sec);
         running.emplace(field, std::move(t));
     }
-    if (running.empty()) return;
-    if (at.layout) shown_before.emplace(n, before);
-    show_transitions(st, running, root_font, at.env);
-    const Color color = st.color;
-    st.color = after->color;
-    _transitions[n] = std::move(running);
-    set_animated_color(n, color, recolored, *at.styles);
-    if (gone && st.display != Display::None) n->not_shown = false; // what is inside gets its styles again
-    if (gone ? st.display != Display::None : inherited_values_differ(*after, st)) inheriting.push_back(n);
 }
 
-void Page::show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font, const MediaEnv& env) const {
+void Page::show_transitions(ComputedStyle& st, const PartTransitions& running, float root_font, const MediaEnv& env) const {
     for (const auto& [field, t] : running) {
         const double passed = passed_of(t);
         const float way = passed < 0.0 ? 0.0f : passed >= t.duration ? 1.0f : t.timing.at(static_cast<float>(passed / t.duration));
         mix_fields(st, *t.from, *t.to, FieldSet::of(field), way, root_font, env);
+    }
+}
+
+// The parts of an element where what they inherit from it moves. `animated`: with their animations, which would else start anew
+void Page::follow_parts(const Node* n, ComputedStyle& st, const StyleScope& at, bool animated) {
+    bool any = false;
+    for (size_t part = 1; part < kStyleParts; ++part) any |= part_style(st, part) != nullptr;
+    if (!any) return;
+    const float root_font = root_font_size(at);
+    const ComputedStyle now = compute_parts(*at.doc, n, *at.sheets, at.env, *at.styles, st, root_font, at.rules);
+    const auto running = _transitions.find(n);
+    const auto animations = _animations.find(n);
+    for (size_t part = 1; part < kStyleParts; ++part) {
+        const ComputedStyle *const shown = part_style(st, part), *const made = part_style(now, part);
+        if (!shown || !made) continue;
+        auto next = std::make_shared<ComputedStyle>(*made);
+        next->has_content = shown->has_content;
+        next->content = shown->content;
+        next->content_parts = shown->content_parts;
+        next->counted_content = shown->counted_content;
+        if (running != _transitions.end()) show_transitions(*next, running->second.parts[part], root_font, at.env);
+        if (AnimatedPart* const a = animated && animations != _animations.end() ? animations->second.parts[part].get() : nullptr) {
+            a->base = *next;
+            sample_animations(*a, *next, root_font, at.env);
+        }
+        set_part_style(st, part, std::move(next));
     }
 }
 
@@ -947,11 +1021,13 @@ bool Page::tick_css_transitions() {
             continue;
         }
         ComputedStyle& st = tick.at.styles->edit(n);
+        const PartTransitions& own = it->second.parts[kElement];
         FieldSet fields;
-        for (const auto& entry : it->second) fields |= FieldSet::of(entry.first);
+        for (const auto& entry : own) fields |= FieldSet::of(entry.first);
         const bool svg_part = is_svg_part(n, *tick.at.styles);
-        const auto show = [&] { show_transitions(st, it->second, tick.root_font, tick.at.env); };
-        if (svg_part) {
+        const auto show = [&] { show_transitions(st, own, tick.root_font, tick.at.env); };
+        if (own.empty()) {
+        } else if (svg_part) {
             const ComputedStyle old = st;
             show();
             show_animated_svg(tick, n, old, st);
@@ -962,19 +1038,30 @@ bool Page::tick_css_transitions() {
         } else {
             const ComputedStyle old = st;
             show();
+            if (inherited_values_differ(old, st)) follow_parts(n, st, tick.at, true);
             show_animated(tick, n, old, st);
         }
-        for (auto entry = it->second.begin(); entry != it->second.end();) {
-            RunningTransition& t = entry->second;
-            if (!t.told && passed_of(t) >= 0.0) {
-                note_transition_event(n, entry->first, "transitionstart", std::max(0.0, t.skipped), t.start + std::max(0.0, t.skipped));
-                t.told = true;
+        for (size_t part = 0; part < kStyleParts; ++part) {
+            PartTransitions& running = it->second.parts[part];
+            if (const ComputedStyle* const shown = part && !running.empty() ? part_style(st, part) : nullptr) {
+                auto next = std::make_shared<ComputedStyle>(*shown);
+                show_transitions(*next, running, tick.root_font, tick.at.env);
+                show_animated_part(tick, n, part, st, std::move(next));
             }
-            const bool ended = passed_of(t) >= t.duration;
-            if (ended) note_style_animation_end(n, t.number, false);
-            if (ended) note_transition_event(n, entry->first, "transitionend", t.duration, t.start + t.duration);
-            if (ended && t.to->display == Display::None && t.from->display != Display::None && field_name(entry->first) == "display") n->owner_doc->note_dirty_subtree(const_cast<Node*>(n)); // gone now
-            entry = ended ? it->second.erase(entry) : std::next(entry);
+            for (auto entry = running.begin(); entry != running.end();) {
+                RunningTransition& t = entry->second;
+                if (!t.told_run) note_transition_event(n, part, entry->first, "transitionrun", t.skipped, t.start - t.delay);
+                t.told_run = true;
+                if (!t.told && passed_of(t) >= 0.0) {
+                    note_transition_event(n, part, entry->first, "transitionstart", std::max(0.0, t.skipped), t.start + std::max(0.0, t.skipped));
+                    t.told = true;
+                }
+                const bool ended = passed_of(t) >= t.duration;
+                if (ended) note_style_animation_end(n, t.number, false);
+                if (ended) note_transition_event(n, part, entry->first, "transitionend", t.duration, t.start + t.duration);
+                if (ended && part == kElement && t.to->display == Display::None && t.from->display != Display::None && field_name(entry->first) == "display") n->owner_doc->note_dirty_subtree(const_cast<Node*>(n)); // gone now
+                entry = ended ? running.erase(entry) : std::next(entry);
+            }
         }
         it = it->second.empty() ? _transitions.erase(it) : std::next(it);
         if (svg_part) note_svg_values(n, *tick.at.styles);
@@ -990,10 +1077,8 @@ void Page::tell_animation_ends() {
 void Page::stop_transitions(const Node* n) {
     const auto it = _transitions.find(n);
     if (it == _transitions.end()) return;
-    for (const auto& [field, t] : it->second) {
-        note_transition_event(n, field, "transitioncancel", std::clamp(passed_of(t), 0.0, t.duration), _anim_time_sec);
-        note_style_animation_end(n, t.number, true);
-    }
+    for (size_t part = 0; part < kStyleParts; ++part)
+        for (const auto& [field, t] : it->second.parts[part]) cancel_transition(n, part, field, t);
     _transitions.erase(it);
 }
 
@@ -1025,23 +1110,27 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
     for (Node* n : nodes) {
         const auto it = _transitions.find(n);
         if (it == _transitions.end()) continue;
-        for (auto& [field, t] : it->second) {
-            if (passed_of(t) >= t.duration) continue; // over
-            JsEngine::StyleAnimation& a = out.emplace_back();
-            a.number = known(t.number);
-            a.target = n;
-            a.name = field_name(field);
-            a.easing = t.timing.str();
-            a.transition = true;
-            a.paused = t.clock && !std::isnan(t.clock->hold);
-            a.duration = t.duration * 1000.0;
-            a.delay = t.delay * 1000.0;
-            a.current = (passed_of(t) + t.delay) * 1000.0;
-            a.fill = AnimationFill::Backwards;
-            for (const ComputedStyle* st : {t.from.get(), t.to.get()}) {
-                std::vector<std::pair<std::string, std::string>> value;
-                field_values(*st, FieldSet::of(field), value);
-                a.frames.push_back({st == t.to.get() ? 1.0 : 0.0, "linear", "auto", std::move(value)});
+        for (size_t part = 0; part < (subtree ? kStyleParts : 1); ++part) {
+            if (is_part_of_control(part)) continue;
+            for (auto& [field, t] : it->second.parts[part]) {
+                if (passed_of(t) >= t.duration) continue; // over
+                JsEngine::StyleAnimation& a = out.emplace_back();
+                a.number = known(t.number);
+                a.target = n;
+                a.pseudo = part_name(part);
+                a.name = field_name(field);
+                a.easing = t.timing.str();
+                a.transition = true;
+                a.paused = t.clock && !std::isnan(t.clock->hold);
+                a.duration = t.duration * 1000.0;
+                a.delay = t.delay * 1000.0;
+                a.current = (passed_of(t) + t.delay) * 1000.0;
+                a.fill = AnimationFill::Backwards;
+                for (const ComputedStyle* st : {t.from.get(), t.to.get()}) {
+                    std::vector<std::pair<std::string, std::string>> value;
+                    field_values(*st, FieldSet::of(field), value);
+                    a.frames.push_back({st == t.to.get() ? 1.0 : 0.0, "linear", "auto", std::move(value)});
+                }
             }
         }
     }
@@ -1051,7 +1140,7 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
         const StyleScope at = style_scope(n->owner_doc);
         for (size_t i = 0; i < (subtree ? std::size(it->second.parts) : 1); ++i) {
             AnimatedPart* part = it->second.parts[i].get();
-            if (!part || !at.sheets) continue;
+            if (!part || !at.sheets || is_part_of_control(i)) continue;
             for (RunningAnimation& r : part->running) {
                 if (r.script || (r.clock && r.clock->canceled())) continue;
                 const AnimationStyle& s = *part->base.animation.p;
@@ -1061,7 +1150,7 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
                 if (r.shown.phase == AnimationMoment::Phase::After && !r.shown.in_effect) continue; // over
                 a.number = known(r.number);
                 a.target = n;
-                a.pseudo = i == kElement ? "" : i == kBefore ? "::before" : "::after";
+                a.pseudo = part_name(i);
                 a.name = r.name;
                 a.easing = "linear"; // that of the style holds from one keyframe to the next
                 a.paused = r.clock ? !std::isnan(r.clock->hold) : r.paused;
@@ -1091,25 +1180,51 @@ void Page::steer_style_animation(uint64_t number, const JsEngine::AnimationClock
         }
     }
     for (auto it = _transitions.begin(); it != _transitions.end(); ++it) {
-        for (auto& [field, t] : it->second) {
-            if (t.number != number) continue;
+        for (size_t part = 0; part < kStyleParts; ++part) {
+            PartTransitions& running = it->second.parts[part];
+            const auto entry = std::find_if(running.begin(), running.end(), [&](const auto& r) { return r.second.number == number; });
+            if (entry == running.end()) continue;
+            RunningTransition& t = entry->second;
+            const size_t field = entry->first;
             t.clock = clock;
             const Node* n = it->first;
             const StyleScope at = style_scope(n->owner_doc);
             const auto st = at.styles ? at.styles->find(n) : StyleMap::iterator{};
             if (at.styles && st != at.styles->end()) {
                 ComputedStyle& own = at.styles->edit(n);
-                if (clock.canceled()) mix_fields(own, *t.to, *t.to, FieldSet::of(field), 1.0f, root_font_size(at), at.env);
-                else show_transitions(own, it->second, root_font_size(at), at.env);
+                const ComputedStyle old = own;
+                const auto next = part ? std::make_shared<ComputedStyle>(part_style(own, part) ? *part_style(own, part) : *t.to) : nullptr;
+                ComputedStyle& to = part ? *next : own;
+                if (clock.canceled()) mix_fields(to, *t.to, *t.to, FieldSet::of(field), 1.0f, root_font_size(at), at.env);
+                else show_transitions(to, running, root_font_size(at), at.env);
+                if (part && part_style(own, part)) set_part_style(own, part, next);
+                if (!part && inherited_values_differ(old, own)) {
+                    follow_parts(n, own, at, true);
+                    restyle_children(n);
+                }
                 n->owner_doc->dirty_layout = n->owner_doc->dirty_paint = true;
             }
             if (clock.canceled()) {
-                note_transition_event(n, field, "transitioncancel", 0.0, _anim_time_sec);
-                it->second.erase(field);
+                if (t.told_run) note_transition_event(n, part, field, "transitioncancel", 0.0, _anim_time_sec);
+                running.erase(field);
                 if (it->second.empty()) _transitions.erase(it);
             }
             return;
         }
+    }
+}
+
+// Where the transitions of what was not shown start
+void Page::take_starting_styles(StartingStyles& starting, OldStyles& before, const StyleMap& styles) {
+    for (auto& [n, from] : starting.of) {
+        if (from.element) {
+            before.insert_or_assign(n, std::move(from.style));
+            continue;
+        }
+        const auto [it, fresh] = before.try_emplace(n);
+        if (fresh) it->second = styles.find(n)->second; // nothing else of it changed
+        for (size_t part = 1; part < kStyleParts; ++part)
+            if (const ComputedStyle* const s = part_style(from.style, part)) set_part_style(it->second, part, std::make_shared<ComputedStyle>(*s));
     }
 }
 
@@ -1160,17 +1275,17 @@ void Page::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bo
         update_styles(doc, st.sheets, env, st.styles, &st.rule_cache, &roots, [&](const Node* n, const ComputedStyle* old_style, const ComputedStyle* new_style) {
             if (new_style && !doc.resources_dirty && wants_images(n, old_style, *new_style, st.images, st.attempted_images)) doc.resources_dirty = true;
             if (old_style && new_style) note_placed(st.watch, n, *old_style, *new_style);
-            const bool fades = new_style && new_style->transition && !fresh && !(sheets_came && old_style && !old_style->transition); // as in the page
+            const bool fades = new_style && has_transitions(*new_style) && !fresh && !(sheets_came && old_style && !has_transitions(*old_style)); // as in the page
             if (old_style && !n->left_page && (fades || _transitions.count(n))) snap(n, *old_style);
         }, &starting);
     } else {
-        for (const auto& [n, ps] : st.styles) if (!n->left_page && (ps.transition || _transitions.count(n))) snap(n, ps);
+        for (const auto& [n, ps] : st.styles) if (!n->left_page && (has_transitions(ps) || _transitions.count(n))) snap(n, ps);
         starting.before = &st.styles;
         st.styles = compute_styles(doc, st.sheets, env, &st.rule_cache, &starting);
         doc.resources_dirty = true;
         roots.push_back({doc.root.get(), true});
     }
-    for (auto& [n, from] : starting.of) before.insert_or_assign(n, std::move(from));
+    take_starting_styles(starting, before, st.styles);
     Recolored recolored; // the layout that follows takes the colors from the styles
     settle_animations(style_scope(&doc), before, shown_before, roots, roots.size() == 1 && roots[0].node == doc.root.get(), recolored);
     doc.dirty_style = doc.has_subtree_dirty_style = false;

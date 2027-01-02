@@ -1,0 +1,40 @@
+first: 
+on: 10px | 1 | 10px | ::after height,::after margin-left,::before opacity,::before width | 0
+5s: 60px | 0.75 | 18px | 18px
+object: CSSTransition | true | ::before | ["10px","110px"] | 10000
+back: 60px | ::after height,::after margin-left,::before opacity,::before width
+back 2.5s: 35px
+events: run a::after height 0, run a::after margin-left 0, run a::before opacity 0, run a::before width 0, start a::after height 0, start a::after margin-left 0, start a::before opacity 0, start a::before width 0
+red: ::after height,::after margin-left,::before background-color,::before opacity,::before width
+without content: ::after height,::after margin-left
+events: cancel a::before opacity 2.5, cancel a::before width 2.5
+content again: 110px | ::after height,::after margin-left
+display none: ::after height,::after margin-left
+after again: ::after height,::after margin-left
+element gone: 
+events: cancel a::after height 1.5, cancel a::after margin-left 1.5
+inherited: rgb(0, 0, 0) | rgb(100, 0, 0) | ::before color
+5s: rgb(50, 0, 0)
+both: ::before height,null width
+5s: 60px | 30px | 51px | 51
+starting: 10px | ::before width
+5s: 30px
+events: run b::before color 0, run c width 0, run c::before height 0, run d::before width 0, start b::before color 0, start c width 0, start c::before height 0, start d::before width 0
+removed: 
+inheriting: ::after color,null color,null font-size,null visibility
+5s: 20px | 20px | 20px | rgb(100, 0, 0) | rgb(0, 50, 0) | 20px | visible
+still shown: block | ::before display,::before opacity
+5s: block | 0.5 | 7
+gone: none | 0 | 
+same color of its own: rgb(50, 0, 0) | rgb(0, 0, 0) | rgb(0, 0, 0)
+element that goes: block | 0.5 | "x" | inline
+animation around: 20px | 20px | 40px
+li::marker: ::marker color |  | rgb(50, 0, 0) | ::marker undefined | k | rgb(0, 0, 100)
+input::placeholder:  |  | rgb(0, 0, 0)
+textarea::placeholder:  |  | rgb(0, 0, 0)
+input::file-selector-button:  |  | rgb(0, 0, 0)
+dialog::backdrop: ::backdrop color |  | rgb(50, 0, 0) | ::backdrop undefined | k | rgb(0, 0, 100)
+p::first-letter:  |  | rgb(100, 0, 0)
+to the end: end a::before width 0.02, run a::before width 0, start a::before width 0
+end: 20px | 
+end

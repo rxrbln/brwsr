@@ -1033,7 +1033,7 @@ struct LayoutCtx {
         return stand_in_for(owner, pst, is_marker ? StandIn::Marker : after ? StandIn::After : StandIn::Before, item, pst.content);
     }
 
-    bool is_after(const Node* owner, const ComputedStyle& pst) const { return style_of(owner).after_style.get() == &pst; }
+    bool is_after(const Node* owner, const ComputedStyle& pst) const { return style_of(owner).shown_after().get() == &pst; }
 
     // What a missing picture shows is one inline element, the icon alone has no line
     const Node* missing_picture(const Node* img) const {
@@ -1044,7 +1044,7 @@ struct LayoutCtx {
         st.has_content = true;
         st.content_parts = own.content_parts;
         st.display = Display::Inline;
-        if (own.content_image() && !own.before_style && !own.after_style) {
+        if (own.content_image() && !own.shown_before() && !own.shown_after()) {
             st.display = Display::Block;
             st.line_height = 0.0f;
             st.line_height_px = -1.0f;
@@ -1572,7 +1572,7 @@ struct LayoutCtx {
         const ComputedStyle* pst = parent->is_element() ? &style_of(parent) : nullptr;
         const bool items = pst && is_flex_or_grid(pst->display);
         if (pst && !items && pst->display != Display::Table && pst->display != Display::TableRow && pst->display != Display::TableRowGroup) pst = nullptr;
-        if (pst) add_stand_in(parent, pst->before_style.get(), false, items && !pst->is_old_flex_box(), out);
+        if (pst) add_stand_in(parent, pst->shown_before().get(), false, items && !pst->is_old_flex_box(), out);
         if (parent->shows_alt && shows_missing_icon(style_of(parent))) out.push_back(missing_picture(parent));
         const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
         const bool closed = parent->is_element() && parent->tag == "details" && !parent->has_attr("open"); // shows the summary only
@@ -1596,7 +1596,7 @@ struct LayoutCtx {
             }
             out.push_back(ch.get());
         }
-        if (pst) add_stand_in(parent, pst->after_style.get(), true, items && !pst->is_old_flex_box(), out);
+        if (pst) add_stand_in(parent, pst->shown_after().get(), true, items && !pst->is_old_flex_box(), out);
         if (items) join_texts(parent, out, from);
     }
 
@@ -1651,7 +1651,7 @@ struct LayoutCtx {
         bool local_limit = false;
         const auto& st = style_of(node);
         if (st.display == Display::Inline && !is_atomic_inline(node)) {
-            if (is_block_content(st.before_style) || is_block_content(st.after_style)) {
+            if (is_block_content(st.shown_before()) || is_block_content(st.shown_after())) {
                 result = true;
             } else {
                 std::vector<const Node*> chs;
@@ -2287,9 +2287,9 @@ struct LayoutCtx {
         auto* saved = cur_pending_abs;
         if (pending) cur_pending_abs = pending.get();
         const float inner = boxed ? 1.0f : opacity * st.opacity;
-        if (st.before_style) collect_pseudo(node, *st.before_style, st, false, out, avail_w, containing_h, shift, valign, inner);
+        if (st.shown_before()) collect_pseudo(node, *st.shown_before(), st, false, out, avail_w, containing_h, shift, valign, inner);
         for (const Node* ch : chs) collect_inline_pieces(ch, out, avail_w, containing_h, shift, valign, inner);
-        if (st.after_style) collect_pseudo(node, *st.after_style, st, true, out, avail_w, containing_h, shift, valign, inner);
+        if (st.shown_after()) collect_pseudo(node, *st.shown_after(), st, true, out, avail_w, containing_h, shift, valign, inner);
         cur_pending_abs = saved;
         leave(parent, seen);
         if (edges) add(InlinePiece::Kind::Close, node, st).w = end;
@@ -2910,7 +2910,7 @@ struct LayoutCtx {
             auto* const saved = cur_pending_abs;
             while (d && !d->open.pending) d = d->outer;
             if (d) cur_pending_abs = d->open.pending.get();
-            if (n.pseudo) collect_pseudo(n.node, *n.pseudo, around, n.pseudo == around.after_style.get(), pieces, containing_w, containing_h, shift, valign, opacity);
+            if (n.pseudo) collect_pseudo(n.node, *n.pseudo, around, n.pseudo == around.shown_after().get(), pieces, containing_w, containing_h, shift, valign, opacity);
             else collect_inline_pieces(n.node, pieces, containing_w, containing_h, shift, valign, opacity);
             cur_pending_abs = saved;
         }
@@ -4119,9 +4119,9 @@ struct LayoutCtx {
             collect_flow_children(n, chs);
             const size_t seen = joint.seen;
             open(nst);
-            add_generated(n, nst.before_style, nst, d);
+            add_generated(n, nst.shown_before(), nst, d);
             for (const Node* ch : chs) walk(ch, d + 1);
-            add_generated(n, nst.after_style, nst, d);
+            add_generated(n, nst.shown_after(), nst, d);
             close(nst);
             leave(parent, seen);
         };
@@ -4134,9 +4134,9 @@ struct LayoutCtx {
         }
         std::vector<const Node*> root_chs;
         collect_flow_children(node, root_chs);
-        add_generated(node, st.before_style, st, depth);
+        add_generated(node, st.shown_before(), st, depth);
         for (const Node* ch : root_chs) walk(ch, depth + 1);
-        add_generated(node, st.after_style, st, depth);
+        add_generated(node, st.shown_after(), st, depth);
         end_line();
         joint = outside;
         return clamp_intrinsic_w(node, st, std::max(columns_width(st, best, true), best_across) + pad, pad, max_w, true, depth > 0);
@@ -4458,19 +4458,19 @@ struct LayoutCtx {
             }
 
             cur_line_w += inline_edge(nst, true, 0.0f);
-            measure_generated(n, nst.before_style);
+            measure_generated(n, nst.shown_before());
             std::vector<const Node*> chs;
             collect_flow_children(n, chs);
             for (const Node* ch : chs) measure_rec(ch, d + 1);
-            measure_generated(n, nst.after_style);
+            measure_generated(n, nst.shown_after());
             cur_line_w += inline_edge(nst, false, 0.0f);
         };
         std::vector<const Node*> root_chs;
         collect_flow_children(node, root_chs);
         if (const ComputedStyle* m = st.list_style_inside ? marker_of(node) : nullptr) measure_pseudo(node, *m);
-        measure_generated(node, st.before_style);
+        measure_generated(node, st.shown_before());
         for (const Node* ch : root_chs) measure_rec(ch, depth + 1);
-        measure_generated(node, st.after_style);
+        measure_generated(node, st.shown_after());
         flush_line();
         float total = std::max(columns_width(st, max_line_w, false), across_w) + pad;
         return clamp_intrinsic_w(node, st, total, pad, max_w, unconstrained, depth > 0);
@@ -5451,7 +5451,7 @@ struct LayoutCtx {
         MarginSet m;
         if (!st.margin.top.is_auto()) m.add(len(st.margin.top, w, st.font_size));
         const auto zero = [&](const Length& l) { return l.is_auto() || len(l, w, st.font_size) <= 0.0f; };
-        if (!is_bfc_root(n, st) && zero(st.padding.top) && st.border_top == 0.0f && !st.before_style && !stack_low()) {
+        if (!is_bfc_root(n, st) && zero(st.padding.top) && st.border_top == 0.0f && !st.shown_before() && !stack_low()) {
             std::vector<const Node*> kids;
             collect_flow_children(n, kids);
             for (const Node* ch : kids) {
@@ -7295,9 +7295,9 @@ struct LayoutCtx {
         __attribute__((noinline)) void begin_trim(const std::vector<const Node*>& children) {
             trim_first = box.text_trim & kTrimStart;
             const ComputedStyle& st = style();
-            if (!(box.text_trim & kTrimEnd) || ctx.is_block_content(st.after_style)) return;
+            if (!(box.text_trim & kTrimEnd) || ctx.is_block_content(st.shown_after())) return;
             trim_last = box.node;
-            if (ctx.is_inline_content(st.after_style)) return;
+            if (ctx.is_inline_content(st.shown_after())) return;
             for (size_t i = children.size(); i-- > 0;) {
                 const Node* n = children[i];
                 if (n->is_element()) {
@@ -7438,13 +7438,13 @@ struct LayoutCtx {
 
             auto* const saved = ctx.cur_pending_abs;
             if (p.pending) ctx.cur_pending_abs = p.pending.get();
-            add_generated(n, st.before_style, false);
-            add_inline_generated(n, st.before_style);
+            add_generated(n, st.shown_before(), false);
+            add_inline_generated(n, st.shown_before());
             std::vector<const Node*> children;
             ctx.collect_flow_children(n, children);
             for (size_t i = 0; i < children.size(); ++i) add_child(children, i, deferred);
-            add_inline_generated(n, st.after_style);
-            add_generated(n, st.after_style, true);
+            add_inline_generated(n, st.shown_after());
+            add_generated(n, st.shown_after(), true);
             ctx.cur_pending_abs = saved;
 
             batch.push_back({n, nullptr, &d, InlineNode::Edge::Close});
@@ -7602,8 +7602,8 @@ struct LayoutCtx {
                 ctx.set_line(bullet, m->direction);
                 box.inline_runs.push_back(std::move(bullet));
             }
-            add_generated(node, st.before_style, false);
-            ctx.push_generated(batch, node, st.before_style);
+            add_generated(node, st.shown_before(), false);
+            ctx.push_generated(batch, node, st.shown_before());
         }
 
         bool is_loose_table_part(const Node* ch) const {
@@ -7697,11 +7697,11 @@ struct LayoutCtx {
         // ::after, and the margins at the end; `open`: nothing keeps them inside
         __attribute__((noinline)) void end(bool open) {
             const ComputedStyle& st = style();
-            const bool floats_beside = ctx.is_float_content(st.after_style);
-            if (floats_beside) add_generated(box.node, st.after_style, true);
-            ctx.push_generated(batch, box.node, st.after_style);
+            const bool floats_beside = ctx.is_float_content(st.shown_after());
+            if (floats_beside) add_generated(box.node, st.shown_after(), true);
+            ctx.push_generated(batch, box.node, st.shown_after());
             flush(nullptr, true);
-            if (!floats_beside) add_generated(box.node, st.after_style, true);
+            if (!floats_beside) add_generated(box.node, st.shown_after(), true);
             if (st.pseudos->first_letter) ctx.first_letter = nullptr;
             else if (st.float_mode != FloatMode::None) ctx.first_letter = outer_letter;
             if (at_top) {
@@ -8251,7 +8251,7 @@ struct LayoutCtx {
     std::unique_ptr<LayoutBox> layout_pseudo_box(const Node* owner, const ComputedStyle& pst, float containing_w, float containing_h, float x, float y,
                                                  FloatList* bfc_floats = nullptr) {
         if (pst.display == Display::None || !pst.has_content) return nullptr;
-        const bool after = style_of(owner).after_style.get() == &pst;
+        const bool after = style_of(owner).shown_after().get() == &pst;
         const Node* made = stand_in_for(owner, pst, after, false);
         if (bfc_floats) return layout_element_impl(made, containing_w, containing_h, x, y, false, -1.0f, -1.0f, bfc_floats);
         return layout_element(made, containing_w, containing_h, x, y, !is_block_level(pst.display));
@@ -8770,7 +8770,7 @@ struct LayoutCtx {
 
         if (slider) {
             box->content_box.h = 16.0f;
-            if (st.before_style || st.after_style) move_to_ends(*box);
+            if (st.shown_before() || st.shown_after()) move_to_ends(*box);
         }
         else if (is_checkbox(node) && !st.appearance_none) box->content_box.h = kCheckSize * st.zoom;
         else if (is_file_field(node)) fit_file_name(*box);
@@ -8804,8 +8804,8 @@ struct LayoutCtx {
             }
         };
         if (!pseudos_placed && st.display != Display::Table) {
-            enqueue_oof_pseudo(st.before_style, false);
-            enqueue_oof_pseudo(st.after_style, true);
+            enqueue_oof_pseudo(st.shown_before(), false);
+            enqueue_oof_pseudo(st.shown_after(), true);
         }
 
         cur_pending_abs = saved_pending_abs;
@@ -9406,7 +9406,7 @@ bool needs_inline_box(const ComputedStyle& st) {
         if (pad->value != 0.0f || pad->calc_pct != 0.0f) return true;
     return !st.background.transparent() || st.bg || st.mask || st.border_image ||
            st.border_top > 0.0f || st.border_right > 0.0f || st.border_bottom > 0.0f || st.border_left > 0.0f ||
-           (st.outline_width > 0.0f && st.outline_style != BorderStyle::None) || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !st.shadows.empty() || (st.anchor && !st.anchor->names.empty());
+           (st.outline_width > 0.0f && st.outline_style != BorderStyle::None) || st.shown_before() || st.shown_after() || st.position != Position::Static || st.opacity < 1.0f || st.filters || !st.shadows.empty() || (st.anchor && !st.anchor->names.empty());
 }
 
 void undecorated(ComputedStyle& s) {

@@ -1085,6 +1085,12 @@ struct ComputedStyle {
     std::shared_ptr<const CustomPropMap> custom_props;
 
     // Generated pseudo-element styles (::before / ::after when content is set)
+    const std::shared_ptr<ComputedStyle>& shown_before() const { return shown_part(before_style); }
+    const std::shared_ptr<ComputedStyle>& shown_after() const { return shown_part(after_style); }
+    static const std::shared_ptr<ComputedStyle>& shown_part(const std::shared_ptr<ComputedStyle>& part) { // one with display: none may have a transition to it
+        static const std::shared_ptr<ComputedStyle> none;
+        return part && part->display == Display::None ? none : part;
+    }
     std::shared_ptr<ComputedStyle> before_style;
     std::shared_ptr<ComputedStyle> after_style;
     std::shared_ptr<ComputedStyle> marker_style; // when a rule is for it
@@ -1264,15 +1270,30 @@ struct ShadowSheetStore {
 // The sheets of the shadow tree of `host` in their order, valid until the next restyle
 std::vector<const Stylesheet*> shadow_tree_sheets(const Document& doc, const Node* host, const MediaEnv& env);
 
+const ComputedStyle* part_style(const ComputedStyle& st, size_t part);
+void set_part_style(ComputedStyle& st, size_t part, std::shared_ptr<ComputedStyle> style);
+const char* part_name(size_t part); // empty for the element
+size_t part_named(std::string_view pseudo); // kElement for what is none
+bool has_transitions(const ComputedStyle& st); // the element or a part
+// Whether display: none waits for a transition (CSS Transitions 2, 3.1)
+bool stays_shown(const ComputedStyle& st);
+
 const Stylesheet& default_ua_stylesheet(bool quirks = false);
 // Where the transitions of elements start that had no style or were not shown (CSS Transitions 2, 3.2)
+struct StartingStyle {
+    ComputedStyle style;
+    bool element = false; // not its parts only
+};
 struct StartingStyles {
     const StyleMap* before = nullptr; // the styles that the new ones replace, unless they are changed in place
-    std::unordered_map<const Node*, ComputedStyle> of;
-    bool was_shown(const Node* n, const StyleMap& now) const {
+    std::unordered_map<const Node*, StartingStyle> of;
+    // The style that a part was shown with
+    const ComputedStyle* shown(const Node* n, size_t part, const StyleMap& now) const {
         const StyleMap& old = before ? *before : now;
         const auto it = old.find(n);
-        return !n->left_page && it != old.end() && it->second.display != Display::None;
+        if (n->left_page || it == old.end() || it->second.display == Display::None) return nullptr;
+        const ComputedStyle* const st = part_style(it->second, part);
+        return st && st->display != Display::None ? st : nullptr;
     }
 };
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
@@ -1281,6 +1302,9 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
                         const MediaEnv& env, StyleRuleCache* cache, StartingStyles* starting = nullptr);
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         float viewport_w, float viewport_h);
+
+// The pseudo-elements of `n` if it had the style `own`, without their content
+ComputedStyle compute_parts(const Document& doc, const Node* n, const std::vector<Stylesheet>& author_sheets, const MediaEnv& env, StyleMap& styles, const ComputedStyle& own, float root_font, StyleRuleCache* cache);
 
 // Restyle ONLY `subtree_root` and its descendants in-place inside `styles`,
 // reusing cached RuleIndex and all StyleMap entries outside the dirty subtree.

@@ -2285,11 +2285,8 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
                 }
                 if (!st_ptr) return false;
                 box = tree && boxed ? tree->find_generated(n, after) : nullptr;
-            } else if ((ascii_ieq(pseudo, "::file-selector-button") || ascii_ieq(pseudo, "::-webkit-file-upload-button")) && base_st->pseudos->file_button) {
-                st_ptr = base_st->pseudos->file_button.get();
-                box = nullptr;
-            } else if (ascii_ieq(pseudo, "::backdrop") && base_st->pseudos->backdrop) {
-                st_ptr = base_st->pseudos->backdrop.get();
+            } else if (const size_t part = ascii_ieq(pseudo, "::-webkit-file-upload-button") ? static_cast<size_t>(kFileButton) : part_named(pseudo); part && part != kPlaceholder && part_style(*base_st, part)) {
+                st_ptr = part_style(*base_st, part);
                 box = nullptr;
             } else {
                 const std::string_view name = pseudo.substr(pseudo.starts_with("::") ? 2 : 1);
@@ -7242,14 +7239,14 @@ void Page::recompute_styles() {
         }
         if (old_style && new_style) note_placed(_effect_watch, n, *old_style, *new_style);
         // A style sheet that arrives must not fade in what had no transition before
-        const bool fades = new_style && new_style->transition && !_fresh_containers && !(sheets_came && old_style && !old_style->transition);
+        const bool fades = new_style && has_transitions(*new_style) && !_fresh_containers && !(sheets_came && old_style && !has_transitions(*old_style));
         if (old_style && !n->left_page && (fades || _transitions.count(n))) snap(n, *old_style);
     };
     StartingStyles starting;
     if (subtrees) {
         update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &restyled, observe, &starting);
     } else {
-        for (const auto& [n, ps] : _styles) if (!n->left_page && (ps.transition || _transitions.count(n))) snap(n, ps);
+        for (const auto& [n, ps] : _styles) if (!n->left_page && (has_transitions(ps) || _transitions.count(n))) snap(n, ps);
         const StyleMap old = std::exchange(_styles, StyleMap());
         starting.before = &old;
         _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache, &starting);
@@ -7257,7 +7254,7 @@ void Page::recompute_styles() {
         restyled.push_back({_doc->root.get(), true});
     }
 
-    for (auto& [n, st] : starting.of) before.insert_or_assign(n, std::move(st));
+    take_starting_styles(starting, before, _styles);
     Recolored recolored;
     if (settle_animations(style_scope(_doc.get()), before, shown_before, restyled, !subtrees, recolored)) need_layout = true;
     for (const auto& [n, old_style] : shown_before) {
@@ -7291,8 +7288,8 @@ void Page::set_animated_color(const Node* n, Color color, Recolored& changed, St
     const auto it = styles.find(n);
     if (it == styles.end() || color_eq(it->second.color, color)) return;
     const Color before = it->second.color;
-    auto set_pseudo = [&](std::shared_ptr<ComputedStyle>& ps) {
-        if (!ps || !color_eq(ps->color, before)) return;
+    auto set_pseudo = [&](const Node* of, size_t part, std::shared_ptr<ComputedStyle>& ps) {
+        if (!ps || is_in_transition(of, part, "color") || !color_eq(ps->color, before)) return;
         if (ps.use_count() > 1) ps = std::make_shared<ComputedStyle>(*ps);
         ps->color = color;
     };
@@ -7303,14 +7300,14 @@ void Page::set_animated_color(const Node* n, Color color, Recolored& changed, St
         const auto cit = styles.find(cur);
         if (cit == styles.end() || !color_eq(cit->second.color, before)) continue;
         if (cur != n)
-            if (is_in_transition(cur, "color")) continue;
+            if (is_in_transition(cur, kElement, "color")) continue;
         if (const auto an = cur != n ? _animations.find(cur) : _animations.end(); an != _animations.end())
             if (AnimatedPart* own = an->second.parts[0].get(); own && color_eq(own->base.color, before)) own->base.color = color;
         ComputedStyle& st = styles.edit(cur);
         st.color = color;
-        set_pseudo(st.before_style);
-        set_pseudo(st.after_style);
-        set_pseudo(st.marker_style);
+        set_pseudo(cur, kBefore, st.before_style);
+        set_pseudo(cur, kAfter, st.after_style);
+        set_pseudo(cur, kMarker, st.marker_style);
         changed.emplace(cur, std::make_pair(before, color)).first->second.second = color; // boxes show the first one
         for (const auto& ch : cur->children)
             if (ch->is_element()) todo.push_back(ch.get());
@@ -7351,7 +7348,7 @@ bool Page::recolor_boxes(const Recolored& changed) {
 bool Page::show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint, std::vector<BoxMove>& moves) {
     const ComputedStyle& st = _styles.find(n)->second;
     if (!same_transform(old_style, st)) {
-        if (!show_effects(n, old_style, st, *_layout, moves)) return false;
+        if (!show_effects(const_cast<LayoutBox*>(_layout->find_box(n)), old_style, st, moves)) return false;
         ComputedStyle rest = old_style;
         copy_effects(rest, st);
         return show_animated_style(n, rest, repaint, moves);

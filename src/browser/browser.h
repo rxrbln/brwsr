@@ -665,7 +665,7 @@ private:
     bool recolor_boxes(const Recolored& changed);
     bool show_insets(const Node* n, const ComputedStyle& st, std::vector<BoxMove>& moves) const;
     void note_difference(const LayoutBox& whole, const LayoutBox& kept);
-    static bool show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st, const LayoutBox& layout, std::vector<BoxMove>& moves);
+    static bool show_effects(LayoutBox* box, const ComputedStyle& old, const ComputedStyle& st, std::vector<BoxMove>& moves);
     void move_animated_boxes(const std::vector<BoxMove>& moves);
     ComputedStyle _old_effects; // kept for its memory
     bool show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint, std::vector<BoxMove>& moves);
@@ -769,7 +769,7 @@ private:
     };
     struct AnimatedElement {
         int depth = 0;
-        std::unique_ptr<AnimatedPart> parts[3]; // the element, ::before and ::after
+        std::unique_ptr<AnimatedPart> parts[kStyleParts];
     };
     struct AnimationEvent {
         NodeRef node;
@@ -816,6 +816,8 @@ private:
     };
     AnimationTick& tick_of(std::vector<AnimationTick>& ticks, const Document* doc);
     void show_animated(AnimationTick& tick, const Node* n, const ComputedStyle& old, ComputedStyle& st);
+    void show_animated_part(AnimationTick& t, const Node* n, size_t part, ComputedStyle& st, std::shared_ptr<ComputedStyle> next);
+    static bool show_part(LayoutBox* box, const ComputedStyle& old, const ComputedStyle& st, std::vector<BoxMove>& moves);
     void show_animated_effects(AnimationTick& tick, const Node* n, const ComputedStyle& st);
     void show_animated_svg(AnimationTick& tick, const Node* n, const ComputedStyle& old, const ComputedStyle& st);
     bool finish_ticks(std::vector<AnimationTick>& ticks);
@@ -830,7 +832,7 @@ private:
         double skipped = 0.0;   // by a negative delay
         TimingFunction timing;
         double shortened = 1.0; // how much of the way a reversed one has to go (CSS Transitions 1, 3.1)
-        bool   told = false;    // that it started
+        bool   told_run = false, told = false; // that it is there, and that it started: a frame tells what the last one did not see
         uint64_t number = 0;
         std::optional<JsEngine::AnimationClock> clock;
     };
@@ -841,12 +843,20 @@ private:
     void tell_animation_ends();
     void stop_transitions(const Node* n);
     void stop_removed();
-    using ElementTransitions = std::map<size_t, RunningTransition>;
+    using PartTransitions = std::map<size_t, RunningTransition>;
+    struct ElementTransitions {
+        PartTransitions parts[kStyleParts];
+        bool empty() const { return std::all_of(std::begin(parts), std::end(parts), [](const PartTransitions& p) { return p.empty(); }); }
+    };
+    void turn_transitions(const Node* n, size_t part, const ComputedStyle& before, const std::shared_ptr<const ComputedStyle>& after, PartTransitions& running, const StyleScope& at);
+    static void take_starting_styles(StartingStyles& starting, OldStyles& before, const StyleMap& styles);
+    void cancel_transition(const Node* n, size_t part, size_t field, const RunningTransition& t);
+    void follow_parts(const Node* n, ComputedStyle& st, const StyleScope& at, bool animated);
     void update_transitions_of(const Node* n, const ComputedStyle& before, OldStyles& shown_before, Recolored& recolored,
                                std::vector<const Node*>& inheriting, const StyleScope& at);
-    void note_transition_event(const Node* n, size_t field, const char* type, double elapsed, double due);
-    bool is_in_transition(const Node* n, std::string_view property) const;
-    void show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font, const MediaEnv& env) const;
+    void note_transition_event(const Node* n, size_t part, size_t field, const char* type, double elapsed, double due);
+    bool is_in_transition(const Node* n, size_t part, std::string_view property) const;
+    void show_transitions(ComputedStyle& st, const PartTransitions& running, float root_font, const MediaEnv& env) const;
     void send_animation_events();
     // Elements inside an <svg> have no box: the picture around them is drawn again
     static bool is_svg_part(const Node* n, const StyleMap& styles);

@@ -24,6 +24,9 @@
 
 namespace brwsr {
 
+// An element and its pseudo-elements that have transitions and animations, in the order of CSS Animations 2, 4.4
+enum StylePart : uint8_t { kElement, kMarker, kBefore, kBackdrop, kFileButton, kPlaceholder, kAfter, kStyleParts };
+
 struct Image;
 struct DisplayList;
 struct Document;
@@ -528,9 +531,9 @@ struct Document {
     bool has_zoom = false; // some element had a zoom other than 1
     bool has_auto_content = false, skips_far = false; // some element has content-visibility: auto; far ones are laid out without contents
     mutable bool page_dark = false; // what color-scheme: normal is, by the <meta> of the page
-    // What animations make of custom properties: of an element, its ::before and its ::after
+    // What animations make of custom properties: of an element and its parts
     using CustomValues = std::vector<std::pair<std::string, std::string>>;
-    std::unordered_map<const Node*, std::array<CustomValues, 3>> animated_custom;
+    std::unordered_map<const Node*, std::array<CustomValues, kStyleParts>> animated_custom;
 
     std::unordered_map<const Node*, LivePoint*> _live_points; // the first one at each node
     std::unique_ptr<Node> root;
