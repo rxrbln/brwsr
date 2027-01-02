@@ -6129,6 +6129,9 @@ struct StyleWalker {
     bool went_below = false;
     std::vector<Restyled>* restyled = nullptr; // children that were styled without their parent
     bool boxless_too = false;      // ::before and ::after have a style also if they make no box
+    StartingStyles* starting = nullptr;    // gets the styles where transitions of new elements start
+    ComputedStyle* starting_out = nullptr; // set: the rules of @starting-style count, and the style goes there
+    bool starting_rules = false;           // there are some for the element
     std::deque<ComputedStyle> sprite_styles = {};
     std::unordered_map<const Node*, TreeRules> tree_rules = {}; // by host, null is the document
 
@@ -6162,6 +6165,12 @@ struct StyleWalker {
         return false;
     }
     bool in_containers(const Node* node, const ComputedStyle* own, const ContainerConditions& conditions, float root_font) const;
+    // Whether the blocks around a rule let it count for an element
+    bool in_force(const Node* node, const StyleRule& rule, float root_font) {
+        if (!in_containers(node, nullptr, rule.containers, root_font)) return false;
+        starting_rules |= rule.starting;
+        return !rule.starting || starting_out;
+    }
     void unit_sizes(const Node* node, const ComputedStyle* own, float& w, float& h) const;
 };
 
@@ -6235,7 +6244,7 @@ void StyleWalker::match_parts(const Node* node, const TreeRules& own, float root
             uint32_t scope_prox = UINT32_MAX;
             if (!rule.scopes.empty() && !matches_rule_scopes(host, rule.scopes, scope_root, scope_prox, doc_hash)) continue;
             if (!matches_part_selector(node, host, sel, scope_root, tree.shadow_host, e.pe, doc_hash)) continue;
-            if (e.pe == PseudoElement::None && !in_containers(node, nullptr, rule.containers, root_font)) continue;
+            if (e.pe == PseudoElement::None ? !in_force(node, rule, root_font) : rule.starting) continue;
             (e.pe == PseudoElement::None ? found.own : found.pseudo[pseudo_index(e.pe)]).push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
             any = true;
         }
@@ -6390,6 +6399,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     if (!node->is_element() && !node->is_document()) return;
 
     const float vw = env.vw, vh = env.vh;
+    const float outer_root_font = root_font;
+    starting_rules = false;
     ComputedStyle st;
     // CSS Sizing L3 §3.1 / CSS Flexbox L1 §4.5: initial value of min-width / min-height is `auto`.
     st.min_width = Length::auto_len();
@@ -6430,7 +6441,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                     if (sel.parts.empty() || !sel.parts.back().has_host_pseudo) continue;
                     const PseudoElement pe = sel.parts.back().pseudo_element;
                     if (pe != PseudoElement::None && !is_styled_pseudo(pe)) continue;
-                    if (!matches_selector_in_shadow(node, sel, node, pe, doc_hash) || !in_containers(node, nullptr, rule.containers, root_font)) continue;
+                    if (!matches_selector_in_shadow(node, sel, node, pe, doc_hash) || !in_force(node, rule, root_font)) continue;
                     int64_t& spec = best[pe == PseudoElement::None ? kStyledPseudos : pseudo_index(pe)];
                     spec = std::max<int64_t>(spec, sel.specificity.packed());
                 }
@@ -6456,7 +6467,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                         uint32_t best_spec = 0;
                         for (const auto& sel : rule.selectors) {
                             if (sel.parts.empty() || sel.parts.back().pseudo_element != PseudoElement::Slotted) continue;
-                            if (matches_slotted_selector(node, sp.slot_node, sel, sp.shadow_host, doc_hash) && in_containers(node, nullptr, rule.containers, root_font)) {
+                            if (matches_slotted_selector(node, sp.slot_node, sel, sp.shadow_host, doc_hash) && in_force(node, rule, root_font)) {
                                 hit = true;
                                 best_spec = std::max(best_spec, sel.specificity.packed());
                             }
@@ -6493,7 +6504,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 bool ok = matches_selector_ex(node, sel, scope_root, shadow_host, e.pe, doc_hash, sib_info);
                 if (!ok) continue;
-                if (e.pe == PseudoElement::None && !in_containers(node, nullptr, rule.containers, root_font)) continue;
+                if (e.pe == PseudoElement::None ? !in_force(node, rule, root_font) : rule.starting) continue;
                 if (e.pe == PseudoElement::None)
                     scratch.hits_none.push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
                 else
@@ -7094,9 +7105,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_font_list(st, env);
         set_animation_tree(st, matched);
         if (st.anchor && !st.anchor->tries.empty()) set_position_tries(st, matched);
-        if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
-        if (node->svg_mask || (svg_part && st.mask)) note_svg_mask(*node, st, svg_part);
-        if ((st.display != Display::None || boxless_too) && !sprites) {
+        if (!starting_out && st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
+        if (!starting_out && (node->svg_mask || (svg_part && st.mask))) note_svg_mask(*node, st, svg_part);
+        if ((st.display != Display::None || boxless_too) && !sprites && !starting_out) {
             if (rule_index.has_counters || !st.counters->reset.empty() || !st.counters->increment.empty() || !st.counters->set.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
@@ -7205,6 +7216,18 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         for (auto& m : matched_pseudo) m.clear();
     } else if (node->is_document()) {
         st.display = Display::Block;
+    }
+
+    if (starting_out) {
+        *starting_out = std::move(st);
+        return;
+    }
+    if (starting && starting_rules && !sprites && st.transition.p && st.display != Display::None && !starting->was_shown(node, out)) {
+        ComputedStyle from;
+        starting_out = &from;
+        style_node(node, parent, outer_root_font, rules, parent_saves, above, slotted_chain, sib_info);
+        starting_out = nullptr;
+        starting->of.insert_or_assign(node, std::move(from));
     }
 
     if (sprites) {
@@ -8078,7 +8101,7 @@ const std::shared_ptr<ComputedStyle>& StyleRef::initial() {
 }
 
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
-                        const MediaEnv& env, StyleRuleCache* cache) {
+                        const MediaEnv& env, StyleRuleCache* cache, StartingStyles* starting) {
     std::vector<const Stylesheet*> all;
     build_light_doc_sheets(doc, author_sheets, all);
 
@@ -8092,6 +8115,7 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
         const std::string target = target_id(doc);
         StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, target,
                            sync_selector_deps(doc, all, compiled, true), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}};
+        walker.starting = starting;
         const TreeRules of_doc = walker.tree_rules[nullptr] = {&all, &compiled->ranks, &compiled->rule_index, nullptr};
         walker.run(doc.root.get(), nullptr, 16.0f, of_doc, nullptr, nullptr);
     }
@@ -8190,7 +8214,7 @@ TreeRules rules_at(StyleWalker& walker, const Document& doc, const Node* root, c
 
 // Restyles the given subtrees; false when that takes a restyle of the whole document.
 bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, const std::vector<Stylesheet>& author_sheets,
-                      const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache, const StyleObserver* before_replace, std::vector<Restyled>& restyled) {
+                      const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache, const StyleObserver* before_replace, std::vector<Restyled>& restyled, StartingStyles* starting) {
     if (styles.empty()) return false;
     for (const Node* r : roots)
         if (r == doc.root.get() || (r->is_root_element() && r->dirty_style_subtree)) return false;
@@ -8213,6 +8237,7 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
     StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, target,
                        sync_selector_deps(doc, all, compiled, false), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}, before_replace};
     walker.restyled = &restyled;
+    walker.starting = starting;
     for (Node* root : roots) {
         if (!doc.awaits_style(root)) continue; // one around it did that
         if (!root->is_element() && !root->is_document()) {
@@ -8312,23 +8337,24 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
     if (!doc.root) return;
     std::vector<Restyled> restyled;
     if (subtree_root) const_cast<Node*>(subtree_root)->dirty_style_subtree = true;
-    if (!subtree_root || !restyle_subtrees(doc, {const_cast<Node*>(subtree_root)}, author_sheets, env, styles, cache, nullptr, restyled))
+    if (!subtree_root || !restyle_subtrees(doc, {const_cast<Node*>(subtree_root)}, author_sheets, env, styles, cache, nullptr, restyled, nullptr))
         styles = compute_styles(doc, author_sheets, env, cache);
 }
 
 void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
                    const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache,
-                   std::vector<Restyled>* out_restyled, const StyleObserver& before_replace) {
+                   std::vector<Restyled>* out_restyled, const StyleObserver& before_replace, StartingStyles* starting) {
     if (out_restyled) out_restyled->clear();
     if (!doc.root) return;
     if (!doc.needs_style_recompute() && !styles.empty()) return;
     std::vector<Node*> roots;
     std::vector<Restyled> restyled;
     if (!doc.dirty_style) roots = collect_restyle_roots(doc);
-    if (doc.dirty_style || !restyle_subtrees(doc, roots, author_sheets, env, styles, cache, &before_replace, restyled)) {
+    if (doc.dirty_style || !restyle_subtrees(doc, roots, author_sheets, env, styles, cache, &before_replace, restyled, starting)) {
         if (before_replace)
             for (const auto& [n, st] : styles) before_replace(n, &st, nullptr);
-        styles = compute_styles(doc, author_sheets, env, cache);
+        if (starting) starting->before = &styles;
+        styles = compute_styles(doc, author_sheets, env, cache, starting);
         clear_dirty_subtree_flags(doc.root.get());
         restyled.assign(1, {doc.root.get(), true});
     }

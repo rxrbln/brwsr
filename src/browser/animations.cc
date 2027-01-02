@@ -1161,6 +1161,7 @@ bool Page::settle_animations(const StyleScope& at, const OldStyles& before, OldS
 // The styles of a frame, in whole or where something changed
 void Page::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bool fresh) {
     OldStyles before, shown_before;
+    StartingStyles starting;
     const auto snap = [&](const Node* n, const ComputedStyle& shown) { before.emplace(n, unanimated_style(n, shown)); };
     std::vector<Restyled> roots;
     const bool sheets_came = std::exchange(st.sheets_came, false);
@@ -1173,13 +1174,15 @@ void Page::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bo
             if (old_style && new_style) note_placed(st.watch, n, *old_style, *new_style);
             const bool fades = new_style && new_style->transition && !fresh && !(sheets_came && old_style && !old_style->transition); // as in the page
             if (old_style && !n->left_page && (fades || _transitions.count(n))) snap(n, *old_style);
-        });
+        }, &starting);
     } else {
         for (const auto& [n, ps] : st.styles) if (!n->left_page && (ps.transition || _transitions.count(n))) snap(n, ps);
-        st.styles = compute_styles(doc, st.sheets, env, &st.rule_cache);
+        starting.before = &st.styles;
+        st.styles = compute_styles(doc, st.sheets, env, &st.rule_cache, &starting);
         doc.resources_dirty = true;
         roots.push_back({doc.root.get(), true});
     }
+    for (auto& [n, from] : starting.of) before.insert_or_assign(n, std::move(from));
     Recolored recolored; // the layout that follows takes the colors from the styles
     settle_animations(style_scope(&doc), before, shown_before, roots, roots.size() == 1 && roots[0].node == doc.root.get(), recolored);
     doc.dirty_style = doc.has_subtree_dirty_style = false;

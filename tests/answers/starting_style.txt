@@ -1,0 +1,30 @@
+new: 0 | opacity | 0.25
+once only: opacity | 
+put in again: 0 | opacity
+nested: opacity,width | 0.75 60px
+order counts:  | 0.8
+important:  | 0.8
+without a transition:  | 1
+not shown:  | 1
+shown: block | opacity | 0.3
+hidden: none | 
+shown again: opacity | 0.3
+discrete in: block | opacity | 0.3 block
+discrete out: block | display,opacity | 0.7 block
+inside of what is shown: opacity | 0.4
+its own font: width | 20px | 60px
+variables: width | 75px
+with conditions: opacity,width | 0 10px
+layers: opacity | 0.4
+color: color | rgb(100, 0, 0) | "x"
+host: opacity | 0.1
+slotted: width | 1px
+in the shadow tree: width | 3px
+part: opacity,width | 0.3 3px
+a sheet that comes later: opacity
+rule: CSSStartingStyleRule | @starting-style { .a { opacity: 0; } }
+in a frame: opacity | 0.25
+later in a frame: opacity | 0.25
+dialog: opacity | 0.25
+events: transitionrun opacity,transitionstart opacity,transitionend opacity
+end

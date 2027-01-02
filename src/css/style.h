@@ -1261,10 +1261,20 @@ struct ShadowSheetStore {
 std::vector<const Stylesheet*> shadow_tree_sheets(const Document& doc, const Node* host, const MediaEnv& env);
 
 const Stylesheet& default_ua_stylesheet(bool quirks = false);
+// Where the transitions of elements start that had no style or were not shown (CSS Transitions 2, 3.2)
+struct StartingStyles {
+    const StyleMap* before = nullptr; // the styles that the new ones replace, unless they are changed in place
+    std::unordered_map<const Node*, ComputedStyle> of;
+    bool was_shown(const Node* n, const StyleMap& now) const {
+        const StyleMap& old = before ? *before : now;
+        const auto it = old.find(n);
+        return !n->left_page && it != old.end() && it->second.display != Display::None;
+    }
+};
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         const MediaEnv& env);
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
-                        const MediaEnv& env, StyleRuleCache* cache);
+                        const MediaEnv& env, StyleRuleCache* cache, StartingStyles* starting = nullptr);
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         float viewport_w, float viewport_h);
 
@@ -1325,6 +1335,7 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
                    const MediaEnv& env, StyleMap& styles,
                    StyleRuleCache* cache = nullptr,
                    std::vector<Restyled>* out_restyled = nullptr,
-                   const StyleObserver& before_replace = {});
+                   const StyleObserver& before_replace = {},
+                   StartingStyles* starting = nullptr);
 
 } // namespace brwsr

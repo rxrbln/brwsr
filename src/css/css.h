@@ -645,6 +645,7 @@ struct StyleRule {
     std::string layer; // cascade layer name (empty = unlayered)
     std::vector<ScopeCondition> scopes; // enclosing @scope blocks (outermost to innermost)
     ContainerConditions containers;     // enclosing @container blocks
+    bool starting = false;              // within @starting-style
     uint64_t source = 0;                // fingerprint of its text, and of the rules and conditions around it without the layer
 };
 

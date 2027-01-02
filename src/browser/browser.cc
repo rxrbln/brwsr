@@ -7132,16 +7132,19 @@ void Page::recompute_styles() {
         const bool fades = new_style && new_style->transition && !_fresh_containers && !(sheets_came && old_style && !old_style->transition);
         if (old_style && !n->left_page && (fades || _transitions.count(n))) snap(n, *old_style);
     };
+    StartingStyles starting;
     if (subtrees) {
-        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &restyled, observe);
+        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &restyled, observe, &starting);
     } else {
         for (const auto& [n, ps] : _styles) if (!n->left_page && (ps.transition || _transitions.count(n))) snap(n, ps);
-        _styles.clear();
-        _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
+        const StyleMap old = std::exchange(_styles, StyleMap());
+        starting.before = &old;
+        _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache, &starting);
         _doc->resources_dirty = true;
         restyled.push_back({_doc->root.get(), true});
     }
 
+    for (auto& [n, st] : starting.of) before.insert_or_assign(n, std::move(st));
     Recolored recolored;
     if (settle_animations(style_scope(_doc.get()), before, shown_before, restyled, !subtrees, recolored)) need_layout = true;
     for (const auto& [n, old_style] : shown_before) {
