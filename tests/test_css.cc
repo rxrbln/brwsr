@@ -7159,7 +7159,7 @@ return [...document.querySelectorAll('.c,td')].map(c=>{const p=c.getBoundingClie
 13 5 12 184
 13 5 380 184
 13 5 380 184
-13 5 1245 18 of 1265
+13 5 580 18
 13 5 30.1 184 / 63.1 5 12 184 of 82.1
 13 5 30.1 184 of 50.1
 13 0 306 200

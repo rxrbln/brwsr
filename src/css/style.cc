@@ -6960,9 +6960,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         // CSS Sizing 4: a height and the ratio give the width; layout does it for heights that depend on something else
         auto finalize_ratio = [&](ComputedStyle& s) {
             const auto fixed = [](const Length& l) {
-                return !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Percent && l.calc_pct == 0.0f && !l.math;
+                return !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Percent && l.unit != Length::Unit::Stretch && l.calc_pct == 0.0f && !l.math;
             };
-            if (s.aspect_ratio <= 0.0f || (s.aspect_ratio_auto && s.box_sizing == BoxSizing::BorderBox) || !s.width.is_auto() || !fixed(s.height)) return;
+            const auto known = [&](const Length& l) { return l.is_auto() || l.is_intrinsic() || fixed(l); };
+            if (s.aspect_ratio <= 0.0f || (s.aspect_ratio_auto && s.box_sizing == BoxSizing::BorderBox) || !s.width.is_auto() || !fixed(s.height) || !known(s.max_height) || !known(s.min_height)) return;
             const auto px = [&](const Length& l) { return l.resolve(0.0f, s.font_size, root_font, vw, vh); };
             float h = px(s.height);
             if (fixed(s.max_height)) h = std::min(h, px(s.max_height));

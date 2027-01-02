@@ -1287,7 +1287,7 @@ struct LayoutCtx {
         if (!n || !n->is_element() || is_out_of_flow(st) || st.float_mode != FloatMode::None || !is_block_level(st.display)) return {false, false};
         const Node* up = flat_parent(n);
         while (up && up->is_element() && style_of(up).display == Display::Contents) up = flat_parent(up);
-        if (!up || !up->is_element() || is_bfc_root(up, style_of(up))) return {false, false};
+        if (!up || !up->is_element() || style_of(up).writing_mode != WritingMode::HorizontalTb || is_bfc_root(up, style_of(up))) return {false, false};
         const ComputedStyle& ust = style_of(up);
         const auto none = [](const Length& pad, float border) { return border <= 0.0f && pad.value <= 0.0f && pad.calc_pct <= 0.0f; };
         return {none(ust.padding.top, ust.border_top), none(ust.padding.bottom, ust.border_bottom)};
@@ -8171,8 +8171,9 @@ struct LayoutCtx {
         } else if (const bool pinned = forced_border_h >= 0.0f && (st.position == Position::Absolute || st.position == Position::Fixed);
                    st.aspect_ratio > 0.0f && !is_replaced && (pinned || has_definite_h(st.height, containing_h))) {
             const bool whole = st.ratio_of_border_box();
-            const float h = pinned ? forced_border_h - (whole ? 0.0f : vert_pb) : height_of(*box, st.height, containing_h) - (whole || st.box_sizing != BoxSizing::BorderBox ? 0.0f : vert_pb);
-            border_w = std::max(0.0f, h) * st.aspect_ratio + (whole ? 0.0f : horiz_pb);
+            const float h = pinned ? forced_border_h - vert_pb
+                                   : within_min_max_h(*box, std::max(0.0f, height_of(*box, st.height, containing_h) - (st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f)), containing_h);
+            border_w = (std::max(0.0f, h) + (whole ? vert_pb : 0.0f)) * st.aspect_ratio + (whole ? 0.0f : horiz_pb);
         } else if (is_replaced) {
             // CSS 2.1 §10.3.4 / CSS Images L3 §5.3: replaced elements with `width: auto`
             // use intrinsic width (or height * aspect ratio), while an SVG with only a viewBox
