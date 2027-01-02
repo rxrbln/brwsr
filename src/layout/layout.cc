@@ -1896,16 +1896,21 @@ struct LayoutCtx {
             else if (atomic) add(ch->border_box.y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
             else if (ch->node && ch->node->is_element() && replaced(ch->node)) continue;
             else if (last && has_scroll_overflow(ch->style)) add(ch->border_box.y + ch->border_box.h + ch->mar_b); // CSS Align 9.1
-            else if (find_baseline(*ch, last, v)) add(v);
+            else if (find_baseline(*ch, last, v)) add(seen_baseline(*ch, v));
         }
         return found;
+    }
+
+    // CSS Align 9.1: the baseline of a box that scrolls is never outside of its border edges
+    static float seen_baseline(const LayoutBox& b, float y) {
+        return has_scroll_overflow(b.style) ? std::clamp(y, b.border_box.y, b.border_box.y + std::max(0.0f, b.border_box.h)) : y;
     }
 
     // Baseline of an item of a flex or grid box, from the top of its margin box; the lower edge if it has no text
     float item_baseline(const LayoutBox& b) const {
         float y = 0.0f;
         if (b.node && b.node->is_element() && is_control(b.node) && b.node->tag != "textarea") return box_baseline(b, false);
-        return find_baseline(b, false, y) ? y - b.border_box.y + b.mar_t : b.border_box.h + b.mar_t;
+        return find_baseline(b, false, y) ? seen_baseline(b, y) - b.border_box.y + b.mar_t : b.border_box.h + b.mar_t;
     }
 
     // Baseline of an atomic inline box, from the top of its margin box
@@ -7837,10 +7842,12 @@ struct LayoutCtx {
         }
         for (LayoutBox* p : touched) {
             if (p->children.size() > 1) {
+                const LayoutBox* lead = p->baseline_child < p->children.size() ? p->children[p->baseline_child].get() : nullptr;
                 std::stable_sort(p->children.begin(), p->children.end(),
                                  [](const std::unique_ptr<LayoutBox>& a, const std::unique_ptr<LayoutBox>& b) {
                                      return a->dom_order < b->dom_order;
                                  });
+                for (size_t i = 0; lead && i < p->children.size(); ++i) if (p->children[i].get() == lead) p->baseline_child = i;
             }
         }
     }

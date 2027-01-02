@@ -2056,9 +2056,16 @@ void test_flex_baselines() {
         {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><i style=""></i>text<i style=""></i><u style="align-self:baseline">t</u></b>)", 12.0f},
         {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><u style="grid-row:1/3">t</u><i style=""></i><i style=""></i></b>)", 15.0f},
         {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:column;flex-wrap:wrap"><i style="width:12px;height:40px"></i>text</b>)", 40.0f},
+        // Positioned boxes are none of the items, and a box that scrolls has its baseline inside of it
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center;position:relative"><s style="position:absolute">a</s><u>text</u>)", 25.0f},
+        {R"(<span class=p style="display:inline-flex;width:60px;height:40px;align-items:center;position:relative"><u>text</u>)", 25.0f},
+        {R"(<span class=p style="display:inline-grid;width:60px;height:40px;align-items:center;position:relative"><u>text</u>)", 25.0f},
+        {R"(<span class=p style="display:inline-flex;width:60px;position:relative"><u style="align-self:center;height:40px">a</u><u style="align-self:baseline;padding-top:9px">b</u>)", 24.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px"><u style="overflow:hidden;height:10px"><b style="display:block;padding-top:24px">a</b></u>)", 10.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px"><u><b style="display:block;overflow:auto;height:10px"><b style="display:block;padding-top:24px">a</b></b></u>)", 10.0f},
     };
     Browser b(1280, 744, true);
-    std::string html = "<!doctype html><style>body{margin:0;font:16px/20px Arial}i{width:12px;height:12px}b,u{text-decoration:none;font-weight:400}section{height:80px;width:200px;float:left}img{width:1px;height:1px}</style>";
+    std::string html = "<!doctype html><style>body{margin:0;font:16px/20px Arial}i{width:12px;height:12px}b,u{text-decoration:none;font-weight:400}section{height:80px;width:200px;float:left}img{width:1px;height:1px}.p::before{content:'';position:absolute;inset:0}</style>";
     for (const auto& c : kCases) html += std::string("<section>x<img>") + c.html + "</span></section>";
     b.load_html(html, Url::parse("https://builtin.test/"));
     b.update();
