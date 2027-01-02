@@ -95,7 +95,7 @@ const std::set<std::string> kOpen = {
 };
 // Number of wrong objects and their globals; in Chromium "0 "
 constexpr const char* kOpenWalk = "60 addEventListener,blur,cancelAnimationFrame,clearInterval,clearTimeout,close,console,customElements,dispatchEvent,document,fetch,focus,history,location,performance,postMessage,queueMicrotask,removeEventListener,requestAnimationFrame,scroll,scrollBy,scrollTo,setInterval,setTimeout";
-constexpr int kOpenShared = 311; // interfaces and functions that are the same in both windows
+constexpr int kOpenShared = 309; // interfaces and functions that are the same in both windows
 
 // What each window has for itself
 constexpr const char* kState = R"JS(var out = [], done = false;

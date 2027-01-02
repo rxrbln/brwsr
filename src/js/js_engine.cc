@@ -11187,29 +11187,36 @@ R"JS(
   G.cancelAnimationFrame = _sys.cancelAnimationFrame = function(id) { _H.__brwsr_cancel_frame(id); };
   const _idleEnds = new WeakMap();
   const _idleEnd = (d) => { if (!_idleEnds.has(d)) throw new TypeError('Illegal invocation'); return _idleEnds.get(d); };
+  _H.__brwsr_per_window((W, own) => {
+  const TypeError = (own || G).TypeError, where = "Failed to execute 'requestIdleCallback' on 'Window': ";
   class IdleDeadline {
     constructor(...given) { if (given[0] !== _idleEnds) throw new TypeError("Failed to construct 'IdleDeadline': Illegal constructor"); }
     get didTimeout() { _idleEnd(this); return false; }
     timeRemaining() { return Math.max(0, _idleEnd(this) - _perf.now()); }
   }
   for (const k of ['didTimeout', 'timeRemaining']) Object.defineProperty(IdleDeadline.prototype, k, { enumerable: true });
-  Object.defineProperty(G, 'IdleDeadline', { value: IdleDeadline, writable: true, enumerable: false, configurable: true });
-  G.requestIdleCallback = function(cb, _opts) {
-    if (typeof cb !== 'function') return 0;
+  W.IdleDeadline = IdleDeadline;
+  W.requestIdleCallback = function requestIdleCallback(callback, _options = undefined) { // called long before any `timeout`
+    if (!arguments.length) throw new TypeError(where + '1 argument required, but only 0 present.');
+    if (typeof callback !== 'function') throw new TypeError(where + "parameter 1 is not of type 'Function'.");
+    if (_options !== undefined && _options !== null && typeof _options !== 'object' && typeof _options !== 'function') throw new TypeError(where + "The provided value is not of type 'IdleRequestOptions'.");
     const id = _nextAnimId++;
     const h = _sys.setTimeout(() => {
       _animHandles.delete(id);
       const deadline = new IdleDeadline(_idleEnds);
       _idleEnds.set(deadline, _perf.now() + 50);
-      cb(deadline);
+      callback(deadline);
     }, 1);
     _animHandles.set(id, h);
     return id;
   };
-  G.cancelIdleCallback = function(id) {
-    const h = _animHandles.get(id);
-    if (h !== undefined) { _animHandles.delete(id); _sys.clearTimeout(h); }
+  W.cancelIdleCallback = function cancelIdleCallback(handle) {
+    const h = _animHandles.get(handle);
+    if (h !== undefined) { _animHandles.delete(handle); _sys.clearTimeout(h); }
   };
+  if (own) for (const name of ['requestIdleCallback', 'cancelIdleCallback']) Object.defineProperty(own, name, { value: W[name], writable: true, enumerable: true, configurable: true });
+  });
+  for (const name of ['requestIdleCallback', 'cancelIdleCallback']) Object.defineProperty(G, name, { enumerable: true });
   if (typeof G.queueMicrotask !== 'function') {
     G.queueMicrotask = function(cb) { Promise.resolve().then(cb); };
   }
