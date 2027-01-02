@@ -69,6 +69,7 @@ public:
 
     static bool is_type_supported(std::string_view mime);
     static void merge_range(std::vector<TimeRange>& ranges, double start, double end);
+    static std::vector<TimeRange> common_ranges(const std::vector<TimeRange>& a, const std::vector<TimeRange>& b);
     static void erase_range(std::vector<TimeRange>& ranges, double start, double end);
 
     uint32_t create_media_source();
@@ -166,6 +167,7 @@ private:
     bool decode_loaded(Node* target_node);
     bool decode_video_initial(const std::vector<uint8_t>& buf, size_t max_video_frames, int64_t max_video_ms);
     bool probe_metadata(const std::vector<uint8_t>& buf, bool want_video);
+    static bool add_buffered(std::vector<TimeRange>& ranges, const std::vector<uint8_t>& buf, size_t known, bool audio, bool video);
     const std::vector<uint8_t>& active_video_buf() const;
     size_t buffered_video_frames_ahead(double time_sec) const;
     void decode_more_video_if_needed(double target_time, size_t max_new_frames, int64_t max_ms);

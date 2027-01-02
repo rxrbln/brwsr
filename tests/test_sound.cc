@@ -237,9 +237,66 @@ void test_pieces_have_no_seams() {
     }
 }
 
+// MSE, 3.15.3 and HTMLMediaElement.buffered: the packets that are there count, not the length that the stream or the page names
+void test_buffered_is_what_is_there() {
+    constexpr uint32_t rate = 48000, n = media::AacAudioEncoder::kFrameSamples;
+    constexpr char kMime[] = "audio/mp4; codecs=\"mp4a.40.2\"";
+    media::AacAudioEncoder enc;
+    media::AudioEncoderConfig cfg{};
+    cfg.sample_rate = rate, cfg.channels = 2, cfg.bitrate_kbps = 128;
+    CHECK(enc.open(cfg));
+    const auto pcm = tones(4, rate, 440, 660, 0.4f);
+    media::Mp4Muxer mux;
+    const uint32_t track = mux.add_audio_track(media::CodecId::Aac, rate, 2, enc.extradata(), n);
+    std::vector<std::vector<uint8_t>> pieces(1);
+    mux.write_init_to(pieces[0]);
+    const auto us = [&](size_t k) { return static_cast<int64_t>(k * n * 1000000 / rate); };
+    constexpr size_t kPackets = 40;
+    for (size_t i = 0; i < 4 * kPackets; ++i) {
+        media::Packet pkt;
+        CHECK(enc.encode(&pcm[i * n * 2], n, us(i), pkt, false));
+        CHECK(mux.add_sample(track, pkt.data.data(), pkt.data.size(), us(i), us(i), us(i + 1) - us(i), true));
+        if (i % kPackets == kPackets - 1) {
+            pieces.emplace_back();
+            CHECK(mux.flush_fragment_to(pieces.back()));
+        }
+    }
+    MediaElementPlayer p;
+    p.set_mse_mode(true);
+    p.set_mse_duration(20);
+    const auto append = [&](const uint8_t* data, size_t size) { p.append_bytes(data, size, nullptr, kMime); };
+    const auto is = [&](std::vector<std::pair<size_t, size_t>> packets) {
+        const auto got = p.buffered_ranges(kMime);
+        bool same = got.size() == packets.size();
+        for (size_t i = 0; same && i < got.size(); ++i)
+            same = std::fabs(got[i].start - static_cast<double>(us(packets[i].first)) * 1e-6) < 1e-3 &&
+                   std::fabs(got[i].end - static_cast<double>(us(packets[i].second)) * 1e-6) < 1e-3;
+        if (!same)
+            for (const auto& r : got) std::printf("buffered %.3f to %.3f\n", r.start, r.end);
+        return same;
+    };
+    append(pieces[0].data(), pieces[0].size());
+    CHECK(is({}));
+    append(pieces[1].data(), pieces[1].size());
+    CHECK(is({{0, kPackets}}));
+    append(pieces[3].data(), pieces[3].size());
+    CHECK(is({{0, kPackets}, {2 * kPackets, 3 * kPackets}}));
+    append(pieces[4].data(), pieces[4].size() / 2);
+    const auto half = p.buffered_ranges(kMime);
+    CHECK(half.size() == 2 && half[1].end < static_cast<double>(us(4 * kPackets)) * 1e-6 - 0.1);
+    append(pieces[4].data() + pieces[4].size() / 2, pieces[4].size() - pieces[4].size() / 2);
+    CHECK(is({{0, kPackets}, {2 * kPackets, 4 * kPackets}}));
+    CHECK(p.duration == 20);
+
+    using Ranges = std::vector<TimeRange>;
+    const auto both = MseRegistry::common_ranges(Ranges{{0, 2}, {3, 5}}, Ranges{{1, 4}, {4.5, 9}});
+    CHECK(both.size() == 3 && both[0].start == 1 && both[0].end == 2 && both[1].start == 3 && both[1].end == 4 && both[2].start == 4.5 && both[2].end == 5);
+}
+
 } // namespace
 
 void run_sound_tests() {
+    test_buffered_is_what_is_there();
     test_sound_has_no_gaps();
     test_sounds_are_mixed();
     test_sound_stops_and_goes_on();

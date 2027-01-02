@@ -167,7 +167,10 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] AV1: only key frames, enough for AVIF pictures; brwsr says no to AV1 video.
 - [ ] WebM with transparency (`BlockAdditions`, `alpha_mode`): the second picture of each frame is ignored, so that what should be clear is black. Seen on shopify.com.
 - [ ] A damaged AV1 stream can hold about 2 GB of reference pictures (estimate).
-- [ ] Opus: a file ends up to 648 samples too late. The data for lost packets (FEC) is not used.
+- [ ] Opus: the data for lost packets (FEC) is not used.
+- [ ] MediaSource (`kLazyMedia` in js_engine.cc, `append_bytes()` in player.cc): `timestampOffset`, `appendWindowStart/End`, `mode` and the
+      new type of `changeType()` have no effect, and each append reads the whole stream again. Each SourceBuffer needs a buffer of
+      coded frames of its own (MSE, 3.5.7 and following). A SourceBuffer without data does not count for `buffered` of the element.
 - [ ] [checked] The Opus encoder does not return for a stereo sine at 128 kbit/s.
 - [ ] [checked] AAC: the first second of a file differs from the reference (39 dB, later 136 dB). HE-AAC is missing.
 - [ ] Vorbis has no decoder. MP3 is decoded in brwsr, not in krnl. FLAC, MP3 and PCM are not compared with a reference.

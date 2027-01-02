@@ -1880,6 +1880,17 @@ void MseRegistry::merge_range(std::vector<TimeRange>& ranges, double start, doub
     ranges = std::move(merged);
 }
 
+std::vector<TimeRange> MseRegistry::common_ranges(const std::vector<TimeRange>& a, const std::vector<TimeRange>& b) {
+    std::vector<TimeRange> out;
+    for (size_t i = 0, j = 0; i < a.size() && j < b.size();) {
+        const double start = std::max(a[i].start, b[j].start), end = std::min(a[i].end, b[j].end);
+        if (end > start) out.push_back(TimeRange{start, end});
+        if (a[i].end < b[j].end) ++i;
+        else ++j;
+    }
+    return out;
+}
+
 void MseRegistry::erase_range(std::vector<TimeRange>& ranges, double start, double end) {
     if (!std::isfinite(start) || !std::isfinite(end)) return;
     start = std::max(0.0, start);
@@ -2376,6 +2387,25 @@ bool MediaElementPlayer::probe_metadata(const std::vector<uint8_t>& buf, bool wa
     return has_video || pipe.has_audio_decoder();
 }
 
+// What plays by the bytes of `buf` after the first `known` ones. False if the format does not say
+bool MediaElementPlayer::add_buffered(std::vector<TimeRange>& ranges, const std::vector<uint8_t>& buf, size_t known, bool audio, bool video) {
+    media::MediaPipeline pipe;
+    if (buf.empty() || !pipe.open(buf.data(), buf.size())) return false;
+    using Type = media::MediaType;
+    std::vector<TimeRange> both[2];
+    bool is_there[2] = {};
+    for (const bool is_video : {false, true}) {
+        if (!(is_video ? video && pipe.video_stream() : audio && pipe.audio_stream())) continue;
+        is_there[is_video] = true;
+        for (const media::PacketTime& t : pipe.new_packet_times(is_video ? Type::Video : Type::Audio, known))
+            MseRegistry::merge_range(both[is_video], static_cast<double>(t.from_us) * 1e-6, static_cast<double>(t.to_us) * 1e-6);
+    }
+    if (is_there[0] && is_there[1]) both[0] = MseRegistry::common_ranges(both[0], both[1]);
+    else if (is_there[1]) both[0] = std::move(both[1]);
+    for (const TimeRange& r : both[0]) MseRegistry::merge_range(ranges, r.start, r.end);
+    return !both[0].empty();
+}
+
 bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* target_node, std::string_view mime_hint) {
     if (!data || len == 0) return false;
     _mse_mode = true;
@@ -2417,6 +2447,7 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
         // Synchronize with any in-flight background audio worker before mutating _audio_raw,
         // WITHOUT clearing _audio_pcm or re-decoding from byte 0!
         wait_audio_worker();
+        const size_t known = _audio_raw.size();
         const double prev_end = _audio_buffered.empty() ? 0.0 : _audio_buffered.back().end;
         const size_t prev_decoded = _audio_decoded_total_frames;
         append_media_bytes_smart(_audio_raw, data, len);
@@ -2431,20 +2462,17 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
             got = step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs);
         }
         probed = probe_metadata(_audio_raw, false);
-        if (got > 0 || _audio_decoded_total_frames > prev_decoded) {
+        if (add_buffered(_audio_buffered, _audio_raw, known, true, false)) {
+            decoded_media = ok = true;
+        } else if (got > 0 || _audio_decoded_total_frames > prev_decoded) {
             decoded_media = true;
             ok = true;
-            double new_end = std::max(duration,
-                static_cast<double>(_audio_decoded_total_frames) / static_cast<double>(std::max<uint32_t>(1u, _audio_rate)));
+            const double new_end = static_cast<double>(_audio_decoded_total_frames) / static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
             if (new_end > prev_end + 1.0e-6) {
                 MseRegistry::merge_range(_audio_buffered, prev_end, new_end);
             }
         } else if (probed) {
             ok = true;
-            if (duration > prev_end + 1.0e-6) {
-                MseRegistry::merge_range(_audio_buffered, prev_end, duration);
-                decoded_media = true;
-            }
         } else if (decode_raw_audio_fallback()) {
             ok = true;
         } else {
@@ -2453,7 +2481,7 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
     } else if (is_video_mime && !is_audio_mime) {
         wait_video_worker();
         harvest_video_worker();
-        const double prev_end = _video_buffered.empty() ? 0.0 : _video_buffered.back().end;
+        const size_t known = _video_raw.size();
         const size_t prev_vframes = _video_frames.size();
         append_media_bytes_smart(_video_raw, data, len);
         _video_pipe.reset();
@@ -2467,18 +2495,12 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
             _video_buf_dirty = true;
             ok = probe_metadata(_video_raw, true) || (ready_state > 0);
         }
-        if (_video_frames.size() > prev_vframes || duration > prev_end + 1.0e-6) {
-            decoded_media = true;
-            double new_end = duration;
-            if (!_video_frames.empty()) new_end = std::max(new_end, _video_frames.back().pts_sec + 0.033);
-            if (new_end > prev_end + 1.0e-6) {
-                MseRegistry::merge_range(_video_buffered, prev_end, new_end);
-            }
-        }
+        decoded_media = add_buffered(_video_buffered, _video_raw, known, false, true) || _video_frames.size() > prev_vframes;
     } else {
         wait_audio_worker();
         wait_video_worker();
         harvest_video_worker();
+        const size_t known = _raw.size();
         const double prev_end = _muxed_buffered.empty() ? 0.0 : _muxed_buffered.back().end;
         const size_t prev_decoded = _audio_decoded_total_frames;
         const size_t prev_vframes = _video_frames.size();
@@ -2502,9 +2524,11 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
         if (ahead < apol.eager_frames) {
             if (step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs) > 0) ok = true;
         }
-        if (_video_frames.size() > prev_vframes || _audio_decoded_total_frames > prev_decoded || duration > prev_end + 1.0e-6) {
+        if (add_buffered(_muxed_buffered, _raw, known, true, true)) {
             decoded_media = true;
-            double new_end = duration;
+        } else if (_video_frames.size() > prev_vframes || _audio_decoded_total_frames > prev_decoded) {
+            decoded_media = true;
+            double new_end = 0;
             if (_audio_decoded_total_frames > 0) {
                 new_end = std::max(new_end, static_cast<double>(_audio_decoded_total_frames) /
                                                 static_cast<double>(std::max<uint32_t>(1u, _audio_rate)));
@@ -2637,12 +2661,19 @@ std::vector<TimeRange> MediaElementPlayer::buffered_ranges(std::string_view mime
         if (is_audio_mime && !is_video_mime) return _audio_buffered;
         if (is_video_mime && !is_audio_mime) return _video_buffered;
         if (!mime_hint.empty() && !_muxed_buffered.empty()) return _muxed_buffered;
-        // Combined media element buffered ranges
-        std::vector<TimeRange> out;
-        for (const auto& r : _audio_buffered) MseRegistry::merge_range(out, r.start, r.end);
-        for (const auto& r : _video_buffered) MseRegistry::merge_range(out, r.start, r.end);
-        for (const auto& r : _muxed_buffered) MseRegistry::merge_range(out, r.start, r.end);
-        return out;
+        // MSE, HTMLMediaElement.buffered: what all source buffers have. After endOfStream() each counts to the latest end
+        std::vector<std::vector<TimeRange>> each;
+        double latest = 0.0;
+        for (const auto* b : {&_audio_buffered, &_video_buffered, &_muxed_buffered}) {
+            if (b->empty()) continue;
+            each.push_back(*b);
+            latest = std::max(latest, b->back().end);
+        }
+        if (each.empty()) return {};
+        if (_mse_eos)
+            for (auto& r : each) r.back().end = latest;
+        for (size_t i = 1; i < each.size(); ++i) each[0] = MseRegistry::common_ranges(each[0], each[i]);
+        return std::move(each[0]);
     }
     if (ready_state > 0 && std::isfinite(duration) && duration > 0.0) {
         return {TimeRange{0.0, duration}};

@@ -960,7 +960,7 @@ struct Trusted {
     const TestDir dir{"net_h2"};
     const TestCert cert;
     Trusted() {
-        record_test_result(cert.write_pem(dir.path + "/ca.pem"), __FILE__, __LINE__, "cert.write_pem()");
+        CHECK(cert.write_pem(dir.path + "/ca.pem"));
 #ifdef _WIN32
         _putenv_s("SSL_CERT_FILE", (dir.path + "/ca.pem").c_str());
 #else
