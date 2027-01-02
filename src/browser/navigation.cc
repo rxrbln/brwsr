@@ -47,9 +47,9 @@ void Page::step_in_document() {
 
 // "Get session history entries for the navigation API": without a gap, and only of the origin of the page
 int Page::navigation_entries(std::vector<JsEngine::NavigationEntry>& out) {
-    if (!_doc || !_current_url.valid || _doc->first_blank || document_origin(_current_url) == "null") return -1;
+    if (!_doc || !_current_url.valid || _doc->first_blank || document_origin(client_url(0)) == "null") return -1;
     const uint64_t document = shown_entry().document;
-    const std::string origin = document_origin(_current_url);
+    const std::string origin = document_origin(client_url(0));
     const auto ours = [&](int64_t i) { return in_history(i) && document_origin(_history[static_cast<size_t>(i)].url) == origin; };
     int64_t first = _history_idx, last = _history_idx;
     while (ours(first - 1)) --first;
@@ -84,7 +84,7 @@ JsEngine::NavigationHandlers Page::navigation_handlers() {
         a.kind = _arrival.kind;
         a.entry = named(*_arrival.entry);
         a.entry.same_document = true;
-        if (_arrival.from && document_origin(_arrival.from->url) == document_origin(_current_url)) a.from = named(*_arrival.from);
+        if (_arrival.from && document_origin(_arrival.from->url) == document_origin(client_url(0))) a.from = named(*_arrival.from);
         return a;
     };
     h.travel = [this](std::string key, bool asked) {

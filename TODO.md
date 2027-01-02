@@ -58,11 +58,11 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ## 2. Wrong or missing in pages
 
 ### Scripts and DOM
-- [ ] [checked] `window.open()` returns `null`: no new windows, no sign-in in popups. Only frames and windows that exist are reached.
-- [ ] [checked] `target=_blank` on a link of the page opens in the same tab; only Ctrl, Shift and the middle button open another one.
 - [ ] `navigation` exists in the page only: frames have no entries of a joint session history, and the steps of their history send no `navigate` event.
+- [ ] Pages of different tabs have heaps of their own, windows reach each other through proxies (`far_objects.js.h`): nodes cannot be moved between them, a buffer, `Blob` or `File` of another page is no
+      argument for functions in C++, and cycles between two pages are freed only when one of them ends.
+- [ ] The pages of all tabs run on one engine thread, in turn: a script of a tab behind that computes holds up the one in front. The limits for connections count for all pages together.
 - [ ] `window.stop()` ends navigations, not the parser and the requests that run.
-- [ ] A submit button that is clicked with Ctrl or Shift opens no tab.
 - [ ] `print()` sends its events and says that there is no printer: pages are not laid out for paper, and nothing writes a PDF.
 - [ ] Requests that a page starts when the window closes (`sendBeacon()` in `pagehide`) may not be sent any more.
 - [ ] [checked] `Selection.modify()` is missing; setting a selection inside of editable text does not give it the focus.
@@ -75,7 +75,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `cookieStore`: partitioned cookies are kept as ordinary ones and say `partitioned: false`.
 - [ ] [checked] `Intl` lacks the calendars `chinese`, `dangi`, `islamic` and `islamic-rgsa`.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lacks the classes that are made with their first use (`ReadableStream`, `SVGLength` and others).
-- [ ] A frame that changes its own `window.name` is still found by the `name` of its element.
 - [ ] miro.com: React error 421, an update reaches a part of the page before it is hydrated; Chromium has none. Cause not known, perhaps timing.
 - [ ] gsmarena.com: wrap.js of confiant ends with "Cannot read properties of undefined (reading 'bind')" at a method of `navigator`; which one is not known.
 - [ ] `firstInterimResponseStart` of `PerformanceResourceTiming` is always 0: the HTTP client does not note when an early answer (103) came. All steps of the
@@ -86,7 +85,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `crypto.subtle` has no public-key algorithms: ECDSA and ECDH (P-256, P-384, P-521), RSA-OAEP, RSA-PSS, RSASSA-PKCS1-v1_5, Ed25519, X25519, with the formats `spki` and `pkcs8`.
 - [ ] [checked] The block list stops `securepubads.g.doubleclick.net`, which brings the consent dialog of gsmarena.com; cnet.com and techcrunch.com show a notice about ad blockers.
 - [ ] `fetch()` of a `blob:` address ignores the header `Range` (Fetch 4.4: status 206 and a part).
-- [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
+- [ ] In a frame with a `blob:` address text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
 - [ ] Without a window a timer of the page that runs during the load still sees the old document of a frame that was navigated.
 - [ ] `Intl.Segmenter` splits Chinese, Japanese and Thai words by rules only, without a dictionary; the tailorings for Finnish, Swedish and Greek are missing (rivr).
 - [ ] `Intl.Locale` has no `getCalendars()`, `getCollations()`, `getWeekInfo()` and the like and no `firstDayOfWeek`; the calendars chinese, dangi and the observed Islamic ones are missing (rivr).
@@ -106,7 +105,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
       In the way of a thread of its own: the message hub (`realm_hub.h`), the list of runtimes, storage and the request queue have no locks; a Worker reads
       `blob:` addresses right in the heap of the page (`blob_of_runtime`); leaving a page would have to end its threads and wait for them.
 - [ ] WebAuthn: no `PublicKeyCredential`, because there is no way to an authenticator (CTAP over USB HID, or one of our own). `navigator.credentials` answers every request with NotSupportedError.
-- [ ] `navigator.userActivation` follows HTML (five seconds after an event of the user); new tabs, downloads and the navigation of the page by a frame still ask `Browser::_user_activation`, which is only true while the click runs. One rule for all is missing, also for `requestFullscreen()`.
 - [ ] `navigator.storage.getDirectory()` (files of the origin) is missing.
 - [ ] `navigator.mediaSession` keeps what the page says, but nothing shows it, and no key for media calls its handlers.
 - [ ] `navigator.wakeLock` refuses. The window could hold one: `SDL_DisableScreenSaver()` while the page is visible, with WakeLockSentinel.

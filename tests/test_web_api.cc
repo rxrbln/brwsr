@@ -1349,8 +1349,8 @@ void test_lists_of_nodes() {
 
 void test_names_are_read_once() {
     Page p("<html><body></body></html>");
-    CHECK(p.expect("var n = 0, name = { toString() { n++; return 'b'; } }, fails = (f) => { try { return f().localName; } catch (e) { return e.name; } };"
-                   "[fails(() => document.createElement(name)), n, fails(() => document.createElementNS('http://www.w3.org/1999/xhtml', name)), n, fails(() => document.createElement(null)),"
+    CHECK(p.expect("var n = 0, tag = { toString() { n++; return 'b'; } }, fails = (f) => { try { return f().localName; } catch (e) { return e.name; } };"
+                   "[fails(() => document.createElement(tag)), n, fails(() => document.createElementNS('http://www.w3.org/1999/xhtml', tag)), n, fails(() => document.createElement(null)),"
                    "fails(() => document.createElement('')), fails(() => document.createElement(Symbol()))].join()", "b,1,b,2,null,InvalidCharacterError,TypeError"));
 }
 

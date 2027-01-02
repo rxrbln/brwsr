@@ -66,8 +66,6 @@ bool is_url_allowed_from(const Url& initiator, const Url& target) {
     return true;
 }
 
-namespace {
-
 // As the URL standard reads it: leading blanks and controls, tabs and line breaks do not count
 bool is_javascript_url(std::string_view s) {
     constexpr std::string_view scheme = "javascript:";
@@ -80,11 +78,13 @@ bool is_javascript_url(std::string_view s) {
     return false;
 }
 
-} // namespace
+// As it was when the frame's document was loaded
+Sandbox loaded_sandbox(const Node& frame) { return frame.iframe_doc ? frame.iframe_doc->sandbox : sandbox_of(frame); }
 std::string document_origin(const Url& u) {
     if (u.scheme == "http" || u.scheme == "https") return u.origin();
     return u.scheme == "file" ? kFileOrigin : "null";
 }
+
 namespace {
 
 std::string_view bytes_of(const HttpResponse& res) {
@@ -211,8 +211,6 @@ void parse_referrer_meta(const Node& meta, ReferrerPolicy& policy) {
     if (ReferrerPolicy found{}; parse_referrer_policy(meta.attr("content"), found)) policy = found;
 }
 
-// As it was when the frame's document was loaded
-Sandbox loaded_sandbox(const Node& frame) { return frame.iframe_doc ? frame.iframe_doc->sandbox : sandbox_of(frame); }
 
 // Where a link or form goes: its own attribute, else that of the first <base target>
 std::string_view navigation_target(const Node& n) {
@@ -1033,7 +1031,7 @@ bool Page::execute_javascript_url(std::string_view href, const Node* source) {
 
 const Url& Page::client_url(uint32_t document_id) const {
     static const Url kUnknown;
-    if (document_id == 0) return _current_url;
+    if (document_id == 0) return !_window_sandbox.allows("allow-same-origin") ? kUnknown : _maker ? _maker->url : _current_url;
     auto it = _frame_urls.find(document_id);
     return it == _frame_urls.end() ? kUnknown : it->second;
 }
@@ -1054,6 +1052,11 @@ void Page::set_pending_nav_client(uint32_t document_id) {
     _pending_nav.referrer_policy = client_referrer_policy(document_id);
 }
 
+Url Page::client_base(uint32_t document_id) const {
+    const Node* frame = frame_of_document(document_id);
+    return frame && frame->iframe_doc ? document_base(*frame->iframe_doc->root) : base_url();
+}
+
 // nullptr for the page itself and for documents without a frame
 Node* Page::containing_frame(const Document* doc) const {
     if (!doc || !_doc || doc == _doc.get()) return nullptr;
@@ -1070,15 +1073,18 @@ bool Page::in_page(const Node& n) const {
 }
 
 bool Page::frame_allows(const Node* frame, std::string_view token) const {
+    if (!_window_sandbox.allows(token)) return false;
     for (; frame; frame = containing_frame(static_cast<const Document*>(frame->owner_doc))) {
         if (!loaded_sandbox(*frame).allows(token)) return false;
     }
     return true;
 }
 
+bool Page::is_user_active(const Document* doc) const { return _doc && _js.is_user_active(doc ? *doc : *_doc); }
+
 bool Page::may_navigate_top(const Node* frame) const {
     return frame_allows(frame, "allow-top-navigation") ||
-           (_user_activation && frame_allows(frame, "allow-top-navigation-by-user-activation"));
+           (is_user_active(frame ? frame->iframe_doc.get() : nullptr) && frame_allows(frame, "allow-top-navigation-by-user-activation"));
 }
 
 bool Page::script_may_navigate_page() const {
@@ -1100,7 +1106,7 @@ bool Page::script_may_navigate_frame(uint32_t document_id, const Node& frame) co
 
 Url Page::document_base(const Node& n, bool own) const {
     const Document* doc = n.owner_doc ? n.owner_doc : _doc.get();
-    Url around = _current_url;
+    Url around = this->around();
     if (doc && doc != _doc.get()) {
         const Node* frame = containing_frame(doc);
         if (!frame) frame = _js.frame_element(*doc); // a blank document that is not shown yet
@@ -1114,51 +1120,6 @@ Url Page::document_base(const Node& n, bool own) const {
     return u;
 }
 
-Page::Navigable Page::choose_navigable(const Node& from, std::string_view target, Node*& frame) const {
-    const Document* doc = static_cast<const Document*>(from.owner_doc);
-    const bool in_page = !doc || doc == _doc.get();
-    Node* own = containing_frame(doc);
-    if (!in_page && !own) return Navigable::Blocked;
-    const auto keyword = [&](std::string_view k) { return ascii_ieq(target, k); };
-    if (in_page && (target.empty() || target[0] == '_')) return Navigable::Page;
-    if (target.empty() || keyword("_self")) {
-        frame = own;
-        return Navigable::Frame;
-    }
-    Node* parent = in_page ? nullptr : containing_frame(static_cast<const Document*>(own->owner_doc));
-    if (keyword("_top") || (keyword("_parent") && !parent)) return may_navigate_top(own) ? Navigable::Page : Navigable::Blocked;
-    if (keyword("_parent")) {
-        frame = parent;
-        return loaded_sandbox(*own).active ? Navigable::Blocked : Navigable::Frame;
-    }
-    if (!keyword("_blank")) {
-        const std::string origin = document_origin(client_url(node_document_id(from)));
-        Node* n = nullptr; // it may not have loaded anything yet
-        const auto find_in = [&](const Document* d) {
-            if (d && d->root && d->_has_iframes && !n) walk_nodes(d->root.get(), true, [&](Node* e) {
-                if (!n && (e->tag == "iframe" || e->tag == "frame") && e->attr("name") == target) n = e;
-                return !n;
-            }, false);
-        };
-        find_in(doc);
-        find_in(_doc.get());
-        for (const auto& kv : _iframes) find_in(kv.second.doc_keepalive.get());
-        if (n) {
-            const auto same = [&](const Url& u) { return origin != "null" && origin == document_origin(u); };
-            const bool reachable = in_page || n == own ||
-                                   (!loaded_sandbox(*own).active && frame_allows(own, "allow-same-origin") &&
-                                    (same(_current_url) || (n->iframe_doc && n->iframe_doc->root && same(client_url(n->iframe_doc->root->id)))));
-            if (reachable) {
-                frame = n;
-                return Navigable::Frame;
-            }
-        }
-        // No such frame: a new window by the standard, which takes a gesture of the user
-        if (in_page) return _user_activation ? Navigable::Page : Navigable::Blocked;
-    }
-    return frame_allows(own, "allow-popups") ? Navigable::NewTab : Navigable::Blocked;
-}
-
 bool Page::agreed(const PendingNavigation& nav) {
     JsEngine::NavigationAsk ask;
     const std::string url = nav.url.str();
@@ -1170,29 +1131,30 @@ bool Page::agreed(const PendingNavigation& nav) {
     return _js.ask_navigation(ask);
 }
 
-void Page::start_navigation(PendingNavigation nav, const Node& from, std::string_view target) {
+// HTML 4.6.5 and 4.10.21.3 "get an element's noopener"
+static bool element_noopener(const Node& e, std::string_view target) {
+    const auto rel = split_ws(e.attr("rel"));
+    const auto has = [&](std::string_view k) { return std::any_of(rel.begin(), rel.end(), [&](std::string_view t) { return ascii_ieq(t, k); }); };
+    return has("noopener") || has("noreferrer") || (!has("opener") && ascii_ieq(target, "_blank"));
+}
+
+void Page::start_navigation(PendingNavigation nav, const Node& from, std::string_view target, ClickActivation::Tab tab) {
     const uint32_t client = node_document_id(from);
-    Node* frame = nullptr;
-    Navigable to = nav.new_tab ? (frame_allows(containing_frame(static_cast<const Document*>(from.owner_doc)), "allow-popups") ? Navigable::NewTab : Navigable::Blocked)
-                               : choose_navigable(from, target, frame);
-    // A new tab can only be opened with GET
-    if (to == Navigable::NewTab && nav.kind == PendingNavigation::Kind::PostForm)
-        to = may_navigate_top(containing_frame(static_cast<const Document*>(from.owner_doc))) ? Navigable::Page : Navigable::Blocked;
-    if (to == Navigable::Blocked) return log_console("[security] Blocked navigation of a frame to " + nav.url.str());
+    const bool new_tab = tab != ClickActivation::Tab::Same, noopener = new_tab || element_noopener(from, target); // for the user, a tab of its own
+    Place at = new_tab ? may_open_window(from) ? Place{Navigable::NewTab} : Place{} : choose_navigable(from, target, noopener);
+    if (at.to == Navigable::Blocked) return log_console("[security] Blocked navigation to " + nav.url.str());
     nav.referrer_policy = element_referrer_policy(from, client_referrer_policy(client));
-    if (to == Navigable::Frame) return navigate_frame(*frame, nav, client);
-    if (nav.url.scheme == "blob") return log_console("blob: addresses can be shown in frames only: " + nav.url.str());
-    if (to == Navigable::Page && nav.kind == PendingNavigation::Kind::Get && nav.fragment && same_document(nav.url)) return go_to_fragment(nav.url, false, nav.source, nav.by_user);
-    nav.new_tab = to == Navigable::NewTab;
-    if (nav.new_tab) _js.consume_user_activation();
-    const std::string own = document_origin(_current_url);
-    const bool tells = !nav.new_tab && own != "null" && own == document_origin(client_url(client));
+    if (at.to == Navigable::NewTab) {
+        if (!is_url_allowed_from(client_url(client), nav.url) || is_javascript_url(nav.url.str())) return;
+        at.page = &new_window(from, new_tab ? "_blank" : target, !noopener, tab != ClickActivation::Tab::Behind);
+        if (tab == ClickActivation::Tab::Behind) _browser.show_banner("Opened in new tab: " + nav.url.str(), 2.5f);
+    }
+    const std::string own = document_origin(client_url(0));
+    const bool tells = at.page == this && at.to == Navigable::Page && own != "null" && own == document_origin(client_url(client));
+    const bool fragment = tells && nav.kind == PendingNavigation::Kind::Get && nav.fragment && same_document(nav.url);
     if (nav.ask) nav.ask = tells; // a form, later
-    else if (tells && nav.source && (!agreed(nav) || !_doc)) return;
-    const auto policy = nav.referrer_policy;
-    _pending_nav = std::move(nav);
-    set_pending_nav_client(client);
-    _pending_nav.referrer_policy = policy;
+    else if (tells && !fragment && nav.source && (!agreed(nav) || !_doc)) return;
+    at.page->go_to(at, std::move(nav), *this, client);
 }
 
 void Page::show_in_frame(Node& frame, const std::string& fragment) {
@@ -1205,12 +1167,14 @@ void Page::show_in_frame(Node& frame, const std::string& fragment) {
     frame.iframe_doc->mark_dirty();
 }
 
-void Page::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document) {
-    const Url& client = client_url(client_document);
+// source: the page of the document that asks, if it is another one
+void Page::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document, Page* source) {
+    if (source == this) source = nullptr;
+    const Url client = (source ? source : this)->client_url(client_document);
     if (!in_page(frame)) return;
     if (auto it = _iframes.find(frame.id); it != _iframes.end() && frame.iframe_doc && nav.kind == PendingNavigation::Kind::Get && nav.fragment) {
         // In a document without an address of its own, "#place" resolves with the one around it
-        const bool inside = client_document == node_document_id(*frame.iframe_doc->root) && it->second.url.scheme == "about" && !frame.iframe_doc->base_element();
+        const bool inside = !source && client_document == node_document_id(*frame.iframe_doc->root) && it->second.url.scheme == "about" && !frame.iframe_doc->base_element();
         Url here = nav.url;
         here.fragment = it->second.url.fragment, here.has_fragment = it->second.url.has_fragment;
         Url around = it->second.around_base;
@@ -1224,15 +1188,15 @@ void Page::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t cl
     }
     if (!may_frame(frame, client, nav.url)) return;
     FrameNavigation fn;
-    fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client, nav.referrer_policy.value_or(client_referrer_policy(client_document)), client_document);
+    fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client, nav.referrer_policy.value_or((source ? source : this)->client_referrer_policy(client_document)), source ? 0u : client_document);
     fn.req.policy.csp = redirect_csp(csp_of(frame), RequestDestination::Iframe);
     if (nav.kind == PendingNavigation::Kind::PostForm) {
         fn.req.method = "POST";
         fn.req.body = nav.body;
         fn.req.headers.emplace_back("Content-Type", nav.content_type);
     }
-    fn.client_document = client_document;
-    if (nav.url.scheme == "blob") fn.file = _js.read_blob(client_document, nav.url.str(false));
+    fn.client_document = source ? 0u : client_document; // only for about:blank and blob:, which takes the same origin
+    if (nav.url.scheme == "blob") fn.file = nav.file ? nav.file : _js.read_blob(client_document, nav.url.str(false));
     fn.nav_gen = ++frame.iframe_nav_gen;
     _frame_navs[frame.id] = std::move(fn);
     _doc->resources_dirty = true;
@@ -1269,16 +1233,16 @@ HttpRequest Page::page_request(const Url& url, RequestDestination dest, RequestM
     RequestPolicy& pol = req.policy;
     pol.origin = document_origin(client);
     // Cookies of a frame are first-party only while the frame belongs to the site in the address bar
-    pol.site_for_cookies = pol.origin == document_origin(_current_url) || urls_same_site(_current_url, client)
-                               ? document_origin(_current_url) : "null";
-    if (&client != &_current_url) pol.embedder = document_origin(_current_url);
+    const Url& page = client_url(0);
+    pol.site_for_cookies = pol.origin == document_origin(page) || urls_same_site(page, client) ? document_origin(page) : "null";
+    if (&client != &page) pol.embedder = document_origin(page);
     pol.referrer = client.str();
     pol.referrer_policy = referrer_policy;
     pol.mode = mode;
     pol.credentials = mode == RequestMode::Cors ? CredentialsMode::SameOrigin : CredentialsMode::Include;
     pol.destination = dest;
     // Which frames a page holds is the page's matter, everything else that of the document that asks: csp_admits()
-    if (&client == &_current_url || dest == RequestDestination::Iframe) pol.csp = redirect_csp(csp_of(0u), dest);
+    if (&client == &page || dest == RequestDestination::Iframe) pol.csp = redirect_csp(csp_of(0u), dest);
     return req;
 }
 
@@ -1434,7 +1398,7 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
     }
 
     // HTML 7.4.2.2: to the address that is shown already, without another entry
-    if (push_history && _doc && in_history(_history_idx) && u.str() == _current_url.str() && !_push_same) push_history = false;
+    if (push_history && _doc && in_history(_history_idx) && u.str() == _current_url.str()) push_history = false;
     Navigation nav;
     nav.request.url = std::move(u);
     nav.request.policy = policy;
@@ -1447,6 +1411,17 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
 // The document that is there stays until the answer has come. Nobody waits for that of a page behind
 bool Page::request_document(Navigation nav) {
     stop_document_request();
+    if (nav.request.url.scheme == "blob") { // no address of the network
+        HttpResponse res;
+        res.final_url = nav.request.url;
+        if (!nav.file) res.error = "There is nothing at this address any more";
+        else {
+            res.status = 200;
+            res.content_type = nav.file->type;
+            res.body.assign(nav.file->bytes.begin(), nav.file->bytes.end());
+        }
+        return show_response(nav, std::move(res));
+    }
     if (_hidden || _shared._navigate_async) {
         HttpRequest request = nav.request;
         _document_request = std::make_unique<Navigation>(std::move(nav));
@@ -1511,6 +1486,7 @@ bool Page::show_response(const Navigation& nav, HttpResponse res) {
         return save_downloaded_bytes(url.str(), name, res.body);
     }
 
+    if (!failed) enter_opener_policy(nav.maker ? _opener_policy : parse_opener_policy(header("cross-origin-opener-policy"), url), url);
     const bool again = nav.kind != std::string_view("navigate");
     const bool hides = nav.request.policy.referrer_policy == ReferrerPolicy::NoReferrer || nav.request.policy.referrer_policy == ReferrerPolicy::Origin;
     if (_doc && in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
@@ -1541,6 +1517,13 @@ bool Page::show_response(const Navigation& nav, HttpResponse res) {
         }
         entry = std::move(fresh);
     }
+    if (!failed && (url.scheme == "about" || url.scheme == "blob")) {
+        _next_maker = nav.maker;
+        if (in_history(_history_idx)) {
+            _history[static_cast<size_t>(_history_idx)].maker = nav.maker;
+            _history[static_cast<size_t>(_history_idx)].file = nav.file;
+        }
+    }
     _nav_kind = nav.kind;
     _js.set_discarded(nav.discarded);
     bool ok = false;
@@ -1568,6 +1551,8 @@ bool Page::show_response(const Navigation& nav, HttpResponse res) {
 bool Page::load_html(std::string_view html, const Url& base_url, std::string_view csp_header,
                         ReferrerPolicy referrer_policy, Encoding encoding, std::string_view referrer, int64_t last_modified) {
     leave_document(nullptr);
+    const bool blank = _doc && _doc->first_blank;
+    const std::string maker = blank ? document_origin(client_url(0)) : std::string();
     _pending_nav = {};
     _page_dialogs = {};
     _loaded = _typed = false;
@@ -1577,9 +1562,13 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _last_modified = last_modified;
     _current_url = base_url;
     _current_url.query_encoding = encoding;
-    _base_url = _current_url;
+    _maker = std::exchange(_next_maker, std::nullopt);
+    _js.set_origin_url(!_window_sandbox.allows("allow-same-origin") ? "null" : _maker ? _maker->url.str() : std::string());
+    _window_kept = blank && maker != "null" && maker == document_origin(client_url(0)) ? _js.take_window() : std::string();
+    _base_url = around();
     _csp = {{nullptr, _current_url.origin()}, {}};
-    _referrer_policy = referrer_policy;
+    if (_maker) _csp.all = _maker->csp;
+    _referrer_policy = _maker ? _maker->referrer_policy : referrer_policy;
     if (!csp_header.empty()) _csp.all.append(csp_header);
     if (in_front()) _address.set(base_url.for_display());
     _scroll_x = _target_scroll_x = 0.0f;
@@ -1666,7 +1655,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         note_markup(*_doc, *_parser);
     }
     const bool previewed = _on_progress && in_front() && _js.available();
-    if (!previewed && (_current_url.scheme == "http" || _current_url.scheme == "https")) {
+    if (!previewed && (client_url(0).scheme == "http" || client_url(0).scheme == "https")) {
         preload_html_subresources(html);
     }
     const float prev_layout_w = _layout_w;
@@ -1687,7 +1676,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         const DocumentCsp& csp = csp_of(_js.running_document_id());
         csp.upgrade(u);
         const Url& client = client_url(_js.active_document_id());
-        if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
+        if (!is_url_allowed_from(client, u) || !is_pna_allowed(client_url(0), u) || is_tracker_host(u.host)) return false;
         HttpRequest mreq = page_request(u, RequestDestination::Script, RequestMode::Cors, client,
                                         client_referrer_policy(_js.active_document_id()), _js.active_document_id());
         // Module imports are initiated by an already-authorized module script (non-parser-inserted for 'strict-dynamic').
@@ -1709,7 +1698,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         for (const auto& ustr : urls) {
             Url u = Url::parse(ustr);
             csp.upgrade(u);
-            if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) continue;
+            if (!is_url_allowed_from(client, u) || !is_pna_allowed(client_url(0), u) || is_tracker_host(u.host)) continue;
             if (!csp.allows("script-src-elem", u.str(), {}, false)) continue;
             if (u.scheme == "http" || u.scheme == "https" || u.scheme == "file" || u.scheme == "data") {
                 to_fetch.push_back(page_request(u, RequestDestination::Script, RequestMode::Cors, client,
@@ -1738,7 +1727,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         const DocumentCsp csp = csp_of(req);
         csp.upgrade(u);
         const char* refused = !is_url_allowed_from(client, u) ? "this page may not open it" : is_tracker_host(u.host) ? "tracker"
-                              : !is_pna_allowed(_current_url, u) || !is_pna_allowed(client, u) ? "address in a private network" : nullptr;
+                              : !is_pna_allowed(client_url(0), u) || !is_pna_allowed(client, u) ? "address in a private network" : nullptr;
         if (refused) {
             log_console("[security] Blocked request of " + (u.valid ? u.str() : req.url) + ": " + refused);
             return false;
@@ -1780,7 +1769,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
                     if (!is_mp) continue;
                     Url lu = Url::resolve(this->base_url(), trim_view(lnk->attr("href")));
                     if (!lu.valid || (lu.scheme != "http" && lu.scheme != "https")) continue;
-                    if (!is_url_allowed_from(_current_url, lu) || !is_pna_allowed(_current_url, lu) || is_tracker_host(lu.host)) continue;
+                    if (!is_url_allowed_from(client_url(0), lu) || !is_pna_allowed(client_url(0), lu) || is_tracker_host(lu.host)) continue;
                     if (!csp_of(0u).allows("connect-src", lu.str())) continue;
                     std::string lstr = lu.str();
                     if (lstr == req_ustr) is_mp_target = true;
@@ -1874,13 +1863,13 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _js.set_document_base_handler([this](const Node& n, bool own) { return document_base(n, own); });
     _js.set_cookie_handlers(
         [this](const std::string& url_str) -> std::string {
-            Url u = url_str.empty() ? _current_url : Url::parse(url_str);
-            if (!u.valid) u = _current_url;
+            Url u = url_str.empty() ? client_url(0) : Url::parse(url_str);
+            if (!u.valid) u = client_url(0);
             return _http.all().cookie_header_for_js(u);
         },
         [this](const std::string& url_str, const std::string& cookie) {
-            Url u = url_str.empty() ? _current_url : Url::parse(url_str);
-            if (!u.valid) u = _current_url;
+            Url u = url_str.empty() ? client_url(0) : Url::parse(url_str);
+            if (!u.valid) u = client_url(0);
             _http.all().set_cookie_from_js(u, cookie);
         },
         [this](const std::string& url) { return _http.all().cookies_for_js(Url::parse(url)); });
@@ -1913,7 +1902,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     });
     _js.set_url_handler([this](std::string_view url, bool replace, bool fragment, std::string state) {
         const Url to = Url::parse(url);
-        const std::string own = document_origin(_current_url);
+        const std::string own = document_origin(client_url(0));
         const uint32_t id = _js.active_document_id();
         // A frame may send the page to another place in it, but only the page's own site may rename it
         const bool own_script = id == 0 || (own != "null" && document_origin(client_url(id)) == own);
@@ -1937,11 +1926,8 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         if (nav.url.valid && !is_javascript_url(url)) navigate_frame(frame, nav, client);
     }, [this](Node& frame, std::string_view url) {
         frame_url_changed(frame, Url::parse(url));
-    }, [this](const Node& document, std::string_view target, Node*& frame) {
-        const Navigable to = choose_navigable(document, target, frame);
-        // A link opens what is new in the page itself; for a script that is no window
-        return to == Navigable::Frame || (to == Navigable::Page && (ascii_ieq(target, "_self") || ascii_ieq(target, "_parent") || ascii_ieq(target, "_top")));
     });
+    _js.set_window_handlers(window_handlers());
     _js.set_activation_handlers({[this](Node* hit, bool bubbles, bool composed) { return begin_activation(hit, bubbles, composed); },
                                  [this](ClickActivation& act, bool prevented) { end_activation(act, prevented, true); }});
     _js.set_eval_policy([this](const JsHttpRequest& client, bool wasm) {
@@ -1982,7 +1968,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             return;
         }
         Url target = openable(Url::resolve(this->base_url(), trim_view(url)), url);
-        if (!target.valid || is_javascript_url(url) || target.scheme == "blob" || !is_url_allowed_from(_current_url, target)) return;
+        if (!target.valid || is_javascript_url(url) || target.scheme == "blob" || !is_url_allowed_from(client_url(0), target)) return;
         _pending_nav = {};
         _pending_nav.kind = PendingNavigation::Kind::Get;
         _pending_nav.url = std::move(target);
@@ -2815,6 +2801,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device(), _fonts_holder);
+    _js.give_window(std::exchange(_window_kept, {}));
     _js.page_step(std::exchange(_nav_kind, "navigate"));
     _first_paint = _first_content = false;
     _paint_seen = _page_dl; // still of the page before
@@ -3078,7 +3065,7 @@ void Page::collect_resources(Node* root) {
             if (node->tag == "noscript" || node->tag == "template") return false;
             if (node->tag == "include-fragment" && node->has_attr("src") && fragment_reqs.size() < 4) {
                 Url fu = Url::resolve(base_url(), node->attr("src"));
-                if (is_url_allowed_from(_current_url, fu) && fu.host == _current_url.host && !is_tracker_host(fu.host))
+                if (is_url_allowed_from(client_url(0), fu) && fu.host == client_url(0).host && !is_tracker_host(fu.host))
                     fragment_reqs.emplace_back(node, fu);
             }
         }
@@ -3111,7 +3098,7 @@ void Page::collect_resources(Node* root) {
 }
 
 void Page::preload_html_subresources(std::string_view html) {
-    preload_html_subresources(html, {_current_url, _current_url, _current_url, csp_of(0u), client_referrer_policy(0u)});
+    preload_html_subresources(html, {_current_url, around(), client_url(0), csp_of(0u), client_referrer_policy(0u)});
 }
 
 void Page::preload_html_subresources(std::string_view html, MarkupScope scope) {
@@ -3271,7 +3258,7 @@ void Page::preload_html_subresources(std::string_view html, MarkupScope scope) {
             ascii_istarts_with(raw_url, "javascript:")) return false;
         Url u = Url::resolve(scan_base, raw_url);
         if (!u.valid || (u.scheme != "http" && u.scheme != "https")) return false;
-        if (!is_url_allowed_from(scope.client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
+        if (!is_url_allowed_from(scope.client, u) || !is_pna_allowed(client_url(0), u) || is_tracker_host(u.host)) return false;
         const std::string_view csp_dir = dest == RequestDestination::Script  ? "script-src-elem"
                                          : dest == RequestDestination::Style ? "style-src-elem"
                                          : dest == RequestDestination::Image ? "img-src" : "";
@@ -3371,7 +3358,7 @@ void Page::preload_html_subresources(std::string_view html, MarkupScope scope) {
             if (is_preconnect || is_dns_prefetch) {
                 Url u = Url::resolve(scan_base, href);
                 if (u.valid && (u.scheme == "http" || u.scheme == "https") &&
-                    is_pna_allowed(_current_url, u) && !u.host.empty() && !is_tracker_host(u.host)) {
+                    is_pna_allowed(client_url(0), u) && !u.host.empty() && !is_tracker_host(u.host)) {
                     if (is_dns_prefetch && dns_queued < kMaxDnsPrefetch) {
                         if (seen_dns.insert(ascii_lower(u.host)).second) {
                             _http.all().prefetch_dns(u.host);
@@ -3872,7 +3859,7 @@ bool Page::intersection(Node& target, Node* root, const JsEngine::RootMargin (&m
         Node* element = nullptr;
         const LayoutBox* box = frame_of(n, &element) && _layout ? _layout->find_box(element) : nullptr;
         if (!box) return false;
-        if (client_url(node_document_id(*n)).origin() != _current_url.origin()) out.root_known = false;
+        if (client_url(node_document_id(*n)).origin() != client_url(0).origin()) out.root_known = false;
         n = element;
         layout = _layout.get();
         fr = nullptr;
@@ -4284,7 +4271,7 @@ void Page::scroll_into_view(Node& start, JsEngine::ScrollAlign block, JsEngine::
         Node* element = nullptr;
         frame_of(n, &element);
         const NodeRef outer(element);
-        const bool same_origin = fr && outer && client_url(node_document_id(*n)).origin() == _current_url.origin();
+        const bool same_origin = fr && outer && client_url(node_document_id(*n)).origin() == client_url(0).origin();
         for (const Move& m : moves)
             if (m.target) scroll_to(*m.target, m.x, m.y, how);
         if (!same_origin || !root) return;
@@ -4350,7 +4337,7 @@ bool Page::sync_stylesheets() {
                     Url cu = Url::resolve(base_url(), node->attr("href"));
                     const DocumentCsp& csp = csp_of(*node);
                     csp.upgrade(cu);
-                    if (is_url_allowed_from(_current_url, cu) && is_pna_allowed(_current_url, cu) && !is_tracker_host(cu.host)) {
+                    if (is_url_allowed_from(client_url(0), cu) && is_pna_allowed(client_url(0), cu) && !is_tracker_host(cu.host)) {
                         std::string ustr = cu.str();
                         if (!csp.allows("style-src-elem", ustr, _js.element_nonce(*node))) {
                             _failed_sheet_urls.insert(ustr);
@@ -4660,7 +4647,7 @@ size_t Page::fire_sheet_events(Document& doc, size_t& seen) {
     sync();
     const auto failed = [&](const Node& n) { // also if a file that it imports is missing
         const ResourceScope scope = resource_scope(&n);
-        const Url& client = scope.frame ? client_url(scope.client) : _current_url;
+        const Url& client = client_url(scope.frame ? scope.client : 0u);
         if (n.tag == "link") {
             const Url url = Url::resolve(scope.base, n.attr("href"));
             return !is_url_allowed_from(client, url) || is_tracker_host(url.host) || _failed_sheet_urls.count(url.str()) > 0;
@@ -4706,7 +4693,7 @@ std::vector<Page::ResourceScope> Page::resource_scopes() {
 
 // The request of a document for an image or font, false if it may not load it
 bool Page::scoped_request(const ResourceScope& scope, Url url, RequestDestination dest, RequestMode mode, HttpRequest& req) {
-    const Url& client = scope.frame ? client_url(scope.client) : _current_url;
+    const Url& client = client_url(scope.frame ? scope.client : 0u);
     const DocumentCsp& csp = scope.doc ? csp_of(*scope.doc) : csp_of(0u);
     csp.upgrade(url);
     if (!is_url_allowed_from(client, url) || !is_pna_allowed(client, url) || is_tracker_host(url.host)) return false;
@@ -5220,7 +5207,7 @@ bool Page::script_request(const Node& script, bool is_module, const Url& url, ui
     Url to = url;
     csp_of(script).upgrade(to);
     const uint32_t client_id = frame ? _js.responsible_document_id(*script.owner_doc) : 0u;
-    const Url& client = frame ? client_url(client_id) : _current_url;
+    const Url& client = client_url(frame ? client_id : 0u);
     if (!is_url_allowed_from(client, to) || is_tracker_host(to.host) || (!frame && !is_pna_allowed(client, to))) return false;
     const RequestMode mode = is_module ? RequestMode::Cors : RequestMode::NoCors;
     const ReferrerPolicy referrer_policy = element_referrer_policy(script, frame ? client_referrer_policy(client_id) : _referrer_policy);
@@ -5313,7 +5300,7 @@ bool Page::run_arrived_script(const PendingScript& script) {
     }
     if (const std::string code = script_text(*res, node, *doc, script.is_module); !code.empty()) {
         const std::string came_from = res->final_url.valid ? res->final_url.str() : script.url;
-        const Url client = inner ? client_url(_js.responsible_document_id(*inner)) : _current_url;
+        const Url client = client_url(inner ? _js.responsible_document_id(*inner) : 0u);
         const bool muted = !script.is_module && !script_error_readable(node, came_from, client);
         take_arrived_fonts();
         std::string err;
@@ -5702,6 +5689,7 @@ bool Page::script_error_readable(const Node* script, const std::string& url, con
 }
 
 bool Page::script_allowed(const Node& script, std::string_view url, std::string_view text) {
+    if (script.owner_doc && !script.owner_doc->sandbox.allows("allow-scripts")) return log_console("[security] Blocked script of a sandboxed document"), false;
     const DocumentCsp& csp = csp_of(script);
     const std::string nonce = _js.element_nonce(script);
     if (url.empty() ? csp.allows_inline("script-src-elem", nonce, text) : csp.allows("script-src-elem", url, nonce, script.parser_inserted)) return true;
@@ -5772,6 +5760,7 @@ std::shared_ptr<DocumentParser> Page::parser_of(const Document& doc) {
 
 void Page::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
     _doc = std::move(doc);
+    _doc->sandbox = _window_sandbox;
     _doc->encoding = encoding;
     _doc->referrer = _referrer;
     _doc->last_modified = _last_modified;
@@ -5843,7 +5832,7 @@ void Page::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
         if (n->tag == "meta") read_meta(*n);
         return true;
     });
-    take_base(*_doc, _current_url, _base_url);
+    take_base(*_doc, around(), _base_url);
 }
 
 // A window shows the page before its scripts run, which then have a document of their own that grows with the parser
@@ -5852,7 +5841,7 @@ void Page::show_preview(std::string_view html, Encoding encoding) {
     auto whole = parse_html(html, true);
     const bool final = whole->inserted_scripts.empty();
     open_document(std::move(whole), encoding);
-    if (_current_url.scheme == "http" || _current_url.scheme == "https") preload_html_subresources(html);
+    if (client_url(0).scheme == "http" || client_url(0).scheme == "https") preload_html_subresources(html);
     update_viewport_metrics();
     sheet_cache_clear();
     collect_resources(_doc->root.get());
@@ -5864,7 +5853,7 @@ void Page::show_preview(std::string_view html, Encoding encoding) {
 
     close_document();
     _csp = policies;
-    _base_url = _current_url;
+    _base_url = around();
     _media_players.clear();
     _media_tasks.clear();
     _author_sheets.clear();
@@ -5891,7 +5880,7 @@ void Page::read_meta(const Node& meta) {
     std::string target;
     if (!parse_meta_refresh(content, delay_sec, target) || delay_sec != 0 || target.empty()) return;
     Url to = Url::resolve(base_url(), target);
-    if (to.valid && !is_javascript_url(target) && is_url_allowed_from(_current_url, to) && to.str(false) != _current_url.str(false)) _meta_refresh = std::move(to);
+    if (to.valid && !is_javascript_url(target) && is_url_allowed_from(client_url(0), to) && to.str(false) != _current_url.str(false)) _meta_refresh = std::move(to);
 }
 
 // Takes in what the parser has added
@@ -5907,7 +5896,7 @@ void Page::note_markup(Document& doc, DocumentParser& parser) {
         else if (!frame) read_meta(*n);
         else if (ascii_ieq(n->attr("name"), "referrer")) parse_referrer_meta(*n, _frame_referrer_policies[doc.root->id]);
     }
-    if (base) frame ? take_base(doc, frame->around_base, frame->base_url) : take_base(doc, _current_url, _base_url);
+    if (base) frame ? take_base(doc, frame->around_base, frame->base_url) : take_base(doc, around(), _base_url);
     const Node* last = nullptr;
     for (const auto* ids : {&parsed.top, &parsed.longer}) {
         for (const uint32_t id : *ids) {
@@ -6021,7 +6010,7 @@ bool Page::open_markup(Document& doc) {
         }
     } else {
         _parser = std::move(parser);
-        _base_url = _current_url;
+        _base_url = around();
         _parsing = true;
     }
     _js.set_ready_state(state ? shown_frame(frame->id, &doc) : nullptr, "loading");
@@ -6349,7 +6338,7 @@ void Page::go_to_fragment(const Url& u, bool replace, Node* source, bool by_user
 
 void Page::document_url_changed(std::string_view url, bool replace, bool fragment, std::string state) {
     Url u = Url::parse(url);
-    if (!u.valid || u.origin() != _current_url.origin()) return;
+    if (!u.valid || u.origin() != client_url(0).origin()) return;
     if (_doc) keep_frame_bases(*_doc);
     SessionEntry& shown = shown_entry();
     SessionEntry entry = u;
@@ -6463,6 +6452,8 @@ void Page::traverse_history(int delta, bool from_page, bool asked) {
         nav.kind = "back_forward";
         nav.entry = entry.id;
         nav.by_browser = !from_page;
+        nav.maker = entry.maker;
+        nav.file = entry.file;
         request_document(std::move(nav));
         return;
     }
@@ -6497,10 +6488,12 @@ void Page::reload(bool from_page) {
         cross_nav_img_clear();
         Navigation nav;
         nav.request.url = _current_url;
-        nav.request.policy = from_page ? navigation_policy(_current_url, _referrer_policy) : history_policy(_history_idx);
+        nav.request.policy = from_page ? navigation_policy(client_url(0), _referrer_policy) : history_policy(_history_idx);
         nav.push = false;
         nav.kind = "reload";
         nav.by_browser = !from_page;
+        nav.maker = _maker;
+        if (in_history(_history_idx)) nav.file = _history[static_cast<size_t>(_history_idx)].file;
         request_document(std::move(nav));
     }
 }
@@ -8264,7 +8257,7 @@ bool Page::shown_around(uint32_t frame, const Url& url) const {
     const auto same = [&](const Url& other) { return other.str(false) == address; };
     for (const Node* n = frame ? _doc->find_by_node_id(frame) : nullptr; n; n = containing_frame(n->owner_doc))
         if (const auto it = _iframes.find(n->id); it != _iframes.end() && same(it->second.url)) return true;
-    return same(_current_url);
+    return same(client_url(0));
 }
 
 std::vector<std::string> Page::frame_ancestors(const Node& frame) const {
@@ -8272,7 +8265,7 @@ std::vector<std::string> Page::frame_ancestors(const Node& frame) const {
     const Document* doc = frame.owner_doc;
     for (const Node* n = containing_frame(doc); n; doc = n->owner_doc, n = containing_frame(doc))
         origins.push_back(document_origin(client_url(_js.responsible_document_id(*doc))));
-    origins.push_back(document_origin(_current_url));
+    origins.push_back(document_origin(client_url(0)));
     return origins;
 }
 
@@ -8344,8 +8337,8 @@ void Page::collect_frames(FrameHost& host, int64_t deadline, bool allow_remote) 
             const std::string style = ascii_lower(n->attr("style"));
             for (const char* off : {"display:none", "display: none", "visibility:hidden", "visibility: hidden"}) hidden |= style.find(off) != style.npos;
         }
-        const bool same_origin = !item.need_fetch || ascii_ieq(item.url.host, _current_url.host);
-        const bool same_site = same_origin || urls_same_site(_current_url, item.url);
+        const bool same_origin = !item.need_fetch || ascii_ieq(item.url.host, client_url(0).host);
+        const bool same_site = same_origin || urls_same_site(client_url(0), item.url);
         // Hidden frames of other sites (sign-on, telemetry) wait until the page is there, those of the same site do not
         if (!_initial_load_done && item.need_fetch && hidden && !same_site) {
             _frames_left = true;
@@ -8410,7 +8403,7 @@ std::shared_ptr<const BlobFile> Page::take_frame_blob(Node& frame, const Url& ur
 
 // The document around it says which frames it holds, and about:blank is asked for nowhere
 bool Page::may_frame(const Node& frame, const Url& client, const Url& url) {
-    if (!url.valid || !is_url_allowed_from(client, url) || !is_pna_allowed(_current_url, url) || is_tracker_host(url.host)) return false;
+    if (!url.valid || !is_url_allowed_from(client, url) || !is_pna_allowed(client_url(0), url) || is_tracker_host(url.host)) return false;
     if (url.scheme == "about" || csp_of(frame).allows("frame-src", url.str())) return true;
     log_console("[security] Blocked iframe by CSP frame-src: " + url.str());
     return false;
@@ -11909,7 +11902,12 @@ void Page::handle_mouse_up(const InputEvent& ev) {
         for (Node* cur = hit; cur; cur = cur->event_parent()) {
             if (cur->is_element() && (cur->tag == "a" || cur->tag == "area") && cur->has_attr("href")) {
                 const Url next = openable(Url::resolve(document_base(*cur), cur->attr("href")), cur->attr("href"));
-                if (next.valid && !is_javascript_url(cur->attr("href"))) open_in_tab(*cur, next);
+                if (!next.valid || is_javascript_url(cur->attr("href"))) break;
+                PendingNavigation nav;
+                nav.kind = PendingNavigation::Kind::Get;
+                nav.url = next;
+                nav.by_user = true;
+                start_navigation(std::move(nav), *cur, {}, ClickActivation::Tab::Behind);
                 break;
             }
         }
@@ -12013,14 +12011,6 @@ Node* Page::hit_test_page(float dx, float dy) {
     return hit;
 }
 
-void Page::open_in_tab(const Node& link, const Url& url) {
-    const uint32_t client_id = node_document_id(link);
-    const Url& client = client_url(client_id);
-    if (!is_url_allowed_from(client, url)) return;
-    if (!frame_allows(containing_frame(static_cast<const Document*>(link.owner_doc)), "allow-popups")) return log_console("[security] Blocked new tab of a frame: " + url.str());
-    _browser.new_tab(url.str(), false, navigation_policy(client, element_referrer_policy(link, client_referrer_policy(client_id))));
-}
-
 void Page::follow_link(NodeRef link, bool by_script, ClickActivation::Tab tab) {
     if (!link || !_doc) return;
     const std::string_view raw_href = link->attr("href");
@@ -12034,13 +12024,13 @@ void Page::follow_link(NodeRef link, bool by_script, ClickActivation::Tab tab) {
     nav.url = openable(Url::resolve(document_base(*link), raw_href), raw_href);
     nav.fragment = raw_href.find('#') != std::string_view::npos;
     nav.source = link;
-    nav.by_user = _user_activation;
+    nav.by_user = !by_script;
     if (!nav.url.valid) return;
     if (nav.url.scheme == "blob" && link->has_attr("download")) return log_console("blob: addresses cannot be downloaded yet: " + nav.url.str());
     const Node* frame = containing_frame(link->owner_doc);
     if (link->has_attr("download")) {
         // A frame needs the user for it
-        if (frame && (!frame_allows(frame, "allow-downloads") || !_user_activation))
+        if (frame && (!frame_allows(frame, "allow-downloads") || !is_user_active(static_cast<const Document*>(link->owner_doc))))
             return log_console("[security] Blocked download of a frame: " + nav.url.str());
         const uint32_t client_id = node_document_id(*link);
         const Url& client = client_url(client_id);
@@ -12048,17 +12038,11 @@ void Page::follow_link(NodeRef link, bool by_script, ClickActivation::Tab tab) {
         const std::string url = nav.url.str(), name(link->attr("download"));
         const RequestPolicy policy = navigation_policy(client, element_referrer_policy(*link, client_referrer_policy(client_id)));
         JsEngine::NavigationAsk ask;
-        ask.url = url, ask.source = link, ask.user = _user_activation, ask.download = &name;
+        ask.url = url, ask.source = link, ask.user = !by_script, ask.download = &name;
         if (frame || _js.ask_navigation(ask)) start_download(nav.url, name, policy);
         return;
     }
-    if (tab != ClickActivation::Tab::Same && !_user_activation) return log_console("[security] Blocked new tab of a script: " + nav.url.str());
-    if (tab == ClickActivation::Tab::Behind) return open_in_tab(*link, nav.url);
-    nav.new_tab = tab == ClickActivation::Tab::Front;
-    Node* to = nullptr;
-    if (!nav.new_tab && !_user_activation && choose_navigable(*link, navigation_target(*link), to) == Navigable::NewTab)
-        return log_console("[security] Blocked new tab of a frame: " + nav.url.str());
-    start_navigation(std::move(nav), *link, navigation_target(*link));
+    start_navigation(std::move(nav), *link, navigation_target(*link), tab);
 }
 
 // The element that a click on `hit` activates (DOM 2.9). A checkbox and a radio button change before the event.
@@ -12123,7 +12107,7 @@ void Page::end_activation(ClickActivation& act, bool prevented, bool by_script) 
     } else if (ascii_ieq(type, "reset")) {
         if (Node* form = form_owner(cur)) reset_form(form);
     } else if (input ? ascii_ieq(type, "submit") || ascii_ieq(type, "image") : cur->tag == "button" && !ascii_ieq(type, "button")) {
-        if (Node* form = form_owner(cur); form && form->connected) submit_form(form, cur, true, by_script);
+        if (Node* form = form_owner(cur); form && form->connected) submit_form(form, cur, true, by_script, act.tab);
     } else if (Node* details = cur->summarized_details()) {
         const std::string_view open;
         _js.change_attribute(details, "open", details->has_attr("open") ? nullptr : &open);
@@ -12135,11 +12119,6 @@ void Page::end_activation(ClickActivation& act, bool prevented, bool by_script) 
 
 void Page::activate_element(NodeRef hit, const InputEvent& ev, float dx, float dy) {
     if (!hit || !_doc || (hit->is_disabled() && hit->tag != "fieldset")) return;
-    struct Activation {
-        bool& on;
-        explicit Activation(bool& b) : on(b) { on = true; }
-        ~Activation() { on = false; }
-    } activation(_user_activation);
     auto pe = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
                                  0, 0, 1, "mouse", ev.ctrl, ev.shift, ev.alt, ev.meta,
                                  std::max(1, _click_detail), nullptr);
@@ -12292,7 +12271,7 @@ void Page::commit_change(NodeRef control) {
     _js.dispatch_event(control, "change");
 }
 
-void Page::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer) {
+void Page::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer, ClickActivation::Tab tab) {
     if (!form || !_doc || !in_page(*form)) return; // HTML 4.10.21.3: it cannot navigate
     if (!frame_allows(containing_frame(static_cast<const Document*>(form->owner_doc)), "allow-forms"))
         return log_console("[security] Blocked form submission in a sandboxed frame");
@@ -12320,7 +12299,7 @@ void Page::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool de
     std::string_view action_attr = setting("formaction", "action");
     Url action_url = document_base(*form);
     if (!action_attr.empty()) action_url = Url::resolve(action_url, action_attr);
-    else if (form->owner_doc == _doc.get()) action_url = _current_url;
+    else if (form->owner_doc == _doc.get()) action_url = _current_url; // also about:blank
     else if (const Url& own = client_url(node_document_id(*form)); own.valid) action_url = own;
     if (!action_url.valid) return;
     // A navigation runs it in the page, which is not for the form of a frame to do
@@ -12340,11 +12319,11 @@ void Page::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool de
         nav.url = std::move(action_url);
     }
     nav.ask = true;
-    nav.by_user = _user_activation;
+    nav.by_user = !defer;
     nav.push_history = _loaded || form->owner_doc != _doc.get(); // HTML 4.10.22.3: before the page is loaded the entry is replaced
     nav.source = submitter ? submitter : form;
     start_navigation(std::move(nav), *form, submitter && submitter->has_attr("formtarget") ? trim_view(submitter->attr("formtarget"))
-                                                                                              : navigation_target(*form));
+                                                                                              : navigation_target(*form), tab);
     if (!defer) flush_pending_navigation();
 }
 
@@ -12352,10 +12331,10 @@ bool Page::flush_pending_navigation() {
     if (_pending_nav.kind == PendingNavigation::Kind::None) return false;
     PendingNavigation nav = std::move(_pending_nav);
     _pending_nav = {};
-    const Url client = nav.in_frame ? nav.client : _current_url;
+    const Url client = nav.in_frame ? nav.client : client_url(0);
     const ReferrerPolicy referrer_policy = nav.referrer_policy.value_or(_referrer_policy);
 
-    if (nav.kind != PendingNavigation::Kind::Traverse && !nav.new_tab && yields_to_user(nav.by_user)) return false;
+    if (nav.kind != PendingNavigation::Kind::Traverse && yields_to_user(nav.by_user)) return false;
     if (nav.kind == PendingNavigation::Kind::Reload) {
         reload(true);
         return true;
@@ -12373,15 +12352,17 @@ bool Page::flush_pending_navigation() {
     if (nav.ask && !agreed(nav)) return false;
     if (nav.kind == PendingNavigation::Kind::Get) {
         if (!is_url_allowed_from(client, nav.url)) return true;
-        if (nav.new_tab) {
-            _browser.new_tab(nav.url.str(), true, navigation_policy(client, referrer_policy));
-            return true;
-        }
         if (!may_leave()) return false;
         tell_navigation(nav.url.str());
-        _push_same = nav.push_same;
-        navigate(nav.url.str(), nav.push_history, navigation_policy(client, referrer_policy), false);
-        _push_same = false;
+        if (const std::string to = nav.url.str(); is_javascript_url(to) || !_handlers.page_for(to).empty())
+            return navigate(to, nav.push_history, navigation_policy(client, referrer_policy), false), true;
+        Navigation get;
+        get.request.url = nav.url;
+        get.request.policy = navigation_policy(client, referrer_policy);
+        get.push = nav.push_history && (nav.push_same || !_doc || !in_history(_history_idx) || nav.url.str() != _current_url.str()); // HTML 7.4.2.2
+        get.maker = std::move(nav.maker);
+        get.file = std::move(nav.file);
+        request_document(std::move(get));
         return true;
     }
     if (nav.kind == PendingNavigation::Kind::PostForm) {
@@ -13181,6 +13162,8 @@ void Browser::show(int index) {
         SessionEntry& entry = now->_history[static_cast<size_t>(kept->history_idx)];
         now->name_entry(entry);
         nav.entry = entry.id;
+        nav.maker = entry.maker;
+        nav.file = entry.file;
     }
     now->request_document(std::move(nav));
 }
@@ -13204,17 +13187,19 @@ void Browser::close_tab(int index) {
     if (index < 0) index = _shared._active_tab;
     if (index >= static_cast<int>(_shared._tabs.size())) return;
     Page* const page = _shared._tabs[static_cast<size_t>(index)].page.get();
-    if (page && !page->may_leave()) return;
+    if (page && !page->may_leave()) return page->_js.set_closing(false);
     if (page) page->leave_document(nullptr);
     // Its handlers may have opened or closed others
-    const auto at = [&] {
-        const auto& tabs = _shared._tabs;
-        return page ? static_cast<int>(std::find_if(tabs.begin(), tabs.end(), [&](const TabState& t) { return t.page.get() == page; }) - tabs.begin()) : index;
-    };
-    if ((index = at()) >= static_cast<int>(_shared._tabs.size())) return;
+    const auto at = [&] { return page ? tab_of(page) : index; };
+    index = at();
+    if (index < 0 || index >= static_cast<int>(_shared._tabs.size())) return;
     if (_shared._tabs.size() == 1) new_tab(kHomePage, true); // the last one leaves a new one
-    else if (index == _shared._active_tab) show(index + 1 < static_cast<int>(_shared._tabs.size()) ? index + 1 : index - 1);
-    if ((index = at()) >= static_cast<int>(_shared._tabs.size()) || index == _shared._active_tab) return;
+    else if (index == _shared._active_tab) {
+        const int opener = page ? tab_of(page_by_id(page->_opened_by)) : -1;
+        show(opener >= 0 && opener != index ? opener : index + 1 < static_cast<int>(_shared._tabs.size()) ? index + 1 : index - 1);
+    }
+    index = at();
+    if (index < 0 || index >= static_cast<int>(_shared._tabs.size()) || index == _shared._active_tab) return;
     if (page) {
         page->_closed = true;
         _closed_pages.push_back(std::move(_shared._tabs[static_cast<size_t>(index)].page));
@@ -13239,7 +13224,7 @@ void Browser::cycle_tab(bool backwards) {
 }
 
 bool Page::may_be_given_up() {
-    return _doc && !_document_request && !_load_event_pending && !_typed && !is_audible() && !_unloading && !has_any_pending_navigation() && may_leave(nullptr, false);
+    return _doc && !_document_request && !_load_event_pending && !_typed && !_js.has_relatives() && !is_audible() && !_unloading && !has_any_pending_navigation() && may_leave(nullptr, false);
 }
 
 // What is needed to load it again
@@ -13281,17 +13266,19 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         _closed_pages.clear();
         return_free_memory();
     }
+    run_window_requests();
     save_memory(dt_sec);
     Page* const front = _page;
     bool changed = front->tick_frame(allow_idle_prerender, dt_sec);
     std::vector<Page*> behind;
     for (const TabState& t : _shared._tabs) if (t.page && t.page.get() != front) behind.push_back(t.page.get());
     for (Page* p : behind) if (!p->_closed && p != _page) p->tick_behind(dt_sec);
+    run_window_requests();
     return changed || _page != front;
 }
 
 bool Browser::has_active_work() const {
-    return std::any_of(_shared._tabs.begin(), _shared._tabs.end(), [](const TabState& t) { return t.page && t.page->has_active_work(); });
+    return _front_asked || !_close_asked.empty() || std::any_of(_shared._tabs.begin(), _shared._tabs.end(), [](const TabState& t) { return t.page && t.page->has_active_work(); });
 }
 
 double Browser::next_js_wakeup_ms() const {
@@ -13693,13 +13680,13 @@ void Page::open_context_menu(int mx, int my, Node* hit) {
         if (!cur->is_element()) continue;
         if (_ctx_link_url.empty() && cur->tag == "a" && cur->has_attr("href")) {
             Url u = openable(Url::resolve(document_base(*cur), cur->attr("href")), cur->attr("href"));
-            if (u.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(_current_url, u)) _ctx_link_url = u.str();
+            if (u.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(client_url(0), u)) _ctx_link_url = u.str();
         }
         if (_ctx_image_url.empty() && cur->tag == "img") {
             std::string_view src = cur->has_attr("data-resolved-src") ? cur->attr("data-resolved-src") : cur->attr("src");
             if (!src.empty()) {
                 Url u = Url::resolve(document_base(*cur), src);
-                if (u.valid && is_url_allowed_from(_current_url, u)) _ctx_image_url = u.str();
+                if (u.valid && is_url_allowed_from(client_url(0), u)) _ctx_image_url = u.str();
             }
         }
     }
@@ -13778,14 +13765,14 @@ bool Page::execute_context_action(ContextAction action) {
     }
     case ContextAction::OpenLinkInNewTab:
         if (!_ctx_link_url.empty()) {
-            _browser.new_tab(_ctx_link_url, false, navigation_policy(_current_url, _referrer_policy));
+            _browser.new_tab(_ctx_link_url, false, navigation_policy(client_url(0), _referrer_policy));
             return true;
         }
         return false;
     case ContextAction::SaveImage:
         if (!_ctx_image_url.empty()) {
             Url u = Url::parse(_ctx_image_url);
-            if (u.valid) return start_download(u, path_file_name(u.path), navigation_policy(_current_url, _referrer_policy));
+            if (u.valid) return start_download(u, path_file_name(u.path), navigation_policy(client_url(0), _referrer_policy));
         }
         return false;
     case ContextAction::SavePage: {

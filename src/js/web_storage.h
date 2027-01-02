@@ -217,6 +217,7 @@ public:
     // last: see OriginFile::replace().
     bool flush(bool last = false);
 
+    void copy_from(const StorageArea& other);
     void subscribe(WebStorage& tab);
     void unsubscribe(const WebStorage& tab);
 
@@ -253,6 +254,7 @@ private:
 class SessionAreas {
 public:
     StorageArea& area(const StorageKey& key);
+    std::shared_ptr<SessionAreas> copy() const;
 
 private:
     friend class WebStorage;

@@ -157,6 +157,7 @@ public:
         return it == _mail.end() ? 0 : it->second.size();
     }
     bool idle() const { return _ready.empty() && _mail.empty(); }
+    bool idle(Realm realm) const { return !_ready.contains(realm) && !_mail.contains(realm); }
     size_t size() const { return _ends.size(); }
 
 private:

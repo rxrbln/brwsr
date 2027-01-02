@@ -5,9 +5,10 @@
 
 R"JS(
   // --- Windows in other JavaScript runtimes, by number (HTML 7.2.1.3 and 7.2.3) ---
-  const _ownWindow = _H.__brwsr_window;
+  const _ownWindow = _H.__brwsr_window, _framed = _H.__brwsr_in_frame;
   const _windowParent = _H.__brwsr_window_parent, _windowChild = _H.__brwsr_window_child, _windowLength = _H.__brwsr_window_length;
   const _windowNumber = _H.__brwsr_window_number, _windowHere = _H.__brwsr_window_here, _windowBeyond = _H.__brwsr_window_beyond, _windowNavigate = _H.__brwsr_window_navigate;
+  const _windowTop = _H.__brwsr_window_top, _windowOpener = _H.__brwsr_window_opener, _windowClose = _H.__brwsr_window_close, _windowFocus = _H.__brwsr_window_focus, _windowClosed = _H.__brwsr_window_closed;
   const _farWindows = new Map(); // by number
   let _farWindowsMost = 64;      // then those that are closed go
   const _farBlank = new Set(['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]);
@@ -17,7 +18,9 @@ R"JS(
       (own && !own.startsWith('null') ? own : 'null') + '" from accessing a cross-origin frame.', 'SecurityError');
   }
   // members: descriptors by name. extra(prop) gives further ones, extraKeys() their names.
-  function _farObject(members, extra, extraKeys) {
+  // near: { realm, here, given } of a window or location whose document has the origin of the one that runs: realm() is
+  // its runtime then, here() says which members stay with this side, `given` is how the object is written
+  function _farObject(members, near, extra, extraKeys) {
     const names = Reflect.ownKeys(members), call = Reflect.apply;
     const find = (prop) => {
       const more = extra && extra(prop);
@@ -26,28 +29,64 @@ R"JS(
       if (_farBlank.has(prop)) return { value: undefined, writable: false, enumerable: false, configurable: true };
       _farError("read a named property '" + String(prop) + "' from 'Window'");
     };
+    const ask = (realm, op, ...args) => {
+      const code = [op, ...near.given];
+      for (const v of args) _farWrite(code, v, realm);
+      return _farAsk(realm, code);
+    };
     const proxy = new Proxy(Object.create(null), {
-      getPrototypeOf() { return null; },
-      setPrototypeOf(_t, proto) { return proto === null; },
+      getPrototypeOf() {
+        const realm = near.realm();
+        return realm ? ask(realm, 'getPrototypeOf') : null;
+      },
+      setPrototypeOf(_t, proto) { return proto === this.getPrototypeOf(); },
       isExtensible() { return true; },
       preventExtensions() { return false; },
-      getOwnPropertyDescriptor(_t, prop) { return find(prop); },
-      has(_t, prop) { return !!find(prop); },
-      get(_t, prop) {
+      getOwnPropertyDescriptor(_t, prop) {
+        const realm = near.realm();
+        if (!realm || near.here(prop)) return find(prop);
+        const d = ask(realm, 'getOwnPropertyDescriptor', prop);
+        if (d) d.configurable = true; // the next document need not have it
+        return d;
+      },
+      has(_t, prop) {
+        const realm = near.realm();
+        return realm ? ask(realm, 'has', prop) : !!find(prop);
+      },
+      get(_t, prop, receiver) {
+        const realm = near.realm();
+        if (realm && !near.here(prop)) return receiver === proxy ? ask(realm, 'get', prop) : ask(realm, 'get', prop, receiver);
         const d = find(prop);
         if ('value' in d) return d.value;
         if (!d.get) _farError("read a named property '" + String(prop) + "' from 'Window'");
         return call(d.get, proxy, []);
       },
-      set(_t, prop, value) {
+      set(_t, prop, value, receiver) {
+        const realm = near.realm();
+        if (realm && !near.here(prop, true)) return receiver === proxy ? ask(realm, 'set', prop, value) : ask(realm, 'set', prop, value, receiver);
         const d = !(extra && extra(prop)) && Object.hasOwn(members, prop) ? members[prop] : null;
         if (!d || !d.set) _farError("set a named property '" + String(prop) + "' on 'Window'");
         call(d.set, proxy, [value]);
         return true;
       },
-      deleteProperty(_t, prop) { _farError("delete the property '" + String(prop) + "' from 'Window'"); },
-      defineProperty(_t, prop) { _farError("define the property '" + String(prop) + "' on 'Window'"); },
-      ownKeys() { return [...(extraKeys ? extraKeys() : []), ...names, ..._farBlank]; }
+      deleteProperty(_t, prop) {
+        const realm = near.realm();
+        return realm ? ask(realm, 'deleteProperty', prop) : _farError("delete the property '" + String(prop) + "' from 'Window'");
+      },
+      defineProperty(_t, prop, d) {
+        const realm = near.realm();
+        if (!realm) _farError("define the property '" + String(prop) + "' on 'Window'");
+        const code = ['defineProperty', ...near.given];
+        _farWrite(code, prop, realm);
+        _farWriteMember(code, d, realm);
+        if (!_farAsk(realm, code)) return false;
+        if ('configurable' in d && !d.configurable) throw new TypeError("Cannot define the property '" + String(prop) + "' of a WindowProxy for good");
+        return true;
+      },
+      ownKeys() {
+        const realm = near.realm();
+        return realm ? ask(realm, 'ownKeys') : [...(extraKeys ? extraKeys() : []), ...names, ..._farBlank];
+      }
     });
     return proxy;
   }
@@ -58,32 +97,38 @@ R"JS(
   }
   function _navigateWindow(w, url, replace) {
     const next = _navigationUrl(url);
-    if (!next.startsWith('javascript:')) _windowNavigate(w, next, !!replace);
+    const realm = next.startsWith('javascript:') && _farReach(w);
+    if (realm) _farAsk(realm, ['set', FAR_PLACE, w, FAR_VALUE, 'href', FAR_VALUE, next]);
+    else if (realm === false) _windowNavigate(w, next, !!replace);
   }
   function _farWindow(w) {
     let win = _farWindows.get(w);
     if (win) return win;
+    const realm = () => _farReach(w);
+    const assign = function assign(url) { _navigateWindow(w, url, false); };
     const place = _farObject({
-      href: { get: undefined, set(url) { _navigateWindow(w, url, false); } },
+      href: { get: undefined, set: assign },
       replace: { value: function replace(url) { _navigateWindow(w, url, true); }, writable: false }
-    });
+    }, { realm, given: [FAR_PLACE, w], here: (prop, sets) => sets ? prop === 'href' : prop === 'replace' || prop === 'assign' },
+      (prop) => prop === 'assign' && realm() ? { value: assign, writable: false, enumerable: true, configurable: true } : null);
+    _farHomes.set(place, { place: w });
     const self = { get() { return win; }, set: undefined };
     const method = (value) => ({ value, writable: false });
     win = _farObject({
       window: self,
       self: self,
-      location: { get() { return place; }, set(url) { _navigateWindow(w, url, false); } },
-      close: method(function close() {}), // only closes windows that a script opened
-      closed: { get() { return _windowParent(w) === undefined; }, set: undefined },
-      focus: method(function focus() {}),
+      location: { get() { return place; }, set: assign },
+      close: method(function close() { _windowClose(w); }),
+      closed: { get() { return _windowClosed(w); }, set: undefined },
+      focus: method(function focus() { _windowFocus(w); }),
       blur: method(function blur() {}),
       frames: self,
       length: { get() { return _windowLength(w); }, set: undefined },
-      top: { get() { return _windowParent(w) === undefined ? null : _windowOf(0); }, set: undefined },
-      opener: { get() { return null; }, set: undefined },
+      top: { get() { return _windowOf(_windowTop(w)); }, set: undefined },
+      opener: { get() { return _windowOf(_windowOpener(w)); }, set: undefined },
       parent: { get() { return _windowOf(_windowParent(w)); }, set: undefined },
       postMessage: method(function postMessage(message) { _postFar(w, arguments); })
-    }, (prop) => {
+    }, { realm, given: [FAR_WINDOW, w], here: (prop, sets) => sets ? prop === 'location' : prop !== 'opener' && _farMembers.has(prop) }, (prop) => {
       if (typeof prop !== 'string') return null;
       const index = /^(0|[1-9]\d*)$/.test(prop);
       const child = _windowChild(w, index ? +prop : prop);
@@ -94,7 +139,15 @@ R"JS(
       _farWindowsMost = Math.max(64, _farWindows.size * 2);
     }
     _farWindows.set(w, win);
+    _windowNumbers.set(win, w);
     return win;
+  }
+  const _farMembers = new Set(['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage']);
+  const _windowNumbers = new WeakMap(); // of proxies, also those of frames in this runtime
+  function _numberOfWindow(v) {
+    if (v === G) return _ownWindow;
+    const known = _windowNumbers.get(v);
+    return typeof known === 'number' || known === undefined ? known : _windowNumber(known); // the iframe
   }
   // As the scripts of this runtime see it: the window itself, or a proxy if it belongs to another one
   function _windowOf(w) {
@@ -103,22 +156,47 @@ R"JS(
     if (here === true) return G;
     return here ? _H.__brwsr_iframe_window(here) : _farWindow(w);
   }
-  // Reaches the windows that are there; the browser opens no new ones for scripts
-  function _openWindow(url = '', target = '_blank', features = '') {
-    const href = String(url) && _navigationUrl(url), name = String(target) || '_blank';
-    const own = _H.__brwsr_running_window(), w = _windowOf(own)?.name === name ? own : _H.__brwsr_window_target(name);
+  // HTML 7.2.2.1: what the third argument of window.open() says, by name
+  function _windowFeatures(text) {
+    const out = new Map(), blank = '[\\t\\n\\f\\r ]';
+    for (const [, name, value] of String(text).matchAll(new RegExp(`([^\\t\\n\\f\\r =,]+)${blank}*(?:=(?:${blank}|=)*([^\\t\\n\\f\\r =,]*))?`, 'g')))
+      out.set(name.toLowerCase(), (value || '').toLowerCase());
+    return out;
+  }
+  const _featureOn = (v) => v !== undefined && (v === '' || v === 'yes' || v === 'true' || (parseInt(v, 10) || 0) !== 0);
+  const _addressToOpen = (url) => String(url) && _navigationUrl(url); // by the document whose script asks
+  function _openWindow(url = '', target = '_blank', features = '') { return _openAddress(_addressToOpen(url), target, features); }
+  function _openAddress(href, target, features) {
+    const name = String(target) || '_blank', given = _windowFeatures(features);
+    const noreferrer = _featureOn(given.get('noreferrer')), noopener = noreferrer || _featureOn(given.get('noopener'));
+    const script = href.startsWith('javascript:');
+    const own = _H.__brwsr_running_window();
+    const w = _H.__brwsr_window_open(script ? '' : href, name, noopener, noreferrer, _windowName(own) === name);
+    if (w === undefined) return null;
     const win = _windowOf(w);
-    if (win && href) {
-      if (w === _ownWindow) _navTo(href, false); // adds an entry also while the page is loading, other than location
-      else win.location = href;
-    }
-    return w !== own && /(?:^|[\s,])no(?:opener|referrer)(?!\s*=\s*(?:0|no|false)\s*(?:,|$))/i.test(features) ? null : win;
+    if (script && win) win.location.href = href;
+    // Adds an entry also while the page is loading, other than location
+    else if (href && w === own && own === _ownWindow && !noreferrer) _navTo(href, false);
+    return noopener && w !== own ? null : win;
   }
-  if (_ownWindow) { // the document of a frame; its place among the windows never changes
+  if (_framed) { // the document of a frame; its place among the windows never changes
     G.parent = _windowOf(_windowParent(_ownWindow));
-    G.top = _windowOf(0);
-    G.name = _H.__brwsr_window_name;
+    G.top = _windowOf(_windowTop(_ownWindow));
   }
+  // Until a script puts something else in their place (Web IDL [Replaceable], and opener)
+  const _windowName = _H.__brwsr_window_name, _windowDisown = _H.__brwsr_window_disown;
+  Object.defineProperties(G, {
+    closed: { get() { return _windowClosed(_ownWindow); }, set: undefined, enumerable: true, configurable: true },
+    name: { get() { return _windowName(_ownWindow); }, set(v) { _windowName(_ownWindow, `${v}`); }, enumerable: true, configurable: true },
+    opener: {
+      get() { return _windowOf(_windowOpener(_ownWindow)); },
+      set(v) {
+        if (v === null) _windowDisown(_ownWindow);
+        else Object.defineProperty(G, 'opener', { value: v, writable: true, enumerable: true, configurable: true });
+      },
+      enumerable: true, configurable: true
+    }
+  });
 
   // From the browser
   _H.__brwsr_frame_event = function(type, oldURL, newURL) {

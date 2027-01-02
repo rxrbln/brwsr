@@ -2,9 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Included by js_engine.cc only, inside its unnamed namespace. The number of a window is the node id of its iframe
-// element, 0 is the page. No runtime ever calls into another one: all that crosses is a message in the queue of the
-// receiver (realm_hub.h). frame_windows.js.h has the script half.
+// Included by js_engine.cc only, inside its unnamed namespace. Within an engine the window of the page is 0; scripts and
+// other pages know it by EngineState::number. What crosses is a message in the queue of the receiver (realm_hub.h), or
+// between windows of one origin a call (far_objects.h). frame_windows.js.h has the script half.
 
 // The frame of a window; null for the page and when the element is gone
 Node* window_element(const EngineState& e, uint32_t window) {
@@ -14,7 +14,7 @@ Node* window_element(const EngineState& e, uint32_t window) {
 
 uint32_t enter_window(EngineState& e, Node* frame) {
     uint32_t& number = e.window_number[frame->id];
-    if (!number) number = ++e.last_window;
+    if (!number) number = ++e.world->last_window;
     e.windows[number].element = frame;
     return number;
 }
@@ -125,6 +125,35 @@ std::string origin_of_document(const EngineState& e, const Document* doc) {
     return origin_key(b, doc == b->doc ? b->root_document : responsible_document_id(b, root));
 }
 
+// A window of any page as scripts know it
+struct WindowPlace {
+    EngineState* e = nullptr; // null if it is gone
+    uint32_t window = 0;
+    Document* document() const { return e ? window_document(*e, window) : nullptr; }
+    bool open() const { return e && (!window || window_open(*e, window)); }
+};
+
+WindowPlace window_place(EngineState& e, uint32_t number) {
+    if (number == e.number) return {&e, 0};
+    if (e.windows.contains(number)) return {&e, number};
+    if (const auto page = e.world->pages.find(number); page != e.world->pages.end()) return {page->second, 0};
+    for (const auto& [_, page] : e.world->pages)
+        if (page->windows.contains(number)) return {page, number};
+    return {};
+}
+
+uint32_t window_number(const EngineState& e, uint32_t window) { return window ? window : e.number; }
+
+// HTML "target name"
+std::string window_name(const EngineState& e, uint32_t window) {
+    if (!window) return e.name;
+    const Node* frame = window_element(e, window);
+    if (!frame) return {};
+    const std::string given(frame->attr("name"));
+    const auto& named = e.windows.at(window).named;
+    return named && named->second == given ? named->first : given;
+}
+
 void navigate_window(DomBridge* b, uint32_t window, const std::string& url, bool replace, bool reload, bool push_same = false) {
     if (window == 0) {
         if (b->navigate_handler && *b->navigate_handler) (*b->navigate_handler)(url, replace, reload, push_same);
@@ -165,61 +194,124 @@ std::string take_outgoing(DomBridge* b) {
 template <typename F> void each_with_origin(DomBridge* b, F&& fn) {
     const std::string origin = origin_key(b, context_document_id(b->rt, b));
     if (origin.empty() || origin.starts_with("null")) return;
-    b->engine->runtimes.each([&](RuntimeState& state) {
-        DomBridge& other = state.bridge;
-        if (&other != b && !other.detached && other.realm && origin_key(&other, other.root_document) == origin) fn(other, origin);
-    });
+    for (const auto& [_, page] : b->engine->world->pages)
+        page->runtimes.each([&](RuntimeState& state) {
+            DomBridge& other = state.bridge;
+            if (&other != b && !other.detached && other.realm && origin_key(&other, other.root_document) == origin) fn(other, origin);
+        });
+}
+
+// The window that the first argument of a hook names
+WindowPlace place_argument(JSRuntime* r, const JSVal* a, u32 argc) {
+    const DomBridge* b = get_bridge(r);
+    return b ? window_place(*b->engine, window_argument(a, argc)) : WindowPlace{};
 }
 
 void init_frame_windows(DomBridge* b) {
     JSRuntime* rt = b->rt;
     const auto hook = [&](const char* name, JSVal (*fn)(JSRuntime*, JSVal, const JSVal*, u32)) { set_hook(b, rt, name, make_native_fn(rt, fn, name)); };
-    set_hook(b, rt, "__brwsr_window", fromNum(b->window));
-    const Node* own = window_element(*b->engine, b->window);
-    set_hook(b, rt, "__brwsr_window_name", fromPtr(TAG_STR, rt->newString(own ? own->attr("name") : "")));
+    set_hook(b, rt, "__brwsr_window", fromNum(window_number(*b->engine, b->window)));
+    set_hook(b, rt, "__brwsr_in_frame", b->window ? JS_TRUE : JS_FALSE);
 
     // Of a window: its parent, the page for the page; undefined once it is closed
     hook("__brwsr_window_parent", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        const auto* br = get_bridge(r);
-        uint32_t w = window_argument(a, argc);
-        if (!br || !window_open(*br->engine, w)) return JS_UNDEF;
-        if (w) window_parent(*br->engine, w, w);
-        return fromNum(w);
+        WindowPlace at = place_argument(r, a, argc);
+        if (!at.open()) return JS_UNDEF;
+        if (at.window) window_parent(*at.e, at.window, at.window);
+        return fromNum(window_number(*at.e, at.window));
+    });
+    hook("__brwsr_window_top", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const WindowPlace at = place_argument(r, a, argc);
+        return at.open() ? fromNum(at.e->number) : JS_UNDEF;
+    });
+    hook("__brwsr_window_closed", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const WindowPlace at = place_argument(r, a, argc);
+        return at.open() && !at.e->closing ? JS_FALSE : JS_TRUE;
+    });
+    hook("__brwsr_window_opener", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const WindowPlace at = place_argument(r, a, argc);
+        if (!at.open()) return JS_UNDEF;
+        const uint32_t opener = at.window ? at.e->windows.at(at.window).opener : at.e->opener;
+        return opener && window_place(*at.e, opener).open() ? fromNum(opener) : JS_UNDEF;
+    });
+    hook("__brwsr_window_disown", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (const WindowPlace at = place_argument(r, a, argc); at.open()) (at.window ? at.e->windows.at(at.window).opener : at.e->opener) = 0;
+        return JS_UNDEF;
+    });
+    // (window[, new name])
+    hook("__brwsr_window_name", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const WindowPlace at = place_argument(r, a, argc);
+        if (!at.open()) return fromPtr(TAG_STR, r->newString(""));
+        if (argc < 2) return fromPtr(TAG_STR, r->newString(window_name(*at.e, at.window)));
+        if (!at.window) at.e->name = r->toString(a[1]);
+        else at.e->windows.at(at.window).named = std::pair(r->toString(a[1]), std::string(window_element(*at.e, at.window)->attr("name")));
+        return JS_UNDEF;
+    });
+    // (address, name, noopener, noreferrer, whether that is the name of the own window): the number of the window
+    hook("__brwsr_window_open", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || br->detached || argc < 5 || !br->window_handlers || !br->window_handlers->open) return JS_UNDEF;
+        const Node* from = find_node(br, running_document_id(r, br));
+        if (!from && br->doc) from = br->doc->root.get();
+        if (!from) return JS_UNDEF;
+        EngineState& e = *br->engine;
+        JsEngine::WindowAsk ask{r->toString(a[0]), r->toString(a[1]), isTruthy(a[2]), isTruthy(a[3])};
+        ask.own = isTruthy(a[4]);
+        if (const auto at = e.window_of.find(running_document_id(r, br)); !ask.noreferrer) ask.goes_itself = at == e.window_of.end() || at->second == br->window;
+        const uint32_t to = br->window_handlers->open(*from, ask);
+        const WindowPlace at = window_place(e, to);
+        if (!at.e) return JS_UNDEF;
+        const auto running = e.window_of.find(running_document_id(r, br));
+        const uint32_t own = window_number(e, running == e.window_of.end() ? br->window : running->second);
+        if (!ask.noopener && to != own) (at.window ? at.e->windows.at(at.window).opener : at.e->opener) = own;
+        return fromNum(to);
+    });
+    // A window that is no page stays; the browser knows who may close what
+    hook("__brwsr_window_close", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const WindowPlace at = place_argument(r, a, argc);
+        const auto* handlers = at.e && !at.window && !at.e->closing ? get_bridge(r)->window_handlers : nullptr;
+        if (handlers && handlers->close) handlers->close(at.e->number);
+        return JS_UNDEF;
+    });
+    hook("__brwsr_window_focus", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const WindowPlace at = place_argument(r, a, argc);
+        const auto* handlers = at.e && !at.window ? get_bridge(r)->window_handlers : nullptr;
+        if (handlers && handlers->focus) handlers->focus(at.e->number);
+        return JS_UNDEF;
     });
     // Of the document that runs
     hook("__brwsr_running_window", [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         const auto* br = get_bridge(r);
         const auto it = br ? br->engine->window_of.find(running_document_id(r, br)) : decltype(br->engine->window_of.end()){};
-        return br ? fromNum(it == br->engine->window_of.end() ? br->window : it->second) : JS_UNDEF;
+        return br ? fromNum(window_number(*br->engine, it == br->engine->window_of.end() ? br->window : it->second)) : JS_UNDEF;
     });
     hook("__brwsr_window_length", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        const auto* br = get_bridge(r);
-        const Document* doc = br ? window_document(*br->engine, window_argument(a, argc)) : nullptr;
-        return fromNum(static_cast<double>(child_frames(doc).size()));
+        return fromNum(static_cast<double>(child_frames(place_argument(r, a, argc).document()).size()));
     });
     // (window, index or name): number of a child. HTML 7.2.3.5 names only those with the origin of the window, but all
     // browsers name the others too, and frames find their siblings on a page of another site by it.
     hook("__brwsr_window_child", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        const Document* doc = br && argc >= 2 ? window_document(*br->engine, window_argument(a, argc)) : nullptr;
+        const WindowPlace at = place_argument(r, a, argc);
+        const Document* doc = argc >= 2 ? at.document() : nullptr;
         if (!doc) return JS_UNDEF;
         const std::vector<Node*> frames = child_frames(doc);
         if (isNum(a[1])) {
             const double i = asNum(a[1]);
-            return i >= 0 && i < static_cast<double>(frames.size()) ? fromNum(enter_window(*br->engine, frames[static_cast<size_t>(i)])) : JS_UNDEF;
+            return i >= 0 && i < static_cast<double>(frames.size()) ? fromNum(enter_window(*at.e, frames[static_cast<size_t>(i)])) : JS_UNDEF;
         }
         if (!isTag(a[1], TAG_STR)) return JS_UNDEF;
         const std::string name = r->toString(a[1]);
         if (name.empty()) return JS_UNDEF;
         for (Node* f : frames)
-            if (f->attr("name") == name) return fromNum(enter_window(*br->engine, f));
+            if (const uint32_t w = enter_window(*at.e, f); window_name(*at.e, w) == name) return fromNum(w);
         return JS_UNDEF;
     });
     // The iframe of a window that scripts of this runtime may reach, true for the window of the runtime itself
     hook("__brwsr_window_here", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        const uint32_t w = window_argument(a, argc);
-        if (!br || w == ~0u) return JS_UNDEF;
+        const WindowPlace at = place_argument(r, a, argc);
+        if (!br || at.e != br->engine) return JS_UNDEF;
+        const uint32_t w = at.window;
         if (w == br->window) return JS_TRUE;
         Node* frame = window_element(*br->engine, w);
         if (frame && !frame->iframe_doc && in_runtime(br, static_cast<const Document*>(frame->owner_doc)))
@@ -242,24 +334,16 @@ void init_frame_windows(DomBridge* b) {
         if (!frame->iframe_doc) return JS_UNDEF;
         return in_runtime(br, frame->iframe_doc.get()) && is_iframe_same_origin(br, frame) ? JS_UNDEF : fromNum(enter_window(*br->engine, frame));
     });
-    // The window that a target means for the running document, undefined if it is not there yet
-    hook("__brwsr_window_target", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        const Node* from = br && !br->detached && argc ? find_node(br, running_document_id(r, br)) : nullptr;
-        if (!from && br && br->doc) from = br->doc->root.get();
-        Node* frame = nullptr;
-        if (!from || br->detached || !argc || !br->window_target_handler || !*br->window_target_handler || !(*br->window_target_handler)(*from, r->toString(a[0]), frame)) return JS_UNDEF;
-        return fromNum(frame ? enter_window(*br->engine, frame) : 0);
-    });
     // (window, url, replace, reload)
     hook("__brwsr_window_navigate", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || br->detached || argc < 2) return JS_UNDEF;
-        const uint32_t w = window_argument(a, argc);
+        const WindowPlace at = place_argument(r, a, argc);
         const std::string url = r->toString(a[1]);
         const bool replace = argc > 2 && isTruthy(a[2]);
-        if (!window_open(*br->engine, w)) return JS_UNDEF;
-        navigate_window(br, w, url, replace, argc > 3 && isTruthy(a[3]));
+        if (!at.open()) return JS_UNDEF;
+        if (at.e == br->engine) navigate_window(br, at.window, url, replace, argc > 3 && isTruthy(a[3]));
+        else if (br->window_handlers && br->window_handlers->navigate) br->window_handlers->navigate(at.e->number, at.window ? window_element(*at.e, at.window) : nullptr, url, replace);
         return JS_UNDEF;
     });
 
@@ -302,13 +386,14 @@ void init_frame_windows(DomBridge* b) {
         if (!br || argc < 3) return JS_UNDEF;
         EngineState& e = *br->engine;
         const uint32_t sender = context_document_id(r, br);
-        WindowMessage m{{take_outgoing(br), port_list(r, a[2])}, origin_key(br, sender), r->toString(a[1]), br->window, 0};
+        WindowMessage m{{take_outgoing(br), port_list(r, a[2])}, origin_key(br, sender), r->toString(a[1]), window_number(e, br->window), 0};
         if (sender != br->root_document && isNum(r->alsContext))
             if (const auto it = e.window_of.find(document_of_context(r->alsContext)); it != e.window_of.end()) m.source = it->second;
-        const Document* doc = window_document(e, window_argument(a, argc));
+        const WindowPlace at = place_argument(r, a, argc);
+        const Document* doc = at.document();
         if (!e.hub.release(br->realm, m.message.ports)) return JS_UNDEF;
         m.document = doc ? static_cast<uint32_t>(doc->root->id) : 0u;
-        const DomBridge* to = doc ? e.bridge_of(m.document) : nullptr;
+        const DomBridge* to = doc ? at.e->bridge_of(m.document) : nullptr;
         e.hub.post(to ? to->realm : 0u, std::move(m));
         return JS_UNDEF;
     });
@@ -386,6 +471,10 @@ void deliver_messages(DomBridge& b, double end_ms) {
     EngineState& e = *b.engine;
     JSRuntime* rt = b.rt;
     const uint32_t realm = b.realm;
+    for (const uint32_t ended : std::exchange(b.far_ended, {})) {
+        JSVal arg = fromNum(ended);
+        run_message_task(b, "__brwsr_far_ended", &arg, 1);
+    }
     if (std::exchange(b.resized, false)) {
         JSVal args[2] = {fromNum(b.vw), fromNum(b.vh)};
         run_message_task(b, "__brwsr_frame_resized", args, 2);
@@ -416,7 +505,7 @@ void deliver_messages(DomBridge& b, double end_ms) {
         } else {
             uint32_t window = 0;
             window_of_document(e, doc, window);
-            args[1] = fromNum(window);
+            args[1] = fromNum(window_number(e, window));
             args[2] = fromNum(m.source);
             args[3] = number_array(rt, m.message.ports);
         }

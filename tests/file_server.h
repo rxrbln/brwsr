@@ -81,7 +81,7 @@ private:
         std::unique_lock<std::mutex> lock(_mu);
         const auto f = _files.find(req.substr(at, req.find_first_of(" ?", at) - at));
         const File none, request{"text/plain", req}, asked{"text/plain", _asked};
-        const File& file = req.starts_with("GET /request ") ? request : req.starts_with("GET /asked?") ? asked : f == _files.end() ? none : f->second;
+        const File& file = req.starts_with("GET /request ") || req.starts_with("POST /request ") ? request : req.starts_with("GET /asked?") ? asked : f == _files.end() ? none : f->second;
         if (&file != &asked) _asked += req.substr(at, req.find(' ', at) - at) + '\n';
         _more.notify_all();
         const bool there = &file != &none && (file.after.empty() || _more.wait_for(lock, std::chrono::seconds(3), [&] { return _stop || _asked.find(file.after + '\n') != std::string::npos; }));

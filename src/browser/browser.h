@@ -66,6 +66,13 @@ struct ViewportMeta {
 ViewportMeta parse_viewport_meta(std::string_view content);
 
 // Entry of a tab's history. Entries with the same document number differ only in address, state and scroll position.
+// From whom a document has its origin and policies if its address says nothing about that (HTML 7.1.7 and 7.4.2)
+struct DocumentMaker {
+    Url url, base;
+    DocumentCsp csp;
+    ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
+};
+
 struct SessionEntry {
     SessionEntry(Url u) : url(std::move(u)) {}
     Url url;
@@ -77,9 +84,14 @@ struct SessionEntry {
     std::string key, id;    // Navigation API: of the place in the history and of this entry; made when first needed
     std::string navigation_state; // NavigationHistoryEntry.getState(), serialized; empty = undefined
     bool hide_url = false;  // from other documents: it was asked for with a policy that hides it
+    std::optional<DocumentMaker> maker{};
+    std::shared_ptr<const BlobFile> file{}; // what a blob: address stood for
 };
 
 std::string document_origin(const Url& u); // "null" for one that has none
+bool is_url_allowed_from(const Url& initiator, const Url& target);
+bool is_javascript_url(std::string_view s);
+Sandbox loaded_sandbox(const Node& frame);
 
 class Page;
 
@@ -201,6 +213,7 @@ struct BrowserShared {
     bool _on_gpu = false;
     DialogHandler _dialogs;
     ProtocolHandlers _handlers;
+    std::shared_ptr<WindowWorld> _world = JsEngine::new_world(); // what the windows of the tabs have in common
     std::vector<TabState> _tabs;
     int _active_tab = 0;
     uint64_t _scroll_requests = 0, _dl_gen = 0, _seen = 0; // numbers that no two pages have
@@ -437,7 +450,7 @@ public:
     // Counts scrolls of the view that the page or a command asked for
     uint64_t scroll_requests() const { return _scroll_requests; }
     bool scroll_request_smooth() const { return _scroll_request_smooth; } // the last one goes to target_scroll_x() and _y()
-    const Url& base_url() const { return _base_url.valid ? _base_url : _current_url; }
+    const Url& base_url() const { return _base_url.valid ? _base_url : around(); }
     JsEngine& js_engine() { return _js; }
     BrowserMediaSession& media_session() { return _media_session; }
     void click_at(int mx, int my) { handle_click(mx, my); }
@@ -692,7 +705,6 @@ private:
     bool same_document(const Url& u) const;
     void go_to_fragment(const Url& u, bool replace, Node* source = nullptr, bool by_user = false);
     void follow_link(NodeRef link, bool by_script, ClickActivation::Tab tab);
-    void open_in_tab(const Node& link, const Url& url); // behind this one
     std::vector<NodeRef> _script_links; // javascript: links that scripts clicked
     void document_url_changed(std::string_view url, bool replace, bool fragment, std::string state);
     void traverse_history(int delta, bool from_page, bool asked = false);
@@ -981,7 +993,7 @@ private:
     void handle_key_event(const InputEvent& ev, bool is_down);
     void handle_text_input(const InputEvent& ev);
     void cycle_focus(bool backwards);
-    void submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer = false);
+    void submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer = false, ClickActivation::Tab tab = ClickActivation::Tab::Same);
     void reset_form(NodeRef form);
     void choose_option(NodeRef select, int index);
     void commit_change(NodeRef control);
@@ -1125,7 +1137,7 @@ private:
     }, 256, 6, [this](const Url& url) { return _http.all().has_h2_session(url); }};
     const uint32_t _id = _fonts.new_page(); // of this page, in what it shares with the others
     mutable PageGlyphs _glyphs{_fonts};
-    JsEngine   _js;
+    JsEngine   _js{_shared._world};
     std::unordered_map<uint32_t, std::unique_ptr<MediaElementPlayer>> _media_players;
     BrowserMediaSession _media_session;
     std::unordered_map<uint32_t, std::string> _attached_streams;
@@ -1186,7 +1198,7 @@ private:
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
                              ReferrerPolicy referrer_policy, uint32_t document);
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode = RequestMode::NoCors) {
-        return page_request(url, dest, mode, _current_url, _referrer_policy, 0u);
+        return page_request(url, dest, mode, client_url(0), _referrer_policy, 0u);
     }
     static RequestPolicy navigation_policy(const Url& client, ReferrerPolicy referrer_policy);
     // fetch() and XHR of a script; fetch_for_page() in between checks the policy
@@ -1210,18 +1222,43 @@ private:
     Url base_around(const Node& frame) const;
     struct PendingNavigation;
     enum class Navigable { Page, Frame, NewTab, Blocked };
+    struct Place {
+        Navigable to = Navigable::Blocked;
+        Page* page = nullptr;  // which page; not with NewTab
+        Node* frame = nullptr; // in that
+    };
     Node* containing_frame(const Document* doc) const;
     bool in_page(const Node& n) const;
     bool frame_allows(const Node* frame, std::string_view token) const; // its sandbox and those around it
+    bool is_user_active(const Document* doc) const; // not null for that of a frame
     bool may_navigate_top(const Node* frame) const;
     bool script_may_navigate_frame(uint32_t document_id, const Node& frame) const;
     bool script_may_navigate_page() const; // the script that runs now
     Url document_base(const Node& n, bool own = true) const; // `own` = with its <base>
-    Navigable choose_navigable(const Node& from, std::string_view target, Node*& frame) const;
-    void start_navigation(PendingNavigation nav, const Node& from, std::string_view target);
+    Place choose_navigable(const Node& from, std::string_view target, bool noopener = false);
+    Place find_window(const Node& from, std::string_view name);
+    bool knows_window(const Node& from, Page& other, Node* frame);
+    bool may_open_window(const Node& from);
+    JsEngine::WindowHandlers window_handlers();
+    uint32_t open_window(const Node& from, const JsEngine::WindowAsk& ask);
+    Page& new_window(const Node& from, std::string_view target, bool keeps_opener, bool front = true, const Url& blank = Url::parse("about:blank"));
+    void start_blank(Page& maker, const Node& from, bool keeps_opener, const Url& url);
+    void go_to(const Place& at, PendingNavigation nav, Page& source, uint32_t client);
+    void navigate_window(uint32_t page, Node* frame, std::string_view url, bool replace);
+    void close_window(uint32_t number);
+    void focus_window(uint32_t number);
+    uint32_t _opened_by = 0; // id of the page
+    enum class OpenerPolicy { UnsafeNone, SameOrigin, SameOriginAllowPopups, NoopenerAllowPopups };
+    OpenerPolicy _opener_policy = OpenerPolicy::UnsafeNone;
+    static OpenerPolicy parse_opener_policy(std::string_view header, const Url& url);
+    void enter_opener_policy(OpenerPolicy next, const Url& url);
+    std::string _window_kept; // JsEngine::take_window(), until the next document is there
+    Sandbox _window_sandbox; // of whoever opened this window, for all its documents
+    std::optional<DocumentMaker> _maker, _next_maker; // of the document if its address has no origin; for the next load_html()
+    void start_navigation(PendingNavigation nav, const Node& from, std::string_view target, ClickActivation::Tab tab = ClickActivation::Tab::Same);
     void show_in_frame(Node& frame, const std::string& fragment); // a place in its document, at the next layout
-    void navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document);
-    bool _user_activation = false; // while a click runs
+    void navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document, Page* source = nullptr);
+    Url client_base(uint32_t document_id) const;
     struct PageDialogs {
         int shown = 0;
         bool blocked = false;             // by the user
@@ -1282,7 +1319,6 @@ private:
         const char* kind = "push";
         std::optional<SessionEntry> entry, from;
     } _arrival, _next_arrival;
-    bool _push_same = false; // the navigation that begins makes an entry for the same address, too
     uint64_t _focus_changes = 0;
     void name_entry(SessionEntry& e);
     SessionEntry& shown_entry(); // begins the history of a page that was not loaded from an address
@@ -1397,6 +1433,7 @@ private:
     // URL of the document that causes a request: 0 = the page, else the root node id of a frame's document.
     // Invalid, which means an opaque origin, for sandboxed and unknown documents.
     const Url& client_url(uint32_t document_id) const;
+    const Url& around() const { return _maker ? _maker->base : _current_url; } // what the addresses in the page are relative to without a <base>
     ReferrerPolicy client_referrer_policy(uint32_t document_id) const;
     std::unordered_map<uint32_t, ReferrerPolicy> _frame_referrer_policies; // of the documents in _frame_urls
     std::unordered_map<uint32_t, DocumentPolicies> _frame_csps;
@@ -1537,7 +1574,6 @@ private:
         bool push_history = true;
         bool fragment = false; // the address has a "#", even with nothing after it
         bool push_same = false; // another entry also for the address that is shown
-        bool new_tab = false;
         bool ask = false;       // the page's Navigation API, before it begins
         bool by_user = false;
         NodeRef source;         // the link, or the button or form
@@ -1545,6 +1581,8 @@ private:
         bool in_frame = false; // `client` is the URL of the frame document that navigates, maybe invalid
         Url client;
         std::optional<ReferrerPolicy> referrer_policy; // of that document or its link
+        std::optional<DocumentMaker> maker{};   // for about:blank and blob:
+        std::shared_ptr<const BlobFile> file{}; // of a blob: address
     };
     PendingNavigation _pending_nav;
     bool step_target(const PendingNavigation::Step& step, int64_t at, int64_t& to) const;
@@ -1563,6 +1601,8 @@ private:
         bool by_browser = false;
         float zoom = 0.0f;             // that the user had chosen
         bool discarded = false;        // the document was there before its page was given up
+        std::optional<DocumentMaker> maker{};
+        std::shared_ptr<const BlobFile> file{};
         uint64_t id = 0;
     };
     std::unique_ptr<Navigation> _document_request; // that runs
@@ -1616,6 +1656,13 @@ public:
     std::string tab_label(size_t index) const;
     int new_tab(std::string_view url = kHomePage, bool switch_to = true, const RequestPolicy& policy = {});
     void close_tab(int index = -1);
+    Page* page_of_window(uint32_t number) const; // null if there is none
+    Page* page_by_id(uint32_t id) const;
+    int tab_of(const Page* page) const; // -1 if it is in none
+    std::vector<Page*> pages() const;
+    Page& open_window(Page& maker, const Node& from, std::string name, bool keeps_opener, bool front, const Url& blank);
+    void close_soon(uint32_t id) { _close_asked.push_back(id); } // from a script
+    void show_soon(uint32_t id) { _front_asked = id; }
     void switch_tab(int index);
     void cycle_tab(bool backwards = false);
 
@@ -1763,6 +1810,9 @@ private:
     BrowserShared _shared;
     Page* _page = nullptr; // in front
     std::vector<std::unique_ptr<Page>> _closed_pages; // until none of their functions can run
+    std::vector<uint32_t> _close_asked; // pages, by scripts
+    uint32_t _front_asked = 0;
+    void run_window_requests();
     std::function<MemoryState()> _memory_check = memory_state;
     float _memory_sec = 0.0f; // since the last one
     void save_memory(float dt_sec);

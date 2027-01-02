@@ -70,7 +70,7 @@ DialogAnswer Page::ask(Dialog d) {
 JsEngine::DialogResult Page::script_dialog(const JsEngine::DialogCall& call) {
     const Node* frame = frame_of_document(call.document);
     if ((call.document && !frame) || _unloading || !frame_allows(frame, "allow-modals")) return {};
-    if (const Url& own = client_url(call.document); frame && (!own.valid || own.origin() != _current_url.origin())) return {};
+    if (const Url& own = client_url(call.document); frame && (!own.valid || own.origin() != client_url(0).origin())) return {};
     Dialog d;
     d.kind = call.kind == "prompt" ? Dialog::Kind::Prompt : call.kind == "confirm" ? Dialog::Kind::Confirm : Dialog::Kind::Alert;
     d.title = _current_url.host.empty() ? "This page says" : _current_url.host + (_current_url.port ? ":" + std::to_string(_current_url.port) : "") + " says";

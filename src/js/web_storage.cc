@@ -236,6 +236,18 @@ StorageArea& SessionAreas::area(const StorageKey& key) {
     return *area;
 }
 
+// Of an area that nobody else has yet
+void StorageArea::copy_from(const StorageArea& other) {
+    const std::lock_guard<std::mutex> hold(other._lock);
+    for (const auto& [age, pair] : other._pairs) put(pair.first, pair.second);
+}
+
+std::shared_ptr<SessionAreas> SessionAreas::copy() const {
+    auto out = std::make_shared<SessionAreas>();
+    for (const auto& [key, area] : _areas) out->area(key).copy_from(*area);
+    return out;
+}
+
 WebStorage::WebStorage() : _session(std::make_shared<SessionAreas>()) {}
 
 WebStorage::~WebStorage() {

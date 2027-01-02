@@ -1185,7 +1185,7 @@ void test_nested_frames() {
 
     // The inner frame takes away the one around it, while it loads and afterwards
     for (const char* when : {"", "onload = () => "}) {
-        Framed r(Framed::box("o", "", Framed::box("i", "", std::string("<script>") + when + "{ top.document.getElementById('o').remove(); top.gone = true; }</script>") + "<p>after"));
+        Framed r(Framed::box("o", "", Framed::box("i", "", std::string("<script>") + when + "{ const t = top; t.document.getElementById('o').remove(); t.gone = top === null; }</script>") + "<p>after"));
         r.settle();
         CHECK(p.expect(r.eval("[gone, length, document.querySelector('iframe')].join()"), "true,0,"));
     }

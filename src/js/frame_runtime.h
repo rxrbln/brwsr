@@ -26,6 +26,9 @@ public:
     using Realm = uint32_t; // the number of a runtime, never used twice: a late message finds nobody
     static constexpr Realm kNone = 0;
 
+    // Takes the numbers from there, so that routers which share it never give the same one
+    void count_with(Realm& last) { _last = &last; }
+
     // A new page: all runtimes of the last one have ended
     Realm open_page(uint32_t document, Ref runtime) {
         clear();
@@ -39,9 +42,10 @@ public:
 
     // Documents enter once; document.open() keeps the document and its runtime
     Realm add(uint32_t document, Ref runtime = nullptr) {
-        _runtimes.emplace(++_last, Entry{std::move(runtime), document});
-        _documents[document] = _last;
-        return _last;
+        const Realm realm = ++*_last;
+        _runtimes.emplace(realm, Entry{std::move(runtime), document});
+        _documents[document] = realm;
+        return realm;
     }
     void join(uint32_t document, uint32_t with) {
         if (const Realm realm = realm_of(with); realm != kNone) _documents.emplace(document, realm);
@@ -111,7 +115,8 @@ private:
         uint32_t document = 0; // the one it was made for
     };
 
-    Realm _page = kNone, _last = kNone;
+    Realm _page = kNone, _own_last = kNone;
+    Realm* _last = &_own_last;
     Realm _turn = kNone; // the frames after this one come first
     std::unordered_map<uint32_t, Realm> _documents;
     std::map<Realm, Entry> _runtimes;

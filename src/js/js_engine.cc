@@ -396,7 +396,9 @@ struct DomBridge {
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::FrameNavigateHandler* frame_navigate_handler = nullptr;
     JsEngine::FrameUrlHandler* frame_url_handler = nullptr;
-    JsEngine::WindowTargetHandler* window_target_handler = nullptr;
+    JsEngine::WindowHandlers* window_handlers = nullptr;
+    std::unordered_set<uint32_t> far_peers; // runtimes that may have objects of this one, or it of them
+    std::vector<uint32_t> far_ended;        // of those
     JsEngine::UrlHandler* url_handler = nullptr;
     JsEngine::ActivationHandlers* activation = nullptr;
     JsEngine::EvalPolicy* eval_policy = nullptr;
@@ -609,10 +611,43 @@ struct FrameWindow {
     uint32_t document = 0; // the root node id of what it shows
     std::string url;
     int vw = 0, vh = 0;
+    uint32_t opener = 0;        // number of a window, from window.open() with the name of this one
+    std::optional<std::pair<std::string, std::string>> named; // by a script, and the attribute at that time
 };
+
+struct EngineState;
+} // namespace
+
+// The windows of all pages of a browser, which one thread runs. No number is used twice
+struct WindowWorld {
+    RealmHub hub;
+    uint32_t last_window = 0, last_realm = 0, last_group = 0;
+    std::map<uint32_t, EngineState*> pages; // by the number of their window
+};
+
+namespace {
 
 // What the runtimes of an engine have in common
 struct EngineState {
+    const std::shared_ptr<WindowWorld> world;
+    RealmHub& hub;
+    uint32_t number;             // of the window of the page; inside the engine that is 0
+    uint32_t group;              // HTML "browsing context group": only its windows reach each other
+    uint32_t opener = 0;         // number of a window
+    bool auxiliary = false;      // a script opened it
+    bool closing = false;
+    std::string name;            // of that window, across its documents
+    std::string origin_url;      // of a page whose own address has no origin; "null" for none
+    std::function<void(Node*)> start_frame;
+
+    explicit EngineState(std::shared_ptr<WindowWorld> w)
+        : world(std::move(w)), hub(world->hub), number(++world->last_window), group(++world->last_group) {
+        world->pages.emplace(number, this);
+        runtimes.count_with(world->last_realm);
+    }
+    ~EngineState() { world->pages.erase(number); }
+    EngineState(const EngineState&) = delete;
+    EngineState& operator=(const EngineState&) = delete;
     std::deque<std::string> console;
     std::vector<std::shared_ptr<idb::Area>> idb_areas;
     uint32_t console_groups = 0; // the open console.group()s
@@ -638,10 +673,8 @@ struct EngineState {
     uint64_t layout_serial = 1; // raised by each layout and scrolling
     FrameRouter<RuntimeState> runtimes;
     std::shared_ptr<ResourceLog> resources; // finished requests, for the performance objects
-    RealmHub hub;
     std::unordered_map<uint32_t, FrameWindow> windows; // by number, which is never used twice
     std::unordered_map<uint32_t, uint32_t> window_number; // by the node id of the iframe element, while that is in a page
-    uint32_t last_window = 0;
     std::function<uint32_t(DomBridge& maker, std::unique_ptr<WorkerScope>)> start_worker; // number of the maker's port, 0 = failed
     std::function<void(DomBridge& maker, uint32_t port)> end_worker;
     std::unordered_map<uint32_t, uint32_t> window_of;  // by the root node id of the document
@@ -4718,7 +4751,10 @@ static std::string document_url(const DomBridge* b, uint32_t id) {
         const Sandbox& sandbox = b->doc->sandbox;
         return sandbox.active && !sandbox.allows("allow-same-origin") ? std::string() : b->url;
     }
-    if (id == 0) return !b->root_document ? b->url : b->engine->page ? b->engine->page->url : std::string();
+    if (id == 0) {
+        if (const std::string& given = b->engine->origin_url; !given.empty()) return given == "null" ? std::string() : given;
+        return !b->root_document ? b->url : b->engine->page ? b->engine->page->url : std::string();
+    }
     std::string url = b->document_url && *b->document_url ? (*b->document_url)(id) : std::string();
     return url == "null" ? std::string() : url;
 }
@@ -5482,11 +5518,6 @@ constexpr const char* kWebApiPrelude = R"JS(
   // Scheduler uses standard MessageChannel (browsers do not define setImmediate).
   try { delete G.setImmediate; delete G.clearImmediate; } catch (_) {}
   _H.__brwsr_create_event = _createEvent;
-  Object.defineProperty(G, 'closed', {
-    get() { return false; },
-    enumerable: true,
-    configurable: true
-  });
 
 )JS"
 #include "events.js.h"
@@ -10561,7 +10592,11 @@ R"JS(
       return {
         get length() { return _windowLength(_windowNumber(iframe)); }, set length(v) { replace('length', v, false); },
         get parent() { return _windowOf(_windowParent(_windowNumber(iframe))); }, set parent(v) { replace('parent', v, true); },
-        get top() { return _windowNumber(iframe) === undefined ? null : _windowOf(0); }, set top(v) { replace('top', v, true); },
+        get top() { return _windowOf(_windowTop(_windowNumber(iframe))); }, set top(v) { replace('top', v, true); },
+        get closed() { return _windowClosed(_windowNumber(iframe)); },
+        get name() { return _windowName(_windowNumber(iframe)); }, set name(v) { _windowName(_windowNumber(iframe), `${v}`); },
+        get opener() { return _windowOf(_windowOpener(_windowNumber(iframe))); },
+        set opener(v) { if (v === null) _windowDisown(_windowNumber(iframe)); else replace('opener', v, true); },
         history: makeHistory(),
         performance: _newPerformance(line),
         customElements: new CustomElementRegistry(d, iCe),
@@ -10609,6 +10644,7 @@ R"JS(
         stop() { if (_H.__brwsr_stop) _H.__brwsr_stop(iframe); },
         scroll(x, y) { _H.__brwsr_scroll_call(own.document, arguments, false); },
         focus() {}, blur() {}, close() {},
+        open(url = '', target = '_blank', features = '') { return _inFrame(_openAddress)(_addressToOpen(url), target, features); },
         addEventListener(type, fn, opts) {
           if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
           const k = String(type || '');
@@ -10695,6 +10731,7 @@ R"JS(
     d._frameLocation = { get href() { return iloc.href; } };
     if (!d._readyState) d._readyState = 'complete';
     _sendOf.set(iwinProxy, send);
+    _windowNumbers.set(iwinProxy, iframe);
     _iframeState.set(iframe, { win: iwinProxy, own, doc: d, send, place(url) { iloc = parseUrlParts(url); } });
     return iwinProxy;
   }
@@ -10789,8 +10826,9 @@ R"JS(
   _members(Touch, 'identifier target clientX clientY pageX pageY screenX screenY radiusX radiusY rotationAngle force');
   G.Touch = Touch;
   G.scrollX = 0; G.scrollY = 0; G.pageXOffset = 0; G.pageYOffset = 0;
-  G.top = G; G.parent = G; G.frames = G; G.frameElement = null; G.opener = null; G.name = '';
+  G.top = G; G.parent = G; G.frames = G; G.frameElement = null;
 )JS"
+#include "far_objects.js.h"
 #include "frame_windows.js.h"
 #include "worker_scope.js.h"
 #include "iframe_element.js.h"
@@ -10798,8 +10836,8 @@ R"JS(
   G.scroll = function scroll(x, y) { _H.__brwsr_scroll_call(G.document, arguments, false); };
   G.scrollTo = function scrollTo(x, y) { _H.__brwsr_scroll_call(G.document, arguments, false); };
   G.scrollBy = function scrollBy(x, y) { _H.__brwsr_scroll_call(G.document, arguments, true); };
-  G.open = _openWindow; G.close = function() {};
-  G.focus = function() {}; G.blur = function() {};
+  G.open = _openWindow; G.close = function close() { _windowClose(_ownWindow); };
+  G.focus = function focus() { _windowFocus(_ownWindow); }; G.blur = function blur() {};
 )JS"
 #include "dialogs.js.h"
 R"JS(
@@ -20668,6 +20706,7 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 }
 
 #include "frame_windows.h"
+#include "far_objects.h"
 #include "worker_scope.h"
 
 // Areas without a file last as long as the engine, those of pages that are gone as well
@@ -20817,6 +20856,7 @@ void init_dom_bindings(DomBridge* b) {
         return JS_TRUE;
     }, "__brwsr_frame_fragment"));
     init_frame_windows(b);
+    init_far_objects(b);
 
     // Of the document that runs; with an iframe and a document of the frame that is shown, empty if it shows another
     set_hook(b, rt, "__brwsr_origin_key", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -25906,7 +25946,7 @@ struct JsEngine::Impl {
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::FrameNavigateHandler frame_navigate_handler;
     JsEngine::FrameUrlHandler frame_url_handler;
-    JsEngine::WindowTargetHandler window_target_handler;
+    JsEngine::WindowHandlers window_handlers;
     JsEngine::UrlHandler url_handler;
     JsEngine::ActivationHandlers activation;
     JsEngine::EvalPolicy eval_policy;
@@ -25970,7 +26010,7 @@ struct JsEngine::Impl {
         state.activated.erase(document);
         if (ended) {
             end(*ended);
-            state.hub.drop(realm);
+            end_realm(state, realm);
         } else {
             runtimes.each([&](const RuntimeState& st) {
                 if (st.bridge.idb) st.bridge.idb->leave(document);
@@ -25983,6 +26023,11 @@ struct JsEngine::Impl {
         for (const uint32_t id : workers) leave(id);
     }
     void leave_closed();
+    bool has_mail() const {
+        bool found = false;
+        runtimes.each([&](const RuntimeState& st) { found = found || !state.hub.idle(st.bridge.realm); });
+        return found;
+    }
     void tick(double advance_ms, int64_t budget_ms, bool run_frames);
 
     // `own`: global object of a frame, undefined for the page; the caller keeps it
@@ -26016,7 +26061,7 @@ struct JsEngine::Impl {
         for (const auto& state : all) end(*state);
         storage.flush();
         storage.close();
-        for (const auto& st : all) state.hub.drop(st->bridge.realm);
+        for (const auto& st : all) end_realm(state, st->bridge.realm);
         runtimes.clear();
         state.windows.clear();
         state.window_number.clear();
@@ -26035,7 +26080,7 @@ struct JsEngine::Impl {
         const uint32_t id = static_cast<uint32_t>(doc->root->id);
         auto st = create(doc, scope->url, 0, 0, maker.dpr, maker.coarse_pointer, maker.canvas_fonts);
         st->bridge.root_document = id;
-        st->bridge.window = ++state.last_window; // never open
+        st->bridge.window = ++state.world->last_window; // never open
         st->bridge.module_batch_prefetcher = nullptr; // it asks for the page
         st->bridge.realm = runtimes.add(id, st);
         const auto [mine, theirs] = state.hub.open(maker.realm, st->bridge.realm);
@@ -26055,7 +26100,8 @@ struct JsEngine::Impl {
     }
     void run_worker_script(const std::shared_ptr<RuntimeState>& st);
 
-    Impl() {
+    explicit Impl(std::shared_ptr<WindowWorld> world) : state(std::move(world)) {
+        state.start_frame = [this](Node* frame) { start(frame); };
         state.start_worker = [this](DomBridge& maker, std::unique_ptr<WorkerScope> scope) { return start_worker(maker, std::move(scope)); };
         state.end_worker = [this](DomBridge& maker, uint32_t port) { end_worker(maker, port); };
     }
@@ -26236,7 +26282,7 @@ void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
     }
 }
 
-JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) { set_pattern_matcher(matches_pattern); }
+JsEngine::JsEngine(std::shared_ptr<WindowWorld> world) : _impl(std::make_unique<Impl>(world ? std::move(world) : new_world())) { set_pattern_matcher(matches_pattern); }
 JsEngine::~JsEngine() = default;
 
 bool JsEngine::available() const { return true; }
@@ -26323,6 +26369,7 @@ void JsEngine::set_user_agent(std::string ua) { _impl->user_agent = std::move(ua
 void JsEngine::set_headless(bool headless) { _impl->headless = headless; }
 
 std::shared_ptr<SessionAreas> JsEngine::new_session() { return std::make_shared<SessionAreas>(); }
+std::shared_ptr<SessionAreas> JsEngine::copy_session(const SessionAreas& of) { return of.copy(); }
 void JsEngine::set_session(std::shared_ptr<SessionAreas> session) { _impl->session = std::move(session); }
 
 void JsEngine::set_http_fetcher(HttpFetcher fn) {
@@ -26378,11 +26425,45 @@ void JsEngine::set_history_handlers(HistoryHandlers fns) {
 }
 void JsEngine::set_navigation_handlers(NavigationHandlers fns) { _impl->navigation = std::move(fns); }
 
-void JsEngine::set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url, WindowTargetHandler target) {
+void JsEngine::set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url) {
     _impl->frame_navigate_handler = std::move(navigate);
     _impl->frame_url_handler = std::move(url);
-    _impl->window_target_handler = std::move(target);
 }
+void JsEngine::set_window_handlers(WindowHandlers handlers) { _impl->window_handlers = std::move(handlers); }
+
+std::shared_ptr<WindowWorld> JsEngine::new_world() { return std::make_shared<WindowWorld>(); }
+uint32_t JsEngine::window_number() const { return _impl->state.number; }
+uint32_t JsEngine::window_number(const Document& doc) const {
+    uint32_t window = 0;
+    return window_of_document(_impl->state, &doc, window) ? ::brwsr::window_number(_impl->state, window) : 0u;
+}
+uint32_t JsEngine::window_number(Node& iframe) const { return enter_window(_impl->state, &iframe); }
+std::string JsEngine::window_name(Node* iframe) const { return ::brwsr::window_name(_impl->state, iframe ? enter_window(_impl->state, iframe) : 0u); }
+void JsEngine::set_auxiliary(const JsEngine& maker, std::string name, uint32_t opener) {
+    EngineState& e = _impl->state;
+    e.name = std::move(name);
+    if (!(e.opener = opener)) return;
+    e.group = maker._impl->state.group;
+    e.auxiliary = true;
+}
+bool JsEngine::is_auxiliary() const { return _impl->state.auxiliary; }
+bool JsEngine::reaches(const JsEngine& other) const { return _impl->state.group == other._impl->state.group; }
+bool JsEngine::has_relatives() const {
+    const EngineState& e = _impl->state;
+    return std::any_of(e.world->pages.begin(), e.world->pages.end(), [&](const auto& kv) { return kv.second != &e && kv.second->group == e.group; });
+}
+void JsEngine::leave_group() {
+    EngineState& e = _impl->state;
+    e.world->pages.erase(e.number);
+    e.number = ++e.world->last_window;
+    e.world->pages.emplace(e.number, &e);
+    e.group = ++e.world->last_group;
+    e.opener = 0;
+    e.auxiliary = false;
+    e.name.clear();
+}
+void JsEngine::set_closing(bool on) { _impl->state.closing = on; }
+void JsEngine::set_origin_url(std::string url) { _impl->state.origin_url = std::move(url); }
 
 // Attributes with scripts and links to them count, an element made later needs a script first
 static bool has_scripts(const Document& doc) {
@@ -26689,7 +26770,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.pointers = &pointers;
     st->bridge.navigate_handler = &navigate_handler;
     st->bridge.frame_navigate_handler = &frame_navigate_handler;
-    st->bridge.window_target_handler = &window_target_handler;
+    st->bridge.window_handlers = &window_handlers;
     st->bridge.frame_url_handler = &frame_url_handler;
     st->bridge.url_handler = &url_handler;
     st->bridge.activation = &activation;
@@ -27200,6 +27281,31 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     }
 }
 
+std::string JsEngine::take_window() {
+    std::string out;
+    host_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
+        if (br.far_peers.empty()) return false;
+        JSVal rows = rt.call(get_hook(&br, &rt, "__brwsr_window_leave"), rt.globalThisVal, nullptr, 0);
+        GcFrame gf{rt.gcTop, &rows, 1};
+        rt.gcTop = &gf;
+        if (!clone_write(rt, rows, JS_UNDEF, out)) out.clear();
+        rt.gcTop = gf.prev;
+        return true;
+    });
+    return out;
+}
+
+void JsEngine::give_window(std::string_view kept) {
+    if (!kept.empty()) host_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal rows = JS_UNDEF;
+        GcFrame gf{rt.gcTop, &rows, 1};
+        rt.gcTop = &gf;
+        if (clone_read(rt, kept, JS_UNDEF, rows)) rt.call(get_hook(&br, &rt, "__brwsr_window_enter"), rt.globalThisVal, &rows, 1);
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
 std::shared_ptr<const BlobFile> JsEngine::read_blob(uint32_t document, const std::string& url) {
     DomBridge* b = document ? _impl->state.bridge_of(document) : _impl->state.page;
     auto file = std::make_shared<BlobFile>();
@@ -27210,6 +27316,10 @@ bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
     if (!ascii_istarts_with(url, "blob:")) return false;
     for (const auto& state : _impl->runtimes.all())
         if (blob_of_runtime(&state->bridge, url, out_data)) return true;
+    for (const auto& [_, page] : _impl->state.world->pages)
+        if (page != &_impl->state)
+            for (const auto& state : page->runtimes.all())
+                if (blob_of_runtime(&state->bridge, url, out_data)) return true;
     return false;
 }
 
@@ -28647,7 +28757,7 @@ static bool runtime_has_work(const JSRuntime& rt, const DomBridge& br) {
 
 bool JsEngine::has_pending_work() const {
     const auto all = _impl->runtimes.all();
-    if (!all.empty() && (_impl->storage.has_events() || !_impl->state.hub.idle())) return true;
+    if (!all.empty() && (_impl->storage.has_events() || _impl->has_mail())) return true;
     return std::any_of(all.begin(), all.end(), [](const auto& st) { return runtime_has_work(*st->rt, st->bridge); });
 }
 
@@ -28721,7 +28831,7 @@ bool JsEngine::script_running() const { return _impl->state.running != nullptr; 
 double JsEngine::next_wakeup_ms() const {
     const auto all = _impl->runtimes.all();
     if (all.empty()) return -1.0;
-    if (_impl->storage.has_events() || !_impl->state.hub.idle()) return 0.0;
+    if (_impl->storage.has_events() || _impl->has_mail()) return 0.0;
     double due = std::numeric_limits<double>::infinity();
     for (const auto& state : all) {
         if (state->bridge.detached) continue;
@@ -29037,7 +29147,7 @@ void JsEngine::Impl::tick(double advance_ms, int64_t budget_ms, bool run_frames)
         if (closing()) leave(all[i]->bridge.root_document);
     }
     // What the Workers answered
-    for (size_t i = 0; workers && i < all.size() && (budget_ms <= 0 || vmNowMs() < end) && !state.hub.idle(); ++i) {
+    for (size_t i = 0; workers && i < all.size() && (budget_ms <= 0 || vmNowMs() < end) && has_mail(); ++i) {
         if (all[i]->bridge.detached) continue;
         const RunningScope running(all[i]->bridge);
         deliver_messages(all[i]->bridge, budget_ms > 0 ? end : std::numeric_limits<double>::infinity());
@@ -29064,7 +29174,9 @@ namespace brwsr {
 
 struct JsEngine::Impl {};
 
-JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) {}
+struct WindowWorld {};
+std::shared_ptr<WindowWorld> JsEngine::new_world() { return nullptr; }
+JsEngine::JsEngine(std::shared_ptr<WindowWorld>) : _impl(std::make_unique<Impl>()) {}
 JsEngine::~JsEngine() = default;
 bool JsEngine::available() const { return false; }
 uint32_t JsEngine::active_document_id() const { return 0; }
@@ -29085,6 +29197,7 @@ void JsEngine::set_http_fetcher(HttpFetcher) {}
 void JsEngine::set_user_agent(std::string) {}
 void JsEngine::set_headless(bool) {}
 std::shared_ptr<SessionAreas> JsEngine::new_session() { return nullptr; }
+std::shared_ptr<SessionAreas> JsEngine::copy_session(const SessionAreas&) { return nullptr; }
 void JsEngine::set_session(std::shared_ptr<SessionAreas>) {}
 void JsEngine::set_http_transport(JsHttpTransport) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
@@ -29097,7 +29210,21 @@ NodeRef JsEngine::pointer_target(const NodeRef& hit, const DomPointerEvent&) { r
 void JsEngine::pointer_up(const DomPointerEvent&) {}
 bool JsEngine::validate_form(Node* form) { return !form || !is_invalid(*form); }
 void JsEngine::set_navigate_handler(NavigateHandler) {}
-void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler, WindowTargetHandler) {}
+void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler) {}
+void JsEngine::set_window_handlers(WindowHandlers) {}
+uint32_t JsEngine::window_number() const { return 0; }
+uint32_t JsEngine::window_number(const Document&) const { return 0; }
+std::string JsEngine::window_name(Node* iframe) const { return std::string(iframe ? iframe->attr("name") : ""); }
+void JsEngine::set_auxiliary(const JsEngine&, std::string, uint32_t) {}
+bool JsEngine::is_auxiliary() const { return false; }
+bool JsEngine::reaches(const JsEngine& other) const { return this == &other; }
+bool JsEngine::has_relatives() const { return false; }
+void JsEngine::leave_group() {}
+void JsEngine::set_closing(bool) {}
+std::string JsEngine::take_window() { return {}; }
+void JsEngine::give_window(std::string_view) {}
+uint32_t JsEngine::window_number(Node&) const { return 0; }
+void JsEngine::set_origin_url(std::string) {}
 void JsEngine::frame_loaded(Node*, std::string_view, int, int) {}
 void JsEngine::start_frame(Node*) {}
 void JsEngine::frame_resized(Node&, int, int) {}

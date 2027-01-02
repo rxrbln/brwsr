@@ -28,6 +28,7 @@ namespace brwsr {
 
 class FontEngine;
 class SessionAreas; // js/web_storage.h
+struct WindowWorld;
 class AudioOutput;
 
 // The Worker that sends a request; client_document is the document that made it
@@ -169,8 +170,19 @@ public:
     // A script gives the document in a frame another address: its own one, or one of another origin that sees the window
     using FrameNavigateHandler = std::function<void(Node& frame, std::string_view url, bool replace, bool reload)>;
     using FrameUrlHandler = std::function<void(Node& frame, std::string_view url)>; // history.pushState(), location.hash
-    // window.open(): the frame that `target` means for a document, null for the page; false if it would be a new window
-    using WindowTargetHandler = std::function<bool(const Node& document, std::string_view target, Node*& frame)>;
+    // window.open() in the document `from`
+    struct WindowAsk {
+        std::string url, name; // no url: the window stays at what it shows
+        bool noopener = false, noreferrer = false;
+        bool own = false;      // the name is that of its own window
+        bool goes_itself = false; // its script navigates if that is the window, with the event of the Navigation API
+    };
+    // Pages by the number of their window
+    struct WindowHandlers {
+        std::function<uint32_t(const Node& from, const WindowAsk& ask)> open; // also of a frame; 0: none
+        std::function<void(uint32_t page, Node* frame, std::string_view url, bool replace)> navigate; // another page, or a frame in it
+        std::function<void(uint32_t page)> close, focus;
+    };
     // What a click by a script does besides its event. `begin` finds the element and changes a checkbox or radio
     // before the event, `end` runs its behavior, or takes the change back
     struct ActivationHandlers {
@@ -357,7 +369,9 @@ public:
     using CookieListHandler = std::function<std::vector<ScriptCookie>(const std::string& url)>;
     using CookieSetterHandler = std::function<void(const std::string& url, const std::string& cookie)>;
 
-    JsEngine();
+    // Pages with the same world have windows, channels and ports in common; one thread runs them
+    static std::shared_ptr<WindowWorld> new_world();
+    explicit JsEngine(std::shared_ptr<WindowWorld> world = nullptr);
     ~JsEngine();
 
     JsEngine(const JsEngine&) = delete;
@@ -372,7 +386,23 @@ public:
     void set_user_agent(std::string ua); // navigator.userAgent of documents attached afterwards
     void set_headless(bool headless);    // headless documents always use virtual screen geometry
     // sessionStorage of a tab; that of documents attached afterwards. Without one, all documents of the engine share it.
+    // The window of the page, which outlives its documents (HTML 7.3.2)
+    uint32_t window_number() const;
+    uint32_t window_number(const Document& doc) const; // that shows it, 0: none
+    uint32_t window_number(Node& iframe) const;
+    std::string window_name(Node* iframe) const;       // null: the page
+    void set_auxiliary(const JsEngine& maker, std::string name, uint32_t opener); // opened from there; 0: with no way back
+    bool is_auxiliary() const;                         // and by a script
+    bool reaches(const JsEngine& other) const;         // in one browsing context group
+    bool has_relatives() const;                        // other pages of the group
+    void leave_group();                                // before a document that must not be reached from the others
+    void set_closing(bool on);
+    // What other pages have put into the window while it was blank, for its next document of the same origin
+    std::string take_window();
+    void give_window(std::string_view kept);
+    void set_origin_url(std::string url); // of documents like about:blank, which have that of their maker; "null" for none, "" for that of the address
     static std::shared_ptr<SessionAreas> new_session();
+    static std::shared_ptr<SessionAreas> copy_session(const SessionAreas& of); // for a window that a script opens (HTML 7.3.1.3)
     void set_session(std::shared_ptr<SessionAreas> session);
     void set_focus_handler(FocusHandler fn);
     void set_selection_handler(SelectionHandler fn);
@@ -381,7 +411,8 @@ public:
     void set_invalid_handler(InvalidHandler fn); // the first control that is not valid gets the focus and its message
     void set_navigate_handler(NavigateHandler fn);
     void set_url_handler(UrlHandler fn);
-    void set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url, WindowTargetHandler target);
+    void set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url);
+    void set_window_handlers(WindowHandlers handlers);
     void set_dialog_handlers(DialogHandlers fns);
     bool before_unload(Node* frame); // fires beforeunload in the page or frame; true if it wants the user to be asked
     void set_history_handlers(HistoryHandlers fns);
