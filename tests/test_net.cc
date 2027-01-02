@@ -954,15 +954,29 @@ std::string h2_test_reply(const HttpHeaderList& req, uint32_t id) {
     return h2_head(id, {{":status", "404"}}, true);
 }
 
-void test_http2_responses() {
-    const TestDir dir("net_h2");
-    const TestCert cert, stranger;
-    CHECK(cert.write_pem(dir.path + "/ca.pem"));
-    // OpenSSL's own setting for the default trust store; certificate checks stay as in the browser
+// The certificate that the browser trusts. It reads OpenSSL's own setting for that once, at the first connection of the
+// process, so this comes before all tests
+struct Trusted {
+    const TestDir dir{"net_h2"};
+    const TestCert cert;
+    Trusted() {
+        record_test_result(cert.write_pem(dir.path + "/ca.pem"), __FILE__, __LINE__, "cert.write_pem()");
 #ifdef _WIN32
-    _putenv_s("SSL_CERT_FILE", (dir.path + "/ca.pem").c_str());
+        _putenv_s("SSL_CERT_FILE", (dir.path + "/ca.pem").c_str());
 #else
-    ::setenv("SSL_CERT_FILE", (dir.path + "/ca.pem").c_str(), 1);
+        ::setenv("SSL_CERT_FILE", (dir.path + "/ca.pem").c_str(), 1);
+#endif
+    }
+};
+const TestCert& trusted_cert() {
+    static const Trusted t;
+    return t.cert;
+}
+
+void test_http2_responses() {
+    const TestCert& cert = trusted_cert();
+    const TestCert stranger;
+#ifndef _WIN32
     auto prev = std::signal(SIGPIPE, SIG_IGN); // the server side writes through OpenSSL
 #endif
     {
@@ -1122,11 +1136,8 @@ void test_http2_responses() {
         }
         CHECK(srv.connections() == 1);
     }
-#ifdef _WIN32
-    _putenv_s("SSL_CERT_FILE", "");
-#else
+#ifndef _WIN32
     std::signal(SIGPIPE, prev);
-    ::unsetenv("SSL_CERT_FILE");
 #endif
 }
 #endif
@@ -5431,6 +5442,12 @@ void test_p384_ecdsa() {
 }
 
 } // namespace
+
+void set_up_net_tests() {
+#ifdef BRWSR_HAS_OPENSSL
+    trusted_cert();
+#endif
+}
 
 void run_net_tests() {
     test_p384_ecdsa();

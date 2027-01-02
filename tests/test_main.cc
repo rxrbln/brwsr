@@ -10081,6 +10081,7 @@ void run_removed_tests();
 void run_typed_address_tests();
 void run_sound_tests();
 void run_net_tests();
+void set_up_net_tests();
 void run_frame_tests();
 void run_window_tests();
 void run_editing_forms_tests();
@@ -11309,6 +11310,7 @@ int main(int argc, char** argv) {
     // --part 2/4 runs every fourth group, from the second on: four processes together run all of them
     unsigned mine = 1, parts = 1, group = 0;
     if (argc > 2 && std::string_view(argv[1]) == "--part" && (std::sscanf(argv[2], "%u/%u", &mine, &parts) != 2 || !mine || mine > parts)) return 2;
+    set_up_net_tests();
     const auto part = [&](void (*run)()) { if (group++ % parts == mine - 1) run(); };
     part(run_jsrt_tests);
     part(run_web_api_tests);
