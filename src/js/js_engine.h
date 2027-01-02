@@ -266,6 +266,16 @@ public:
         std::shared_ptr<const AnimationStyle> timing;
         double start = 0.0, hold = 0.0, rate = 1.0, end = 0.0, first_iteration = 0.0; // one of start and hold is NaN
     };
+    // What a script changed in the effect of an animation that a style started
+    struct EffectChange {
+        enum Option : uint32_t { Duration = 1, Delay = 2, Iterations = 4, Direction = 8, Fill = 16, IterationStart = 32, Easing = 64 };
+        enum class Place : uint8_t { Own, Elsewhere, Nowhere }; // another effect shows it, or none
+        uint32_t options = 0;                     // those that the style gives no longer
+        std::shared_ptr<const AnimationStyle> timing;
+        double first_iteration = 0.0;
+        std::shared_ptr<const KeyframesRule> keyframes; // null = those of the style
+        Place place = Place::Own;
+    };
     // Times of a script, in ms: one of start and hold is NaN, both if the animation is canceled
     struct AnimationClock {
         double start = 0.0, hold = 0.0, rate = 1.0;
@@ -290,6 +300,7 @@ public:
         std::function<void(uint64_t id)> drop;
         std::function<void(Node& root, bool subtree, std::vector<StyleAnimation>& out)> list;
         std::function<void(uint64_t number, const AnimationClock& clock)> steer;
+        std::function<bool(uint64_t number, EffectChange&& change)> change; // false if there is none any more
         std::function<void(double at_ms)> frame{}; // one begins within tick_timers()
         std::function<double()> origin{}; // of the page clock, set by the engine
     };

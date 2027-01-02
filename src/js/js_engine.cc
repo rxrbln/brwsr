@@ -7336,16 +7336,16 @@ R"JS(
     }
     return list;
   }
+  const _animOptions = ['duration', 'delay', 'iterations', 'direction', 'fill', 'iterationStart', 'easing']; // as JsEngine::EffectChange::Option
   class AnimationEffect {
-    getTiming() { return Object.assign({}, this._timing); }
+    getTiming() {
+      if (this._animation) this._animation._restyle();
+      return Object.assign({}, this._timing);
+    }
     updateTiming(t) {
       this._timing = _animTiming(this._timing, t);
-      this._retimed = true;
-      const a = this._animation;
-      if (!a) return;
-      const steered = a._steered;
-      a._changed(false);
-      a._steered = steered;
+      for (let i = 0; i < _animOptions.length; ++i) if (t && t[_animOptions[i]] !== undefined) this._options |= 1 << i;
+      if (this._animation) this._animation._remade();
     }
     _active() { const t = this._timing; return t.duration === 'auto' || !t.duration || !t.iterations ? 0 : t.duration * t.iterations; }
     _end() { return Math.max(0, this._timing.delay + this._active() + this._timing.endDelay); }
@@ -7380,30 +7380,49 @@ R"JS(
       this.iterationComposite = o.iterationComposite || 'replace';
       this._timing = _animTiming({ delay: 0, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1, duration: 'auto', direction: 'normal', easing: 'linear' }, options);
       this._frames = _animKeyframes(keyframes);
+      this._options = 0;      // those of the timing that a script set afterwards
+      this._reframed = false; // other keyframes than those of the style
     }
     get target() { return this._target; }
     set target(v) {
       const a = this._animation;
       if (a) a._leave();
       this._target = v || null;
-      if (a) a._changed(false);
+      if (a) a._remade();
     }
     get composite() { return this._composite; }
     set composite(v) {
       if (!_animComposites.includes(String(v))) return;
       this._composite = String(v);
-      if (this._animation) { this._animation._leave(); this._animation._changed(false); }
+      this._reframed = true;
+      if (this._animation) { this._animation._leave(); this._animation._remade(); }
     }
     get pseudoElement() { return this._pseudo; }
     set pseudoElement(v) {
       if (this._animation) this._animation._leave();
       this._pseudo = v || null;
-      if (this._animation) this._animation._changed(false);
+      if (this._animation) this._animation._remade();
     }
-    getKeyframes() { return this._frames.map(f => Object.assign({}, f)); }
+    getKeyframes() {
+      if (this._animation) this._animation._restyle();
+      return this._frames.map(f => Object.assign({}, f));
+    }
     setKeyframes(k) {
       this._frames = _animKeyframes(k);
-      if (this._animation) { this._animation._leave(); this._animation._changed(false); }
+      this._reframed = true;
+      if (this._animation) { this._animation._leave(); this._animation._remade(); }
+    }
+    // What the native side takes: each [offset, easing and composition, name, value, ...], and the timing
+    _list() {
+      return this._frames.map(f => {
+        const out = [f.computedOffset, f.easing + ';animation-composition:' + (f.composite === 'auto' ? this._composite : f.composite)];
+        for (const k in f) if (k !== 'offset' && k !== 'computedOffset' && k !== 'easing' && k !== 'composite') out.push(k, f[k]);
+        return out;
+      });
+    }
+    _times() {
+      const o = this._timing;
+      return [o.duration === 'auto' ? 0 : o.duration, o.delay, o.iterations, _animDirections.indexOf(o.direction), Math.max(0, _animFills.indexOf(o.fill)), o.iterationStart];
     }
     _names() {
       const s = new Set();
@@ -7455,7 +7474,7 @@ R"JS(
       if (e && e._animation && e._animation !== this) e._animation.effect = null;
       this._effect = e || null;
       if (e) e._animation = this;
-      this._changed(false);
+      this._remade();
     }
     get ready() {
       if (!this._ready) {
@@ -7554,8 +7573,26 @@ R"JS(
       return now !== null && ((rate > 0 && now >= this._end()) || (rate < 0 && now <= 0)) ? 'finished' : 'running';
     }
     get playState() {
-      if (this._style && this._effect) _animStyled(this._effect._target, !!this._effect._pseudo); // CSS Animations 2, 4: with the styles of now
+      this._restyle();
       return this._state();
+    }
+    // CSS Animations 2, 4: one of the styles is as they are now
+    _restyle() { if (this._style && !this._apart && this._effect) _animStyled(this._effect._target, !!this._effect._pseudo); }
+    // After a change of the effect. That of a style shows itself on its element; any other effect is shown as from animate()
+    _remade() {
+      const e = this._effect;
+      if (this._style) {
+        const home = !!e && e === this._home[0] && e._target === this._home[1] && e._pseudo === this._home[2] && !(e._reframed && this instanceof CSSTransition);
+        if (home) this._leave();
+        this._apart = !home;
+        const by = e || this._home[0];
+        if (!_H.__brwsr_change_animation(this._style, home ? by._options : 127, home && by._reframed ? by._list() : null, by._times(), String(by._timing.easing), home ? 0 : e ? 1 : 2)) {
+          _animOfStyles.delete(this._style);
+          this._style = 0;
+        }
+      }
+      this._quiet = true;
+      try { this._changed(false); } finally { this._quiet = false; }
     }
     play() { this._play(true); }
     _play(rewind) {
@@ -7662,7 +7699,7 @@ R"JS(
       }
     }
     _leave() {
-      if (this._style) return;
+      if (this._style && !this._apart) return;
       const t = this._effect && this._effect._target, set = t && _animOf.get(t);
       if (this._number) { _H.__brwsr_animation_drop(this._number); _animRunning.delete(this._number); }
       if (set) set.delete(this);
@@ -7670,26 +7707,24 @@ R"JS(
     }
     _show(state) {
       if (this._style) {
-        if (this._due) return;
-        this._steered = true;
-        const idle = state === 'idle', number = this._style;
-        if (idle) { _animOfStyles.delete(number); _animRunning.delete(number); }
-        else _animRunning.set(number, this);
-        return _H.__brwsr_steer_animation(number, idle || this._hold !== null ? NaN : this._start, idle || this._hold === null ? NaN : this._hold, this._rate);
+        if (!this._due && !this._quiet) {
+          this._steered = true;
+          const idle = state === 'idle', number = this._style;
+          if (idle) { _animOfStyles.delete(number); _animRunning.delete(number); }
+          else _animRunning.set(number, this);
+          _H.__brwsr_steer_animation(number, idle || this._hold !== null ? NaN : this._start, idle || this._hold === null ? NaN : this._hold, this._rate);
+        }
+        if (!this._apart) return;
       }
       const e = this._effect, t = e && e._target, fill = e ? e._timing.fill : '';
       const kept = !e || state !== 'finished' || fill === 'both' || fill === (this._rate < 0 ? 'backwards' : 'forwards') ||
         (this._rate < 0 ? this.currentTime > e._timing.delay : this.currentTime < e._timing.delay + e._active());
       if (state === 'idle' || !t || !kept || this.replaceState === 'removed' || typeof _H.__brwsr_animation_set !== 'function') return this._leave();
       const o = e._timing, first = !this._number;
-      const frames = first ? e._frames.map(f => {
-        const out = [f.computedOffset, f.easing + ';animation-composition:' + (f.composite === 'auto' ? e._composite : f.composite)];
-        for (const k in f) if (k !== 'offset' && k !== 'computedOffset' && k !== 'easing' && k !== 'composite') out.push(k, f[k]);
-        return out;
-      }) : null;
+      const frames = first ? e._list() : null;
       const pseudo = e._pseudo ? String(e._pseudo).replace(/^:(?!:)/, '::') : '';
       const number = _H.__brwsr_animation_set(this._number, t, pseudo, frames,
-        [o.duration === 'auto' ? 0 : o.duration, o.delay, o.iterations, _animDirections.indexOf(o.direction), Math.max(0, _animFills.indexOf(o.fill)), o.iterationStart], String(o.easing),
+        e._times(), String(o.easing),
         [this._hold === null ? this._start : NaN, this._hold === null ? NaN : this._hold, this._rate, e._end()]);
       if (!number) return;
       this._number = number;
@@ -7714,25 +7749,34 @@ R"JS(
   function _animOfStyle(r) {
     const [target, number, transition, paused, current, duration, delay, iterations, direction, fill, pseudo, name, easing] = r;
     let a = _animOfStyles.get(number);
+    const frames = () => {
+      const list = [];
+      for (let i = 13; i < r.length;) {
+        const f = { offset: r[i], easing: r[i + 1], composite: r[i + 2] };
+        let n = r[i + 3];
+        for (i += 4; n-- > 0; i += 2) f[r[i]] = r[i + 1];
+        list.push(f);
+      }
+      return list;
+    };
     if (a) { // what the style says holds until a script says something else
       const e = a._effect;
-      if (e && !transition && !e._retimed) e._timing = _animTiming(e._timing, { duration, delay, iterations, direction: _animDirections[direction], fill: _animFills[fill] });
+      if (e && !transition) {
+        const style = [duration, delay, iterations, _animDirections[direction], _animFills[fill]], t = {};
+        for (let i = 0; i < style.length; ++i) if (!(e._options & 1 << i)) t[_animOptions[i]] = style[i];
+        e._timing = _animTiming(e._timing, t);
+        if (!e._reframed) e._frames = _animKeyframes(frames());
+      }
       if (!a._steered && paused) { a._hold = current; a._start = null; }
       else if (!a._steered && a._start === null) { a._hold = null; a._start = _animClock() - current; }
       return a;
     }
     a = new (transition ? CSSTransition : CSSAnimation)(_animMade);
-    const frames = [];
-    for (let i = 13; i < r.length;) {
-      const f = { offset: r[i], easing: r[i + 1], composite: r[i + 2] };
-      let n = r[i + 3];
-      for (i += 4; n-- > 0; i += 2) f[r[i]] = r[i + 1];
-      frames.push(f);
-    }
-    const e = new KeyframeEffect(target, frames, { duration, delay, iterations, direction: _animDirections[direction], fill: _animFills[fill], easing });
+    const e = new KeyframeEffect(target, frames(), { duration, delay, iterations, direction: _animDirections[direction], fill: _animFills[fill], easing });
     e._pseudo = pseudo || null;
     a._name = name;
     a._style = number;
+    a._home = [e, target, e._pseudo];
     a._effect = e;
     e._animation = a;
     const end = e._end();
@@ -20968,45 +21012,71 @@ std::string_view byte_arg(const JSVal* a, u32 argc) {
 // The clock of a frame with an engine of its own started later than that of the page
 double after_page_ms(const JSRuntime& rt, const DomBridge& br) { return br.animations->origin() - rt.startTimeMs; }
 
+double number_at(JSRuntime* r, JSVal list, u32 i) {
+    const JSVal v = r->arrGetAt(asPtr<JSArray>(list), i);
+    return isNum(v) ? asNum(v) : 0.0;
+}
+
+// A list of [offset, easing, name, value, ...], else null
+std::shared_ptr<const KeyframesRule> keyframes_of(JSRuntime* r, JSVal frames) {
+    if (!isTag(frames, TAG_ARR)) return nullptr;
+    KeyframesRule rule;
+    for (u32 i = 0; i < asPtr<JSArray>(frames)->len; ++i) {
+        const JSVal frame = r->arrGetAt(asPtr<JSArray>(frames), i);
+        if (!isTag(frame, TAG_ARR)) continue;
+        KeyframeStop& stop = rule.stops.emplace_back();
+        stop.offset = static_cast<float>(number_at(r, frame, 0));
+        std::string css = "animation-timing-function:" + r->toString(r->arrGetAt(asPtr<JSArray>(frame), 1));
+        for (u32 k = 2; k + 1 < asPtr<JSArray>(frame)->len; k += 2) {
+            const std::string name = r->toString(r->arrGetAt(asPtr<JSArray>(frame), k));
+            css += ";" + (name == "cssOffset" ? std::string("offset") : style_key_to_css(name)) + ":" + r->toString(r->arrGetAt(asPtr<JSArray>(frame), k + 1));
+        }
+        stop.declarations = parse_inline_style(css);
+    }
+    return std::make_shared<const KeyframesRule>(std::move(rule));
+}
+
+// [duration, delay, iterations, direction, fill, first iteration] and the easing
+std::shared_ptr<const AnimationStyle> timing_of(JSRuntime* r, JSVal list, JSVal easing) {
+    AnimationStyle t;
+    t.durations = {number_at(r, list, 0) * 0.001};
+    t.delays = {number_at(r, list, 1) * 0.001};
+    t.iterations = {number_at(r, list, 2)};
+    t.directions = {static_cast<AnimationDirection>(std::clamp(number_at(r, list, 3), 0.0, 3.0))};
+    t.fills = {static_cast<AnimationFill>(std::clamp(number_at(r, list, 4), 0.0, 3.0))};
+    t.timings.emplace_back().kind = TimingFunction::Kind::Linear;
+    parse_timing_function(trim_view(r->toString(easing)), t.timings[0]);
+    return std::make_shared<const AnimationStyle>(std::move(t));
+}
+
 JSVal js_set_animation(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     auto* br = get_bridge(r);
     Node* target = br && br->animations && br->animations->set && argc > 6 ? unwrap_node(r, a[1]) : nullptr;
     if (!target || !target->is_element() || !isNum(a[0]) || !isTag(a[4], TAG_ARR) || !isTag(a[6], TAG_ARR)) return fromNum(0);
-    auto number = [&](JSVal list, u32 i) { const JSVal v = r->arrGetAt(asPtr<JSArray>(list), i); return isNum(v) ? asNum(v) : 0.0; };
     JsEngine::ScriptAnimation out;
     out.target = target;
     out.pseudo = r->toString(a[2]);
-    if (isTag(a[3], TAG_ARR)) {
-        KeyframesRule rule;
-        for (u32 i = 0; i < asPtr<JSArray>(a[3])->len; ++i) {
-            const JSVal frame = r->arrGetAt(asPtr<JSArray>(a[3]), i);
-            if (!isTag(frame, TAG_ARR)) continue;
-            KeyframeStop& stop = rule.stops.emplace_back();
-            stop.offset = static_cast<float>(number(frame, 0));
-            std::string css = "animation-timing-function:" + r->toString(r->arrGetAt(asPtr<JSArray>(frame), 1));
-            for (u32 k = 2; k + 1 < asPtr<JSArray>(frame)->len; k += 2) {
-                const std::string name = r->toString(r->arrGetAt(asPtr<JSArray>(frame), k));
-                css += ";" + (name == "cssOffset" ? std::string("offset") : style_key_to_css(name)) + ":" + r->toString(r->arrGetAt(asPtr<JSArray>(frame), k + 1));
-            }
-            stop.declarations = parse_inline_style(css);
-        }
-        out.keyframes = std::make_shared<const KeyframesRule>(std::move(rule));
-    }
-    AnimationStyle t;
-    t.durations = {number(a[4], 0) * 0.001};
-    t.delays = {number(a[4], 1) * 0.001};
-    t.iterations = {number(a[4], 2)};
-    t.directions = {static_cast<AnimationDirection>(std::clamp(number(a[4], 3), 0.0, 3.0))};
-    t.fills = {static_cast<AnimationFill>(std::clamp(number(a[4], 4), 0.0, 3.0))};
-    t.timings.emplace_back().kind = TimingFunction::Kind::Linear;
-    parse_timing_function(trim_view(r->toString(a[5])), t.timings[0]);
-    out.timing = std::make_shared<const AnimationStyle>(std::move(t));
-    out.start = number(a[6], 0) - after_page_ms(*r, *br);
-    out.hold = number(a[6], 1);
-    out.rate = number(a[6], 2);
-    out.end = number(a[6], 3);
-    out.first_iteration = number(a[4], 5);
+    out.keyframes = keyframes_of(r, a[3]);
+    out.timing = timing_of(r, a[4], a[5]);
+    out.start = number_at(r, a[6], 0) - after_page_ms(*r, *br);
+    out.hold = number_at(r, a[6], 1);
+    out.rate = number_at(r, a[6], 2);
+    out.end = number_at(r, a[6], 3);
+    out.first_iteration = number_at(r, a[4], 5);
     return fromNum(static_cast<double>(br->animations->set(static_cast<uint64_t>(std::max(0.0, asNum(a[0]))), std::move(out))));
+}
+
+// (number, options that are set, keyframes or null, timing, easing, place) -> whether there is one
+JSVal js_change_animation(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
+    auto* br = get_bridge(r);
+    if (!br || !br->animations || !br->animations->change || argc < 6 || !isTag(a[3], TAG_ARR)) return JS_FALSE;
+    JsEngine::EffectChange out;
+    out.options = static_cast<uint32_t>(toNumber(a[1]));
+    out.keyframes = keyframes_of(r, a[2]);
+    out.timing = timing_of(r, a[3], a[4]);
+    out.first_iteration = number_at(r, a[3], 5);
+    out.place = static_cast<JsEngine::EffectChange::Place>(std::clamp(toNumber(a[5]), 0.0, 2.0));
+    return br->animations->change(static_cast<uint64_t>(toNumber(a[0])), std::move(out)) ? JS_TRUE : JS_FALSE;
 }
 
 // (root, whether those of its subtree and of pseudo-elements count, too): lists of numbers and texts, as _animOfStyle() reads them
@@ -25376,6 +25446,7 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_steer_animation"));
     // (number or 0, element, pseudo-element, keyframes or null, timing, easing, [start, hold, rate, end]) -> number
+    set_hook(b, rt, "__brwsr_change_animation", make_native_fn(rt, js_change_animation, "__brwsr_change_animation"));
     set_hook(b, rt, "__brwsr_animation_set", make_native_fn(rt, js_set_animation, "__brwsr_animation_set"));
     // (element, offset parent or null) -> [x, y] or null
     set_hook(b, rt, "__brwsr_offset", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {

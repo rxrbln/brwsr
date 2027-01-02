@@ -685,9 +685,36 @@ void test_scroll_timelines_follow() {
     CHECK(!p.b.has_active_work() && p.b.layout_stats().layouts == layouts);
 }
 
+// CSS Animations 2, 4: keyframes of a script stay when the rule changes, and each timing option by itself
+void test_changed_effects() {
+    Animated p("<style id=s>@keyframes k{from{width:0px}to{width:100px}}.a{width:7px;animation:k 10s linear}</style><div id=d class=a></div><div id=e class=a></div>");
+    const auto is = [&](const std::string& js, const std::string& want) { return p.expect(p.eval(js), want); };
+    CHECK(is("var a = d.getAnimations()[0], b = e.getAnimations()[0]; for (const x of [a, b]) { x.pause(); x.currentTime = 5000; } const w = n => getComputedStyle(n).width; a.effect.setKeyframes({width: ['100px', '200px']}); w(d)", "150px"));
+    CHECK(is("s.sheet.insertRule('@keyframes k{from{width:500px}to{width:600px}}', 2); w(d) + ' ' + w(e) + ' ' + b.effect.getKeyframes()[0].width", "150px 550px 500px"));
+    CHECK(is("d.style.animationDuration = '20s'; w(d) + ' ' + a.effect.getTiming().duration", "125px 20000"));
+    CHECK(is("b.effect.updateTiming({duration: 20000}); e.style.animationDuration = '5s'; e.style.animationDelay = '1s'; w(e) + ' ' + b.effect.getTiming().duration + ' ' + b.effect.getTiming().delay", "520px 20000 1000"));
+    CHECK(is("d.className = ''; a.playState + ' ' + d.getAnimations().length + ' ' + w(d)", "idle 0 384px"));
+}
+
+// What only the box of ::before or ::after shows
+void test_pseudo_effects_keep_layout() {
+    Animated p("<style>#d{position:relative;height:50px}#d::before{content:'';position:absolute;width:20px;height:20px;background:#f00;transform:translate(0,0);transition:all 1s linear}"
+               "#d.on::before{opacity:.5;background:#00f;transform:translate(100px,0)}</style><div id=d></div><p>text</p>");
+    p.eval("getComputedStyle(d, '::before').opacity; d.className = 'on'; getComputedStyle(d, '::before').opacity");
+    p.run(0.1);
+    const uint64_t layouts = p.b.layout_stats().layouts;
+    p.run(0.4);
+    CHECK(p.b.layout_stats().layouts == layouts && p.b.active_transition_count() == 1);
+    CHECK(near(static_cast<float>(std::atof(p.eval("getComputedStyle(d, '::before').opacity").c_str())), 0.75f, 0.02f));
+    p.run(0.6);
+    CHECK(p.b.layout_stats().layouts == layouts && p.b.active_transition_count() == 0);
+}
+
 } // namespace
 
 void run_animation_tests() {
+    test_changed_effects();
+    test_pseudo_effects_keep_layout();
     test_animation_start_times();
     test_animation_properties();
     test_effects_keep_layout();

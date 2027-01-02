@@ -64,8 +64,24 @@ void Page::forget_script_animations(const Node* n) {
     _script_animated.erase(it);
 }
 
-const AnimationStyle& Page::times_of(const AnimatedPart& part, const RunningAnimation& r) const {
-    return r.script ? *_script_animations.find(r.script)->second.timing : *part.base.animation.p;
+Page::TimesOf Page::times_of(const AnimatedPart& part, const RunningAnimation& r) const {
+    if (r.script) return {*_script_animations.find(r.script)->second.timing, 0};
+    if (r.own_times) return {*r.own_times, 0};
+    return {*part.base.animation.p, r.index};
+}
+
+// The options that a script set, the others as the style has them
+std::shared_ptr<const AnimationStyle> Page::changed_times(const AnimationStyle& style, size_t index, const TimingFunction& easing, const JsEngine::EffectChange& change) {
+    using C = JsEngine::EffectChange;
+    AnimationStyle own = *change.timing;
+    const auto keep = [&](C::Option option, auto& list, const auto& of, const auto& initial) { if (!(change.options & option)) list = {AnimationStyle::at(of, index, initial)}; };
+    keep(C::Duration, own.durations, style.durations, AnimationStyle::kAutoDuration);
+    keep(C::Delay, own.delays, style.delays, 0.0);
+    keep(C::Iterations, own.iterations, style.iterations, 1.0);
+    keep(C::Direction, own.directions, style.directions, AnimationDirection::Normal);
+    keep(C::Fill, own.fills, style.fills, AnimationFill::None);
+    if (!(change.options & C::Easing)) own.timings = {easing};
+    return std::make_shared<const AnimationStyle>(std::move(own));
 }
 
 // The style of the element as it would be without its animations
@@ -84,7 +100,7 @@ ComputedStyle Page::unanimated_style(const Node* n, const ComputedStyle& shown) 
 }
 
 AnimationMoment Page::moment_of(const AnimatedPart& part, const RunningAnimation& r) const {
-    const AnimationStyle& a = times_of(part, r);
+    const auto [a, index] = times_of(part, r);
     if (r.script) {
         const ScriptAnimation& s = _script_animations.find(r.script)->second;
         AnimationMoment m = animation_moment(a, 0, s.current(_timeline_ms) * 0.001 - a.delays[0], s.rate < 0.0, s.first_iteration);
@@ -92,20 +108,25 @@ AnimationMoment Page::moment_of(const AnimatedPart& part, const RunningAnimation
         return m;
     }
     if (r.clock && r.clock->canceled()) return {};
+    const double first = r.change ? r.change->first_iteration : 0.0;
+    const auto eased = [&](AnimationMoment m) {
+        if (r.change) m.progress = a.timings[0].at(m.progress);
+        return m;
+    };
     using State = RunningAnimation::Line::State;
     if (r.line.state != State::Time && !r.clock) {
-        const double delay = AnimationStyle::at(a.delays, r.index, 0.0), iterations = AnimationStyle::at(a.iterations, r.index, 1.0);
-        if (r.line.state == State::Missing) return animation_moment(a, r.index, -delay); // time stands still
+        const double delay = AnimationStyle::at(a.delays, index, 0.0), iterations = AnimationStyle::at(a.iterations, index, 1.0);
+        if (r.line.state == State::Missing) return animation_moment(a, index, -delay); // time stands still
         if (r.line.state != State::Moves) return {};
         // What takes time fills the range by its share of the whole
-        const bool even = AnimationStyle::at(a.durations, r.index, AnimationStyle::kAutoDuration) < 0.0, endless = std::isinf(iterations);
-        const double one = endless || iterations <= 0.0 ? 0.0 : even ? 1.0 / iterations : a.duration_at(r.index), from = even ? 0.0 : delay;
-        AnimationMoment m = animation_moment(a, r.index, r.line.progress * std::max(0.0, from + (endless ? 0.0 : one * iterations)) - from, false, 0.0, one);
+        const bool even = AnimationStyle::at(a.durations, index, AnimationStyle::kAutoDuration) < 0.0, endless = std::isinf(iterations);
+        const double one = endless || iterations <= 0.0 ? 0.0 : even ? 1.0 / iterations : a.duration_at(index), from = even ? 0.0 : delay;
+        AnimationMoment m = animation_moment(a, index, r.line.progress * std::max(0.0, from + (endless ? 0.0 : one * iterations)) - from, false, first, one);
         if (r.line.at_end && m.phase == AnimationMoment::Phase::After) m.phase = AnimationMoment::Phase::Active, m.in_effect = true;
-        return m;
+        return eased(m);
     }
-    if (r.clock) return animation_moment(a, r.index, r.clock->current(_timeline_ms) * 0.001 - AnimationStyle::at(a.delays, r.index, 0.0f), r.clock->rate < 0.0);
-    return animation_moment(a, r.index, (r.paused ? r.time : _anim_time_sec - r.time) - AnimationStyle::at(a.delays, r.index, 0.0f));
+    if (r.clock) return eased(animation_moment(a, index, r.clock->current(_timeline_ms) * 0.001 - AnimationStyle::at(a.delays, index, 0.0f), r.clock->rate < 0.0, first));
+    return eased(animation_moment(a, index, (r.paused ? r.time : _anim_time_sec - r.time) - AnimationStyle::at(a.delays, index, 0.0), false, first));
 }
 
 namespace {
@@ -269,7 +290,7 @@ void Page::sample_animations(AnimatedPart& part, ComputedStyle& st, float root_f
     std::erase_if(part.running, [&](const RunningAnimation& r) { return r.script && !_script_animations.count(r.script); });
     for (RunningAnimation& r : part.running) {
         r.shown = moment_of(part, r);
-        if (!r.shown.in_effect) continue;
+        if (!r.shown.in_effect || (r.change && r.change->place != JsEngine::EffectChange::Place::Own)) continue;
         if (!part.fields) {
             apply_keyframes(st, r.effect, part.base, r.shown.progress, root_font, env);
         } else {
@@ -295,7 +316,7 @@ bool Page::note_custom_values(const Node* n, size_t part_index, AnimatedPart& pa
     auto& all = at.doc->animated_custom;
     const auto known = all.find(n);
     for (const RunningAnimation& r : part.running) {
-        if (!r.shown.in_effect) continue;
+        if (!r.shown.in_effect || (r.change && r.change->place != JsEngine::EffectChange::Place::Own)) continue;
         for (const KeyframeEffect::Custom& c : r.effect.customs) {
             const auto named = [&](const auto& v) { return v.first == c.name; };
             auto own = std::find_if(part.own.begin(), part.own.end(), named);
@@ -488,7 +509,12 @@ bool Page::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTre
                 if (driven != (r.line.state != RunningAnimation::Line::State::Time)) r.line.state = driven ? RunningAnimation::Line::State::Waiting : RunningAnimation::Line::State::Time;
                 r.line.owner = {};
                 r.line.looked = 0;
-                r.effect = make_keyframe_effect(*rule, AnimationStyle::at(a.timings, k, TimingFunction{}), AnimationStyle::at(a.compositions, k, AnimationComposition::Replace), *base, above, root_font, at.env);
+                TimingFunction even;
+                even.kind = TimingFunction::Kind::Linear;
+                const bool other = r.change && r.change->keyframes;
+                r.effect = make_keyframe_effect(other ? *r.change->keyframes : *rule, other ? even : AnimationStyle::at(a.timings, k, TimingFunction{}),
+                                                other ? AnimationComposition::Replace : AnimationStyle::at(a.compositions, k, AnimationComposition::Replace), *base, above, root_font, at.env);
+                if (r.change) r.own_times = changed_times(a, k, even, *r.change);
                 part->running.push_back(std::move(r));
             }
             for (const uint64_t id : scripts) {
@@ -563,11 +589,11 @@ std::vector<Node*> Page::update_animations(const std::vector<Restyled>& roots, R
 void Page::note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r) {
     if (r.script) return;
     using Phase = AnimationMoment::Phase;
-    const AnimationStyle& a = *part.base.animation.p;
-    const double duration = a.duration_at(r.index), iterations = AnimationStyle::at(a.iterations, r.index, 1.0f);
+    const auto [a, index] = times_of(part, r);
+    const double duration = a.duration_at(index), iterations = AnimationStyle::at(a.iterations, index, 1.0f);
     const double total = duration > 0.0 && iterations > 0.0 ? duration * iterations : 0.0;
     const AnimationMoment& m = r.shown;
-    const double delay = AnimationStyle::at(a.delays, r.index, 0.0f), start = _anim_time_sec - m.elapsed; // of the active time
+    const double delay = AnimationStyle::at(a.delays, index, 0.0f), start = _anim_time_sec - m.elapsed; // of the active time
     if (r.told == Phase::Before && m.phase != Phase::Before) {
         const double skipped = std::min(std::max(0.0, -delay), total);
         note_animation_event(n, part_index, r, "animationstart", skipped, start + skipped);
@@ -975,11 +1001,25 @@ void Page::turn_transitions(const Node* n, size_t part, const ComputedStyle& bef
     }
 }
 
+AnimationMoment Page::moment_of(const RunningTransition& t) const {
+    const double passed = passed_of(t);
+    if (t.change) {
+        AnimationMoment m = animation_moment(*t.own_times, 0, passed, t.clock && t.clock->rate < 0.0, t.change->first_iteration);
+        m.progress = t.own_times->timings[0].at(m.progress);
+        return m;
+    }
+    AnimationMoment m;
+    m.in_effect = passed < t.duration;
+    m.phase = passed < 0.0 ? AnimationMoment::Phase::Before : m.in_effect ? AnimationMoment::Phase::Active : AnimationMoment::Phase::After;
+    m.progress = passed < 0.0 ? 0.0f : m.in_effect ? t.timing.at(static_cast<float>(passed / t.duration)) : 1.0f;
+    return m;
+}
+
 void Page::show_transitions(ComputedStyle& st, const PartTransitions& running, float root_font, const MediaEnv& env) const {
     for (const auto& [field, t] : running) {
-        const double passed = passed_of(t);
-        const float way = passed < 0.0 ? 0.0f : passed >= t.duration ? 1.0f : t.timing.at(static_cast<float>(passed / t.duration));
-        mix_fields(st, *t.from, *t.to, FieldSet::of(field), way, root_font, env);
+        const bool own = !(t.clock && t.clock->canceled()) && (!t.change || t.change->place == JsEngine::EffectChange::Place::Own);
+        const AnimationMoment m = own ? moment_of(t) : AnimationMoment{};
+        mix_fields(st, *t.from, *t.to, FieldSet::of(field), m.in_effect ? m.progress : 1.0f, root_font, env);
     }
 }
 
@@ -1056,7 +1096,17 @@ bool Page::tick_css_transitions() {
                     note_transition_event(n, part, entry->first, "transitionstart", std::max(0.0, t.skipped), t.start + std::max(0.0, t.skipped));
                     t.told = true;
                 }
-                const bool ended = passed_of(t) >= t.duration;
+                const bool nowhere = t.change && t.change->place == JsEngine::EffectChange::Place::Nowhere;
+                const bool ended = passed_of(t) >= t.duration || nowhere;
+                if (ended && t.own_times && !nowhere && moment_of(t).in_effect) { // it goes on to show its end
+                    if (!t.told_end) {
+                        note_style_animation_end(n, t.number, false);
+                        note_transition_event(n, part, entry->first, "transitionend", t.duration, t.start + t.duration);
+                    }
+                    t.told_end = true;
+                    ++entry;
+                    continue;
+                }
                 if (ended) note_style_animation_end(n, t.number, false);
                 if (ended) note_transition_event(n, part, entry->first, "transitionend", t.duration, t.start + t.duration);
                 if (ended && part == kElement && t.to->display == Display::None && t.from->display != Display::None && field_name(entry->first) == "display") n->owner_doc->note_dirty_subtree(const_cast<Node*>(n)); // gone now
@@ -1113,7 +1163,8 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
         for (size_t part = 0; part < (subtree ? kStyleParts : 1); ++part) {
             if (is_part_of_control(part)) continue;
             for (auto& [field, t] : it->second.parts[part]) {
-                if (passed_of(t) >= t.duration) continue; // over
+                if (passed_of(t) >= t.duration && !(t.own_times && moment_of(t).in_effect)) continue; // over
+                if (t.change && t.change->place != JsEngine::EffectChange::Place::Own) continue; // script has it
                 JsEngine::StyleAnimation& a = out.emplace_back();
                 a.number = known(t.number);
                 a.target = n;
@@ -1142,22 +1193,23 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
             AnimatedPart* part = it->second.parts[i].get();
             if (!part || !at.sheets || is_part_of_control(i)) continue;
             for (RunningAnimation& r : part->running) {
-                if (r.script || (r.clock && r.clock->canceled())) continue;
-                const AnimationStyle& s = *part->base.animation.p;
-                const double delay = AnimationStyle::at(s.delays, r.index, 0.0);
+                if (r.script || (r.clock && r.clock->canceled()) || (r.change && r.change->place != JsEngine::EffectChange::Place::Own)) continue;
+                const auto [s, index] = times_of(*part, r);
+                const double delay = AnimationStyle::at(s.delays, index, 0.0);
+                const AnimationMoment now = moment_of(*part, r);
                 JsEngine::StyleAnimation a;
-                a.fill = AnimationStyle::at(s.fills, r.index, AnimationFill::None);
-                if (r.shown.phase == AnimationMoment::Phase::After && !r.shown.in_effect) continue; // over
+                a.fill = AnimationStyle::at(s.fills, index, AnimationFill::None);
+                if (now.phase == AnimationMoment::Phase::After && !now.in_effect) continue; // over
                 a.number = known(r.number);
                 a.target = n;
                 a.pseudo = part_name(i);
                 a.name = r.name;
                 a.easing = "linear"; // that of the style holds from one keyframe to the next
                 a.paused = r.clock ? !std::isnan(r.clock->hold) : r.paused;
-                a.duration = s.duration_at(r.index) * 1000.0;
+                a.duration = s.duration_at(index) * 1000.0;
                 a.delay = delay * 1000.0;
-                a.iterations = AnimationStyle::at(s.iterations, r.index, 1.0f);
-                a.direction = AnimationStyle::at(s.directions, r.index, AnimationDirection::Normal);
+                a.iterations = AnimationStyle::at(s.iterations, index, 1.0f);
+                a.direction = AnimationStyle::at(s.directions, index, AnimationDirection::Normal);
                 a.current = r.clock ? r.clock->current(_timeline_ms) : (r.paused ? r.time : _anim_time_sec - r.time) * 1000.0;
                 for (KeyframeText& k : keyframe_texts(r.effect, part->base)) a.frames.push_back({k.offset, std::move(k.easing), std::move(k.composite), std::move(k.values)});
                 out.push_back(std::move(a));
@@ -1179,39 +1231,75 @@ void Page::steer_style_animation(uint64_t number, const JsEngine::AnimationClock
             }
         }
     }
-    for (auto it = _transitions.begin(); it != _transitions.end(); ++it) {
-        for (size_t part = 0; part < kStyleParts; ++part) {
-            PartTransitions& running = it->second.parts[part];
-            const auto entry = std::find_if(running.begin(), running.end(), [&](const auto& r) { return r.second.number == number; });
-            if (entry == running.end()) continue;
-            RunningTransition& t = entry->second;
-            const size_t field = entry->first;
-            t.clock = clock;
-            const Node* n = it->first;
-            const StyleScope at = style_scope(n->owner_doc);
-            const auto st = at.styles ? at.styles->find(n) : StyleMap::iterator{};
-            if (at.styles && st != at.styles->end()) {
-                ComputedStyle& own = at.styles->edit(n);
-                const ComputedStyle old = own;
-                const auto next = part ? std::make_shared<ComputedStyle>(part_style(own, part) ? *part_style(own, part) : *t.to) : nullptr;
-                ComputedStyle& to = part ? *next : own;
-                if (clock.canceled()) mix_fields(to, *t.to, *t.to, FieldSet::of(field), 1.0f, root_font_size(at), at.env);
-                else show_transitions(to, running, root_font_size(at), at.env);
-                if (part && part_style(own, part)) set_part_style(own, part, next);
-                if (!part && inherited_values_differ(old, own)) {
-                    follow_parts(n, own, at, true);
-                    restyle_children(n);
-                }
-                n->owner_doc->dirty_layout = n->owner_doc->dirty_paint = true;
+    const FoundTransition f = find_transition(number);
+    if (!f.node) return;
+    RunningTransition& t = f.running->find(f.field)->second;
+    t.clock = clock;
+    show_changed(f);
+    if (!clock.canceled()) return;
+    if (t.told_run) note_transition_event(f.node, f.part, f.field, "transitioncancel", 0.0, _anim_time_sec);
+    f.running->erase(f.field);
+    if (const auto it = _transitions.find(f.node); it->second.empty()) _transitions.erase(it);
+}
+
+Page::FoundTransition Page::find_transition(uint64_t number) {
+    for (auto& [n, e] : _transitions)
+        for (size_t part = 0; part < kStyleParts; ++part)
+            for (const auto& [field, t] : e.parts[part]) if (t.number == number) return {n, part, &e.parts[part], field};
+    return {};
+}
+
+void Page::show_changed(const FoundTransition& f) {
+    const Node* const n = f.node;
+    const StyleScope at = style_scope(n->owner_doc);
+    if (!at.styles || at.styles->find(n) == at.styles->end()) return;
+    ComputedStyle& own = at.styles->edit(n);
+    if (!part_style(own, f.part)) return;
+    const ComputedStyle old = own;
+    const auto next = f.part ? std::make_shared<ComputedStyle>(*part_style(own, f.part)) : nullptr;
+    show_transitions(f.part ? *next : own, *f.running, root_font_size(at), at.env);
+    if (f.part) set_part_style(own, f.part, next);
+    if (!f.part && inherited_values_differ(old, own)) {
+        follow_parts(n, own, at, true);
+        restyle_children(n);
+    }
+    n->owner_doc->dirty_layout = n->owner_doc->dirty_paint = true;
+}
+
+// updateTiming() and the like: what the style says counts only for the rest (CSS Animations 2, 4)
+bool Page::change_style_animation(uint64_t number, JsEngine::EffectChange&& change) {
+    _has_active_animations = true;
+    for (auto& [n, e] : _animations) {
+        for (const auto& part : e.parts) {
+            if (!part) continue;
+            for (RunningAnimation& r : part->running) {
+                if (r.script || r.number != number) continue;
+                if (!change.keyframes && r.change) change.keyframes = r.change->keyframes;
+                r.change = std::make_shared<const JsEngine::EffectChange>(std::move(change));
+                if (n->owner_doc) n->owner_doc->mark_style_dirty(const_cast<Node*>(n), false);
+                return true;
             }
-            if (clock.canceled()) {
-                if (t.told_run) note_transition_event(n, part, field, "transitioncancel", 0.0, _anim_time_sec);
-                running.erase(field);
-                if (it->second.empty()) _transitions.erase(it);
-            }
-            return;
         }
     }
+    const FoundTransition f = find_transition(number);
+    if (!f.node) return false;
+    RunningTransition& t = f.running->find(f.field)->second;
+    if (!t.styled) {
+        AnimationStyle as;
+        as.durations = {t.duration};
+        as.delays = {t.delay};
+        as.fills = {AnimationFill::Backwards};
+        t.styled = std::make_shared<const AnimationStyle>(std::move(as));
+    }
+    t.change = std::make_shared<const JsEngine::EffectChange>(std::move(change));
+    t.own_times = changed_times(*t.styled, 0, t.timing, *t.change);
+    const double begin = t.start - t.delay, iterations = t.own_times->iterations[0];
+    t.delay = t.own_times->delays[0];
+    t.start = begin + t.delay;
+    t.duration = iterations > 0.0 ? t.own_times->duration_at(0) * iterations : 0.0;
+    t.skipped = std::clamp(-t.delay, 0.0, t.duration);
+    show_changed(f);
+    return true;
 }
 
 // Where the transitions of what was not shown start

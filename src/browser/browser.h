@@ -747,6 +747,8 @@ private:
         uint64_t script = 0; // number of the one from animate() that it belongs to
         uint64_t number = 0; // for scripts that asked for it
         std::optional<JsEngine::AnimationClock> clock; // once a script steers it
+        std::shared_ptr<const JsEngine::EffectChange> change;
+        std::shared_ptr<const AnimationStyle> own_times; // those of the style with the changes, for this one alone
         KeyframeEffect effect;
         AnimationMoment shown;
         AnimationMoment::Phase told = AnimationMoment::Phase::Before; // of the last events
@@ -788,7 +790,9 @@ private:
     uint64_t set_script_animation(uint64_t id, JsEngine::ScriptAnimation&& a);
     void drop_script_animation(uint64_t id);
     void forget_script_animations(const Node* n);
-    const AnimationStyle& times_of(const AnimatedPart& part, const RunningAnimation& r) const;
+    struct TimesOf { const AnimationStyle& style; size_t index; };
+    TimesOf times_of(const AnimatedPart& part, const RunningAnimation& r) const;
+    static std::shared_ptr<const AnimationStyle> changed_times(const AnimationStyle& style, size_t index, const TimingFunction& easing, const JsEngine::EffectChange& change);
     using KeyframesOfTrees = std::unordered_map<const Node*, std::unordered_map<std::string_view, const KeyframesRule*>>; // by host
     const KeyframesRule* find_keyframes(const Node* n, const std::string& name, uint32_t tree, KeyframesOfTrees& trees, const StyleScope& at) const;
     bool is_animated(const Node* n, const ComputedStyle* st) const;
@@ -832,18 +836,26 @@ private:
         double skipped = 0.0;   // by a negative delay
         TimingFunction timing;
         double shortened = 1.0; // how much of the way a reversed one has to go (CSS Transitions 1, 3.1)
-        bool   told_run = false, told = false; // that it is there, and that it started: a frame tells what the last one did not see
+        bool   told_run = false, told = false, told_end = false; // that it is there, and that it started: a frame tells what the last one did not see
         uint64_t number = 0;
         std::optional<JsEngine::AnimationClock> clock;
+        std::shared_ptr<const AnimationStyle> styled; // as the style gave it, once a script changed it
+        std::shared_ptr<const JsEngine::EffectChange> change;
+        std::shared_ptr<const AnimationStyle> own_times;
     };
+    using PartTransitions = std::map<size_t, RunningTransition>;
+    AnimationMoment moment_of(const RunningTransition& t) const;
     double passed_of(const RunningTransition& t) const { return t.clock ? (t.clock->current(_timeline_ms) - t.delay * 1000.0) * 0.001 : _anim_time_sec - t.start; }
     void list_style_animations(Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out);
     void steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock);
+    bool change_style_animation(uint64_t number, JsEngine::EffectChange&& change);
+    struct FoundTransition { const Node* node; size_t part; PartTransitions* running; size_t field; };
+    FoundTransition find_transition(uint64_t number);
+    void show_changed(const FoundTransition& f);
     void note_style_animation_end(const Node* n, uint64_t number, bool canceled);
     void tell_animation_ends();
     void stop_transitions(const Node* n);
     void stop_removed();
-    using PartTransitions = std::map<size_t, RunningTransition>;
     struct ElementTransitions {
         PartTransitions parts[kStyleParts];
         bool empty() const { return std::all_of(std::begin(parts), std::end(parts), [](const PartTransitions& p) { return p.empty(); }); }
