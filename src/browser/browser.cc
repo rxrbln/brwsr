@@ -2093,11 +2093,12 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
                                  scroll_into_view(n, block, inline_, how);
                              },
                              [this](Node& n, float& x, float& y) { return point_in(n, x, y); }});
-    _js.set_animation_handlers({[this] { return timeline_ms(); },
+    _js.set_animation_handlers({[this] { return _timeline_ms; },
                                 [this](uint64_t id, JsEngine::ScriptAnimation&& a) { return set_script_animation(id, std::move(a)); },
                                 [this](uint64_t id) { drop_script_animation(id); },
                                 [this](Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out) { list_style_animations(root, subtree, out); },
-                                [this](uint64_t number, const JsEngine::AnimationClock& clock) { steer_style_animation(number, clock); }});
+                                [this](uint64_t number, const JsEngine::AnimationClock& clock) { steer_style_animation(number, clock); },
+                                [this](double at_ms) { begin_frame(at_ms); }});
     _js.set_font_handler([this](Document& doc, JsEngine::FontQuery& q) { return script_font(doc, q); });
     _js.set_svg_query([this](Node& n, int ask, float at, std::vector<float>& out) { return svg_query(n, ask, at, out); });
     _js.set_observer_handlers({[this](Node& n, JsEngine::BoxSizes& out) { return box_sizes(n, out); },
@@ -6133,6 +6134,7 @@ void Page::run_scripts(Node* root, bool blocking_only) {
         size_t events = 0;
         bool hit_batch_limit = false;
 
+        catch_up_timeline();
         start_script_fetches();
         const auto scripts = take_scripts(*_doc, blocking_only);
         if (blocking_only && sync_stylesheets()) _doc->mark_dirty(); // those before a script block it
@@ -6801,7 +6803,7 @@ bool Page::tick_frame(bool allow_idle_prerender, float dt_sec) {
     if (drain_async_fetches()) {
         moved = true;
     }
-    if (tick_css_animations(dt)) {
+    if (tick_css_animations(dt, _js.page_time_ms() + (_headless ? static_cast<double>(dt) * 1000.0 : 0.0))) { // virtual time goes on behind this
         moved = true;
     }
     if (tick_css_transitions()) {
@@ -13364,6 +13366,7 @@ void Page::handle_touch_up(const InputEvent& ev, bool cancelled) {
 }
 
 bool Page::handle_event(const InputEvent& ev) {
+    catch_up_timeline();
     if (_doc && _doc->focused_node && !in_page(*_doc->focused_node)) _doc->focused_node = nullptr; // its frame is gone
     if (_address.handle_drag(_fonts, ev)) {
         _dirty_chrome = _dirty_present = true;

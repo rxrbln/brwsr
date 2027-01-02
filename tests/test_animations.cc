@@ -254,9 +254,19 @@ void test_script_animations() {
 // document.timeline is the clock of performance.now() and of animation frames, also when scripts took their time
 void test_animation_timeline() {
     Animated p("<div id=d>x</div><div id=e>y</div><iframe id=f srcdoc='<p>z'></iframe><script>const wait = ms => { for (const t = performance.now(); performance.now() - t < ms;); };"
-               "const near = (w, by) => { const t = w.performance.now(); return w.document.timeline.currentTime - t > -by; };</script>");
+               "const op = (e) => getComputedStyle(e).opacity, T = () => document.timeline.currentTime;</script>");
     auto is = [&](const char* js, const char* want) { return p.expect(p.eval(js), want); };
-    CHECK(is("wait(400); [near(window, 17), near(f.contentWindow, 17), document.timeline.currentTime === document.timeline.currentTime]", "true,true,true"));
+    // One time for all of a frame: that of its callbacks, of the styles and of the timelines, however long a script runs
+    p.eval("var o = [], c = d.animate({opacity: [0, 1]}, 4000), g = f.contentDocument.timeline; requestAnimationFrame(() => requestAnimationFrame((t) => { const n = T(), m = g.currentTime, s = op(d); o.push(t === n, Math.abs(c.currentTime / 4000 - s) < .001);"
+           "wait(200); o.push(T() === n, g.currentTime === m, op(d) === s, performance.now() - n >= 200); requestAnimationFrame((u) => o.push(u === T(), u - t > 150, Math.abs(c.currentTime / 4000 - op(d)) < .001)); }))");
+    p.run(0.1);
+    CHECK(is("c.cancel(); o", "true,true,true,true,true,true,true,true,true"));
+    // Without frames the next event has the time of its own
+    CHECK(is("onclick = () => { o = performance.now() - T(); }; wait(300); performance.now() - T() >= 300", "true"));
+    InputEvent ev{};
+    ev.x = 200, ev.y = 280;
+    for (const EventType type : {EventType::MouseDown, EventType::MouseUp}) ev.type = type, p.b.handle_event(ev);
+    CHECK(is("o < 100", "true"));
     // As the logo of a page: shown at once after the delay, from the time of the page
     p.eval("a = d.animate({opacity: [0, 1]}, {delay: 100, duration: 1, fill: 'both'}); a.startTime = performance.now(); requestAnimationFrame(t => { b = e.animate({opacity: [0, 1]}, {duration: 1, fill: 'both'}); b.startTime = t; })");
     CHECK(p.expect(p.css("d", "opacity"), "0"));

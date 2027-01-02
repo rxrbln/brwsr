@@ -619,10 +619,20 @@ void Page::move_animated_boxes(const std::vector<BoxMove>& moves) {
     _js.layout_changed();
 }
 
-// Stands still within a frame, but does not stay behind when there was none for long
-double Page::timeline_ms() {
+// HTML "update the rendering": what the scripts of a frame see belongs to one moment of the page clock
+void Page::begin_frame(double at_ms) {
+    if (at_ms <= _timeline_ms) return;
+    const double step = std::min(_load_ms, at_ms - _timeline_ms);
+    _load_ms -= step;
+    tick_css_animations(static_cast<float>(step * 0.001), at_ms);
+    tick_css_transitions();
+    send_animation_events();
+}
+
+// A page at rest has no frames: the next task does not see the time of the last one
+void Page::catch_up_timeline() {
+    if (_has_active_animations || !_transitions.empty()) return;
     if (const double now = _js.page_time_ms(); now > _timeline_ms + 1000.0 / 60.0) _timeline_ms = now;
-    return _timeline_ms;
 }
 
 Page::AnimationTick& Page::tick_of(std::vector<AnimationTick>& ticks, const Document* doc) {
@@ -693,9 +703,9 @@ bool Page::finish_ticks(std::vector<AnimationTick>& ticks) {
     return any;
 }
 
-bool Page::tick_css_animations(float dt_sec) {
+bool Page::tick_css_animations(float dt_sec, double at_ms) {
     _anim_time_sec += dt_sec;
-    _timeline_ms = _js.page_time_ms() + (_headless ? dt_sec * 1000.0 : 0.0); // virtual time goes on behind this
+    _timeline_ms = at_ms;
     if (!_doc || (!_has_active_animations && !_scroll_driven)) return false;
     bool running = false;
     _scroll_driven = false;
@@ -797,13 +807,14 @@ void Page::send_animation_events() {
         if (ev->node && ev->node->connected) _js.dispatch_animation_event(ev->node.get(), ev->type, ev->name, ev->elapsed, ev->pseudo);
 }
 
-// Loading lets time go by without frames
+// Loading lets time go by with the frames that scripts ask for, and one at the end
 void Page::pass_load_time(double ms, int64_t budget_ms) {
-    const float dt = static_cast<float>(ms * 0.001);
-    tick_css_animations(dt);
+    _load_ms = ms;
+    _js.tick_timers(ms, budget_ms);
+    const double left = std::exchange(_load_ms, 0.0);
+    tick_css_animations(static_cast<float>(left * 0.001), std::max(_timeline_ms, _js.page_time_ms()));
     tick_css_transitions();
     send_animation_events();
-    _js.tick_timers(ms, budget_ms);
     // A step of the history within the document does not wait for the end of the load
     if (_pending_nav.kind == PendingNavigation::Kind::Traverse && !has_pending_navigation()) flush_pending_navigation();
 }

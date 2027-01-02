@@ -28841,12 +28841,18 @@ bool frame_is_due(const DomBridge& br) {
 }
 
 // HTML "update the rendering": the animation frame callbacks have one timestamp, and those requested meanwhile wait for the next frame.
-void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
+// in_tick: virtual time reached the frame, else the page has begun it
+void run_frame_callbacks(JSRuntime& rt, DomBridge& br, bool in_tick) {
     if (br.frame_running.empty()) run_scroll_steps(rt, br);
     if (br.detached || br.engine->hidden || !br.frame_running.empty() || (br.frame_callbacks.empty() && !observers_due(br))) return;
     const double now = vmNowMs();
     br.next_frame_ms = (now - br.next_frame_ms > kFrameMs) ? now + kFrameMs : br.next_frame_ms + kFrameMs;
-    const double ts = now - rt.startTimeMs;
+    double ts = now - rt.startTimeMs;
+    if (const auto* page = br.animations; page && page->clock) {
+        if (in_tick && page->frame) page->frame(now - page->origin());
+        if (br.detached) return;
+        ts = page->clock() + after_page_ms(rt, br);
+    }
     br.frame_running.swap(br.frame_callbacks);
     for (size_t i = 0; i < br.frame_running.size() && !br.detached; ++i) {
         JSVal v[3] = { br.frame_running[i].fn, fromNum(ts), rt.alsContext };
@@ -29046,7 +29052,7 @@ void JsEngine::run_animation_frame() {
         // Input can cause more ticks than frames; 2 ms of slack absorb the jitter of the frame timer
         if (br.detached || (!br.virtual_time && vmNowMs() + 2.0 < br.next_frame_ms)) continue;
         const RunningScope running(br);
-        run_frame_callbacks(*state->rt, br);
+        run_frame_callbacks(*state->rt, br, false);
     }
 }
 
@@ -29269,7 +29275,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
             const bool frames = br.virtual_time && run_frames && frame_is_due(br);
             if (frames && br.next_frame_ms <= now_ms &&
                 (rt.timers.empty() || br.next_frame_ms <= rt.timers.front().fireAtMs)) {
-                run_frame_callbacks(rt, br);
+                run_frame_callbacks(rt, br, true);
                 continue;
             }
             JSTimer tm;

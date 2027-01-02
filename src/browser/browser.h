@@ -801,7 +801,7 @@ private:
     bool finish_ticks(std::vector<AnimationTick>& ticks);
     bool is_near_view(const Node* n) const;
     void restyle_children(const Node* n);
-    bool tick_css_animations(float dt_sec);
+    bool tick_css_animations(float dt_sec, double at_ms);
     // What moves to a new value, by field of the style
     struct RunningTransition {
         std::shared_ptr<const ComputedStyle> from, to;
@@ -1396,7 +1396,9 @@ private:
     uint64_t _synthetic_ms = 0;
     double   _anim_time_sec = 0.0;
     double   _timeline_ms = 0.0; // of document.timeline, performance.now() at the last frame
-    double   timeline_ms();
+    double   _load_ms = 0.0; // what the CSS animations have to go on during pass_load_time()
+    void     begin_frame(double at_ms);
+    void     catch_up_timeline();
     bool     _has_active_animations = false;
     bool     _scroll_driven = false; // an animation goes by a scroller
     bool     _has_animated_images = false;

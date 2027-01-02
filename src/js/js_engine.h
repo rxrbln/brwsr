@@ -256,6 +256,7 @@ public:
         std::function<void(uint64_t id)> drop;
         std::function<void(Node& root, bool subtree, std::vector<StyleAnimation>& out)> list;
         std::function<void(uint64_t number, const AnimationClock& clock)> steer;
+        std::function<void(double at_ms)> frame{}; // one begins within tick_timers()
         std::function<double()> origin{}; // of the page clock, set by the engine
     };
     // What a script wants to know of the fonts of its document, or to do with them
