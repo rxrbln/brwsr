@@ -1415,9 +1415,9 @@ void test_frame_has_own_intrinsics() {
 // What a frame adds to its Array.prototype is not in the arrays of the next frame and of the page
 void test_frame_keeps_its_additions() {
     brwsr::Browser b(800, 600, true);
-    b.load_html(R"(<body><script>var log = []; const fr = c => { const f = document.createElement('iframe'); document.body.append(f); f.contentDocument.open(); f.contentDocument.write('<script>' + c + '</scr' + 'ipt>'); f.contentDocument.close(); };
+    b.load_html(R"js(<body><script>var log = []; const fr = c => { const f = document.createElement('iframe'); document.body.append(f); f.contentDocument.open(); f.contentDocument.write('<script>' + c + '</scr' + 'ipt>'); f.contentDocument.close(); };
                 window.say = x => log.push(x); fr("Array.prototype.extra = function () {}; let r = ''; for (const i in [1, 2]) r += i; parent.say('first ' + r)"); fr("let r = ''; for (const i in [1, 2]) r += i; parent.say('second ' + r)");
-                { let r = ''; for (const i in [1, 2]) r += i; log.push('page ' + r); }</script>)", brwsr::Url::parse("http://127.0.0.1:1/page"));
+                { let r = ''; for (const i in [1, 2]) r += i; log.push('page ' + r); }</script>)js", brwsr::Url::parse("http://127.0.0.1:1/page"));
     for (int i = 0; i < 10; ++i) b.tick_frame(true, 0.016f);
     std::string got;
     CHECK(b.js_engine().eval("log.join(' | ')", &got));
