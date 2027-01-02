@@ -19,7 +19,7 @@
 #include <sys/uio.h>
 #elif defined(__APPLE__)
 #include <mach-o/dyld.h>
-#include <ucontext.h>
+#include <sys/ucontext.h>
 #endif
 
 // Optional context providers must use fixed storage and never block in a signal handler.
