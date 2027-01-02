@@ -7218,6 +7218,66 @@ for(const s of S)document.write('<section><div>'+I(s,30,20)+T+'</div></section>'
 }
 
 // CSS Sizing 4, 6.1: `stretch` as width, height, limit and flex basis. The boxes are those of Chromium, from the corner of the parent
+// CSS 2.1 9.5 and 10.3.5: as wide as the content, with floats in it: what Chromium 140 makes of these
+void test_beside_floats() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:40px;position:relative;display:flow-root}</style>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="display:flex">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="float:right">bb</div><div style="overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="clear:both;overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:right">bb</div><div style="clear:left;overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="float:right">bb</div><div style="clear:left;overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="overflow:hidden;margin:0 10px">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="margin:0 50px">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="margin:0 50px;overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:right">bb</div><div style="margin:0 5px;overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="display:table">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="display:grid">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="display:flow-root;width:50px">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="width:50px">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><div style="overflow:hidden">bb cc</div><div style="overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;">xx<div style="float:left">aaaa</div><div style="overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div>xx<div style="overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div><br><div style="overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:left">aaaa</div> <div style="overflow:hidden">bb cc</div></div></section>
+<section><div style="display:inline-block;width:min-content"><div style="float:left">aaaa</div><div style="display:flex">bb cc</div></div></section>
+<section><div style="display:inline-block;"><div style="float:right;width:50%">aaaa</div><div style="display:flex">bb cc</div></div></section>
+<section><div style="float:left"><div style="float:left">aaaa</div><div style="overflow:hidden">bb cc</div></div></section>
+<section><div style="display:flex"><div><div style="float:left">aaaa</div><div style="overflow:hidden">bb cc</div></div><div>x</div></div></section>
+<section><div style="display:inline-block;"><table><tr><td><div style="float:left">aaaa</div><div style="overflow:hidden">bb cc</div></table></div></section>
+<section><div style="width:20px"><div style="float:right;width:60px;height:10px"></div><div style="float:left;width:60px;height:10px"></div></div></section>
+<section><div style="width:20px;direction:rtl"><div style="float:right;width:60px;height:10px"></div><div style="float:left;width:60px;height:10px"></div></div></section>
+<section><div style="width:50px"><div style="float:left;width:30px;height:10px"></div><div style="float:right;width:60px;height:10px"></div></div></section>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,12 0,0,54.2,12 0,0,24.1,12 24.1,0,30.1,12
+1: 0,0,200,15 0,0,54.2,12 0,0,24.1,12 24.1,0,30.1,12
+2: 0,0,200,24 0,0,30.1,24 0,0,24.1,12 0,0,30.1,24
+3: 0,0,200,15 0,0,66.3,12 0,0,24.1,12 54.2,0,12,12 24.1,0,30.1,12
+4: 0,0,200,27 0,0,30.1,24 0,0,24.1,12 0,12,30.1,12
+5: 0,0,200,15 0,0,42.2,12 30.1,0,12,12 0,0,30.1,12
+6: 0,0,200,27 0,0,42.2,24 0,0,24.1,12 30.1,0,12,12 0,12,42.2,12
+7: 0,0,200,15 0,0,64.2,12 0,0,24.1,12 24.1,0,30.1,12
+8: 0,0,200,12 0,0,130.1,12 0,0,24.1,12 50,0,30.1,12
+9: 0,0,200,15 0,0,130.1,12 0,0,24.1,12 50,0,30.1,12
+10: 0,0,200,15 0,0,47.2,12 35.1,0,12,12 5,0,30.1,12
+11: 0,0,200,15 0,0,54.2,12 0,0,24.1,12 24.1,0,30.1,12
+12: 0,0,200,12 0,0,54.2,12 0,0,24.1,12 24.1,0,30.1,12
+13: 0,0,200,12 0,0,74.1,12 0,0,24.1,12 24.1,0,50,12
+14: 0,0,200,24 0,0,50,24 0,0,24.1,12 0,0,50,24
+15: 0,0,200,27 0,0,54.2,24 0,0,24.1,12 24.1,0,30.1,12 0,12,54.2,12
+16: 0,0,200,27 0,0,36.1,24 0,0,24.1,12 0,12,36.1,12
+17: 0,0,200,27 0,0,36.1,24 0,0,24.1,12 0,12,36.1,12
+18: 0,0,200,27 0,0,30.1,24 0,0,24.1,12 0,12,30.1,12
+19: 0,0,200,15 0,0,54.2,12 0,0,24.1,12 24.1,0,30.1,12
+20: 0,0,200,24 0,0,24.1,24 0,0,24.1,12 24.1,0,0,24
+21: 0,0,200,24 0,0,54.2,24 27.1,0,27.1,12 0,0,27.1,24
+22: 0,0,200,12 0,0,54.2,12 0,0,24.1,12 24.1,0,30.1,12
+23: 0,0,200,12 0,0,200,12 0,0,54.2,12 0,0,24.1,12 24.1,0,30.1,12 54.2,0,6,12
+24: 0,0,200,21 0,0,60.2,18 3,3,24.1,12 27.1,3,30.1,12
+25: 0,0,200,20 0,0,20,0 -40,0,60,10 0,10,60,10
+26: 0,0,200,20 0,0,20,0 -40,0,60,10 0,10,60,10
+27: 0,0,200,20 0,0,50,0 0,0,30,10 -10,10,60,10)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13453,6 +13513,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_beside_floats();
     test_picture_items();
     test_item_sizes();
     test_ratio_sizes();

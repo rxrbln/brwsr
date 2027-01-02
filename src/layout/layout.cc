@@ -4264,7 +4264,9 @@ struct LayoutCtx {
         float end_space_w = -1.0f; // of a collapsible space at the end of the line so far
         bool line_begins = true;    // nothing is in the line that keeps a space, not even without a width
         float indent = content_indent(node); // of the first line
+        float beside[2] = {}; // of cur_line_w: the floats at the left and the right
         auto flush_line = [&](bool ends = true) {
+            beside[0] = beside[1] = 0.0f;
             if (!line_begins) cur_line_w += indent;
             if (ends || !line_begins) indent = 0.0f;
             max_line_w = std::max(max_line_w, cur_line_w - std::max(0.0f, end_space_w));
@@ -4362,10 +4364,21 @@ struct LayoutCtx {
                     if (!c_indep) indep = false;
                 }
                 cur_line_w += cw + nmar;
+                beside[nst.float_mode == FloatMode::Right] += cw + nmar;
                 return;
             }
 
             if (is_block_level(nst.display)) {
+                // CSS 2.1 9.5: one with a context of its own stands beside the floats, over which its margins may reach
+                float floats_w = 0.0f;
+                if (line_begins && cur_line_w > 0.0f && is_bfc_root(n, nst)) {
+                    const auto add = [&](float w, const Length& margin, bool cleared) {
+                        const float m = margin.is_auto() ? 0.0f : len(margin, 0.0f, nst.font_size);
+                        if (!cleared && w > 0.0f) floats_w += w - std::max(0.0f, std::min(w, m));
+                    };
+                    add(beside[0], nst.margin.left, nst.clear_mode == ClearMode::Left || nst.clear_mode == ClearMode::Both);
+                    add(beside[1], nst.margin.right, nst.clear_mode == ClearMode::Right || nst.clear_mode == ClearMode::Both);
+                }
                 flush_line();
                 float avail_c = std::max(0.0f, inner_max - nmar);
                 float cw = 0.0f;
@@ -4381,7 +4394,7 @@ struct LayoutCtx {
                     if (!c_indep) indep = false;
                 }
                 float& to = nst.column_span_all && n->parent == node && has_columns(st) ? across_w : max_line_w;
-                to = std::max(to, cw + nmar);
+                to = std::max(to, cw + nmar + floats_w);
                 return;
             }
 
@@ -7430,7 +7443,7 @@ struct LayoutCtx {
                 if (below == std::numeric_limits<float>::infinity()) break;
                 fy = below;
             }
-            const float fx = cst.float_mode == FloatMode::Left ? lx : std::max(lx, rx - fw);
+            const float fx = cst.float_mode == FloatMode::Left ? lx : rx - fw;
             ctx.place_at(*fbox, fx + fbox->mar_l, fy + fbox->mar_t);
             floats.add({fx, fy, fw, fh, cst.float_mode});
             box.children.push_back(std::move(fbox));
