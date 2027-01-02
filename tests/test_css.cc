@@ -6589,6 +6589,28 @@ void test_colors() {
     CHECK(!parse_css_color("color-mix(in foo, red, blue)", c) && !parse_css_color("color-mix(in lch shortest hue, red, blue)", c));
 }
 
+// Colors with their numbers: missing parts come from the other color (CSS Color 4, 12.2), no exponents, and who holds them
+void test_exact_colors() {
+    const auto of = [](std::string_view text) {
+        CssColor c;
+        CHECK(parse_css_color(text, c));
+        return c;
+    };
+    const auto step = [&](std::string_view a, std::string_view b, float t) { return css_color_text(mix_css_colors(of(a), of(b), t)); };
+    CHECK(step("oklab(none .1 .1)", "oklab(.5 .2 none)", 0.5f) == "oklab(0.5 0.15 0.1)" && step("oklab(none .1 .1)", "oklab(none .2 .3)", 0.5f) == "oklab(none 0.15 0.2)");
+    CHECK(step("red", "blue", 0.5f) == "rgb(128, 0, 128)" && step("oklab(.5 0 0 / 0)", "oklab(.5 .1 0 / .5)", -1.0f) == "oklab(0 0 0 / 0)");
+    CHECK(css_color_text(of("color(srgb 1e-7 .00002 -1e-9)")) == "color(srgb 0 0.00002 0)");
+    // The examples of the standard
+    CHECK(css_color_text(of("oklch(from red l c h)")) == "oklch(0.627955 0.257683 29.2339)" && css_color_text(of("lab(from red l a b)")) == "lab(54.2905 80.8049 69.891)");
+    CssColor a = of("lab(50 40 20)"), b = a;
+    CHECK(a == b && a == of("lab(50 40 20)") && !(a == of("lab(50.001 40 20)")) && a == static_cast<const Color&>(b));
+    const Color drawn = a;
+    a = CssColor(drawn);
+    CHECK(!a.exact() && b.exact() && !(a == b) && drawn == b && css_color_text(a) == "rgb(185, 88, 87)");
+    b = std::move(a);
+    CHECK(!b.exact() && sizeof(CssColor) <= 16);
+}
+
 // All forms of a color on a white page, as the reference paints them; - is none. The current color is rgb(10 120 230)
 void test_color_syntax() {
     const std::string_view cases = R"_(rgb(10%,20,30%) => -
@@ -6808,7 +6830,8 @@ AccentColor => -
     std::string r, e;
     b.js_engine().eval("const s = getComputedStyle(p); p.style.borderColor = 'hwb(120 20% 30%)'; p.style.outlineColor = 'rgb(from #224466 R G B)';"
                        "s.color + s.backgroundColor + s.textDecorationColor + p.style.borderTopColor + p.style.outlineColor + CSS.supports('color', 'rgb(from currentColor r g b)')", &r, &e);
-    CHECK(r == "rgb(230, 120, 10)rgba(230, 120, 10, 0.5)rgb(115, 60, 5)rgb(51, 179, 51)rgb(from rgb(34, 68, 102) r g b)true");
+    CHECK(r == "color(srgb 0.901961 0.470588 0.0392157)color(srgb 0.901961 0.470588 0.0392157 / 0.5)color(srgb 0.45098 0.235294 0.0196078)"
+               "rgb(51, 179, 51)rgb(from rgb(34, 68, 102) r g b)true");
     if (e.size() || r.find("true") == std::string::npos) std::fprintf(stderr, "  %s %s\n", r.c_str(), e.c_str());
 }
 
@@ -13982,6 +14005,7 @@ void run_css_tests() {
     test_many_style_sheets();
     test_animated_text_color();
     test_colors();
+    test_exact_colors();
     test_color_syntax();
     test_border_sides();
     test_border_painting();

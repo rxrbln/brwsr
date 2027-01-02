@@ -22,7 +22,7 @@ struct FilterOp {
     Kind  kind = Kind::Blur;
     float amount = 0.0f;         // sigma in px, degrees or a factor; the sigma for DropShadow
     float dx = 0.0f, dy = 0.0f;  // DropShadow offset in px
-    Color color;                 // DropShadow colour
+    CssColor color;              // DropShadow colour
     bool  current_color = false; // DropShadow uses the element's text colour
     std::string url = {};        // Url
     std::shared_ptr<const SvgFilterRef> svg = {}; // Url, when painted: what it refers to, null for nothing

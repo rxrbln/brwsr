@@ -125,7 +125,7 @@ std::string number_text(float v) {
 }
 
 bool parse_color_value(std::string_view val, std::string& out) {
-    Color c;
+    CssColor c;
     if (ascii_ieq(val, "currentcolor")) {
         out = "currentcolor";
         return true;

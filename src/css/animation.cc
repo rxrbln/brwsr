@@ -502,13 +502,7 @@ float mix(const float& a, const float& b, float t, const MixContext&) { return a
 
 int mix(const int& a, const int& b, float t, const MixContext&) { return static_cast<int>(std::lround(static_cast<float>(a) + static_cast<float>(b - a) * t)); }
 
-Color mix(const Color& a, const Color& b, float t, const MixContext&) {
-    auto byte = [](float v) { return static_cast<uint8_t>(std::clamp(std::lround(v), 0l, 255l)); };
-    const float from = a.a, to = b.a, alpha = from + (to - from) * t;
-    if (alpha <= 0.0f) return Color::clear();
-    auto channel = [&](uint8_t x, uint8_t y) { return byte((x * from * (1.0f - t) + y * to * t) / alpha); }; // premultiplied
-    return {channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), byte(alpha)};
-}
+CssColor mix(const CssColor& a, const CssColor& b, float t, const MixContext&) { return mix_css_colors(a, b, t); }
 
 Length mix(const Length& a, const Length& b, float t, const MixContext& c) {
     auto parts = [&](const Length& l, float& pct, float& px) {
@@ -929,7 +923,7 @@ std::string length_text(const Length& l, float font) { return computed_length_te
 // Joins two values of a property that is kept as text, if both are colors, numbers or lengths
 template <typename F>
 bool join_items(std::string_view a, std::string_view b, const MixContext& c, std::string& out, F&& join) {
-    Color x, y;
+    CssColor x, y;
     if (parse_css_color_with_current(a, Color::black(), x) && parse_css_color_with_current(b, Color::black(), y)) {
         out = css_color_text(join(x, y));
         return true;
@@ -1052,12 +1046,7 @@ T add(const T&, const T& b, bool, const MixContext&) { return b; }
 float add(const float& a, const float& b, bool, const MixContext&) { return a + b; }
 int add(const int& a, const int& b, bool, const MixContext&) { return a + b; }
 
-Color add(const Color& a, const Color& b, bool, const MixContext&) {
-    const float alpha = std::min(255.0f, static_cast<float>(a.a + b.a));
-    if (alpha <= 0.0f) return Color::clear();
-    const auto channel = [&](int x, int y) { return static_cast<uint8_t>(std::clamp(std::lround(static_cast<float>(x * a.a + y * b.a) / alpha), 0l, 255l)); };
-    return {channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), static_cast<uint8_t>(alpha)};
-}
+CssColor add(const CssColor& a, const CssColor& b, bool, const MixContext&) { return add_css_colors(a, b); }
 
 Length add(const Length& a, const Length& b, bool, const MixContext& c) {
     bool none = false;

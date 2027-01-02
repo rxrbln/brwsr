@@ -341,8 +341,8 @@ void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float
 
     constexpr float kBar = 6.0f;
     constexpr float kPad = 2.0f;
-    const Color track_col = st.scrollbar_colors ? st.scrollbar_colors->track : Color::rgba(15, 23, 42, 24);
-    const Color thumb_col = st.scrollbar_colors ? st.scrollbar_colors->thumb : Color::rgba(71, 85, 105, 136);
+    const Color track_col = st.scrollbar_colors ? Color(st.scrollbar_colors->track) : Color::rgba(15, 23, 42, 24);
+    const Color thumb_col = st.scrollbar_colors ? Color(st.scrollbar_colors->thumb) : Color::rgba(71, 85, 105, 136);
 
     if (show_v) {
         const float track_h = std::max(8.0f, client_h - kPad * 2.0f - (show_h ? (kBar + kPad) : 0.0f));
@@ -1732,7 +1732,7 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     else
         for (const auto& ch : root->children)
             if (ch->node && ch->node->tag == "body") { if (has_background(ch->style)) canvas_background = ch.get(); break; }
-    Color clear = canvas_background ? canvas_background->style->background : Color::clear();
+    Color clear = canvas_background ? Color(canvas_background->style->background) : Color::clear();
     if (!transparent_canvas) {
         if (clear.transparent()) {
             clear = canvas_color(root->style->dark);

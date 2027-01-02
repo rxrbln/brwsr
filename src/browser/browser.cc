@@ -7153,12 +7153,12 @@ void Page::recompute_styles() {
 }
 
 // Sets a color that is not the computed one, also where the previous one was inherited, and lists the elements
-void Page::set_animated_color(const Node* n, Color color, Recolored& changed, StyleMap& styles) {
+void Page::set_animated_color(const Node* n, const CssColor& color, Recolored& changed, StyleMap& styles) {
     const auto it = styles.find(n);
-    if (it == styles.end() || color_eq(it->second.color, color)) return;
-    const Color before = it->second.color;
+    if (it == styles.end() || it->second.color == color) return;
+    const CssColor before = it->second.color;
     auto set_pseudo = [&](const Node* of, size_t part, std::shared_ptr<ComputedStyle>& ps) {
-        if (!ps || is_in_transition(of, part, "color") || !color_eq(ps->color, before)) return;
+        if (!ps || is_in_transition(of, part, "color") || !(ps->color == before)) return;
         if (ps.use_count() > 1) ps = std::make_shared<ComputedStyle>(*ps);
         ps->color = color;
     };
@@ -7167,11 +7167,11 @@ void Page::set_animated_color(const Node* n, Color color, Recolored& changed, St
         const Node* cur = todo.back();
         todo.pop_back();
         const auto cit = styles.find(cur);
-        if (cit == styles.end() || !color_eq(cit->second.color, before)) continue;
+        if (cit == styles.end() || !(cit->second.color == before)) continue;
         if (cur != n)
             if (is_in_transition(cur, kElement, "color")) continue;
         if (const auto an = cur != n ? _animations.find(cur) : _animations.end(); an != _animations.end())
-            if (AnimatedPart* own = an->second.parts[0].get(); own && color_eq(own->base.color, before)) own->base.color = color;
+            if (AnimatedPart* own = an->second.parts[0].get(); own && own->base.color == before) own->base.color = color;
         ComputedStyle& st = styles.edit(cur);
         st.color = color;
         set_pseudo(cur, kBefore, st.before_style);
@@ -7195,13 +7195,13 @@ bool Page::recolor_boxes(const Recolored& changed) {
     while (!todo.empty()) {
         LayoutBox* box = todo.back();
         todo.pop_back();
-        auto move = [&changed](const Node* n, Color& c) {
+        auto move = [&changed](const Node* n, auto& c) { // also for the colors of the text, which are only drawn
             if (n && n->is_text()) n = n->parent;
-            if (const auto it = changed.find(n); it != changed.end() && color_eq(c, it->second.first)) c = it->second.second;
+            if (const auto it = changed.find(n); it != changed.end() && c == it->second.first) c = it->second.second;
         };
-        Color own = box->style->color;
+        CssColor own = box->style->color;
         move(box->node, own);
-        if (!color_eq(own, box->style->color)) box->style.edit().color = own;
+        if (!(own == box->style->color)) box->style.edit().color = own;
         for (InlineRun& run : box->inline_runs) {
             move(run.node, run.color);
             move(run.lines.under_from, run.lines.under_color);
@@ -9547,7 +9547,7 @@ bool Page::compute_contenteditable_caret(Rect& out_rect, Color& out_color) const
     if (!fn || !node_contains(host, fn)) return false;
 
     const LayoutBox* host_box = _layout->find_box(host);
-    out_color = host_box ? host_box->style->color : Color::rgb(15, 23, 42);
+    out_color = host_box ? Color(host_box->style->color) : Color::rgb(15, 23, 42);
     if (out_color.transparent()) out_color = Color::rgb(15, 23, 42);
 
     std::vector<MappedTextRun> runs;

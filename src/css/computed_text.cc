@@ -104,7 +104,8 @@ std::string gradient_of(const CssGradient& g, float font) {
         if (g.center_x != Length::pct(50.0f) || g.center_y != Length::pct(50.0f)) word("at " + length(g.center_x, font) + " " + length(g.center_y, font));
     }
     static constexpr const char* kHues[] = {"", " longer hue", " increasing hue", " decreasing hue"};
-    if (g.space != color_detail::Space::Srgb) word(std::string("in ") + color_detail::space_name(g.space) + kHues[static_cast<size_t>(g.hue)]);
+    const bool modern = std::any_of(g.stops.begin(), g.stops.end(), [](const CssGradient::Stop& s) { return s.color.exact() != nullptr; });
+    if (g.space != (modern ? color_detail::Space::Oklab : color_detail::Space::Srgb)) word(std::string("in ") + color_detail::space_name(g.space) + kHues[static_cast<size_t>(g.hue)]);
     if (!line.empty()) line += ", ";
     return out + line + list(g.stops, ", ", [&](const CssGradient::Stop& s) {
         const std::string at = s.at.is_auto() ? "" : length(s.at, font);
@@ -249,7 +250,7 @@ std::string border_image(const BorderImage& b, std::string_view name, float font
     return image(b.source, font, absolute) + " " + slice + " / " + sides(b.width) + " / " + sides(b.outset) + " " + repeat();
 }
 
-std::string filter(const FilterOp& op, Color current) {
+std::string filter(const FilterOp& op, const CssColor& current) {
     if (op.kind == FilterOp::Kind::Url) return "url(" + css_string_text(op.url) + ")";
     static constexpr const char* kNames[] = {"blur", "brightness", "contrast", "grayscale", "hue-rotate", "invert", "opacity", "saturate", "sepia", "drop-shadow"};
     const std::string name = std::string(kNames[static_cast<size_t>(op.kind)]) + "(";
@@ -509,7 +510,23 @@ std::string unzoomed_text(std::string_view text, float zoom) {
     return out;
 }
 
-std::string css_color_text(Color c) {
+std::string css_color_text(const CssColor& c) {
+    if (const color_detail::Tone* const t = c.exact()) {
+        using color_detail::Space;
+        const auto part = [&](int i, double v) { // at most six digits, without an exponent
+            if (t->none & (1u << i)) return std::string("none");
+            if (std::fabs(v) < 5e-7) return std::string("0");
+            char buf[40];
+            std::snprintf(buf, sizeof buf, std::fabs(v) < 1e-4 ? "%.6f" : "%.6g", v);
+            std::string s = buf;
+            if (std::fabs(v) < 1e-4) s.erase(s.find_last_not_of('0') + 1);
+            return s;
+        };
+        const bool own = t->space == Space::Lab || t->space == Space::Lch || t->space == Space::Oklab || t->space == Space::Oklch;
+        std::string out = own ? std::string(color_detail::space_name(t->space)) + "(" : std::string("color(") + color_detail::space_name(t->space) + " ";
+        out += part(0, t->v[0]) + " " + part(1, t->v[1]) + " " + part(2, t->v[2]);
+        return out + (t->alpha < 1.0 || (t->none & 8u) ? " / " + part(3, t->alpha) + ")" : ")");
+    }
     std::string out = (c.a == 255 ? "rgb(" : "rgba(") + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b);
     if (c.a == 255) return out + ")";
     // CSS Color 4 15.2: two decimals if they stand for the same byte

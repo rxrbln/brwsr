@@ -648,7 +648,7 @@ private:
     StyleScope style_scope(const Document* doc);
     void restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bool fresh = false);
     using OldStyles = std::unordered_map<const Node*, ComputedStyle>;
-    using Recolored = std::unordered_map<const Node*, std::pair<Color, Color>>; // from, to
+    using Recolored = std::unordered_map<const Node*, std::pair<CssColor, CssColor>>; // from, to
     // After a restyle: starts and ends animations and transitions; true if children got other values from them
     bool settle_animations(const StyleScope& at, const OldStyles& before, OldStyles& shown_before, std::vector<Restyled>& roots, bool all, Recolored& recolored);
     // Lays out; what is in query containers gets the styles for their new sizes (CSS Containment 3)
@@ -661,7 +661,7 @@ private:
     bool can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                          std::vector<const Node*>& repaint) const;
     bool repaint_in_place(const std::vector<const Node*>& nodes);
-    void set_animated_color(const Node* n, Color color, Recolored& changed, StyleMap& styles);
+    void set_animated_color(const Node* n, const CssColor& color, Recolored& changed, StyleMap& styles);
     bool recolor_boxes(const Recolored& changed);
     bool show_insets(const Node* n, const ComputedStyle& st, std::vector<BoxMove>& moves) const;
     void note_difference(const LayoutBox& whole, const LayoutBox& kept);

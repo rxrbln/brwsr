@@ -20,14 +20,6 @@ namespace {
 constexpr double kDegree = 3.14159265358979323846 / 180.0;
 using Triple = std::array<double, 3>;
 
-// A color with the numbers of its space: RGB from 0 to 1, angles in degrees, the others as they are written
-struct Tone {
-    Space space = Space::Srgb;
-    Triple v{};
-    double alpha = 1.0;
-    uint8_t none = 0; // a bit for each part that is missing, the fourth for alpha
-};
-
 struct Matrix {
     double m[9];
 
@@ -239,13 +231,17 @@ Color to_color(const Tone& t) {
     return {byte(v[0]), byte(v[1]), byte(v[2]), byte(t.alpha)};
 }
 
-Tone to_tone(Color c) { return {Space::Srgb, {c.r / 255.0, c.g / 255.0, c.b / 255.0}, c.a / 255.0, 0}; }
+Tone to_tone(Color c) { return {Space::Srgb, {c.r / 255.0, c.g / 255.0, c.b / 255.0}, c.a / 255.0, 0, true}; }
+
+// From 0 to 360 degrees
+double turn(double h) {
+    h = std::fmod(h, 360.0);
+    return h < 0.0 ? h + 360.0 : h;
+}
 
 double mix_hues(double h1, double h2, double w1, double w2, HueMethod method) {
-    h1 = std::fmod(h1, 360.0);
-    h2 = std::fmod(h2, 360.0);
-    if (h1 < 0.0) h1 += 360.0;
-    if (h2 < 0.0) h2 += 360.0;
+    h1 = turn(h1);
+    h2 = turn(h2);
     const double d = h2 - h1;
     switch (method) {
     case HueMethod::Shorter: (d > 180.0 ? h1 : h2) += std::fabs(d) > 180.0 ? 360.0 : 0.0; break;
@@ -253,7 +249,7 @@ double mix_hues(double h1, double h2, double w1, double w2, HueMethod method) {
     case HueMethod::Increasing: if (d < 0.0) h2 += 360.0; break;
     case HueMethod::Decreasing: if (d > 0.0) h1 += 360.0; break;
     }
-    return std::fmod(w1 * h1 + w2 * h2, 360.0);
+    return turn(w1 * h1 + w2 * h2);
 }
 
 Tone mix(Space space, HueMethod method, const Tone& c1, const Tone& c2, double w1, double w2) {
@@ -321,14 +317,14 @@ bool g_dark = false;
 
 class Parser {
 public:
-    explicit Parser(const Color* current) : _current(current) {}
+    explicit Parser(const CssColor* current) : _current(current) {}
 
     bool color(std::string_view text, Tone& out) {
         const std::string_view s = trim_view(text);
         if (s.empty() || _depth > 8) return false;
         if (s[0] == '#') return hex(s.substr(1), out);
         if (s.back() != ')') {
-            if (_current && ascii_ieq(s, "currentcolor")) { out = to_tone(*_current); return true; }
+            if (_current && ascii_ieq(s, "currentcolor")) { out = _current->tone(); return true; }
             return named(s, out);
         }
         const size_t open = s.find('(');
@@ -496,7 +492,7 @@ private:
             for (int i = 0; i < 3; ++i) keys[i] = {form.keys[i], origin.none & (1u << i) ? 0.0 : origin.v[i] / form.number};
             keys[3] = {"alpha", origin.none & 8u ? 0.0 : origin.alpha};
         }
-        out = {form.space, {}, relative ? origin.alpha : 1.0, 0};
+        out = {form.space, {}, relative ? origin.alpha : 1.0, 0, form.legacy && !relative};
         CssNumber::Type first = CssNumber::Type::Number;
         for (size_t i = 0; i < toks.size(); ++i) {
             if (ascii_ieq(toks[i], "none")) {
@@ -519,10 +515,12 @@ private:
         if (!is_color && (form.space == Space::Lab || form.space == Space::Lch)) out.v[0] = std::clamp(out.v[0], 0.0, 100.0);
         if (!is_color && (form.space == Space::Oklab || form.space == Space::Oklch)) out.v[0] = std::clamp(out.v[0], 0.0, 1.0);
         if (form.space == Space::Lch || form.space == Space::Oklch) out.v[1] = std::max(out.v[1], 0.0);
-        if (form.legacy && !relative) {
+        if (const int hue = hue_index(form.space); hue >= 0) out.v[hue] = turn(out.v[hue]);
+        if (out.legacy) {
             if (form.space != Space::Srgb) for (int i = 1; i < 3; ++i) out.v[i] = std::max(out.v[i], 0.0);
             if (form.space == Space::Hsl) for (int i = 1; i < 3; ++i) out.v[i] = std::min(out.v[i], 100.0);
             if (!out.none) out = to_tone(to_color(out));
+            else if (form.space == Space::Srgb) for (double& v : out.v) v = byte(v) / 255.0;
         }
         return true;
     }
@@ -561,7 +559,7 @@ private:
         return true;
     }
 
-    const Color* _current;
+    const CssColor* _current;
     int _depth = 0;
 };
 
@@ -587,29 +585,70 @@ bool parse_hue_method(std::string_view s, HueMethod& out) {
     return false;
 }
 
-Color mix_colors(Space space, HueMethod method, Color c1, Color c2, float w1, float w2) {
-    return to_color(mix(space, method, to_tone(c1), to_tone(c2), w1, w2));
+Color mix_colors(Space space, HueMethod method, const CssColor& c1, const CssColor& c2, float w1, float w2) {
+    return to_color(mix(space, method, c1.tone(), c2.tone(), w1, w2));
 }
 
 } // namespace color_detail
+
+CssColor::CssColor(const color_detail::Tone& t) : Color(color_detail::to_color(t)) {
+    using color_detail::Space;
+    if (!t.legacy) _exact = new Shared{t.space == Space::Hsl || t.space == Space::Hwb ? color_detail::convert(t, Space::Srgb) : t};
+}
+
+color_detail::Tone CssColor::tone() const { return _exact ? _exact->tone : color_detail::to_tone(*this); }
+
+CssColor mix_css_colors(const CssColor& a, const CssColor& b, float t) {
+    using namespace color_detail;
+    if (a.exact() || b.exact()) {
+        Tone out = mix(Space::Oklab, HueMethod::Shorter, a.tone(), b.tone(), 1.0 - t, t);
+        if (out.alpha <= 0.0) out.v = {};
+        else if (out.alpha > 1.0) for (double& v : out.v) v *= out.alpha; // easing may leave the range
+        out.alpha = std::clamp(out.alpha, 0.0, 1.0);
+        return CssColor(out);
+    }
+    const auto round = [](float v) { return static_cast<uint8_t>(std::clamp(std::lround(v), 0l, 255l)); };
+    const float from = a.a, to = b.a, alpha = from + (to - from) * t;
+    if (alpha <= 0.0f) return Color::clear();
+    const auto channel = [&](uint8_t x, uint8_t y) { return round((x * from * (1.0f - t) + y * to * t) / alpha); }; // premultiplied
+    return Color{channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), round(alpha)};
+}
+
+CssColor add_css_colors(const CssColor& a, const CssColor& b) {
+    using namespace color_detail;
+    if (a.exact() || b.exact()) {
+        const Tone p = convert(a.tone(), Space::Oklab), q = convert(b.tone(), Space::Oklab);
+        Tone out{Space::Oklab, {}, std::min(1.0, p.alpha + q.alpha), static_cast<uint8_t>(p.none & q.none), false};
+        for (size_t i = 0; i < 3 && out.alpha > 0.0; ++i) out.v[i] = (p.v[i] * p.alpha + q.v[i] * q.alpha) / out.alpha;
+        return CssColor(out);
+    }
+    const float alpha = std::min(255.0f, static_cast<float>(a.a + b.a));
+    if (alpha <= 0.0f) return Color::clear();
+    const auto channel = [&](int x, int y) { return static_cast<uint8_t>(std::clamp(std::lround(static_cast<float>(x * a.a + y * b.a) / alpha), 0l, 255l)); };
+    return Color{channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), static_cast<uint8_t>(alpha)};
+}
 
 DarkScheme::DarkScheme(bool dark) : _outer(std::exchange(color_detail::g_dark, dark)) {}
 DarkScheme::~DarkScheme() { color_detail::g_dark = _outer; }
 
 Color canvas_color(bool dark) { return dark ? Color::rgb(18, 18, 18) : Color::white(); }
 
-bool parse_css_color(std::string_view text, Color& out) {
+namespace {
+
+template <typename C>
+bool parse_color(std::string_view text, const CssColor* current, C& out) {
     color_detail::Tone t;
-    if (!color_detail::Parser(nullptr).color(text, t)) return false;
-    out = color_detail::to_color(t);
+    if (!color_detail::Parser(current).color(text, t)) return false;
+    if constexpr (std::is_same_v<C, Color>) out = color_detail::to_color(t);
+    else out = CssColor(t);
     return true;
 }
 
-bool parse_css_color_with_current(std::string_view text, Color current_color, Color& out) {
-    color_detail::Tone t;
-    if (!color_detail::Parser(&current_color).color(text, t)) return false;
-    out = color_detail::to_color(t);
-    return true;
-}
+} // namespace
+
+bool parse_css_color(std::string_view text, Color& out) { return parse_color(text, nullptr, out); }
+bool parse_css_color(std::string_view text, CssColor& out) { return parse_color(text, nullptr, out); }
+bool parse_css_color_with_current(std::string_view text, const CssColor& current_color, Color& out) { return parse_color(text, &current_color, out); }
+bool parse_css_color_with_current(std::string_view text, const CssColor& current_color, CssColor& out) { return parse_color(text, &current_color, out); }
 
 } // namespace brwsr

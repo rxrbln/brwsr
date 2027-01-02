@@ -379,7 +379,7 @@ void parse_edges(std::string_view val, Edges& e, float font_px, float root_px, f
     else if (cnt == 4) { e.top = v[0]; e.right = v[1]; e.bottom = v[2]; e.left = v[3]; }
 }
 
-bool parse_color_or_current(std::string_view tok, Color current_color, Color& out) {
+bool parse_color_or_current(std::string_view tok, const CssColor& current_color, CssColor& out) {
     return parse_css_color_with_current(tok, current_color, out);
 }
 
@@ -460,7 +460,7 @@ std::string url_argument(std::string_view in) {
 }
 
 // Parses `none` or a list of filter functions. Returns false for invalid or unsupported values.
-bool parse_filter_list(std::string_view val, FilterList& out, Color current_color,
+bool parse_filter_list(std::string_view val, FilterList& out, const CssColor& current_color,
                        float font_px, float root_px, float vw, float vh) {
     val = trim_view(val);
     if (ascii_ieq(val, "none")) return true;
@@ -542,7 +542,7 @@ bool is_fixed_size(const Length& l) { return !l.is_auto() && !l.is_intrinsic() &
 constexpr float kMediumLine = 3.0f;
 struct LineParts {
     float width = kMediumLine;
-    Color color;
+    CssColor color;
     BorderStyle style = BorderStyle::None;
     bool has_width = false, has_color = false, has_style = false;
 };
@@ -558,8 +558,8 @@ bool parse_line_style(std::string_view t, BorderStyle& out, bool outline = false
 }
 
 // Nothing for currentcolor, which stays the color of each element that inherits it
-bool parse_ink_color(std::string_view val, std::optional<Color>& out) {
-    Color c;
+bool parse_ink_color(std::string_view val, std::optional<CssColor>& out) {
+    CssColor c;
     if (!parse_color_or_current(val, Color::black(), c)) return false;
     if (ascii_ieq(val, "currentcolor")) out.reset();
     else out = c;
@@ -577,7 +577,7 @@ bool parse_line_width(std::string_view t, float& out, float font_px, float root_
     return true;
 }
 
-bool parse_line(std::string_view val, LineParts& out, float font_px, float root_px, float vw, float vh, Color current_color, bool outline = false) {
+bool parse_line(std::string_view val, LineParts& out, float font_px, float root_px, float vw, float vh, const CssColor& current_color, bool outline = false) {
     const auto toks = split_css_tokens(val);
     if (toks.empty() || toks.size() > 3) return false;
     for (std::string_view t : toks) {
@@ -1186,7 +1186,7 @@ struct CounterSave {
 };
 
 struct ValueContext {
-    Color color;
+    CssColor color;
     float font, root_font, vw, vh;
 };
 
@@ -1537,7 +1537,7 @@ void erase_custom_prop(ComputedStyle& st, std::string_view prop) {
 
 using RegisteredPropMap = std::unordered_map<std::string, PropertyRule, StringViewHash, StringViewEq>;
 
-bool validate_property_syntax_atom(std::string_view syn, std::string_view val, Color current_color,
+bool validate_property_syntax_atom(std::string_view syn, std::string_view val, const CssColor& current_color,
                                    float fp, float root_font, float vw, float vh) {
     syn = trim_view(syn);
     val = trim_view(val);
@@ -1555,7 +1555,7 @@ bool validate_property_syntax_atom(std::string_view syn, std::string_view val, C
         return std::all_of(items.begin(), items.end(), fits);
     }
     if (ascii_ieq(syn, "<color>")) {
-        Color c;
+        CssColor c;
         return parse_color_or_current(val, current_color, c);
     }
     if (ascii_ieq(syn, "<length>")) {
@@ -1625,7 +1625,7 @@ bool is_property_syntax(std::string_view syntax) {
     return true;
 }
 
-bool validate_property_syntax(std::string_view syntax, std::string_view val, Color current_color,
+bool validate_property_syntax(std::string_view syntax, std::string_view val, const CssColor& current_color,
                               float fp, float root_font, float vw, float vh) {
     syntax = trim_view(syntax);
     if (syntax == "*") return true;
@@ -1641,7 +1641,7 @@ bool validate_property_syntax(std::string_view syntax, std::string_view val, Col
 }
 
 // What a value computes to for its syntax: lengths in px, colors as rgb(); other values stay as they are
-std::string computed_by_syntax(std::string_view syntax, std::string_view val, Color current, float fp, float root_font, float vw, float vh) {
+std::string computed_by_syntax(std::string_view syntax, std::string_view val, const CssColor& current, float fp, float root_font, float vw, float vh) {
     for (size_t pos = 0; pos <= syntax.size();) {
         const size_t bar = std::min(syntax.find('|', pos), syntax.size());
         const std::string_view one = trim_view(syntax.substr(pos, bar - pos));
@@ -1653,7 +1653,7 @@ std::string computed_by_syntax(std::string_view syntax, std::string_view val, Co
         const auto add = [&](std::string_view item) {
             item = trim_view(item);
             if (!out.empty()) out += sep == ',' ? ", " : " ";
-            Color c;
+            CssColor c;
             Length l;
             if (color && !ascii_ieq(item, "currentcolor") && parse_color_or_current(item, current, c)) out += css_color_text(c);
             else if (length && parse_length(item, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Percent && l.calc_pct == 0.0f && !l.math) out += css_px_text(l.resolve(0.0f, fp, root_font, vw, vh));
@@ -1956,7 +1956,7 @@ bool split_decoration(std::string_view val, DecorationParts& out) {
     const auto tokens = split_css_tokens(val);
     for (const std::string_view tok : tokens) {
         TextLineStyle style;
-        Color c;
+        CssColor c;
         Length l;
         const bool ok = out.words.take(tok) ? true
                       : line_style_of(tok, style) ? once(out.style, tok)
@@ -2694,7 +2694,7 @@ bool parse_gradient(std::string_view s, const ValueContext& cx, CssGradient& out
     const std::vector<std::string_view> args = split_top_level(s.substr(open + 1, s.size() - open - 2), ',');
     size_t first = 0;
     bool in_space = false;
-    Color c;
+    CssColor c;
     // Old gradients have the position and the size of a circle in two arguments
     while (first < args.size() && first < (prefixed && g.type == Type::Radial ? 2u : 1u)) {
         const SmallTokens<8> toks = split_css_tokens(args[first]);
@@ -2714,7 +2714,7 @@ bool parse_gradient(std::string_view s, const ValueContext& cx, CssGradient& out
             float rad = 0.0f;
             if (!has_color && parse_color_or_current(t, cx.color, c)) {
                 has_color = true;
-                for (std::string_view fn : {"oklab(", "oklch(", "lab(", "lch(", "color(", "color-mix("}) modern |= ascii_ieq(t.substr(0, fn.size()), fn);
+                modern |= c.exact() != nullptr;
             } else if (g.type == Type::Conic && parse_css_angle(t, rad)) {
                 at.push_back(Length::pct(rad * (50.0f / 3.14159265358979323846f)));
             } else if (parse_length(t, l, cx.font, cx.root_font, cx.vw, cx.vh) && !l.is_auto() && !l.is_intrinsic()) {
@@ -2853,7 +2853,7 @@ constexpr std::pair<std::string_view, FillAttachment> kFillAttachments[] = {{"sc
 constexpr std::pair<std::string_view, MaskMode> kMaskModes[] = {{"alpha", MaskMode::Alpha}, {"luminance", MaskMode::Luminance}, {"match-source", MaskMode::MatchSource}};
 
 struct LayerColor {
-    Color value = Color::clear();
+    CssColor value = Color::clear();
     bool set = false;
 };
 
@@ -2882,7 +2882,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
                 continue;
             }
             in_size = false;
-            Color c;
+            CssColor c;
             if (parse_keyword(t, kFillBoxes, fb) && (!color || fb < FillBox::Fill)) boxes.push_back(fb); // those of SVG are for masks
             else if (color && ascii_ieq(t, "text")) boxes.push_back(FillBox::Text);
             else if (color && parse_keyword(t, kFillAttachments, attachment)) continue;
@@ -4425,7 +4425,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::BorderRightColor:
     case PropId::BorderBottomColor:
     case PropId::BorderLeftColor:
-        set_border_sides<Color>(pid, val, [&](std::string_view t, Color& out) { return parse_color_or_current(t, st.color, out); }, [&](size_t i, Color v) {
+        set_border_sides<CssColor>(pid, val, [&](std::string_view t, CssColor& out) { return parse_color_or_current(t, st.color, out); }, [&](size_t i, CssColor v) {
             st.*kBorderSides[i].color = v;
             st.border_color_unset = static_cast<uint8_t>(st.border_color_unset & ~(1u << i));
         });
@@ -4487,14 +4487,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (!(system && rest.empty()) && !parse_line(system ? std::string_view(rest) : val, line, fp, root_font, vw, vh, st.color, true)) break;
         st.outline_width = line.width;
         st.outline_style = line.style;
-        st.outline_color = system ? kFocusRing : line.color;
+        st.outline_color = system ? CssColor(kFocusRing) : line.color;
         st.border_color_unset = static_cast<uint8_t>((st.border_color_unset & ~kOutlineColorUnset) | (system || line.has_color ? 0 : kOutlineColorUnset));
         break;
     }
     case PropId::OutlineWidth: parse_line_width(val, st.outline_width, fp, root_font, vw, vh); break;
     case PropId::OutlineStyle: parse_line_style(val, st.outline_style, true); break;
     case PropId::OutlineColor: {
-        Color c;
+        CssColor c;
         if (!parse_color_or_current(val, st.color, c)) break;
         st.outline_color = c;
         st.border_color_unset = static_cast<uint8_t>(st.border_color_unset & ~kOutlineColorUnset);
@@ -4630,14 +4630,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::WebkitTextFillColor: {
-        if (std::optional<Color> c; parse_ink_color(val, c)) set_ink(st, [&](TextInk& ink) { ink.fill = c; });
+        if (std::optional<CssColor> c; parse_ink_color(val, c)) set_ink(st, [&](TextInk& ink) { ink.fill = c; });
         break;
     }
     case PropId::WebkitTextStroke:
     case PropId::WebkitTextStrokeWidth:
     case PropId::WebkitTextStrokeColor: {
         float width = 0.0f;
-        std::optional<Color> color;
+        std::optional<CssColor> color;
         bool has_width = false, has_color = false;
         for (std::string_view tok : split_css_tokens(val)) {
             if (!has_width && pid != PropId::WebkitTextStrokeColor && parse_line_width(tok, width, fp, root_font, vw, vh)) has_width = true;
@@ -4677,7 +4677,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::Background: {
         FillStyle b;
         if (st.bg.p) b.blends = st.bg.p->blends; // is no part of the shorthand
-        Color c;
+        CssColor c;
         if (parse_color_or_current(val, st.color, c)) {
             st.background = c;
             st.bg.p = b.blends.empty() ? nullptr : std::make_shared<const FillStyle>(std::move(b));
@@ -4698,7 +4698,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::BackgroundColor: {
-        Color c;
+        CssColor c;
         if (parse_color_or_current(val, st.color, c)) st.background = c;
         break;
     }
@@ -4708,17 +4708,17 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::Color: {
         // CSS Color 4 §4.4: `currentColor` on `color` itself computes to the parent's color (`inherit`).
-        const Color inh_color = parent ? parent->color : ComputedStyle{}.color;
+        const CssColor inh_color = parent ? parent->color : ComputedStyle{}.color;
         if (ascii_ieq(val, "currentcolor")) {
             st.color = inh_color;
         } else {
-            Color c;
+            CssColor c;
             if (parse_color_or_current(val, inh_color, c)) st.color = c;
         }
         break;
     }
     case PropId::Fill: {
-        Color c;
+        CssColor c;
         const bool current = ascii_ieq(val, "currentColor"), none = ascii_ieq(val, "none");
         std::string paint;
         if (ascii_istarts_with(val, "url(") && parse_svg_property("stroke", val, st.font_size, root_font, vw, vh, paint)) {
@@ -4726,7 +4726,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             break;
         }
         if (!current && !none && !parse_color_or_current(val, st.color, c)) break;
-        st.svg_fill = none ? Color::clear() : c;
+        st.svg_fill = none ? CssColor(Color::clear()) : c;
         st.svg_fill_current = current;
         st.svg.set("fill", nullptr);
         break;
@@ -5027,7 +5027,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::TextDecorationStyle: line_style_of(val, st.decoration_style); break;
     case PropId::TextDecorationSkipInk: st.skip_ink = !ascii_ieq(val, "none"); break;
     case PropId::TextDecorationColor: {
-        Color c;
+        CssColor c;
         const bool current = ascii_ieq(val, "currentcolor");
         if (!current && !parse_color_or_current(val, st.color, c)) return;
         st.decoration_color_set = !current;
@@ -5231,7 +5231,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.column_rule_color = Color::clear();
             st.column_rule_color_set = false;
         } else {
-            Color c;
+            CssColor c;
             if (parse_color_or_current(val, st.color, c)) {
                 st.column_rule_color = c;
                 st.column_rule_color_set = true;
@@ -6377,10 +6377,10 @@ void scale_lengths(ComputedStyle& st, float by) {
     for (float* f : {&st.underline_offset, &st.decoration_thickness}) if (*f != TextLines::kAuto) *f *= by;
     for (BoxShadow& s : st.shadows) for (float* f : {&s.offset_x, &s.offset_y, &s.blur, &s.spread}) *f *= by;
     if (st.text_ink) {
-        TextInk ink = *st.text_ink;
-        ink.stroke *= by;
-        for (TextInk::Shadow& s : ink.shadows) for (float* f : {&s.x, &s.y, &s.blur}) *f *= by;
-        st.text_ink = std::make_shared<const TextInk>(std::move(ink));
+        auto ink = std::make_shared<TextInk>(*st.text_ink);
+        ink->stroke *= by;
+        for (TextInk::Shadow& s : ink->shadows) for (float* f : {&s.x, &s.y, &s.blur}) *f *= by;
+        st.text_ink = std::move(ink);
     }
 }
 
@@ -6840,13 +6840,13 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         auto parse_html_color_hint = [&](std::string_view raw, Color& out) -> bool {
             raw = trim_view(raw);
             if (raw.empty()) return false;
-            if (parse_color_or_current(raw, st.color, out)) return true;
+            if (parse_css_color_with_current(raw, st.color, out)) return true;
             if ((raw.size() == 6 || raw.size() == 3) && raw[0] != '#') {
                 std::string prefixed;
                 prefixed.reserve(raw.size() + 1);
                 prefixed.push_back('#');
                 prefixed.append(raw);
-                return parse_color_or_current(prefixed, st.color, out);
+                return parse_css_color_with_current(prefixed, st.color, out);
             }
             return false;
         };
@@ -6862,11 +6862,11 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
             }
             if (node->has_attr("color")) {
-                Color c;
+                CssColor c;
                 if (parse_html_color_hint(node->attr("color"), c)) st.color = c;
             }
         } else if (node->tag == "body" && hints && node->has_attr("text")) {
-            Color c;
+            CssColor c;
             if (parse_html_color_hint(node->attr("text"), c)) st.color = c;
         }
         for (const auto& m : matched) {
@@ -6952,14 +6952,14 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             auto parse_html_color = [&](std::string_view raw, Color& out) -> bool {
                 raw = trim_view(raw);
                 if (raw.empty()) return false;
-                if (parse_color_or_current(raw, st.color, out)) return true;
+                if (parse_css_color_with_current(raw, st.color, out)) return true;
                 // HTML5 §2.4.6 legacy hex color without leading '#' (e.g. bgcolor="FFFFFF")
                 if ((raw.size() == 6 || raw.size() == 3) && raw[0] != '#') {
                     std::string prefixed;
                     prefixed.reserve(raw.size() + 1);
                     prefixed.push_back('#');
                     prefixed.append(raw);
-                    return parse_color_or_current(prefixed, st.color, out);
+                    return parse_css_color_with_current(prefixed, st.color, out);
                 }
                 return false;
             };
@@ -6973,7 +6973,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             };
             if ((tag == "body" || tag == "table" || tag == "tr" || tag == "td" || tag == "th" ||
                  tag == "thead" || tag == "tbody" || tag == "tfoot") && node->has_attr("bgcolor")) {
-                Color c;
+                CssColor c;
                 if (parse_html_color(node->attr("bgcolor"), c)) st.background = c;
             }
             if (tag == "body") {

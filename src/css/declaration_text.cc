@@ -245,42 +245,6 @@ bool zero_is_length(PropId id) {
     }
 }
 
-// CSS Color 4, 15: percentages and calculations in lab(), oklch(), color() and the like are numbers, angles are in degrees
-std::string color_function_text(std::string_view name, std::string_view args) {
-    struct Space { std::string_view name; double per_cent[3]; double light; };
-    static constexpr Space kSpaces[] = {{"color", {0.01, 0.01, 0.01}, 0.0}, {"lab", {1.0, 1.25, 1.25}, 100.0}, {"lch", {1.0, 1.5, 0.0}, 100.0}, {"oklab", {0.01, 0.004, 0.004}, 1.0}, {"oklch", {0.01, 0.004, 0.0}, 1.0}};
-    const auto* const space = std::find_if(std::begin(kSpaces), std::end(kSpaces), [&](const Space& s) { return ascii_ieq(s.name, name); });
-    if (space == std::end(kSpaces)) return {};
-    const auto halves = split_items(args, '/');
-    if (halves.empty() || halves.size() > 2) return {};
-    std::vector<std::string_view> words = split_items(halves[0], ' ');
-    std::string out = std::string(space->name) + '(';
-    if (space->name == "color" && !words.empty()) {
-        out += ascii_lower(words[0]) + ' ';
-        words.erase(words.begin());
-    }
-    if (words.size() != 3) return {};
-    const auto number = [](std::string_view w, double per_cent, bool hue, double& v) {
-        CssNumber n;
-        if (!parse_css_number(w, n) || n.type == CssNumber::Type::Time || (n.type == CssNumber::Type::Angle && !hue) || (n.type == CssNumber::Type::Percent && hue)) return false;
-        v = n.type == CssNumber::Type::Percent ? n.value * per_cent : n.value;
-        return true;
-    };
-    for (size_t i = 0; i < 3; ++i) {
-        double v = 0.0;
-        if (i) out += ' ';
-        if (ascii_ieq(words[i], "none")) out += "none";
-        else if (!number(words[i], space->per_cent[i], i == 2 && space->per_cent[2] == 0.0, v)) return {};
-        else out += number_text(static_cast<float>(i == 0 && space->light > 0.0 ? std::clamp(v, 0.0, space->light) : i == 1 && space->per_cent[2] == 0.0 ? std::max(v, 0.0) : v));
-    }
-    if (double alpha = 0.0; halves.size() == 2) {
-        if (ascii_ieq(halves[1], "none")) out += " / none";
-        else if (!number(halves[1], 0.01, false, alpha)) return {};
-        else if (alpha < 1.0) out += " / " + number_text(static_cast<float>(std::max(alpha, 0.0)));
-    }
-    return out + ')';
-}
-
 // A shadow has its color first and `inset` last
 std::string shadow_text(std::string_view shadow) {
     std::string color, lengths, inset;
@@ -477,7 +441,7 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
             if (end < val.size() && val[end] == '(') {
                 const auto is = [&](std::initializer_list<std::string_view> names) { return std::any_of(names.begin(), names.end(), [&](std::string_view n) { return ascii_ieq(n, name); }); };
                 const size_t close = skip_block(val, end);
-                Color color;
+                CssColor color;
                 if (is({"url"})) {
                     std::string_view arg = val.substr(end + 1, close - end - 1);
                     if (!arg.empty() && arg.back() == ')') arg.remove_suffix(1);
@@ -487,14 +451,11 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
                     append_string(out, quoted ? arg.substr(1, arg.size() - 2) : arg, true);
                     out += ')';
                     i = close;
-                } else if (is({"rgb", "rgba", "hsl", "hsla", "hwb"}) && !ascii_istarts_with(trim_view(val.substr(end + 1, close - end - 1)), "from ") && parse_css_color(val.substr(i, close - i), color)) {
+                } else if (is({"rgb", "rgba", "hsl", "hsla", "hwb", "color", "lab", "lch", "oklab", "oklch"}) && !ascii_istarts_with(trim_view(val.substr(end + 1, close - end - 1)), "from ") && parse_css_color(val.substr(i, close - i), color)) {
                     out += css_color_text(color);
                     i = close;
                 } else if (std::string math = is_math_function(val.substr(i, close - i)) ? math_function_text(val.substr(i, close - i)) : std::string(); !math.empty()) {
                     out += math;
-                    i = close;
-                } else if (std::string text = val[close - 1] == ')' ? color_function_text(name, val.substr(end + 1, close - end - 2)) : std::string(); !text.empty()) {
-                    out += text;
                     i = close;
                 } else {
                     const auto* const f = std::find_if(std::begin(kFunctions), std::end(kFunctions), [&](const FunctionText& one) { return ascii_ieq(one.name, name); });
@@ -504,6 +465,9 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
                     ++depth;
                     i = end + 1;
                 }
+            } else if (ascii_ieq(name, "xyz") && out.ends_with("in ")) { // the same color space (CSS Color 4, 10.8)
+                out += "xyz-d65";
+                i = end;
             } else {
                 out += own_names || name.find('\\') != std::string_view::npos ? std::string(name) : ascii_lower(name);
                 i = end;

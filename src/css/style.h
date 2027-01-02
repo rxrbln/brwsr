@@ -465,7 +465,7 @@ enum class ScrollbarWidth : uint8_t { Auto, Thin, None };
 inline constexpr std::string_view kResizeNames[] = {"none", "both", "horizontal", "vertical", "inline", "block"};
 
 struct ScrollbarColors {
-    Color thumb, track;
+    CssColor thumb, track;
     bool operator==(const ScrollbarColors&) const = default;
 };
 
@@ -540,7 +540,7 @@ struct ScrollStyle {
 
 struct BoxShadow {
     float offset_x = 0, offset_y = 0, blur = 0, spread = 0;
-    Color color = Color::clear();
+    CssColor color = Color::clear();
     bool  inset = false;
 
     bool operator==(const BoxShadow&) const = default;
@@ -550,11 +550,11 @@ struct BoxShadow {
 struct TextInk {
     struct Shadow {
         float x = 0.0f, y = 0.0f, blur = 0.0f;
-        std::optional<Color> color;
+        std::optional<CssColor> color;
         bool operator==(const Shadow&) const = default;
     };
     std::vector<Shadow> shadows; // the first one is on top
-    std::optional<Color> fill, stroke_color;
+    std::optional<CssColor> fill, stroke_color;
     float stroke = 0.0f;         // width of the outline
     bool operator==(const TextInk&) const = default;
 };
@@ -564,7 +564,7 @@ struct CssGradient {
     enum class Type : uint8_t { None, Linear, Radial, Conic };
     enum class Extent : uint8_t { ClosestSide, FarthestSide, ClosestCorner, FarthestCorner };
     struct Stop {
-        Color  color;
+        CssColor color;
         Length at = Length::auto_len(); // conic: a percentage of the full turn
         bool   hint = false;            // where the middle between two colors is, without a color
         bool operator==(const Stop&) const = default;
@@ -908,10 +908,10 @@ struct ComputedStyle {
     Edges margin;
     Edges padding;
     float border_top = 0, border_right = 0, border_bottom = 0, border_left = 0;
-    Color border_top_color = Color::clear();
-    Color border_right_color = Color::clear();
-    Color border_bottom_color = Color::clear();
-    Color border_left_color = Color::clear();
+    CssColor border_top_color = Color::clear();
+    CssColor border_right_color = Color::clear();
+    CssColor border_bottom_color = Color::clear();
+    CssColor border_left_color = Color::clear();
     BorderStyle border_top_style = BorderStyle::None, border_right_style = BorderStyle::None;
     BorderStyle border_bottom_style = BorderStyle::None, border_left_style = BorderStyle::None;
     uint8_t border_color_unset = 0; // in the cascade: a bit for each side, and 16 for the outline, that has the color of the text
@@ -938,7 +938,7 @@ struct ComputedStyle {
         return CornerRadii(at(c.x[0], w), at(c.x[1], w), at(c.x[2], w), at(c.x[3], w), at(c.y[0], h), at(c.y[1], h), at(c.y[2], h), at(c.y[3], h)).fitted(w, h);
     }
     float outline_width = 3.0f; // `medium`; 0 when computed without a style
-    Color outline_color = Color::clear();
+    CssColor outline_color = Color::clear();
     BorderStyle outline_style = BorderStyle::None;
     float outline_offset = 0.0f;
 
@@ -992,10 +992,10 @@ struct ComputedStyle {
     // Layout places boxes that only move in their plane
     static bool is_pure_translation(const Mat4& m);
 
-    Color       background = Color::clear();
+    CssColor    background = Color::clear();
     FillStyleRef bg; // background images
-    Color       color = Color::black();
-    Color       svg_fill = Color::black(); // CSS `fill` for SVG, clear for `none`
+    CssColor    color = Color::black();
+    CssColor    svg_fill = Color::black(); // CSS `fill` for SVG, clear for `none`
     bool        svg_fill_current = false;  // fill: currentColor
     bool        in_svg = false;            // an <svg> or a part of it
     SvgValuesRef svg;                      // other properties of SVG, and `fill` with an url()
@@ -1028,7 +1028,7 @@ struct ComputedStyle {
     bool          skip_ink = true; // text-decoration-skip-ink
     TextLineStyle decoration_style = TextLineStyle::Solid;
     bool          decoration_color_set = false; // else it is `color`
-    Color         decoration_color;
+    CssColor      decoration_color;
     float         decoration_thickness = TextLines::kAuto;
     float         underline_offset = TextLines::kAuto;
     std::shared_ptr<const std::string> color_scheme; // null for normal
@@ -1085,7 +1085,7 @@ struct ComputedStyle {
     Length         column_width = Length::auto_len();     // CSS multi-column: auto or positive length
     float          column_rule_width = 3.0f;              // CSS multi-column: medium = 3px (drawn when style != None)
     BorderStyle    column_rule_style = BorderStyle::None;
-    Color          column_rule_color = Color::clear();    // unset => currentColor
+    CssColor       column_rule_color = Color::clear();    // unset => currentColor
     bool           column_rule_color_set = false;
     bool           column_span_all = false;               // column-span: all
     bool           break_inside_avoid = false;            // break-inside: avoid / avoid-column
@@ -1131,7 +1131,7 @@ struct ComputedStyle {
 bool parse_css_length(std::string_view s, Length& out);
 
 // Values as getComputedStyle() gives them; `absolute` completes a URL. False for a property that is not painted.
-std::string css_color_text(Color c);
+std::string css_color_text(const CssColor& c);
 std::string css_px_text(float v);
 std::string unzoomed_text(std::string_view text, float zoom); // with the lengths of an element as they are without its zoom
 
@@ -1364,7 +1364,7 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from);
 // The parts of a border by side: top, right, bottom, left
 struct BorderSide {
     float       ComputedStyle::*width;
-    Color       ComputedStyle::*color;
+    CssColor    ComputedStyle::*color;
     BorderStyle ComputedStyle::*style;
 };
 inline constexpr BorderSide kBorderSides[4] = {

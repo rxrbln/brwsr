@@ -556,7 +556,7 @@ bool Page::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTre
             set_part_style(st, i, std::move(ps));
         }
     }
-    const Color color = st.color;
+    const CssColor color = st.color;
     st.color = before.color;
     set_animated_color(n, color, recolored, *at.styles);
     return inherited_values_differ(before, st);
@@ -717,7 +717,7 @@ void Page::show_animated(AnimationTick& t, const Node* n, const ComputedStyle& o
     if (st == old) return;
     note_placed(t.at.frame ? _iframes.find(t.at.frame)->second.watch : _effect_watch, n, old, st);
     t.changed = true;
-    const Color color = st.color;
+    const CssColor color = st.color;
     st.color = old.color;
     t.keep_layout = t.keep_layout && !t.at.frame && show_animated_style(n, old, t.repaint, t.moves);
     set_animated_color(n, color, t.recolored, *t.at.styles);
@@ -951,7 +951,7 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
     if (!own) return;
     const bool inherits = inherited_values_differ(*after, st);
     if (inherits) follow_parts(n, st, at, false);
-    const Color color = st.color;
+    const CssColor color = st.color;
     st.color = after->color;
     set_animated_color(n, color, recolored, *at.styles);
     if (gone && st.display != Display::None) n->not_shown = false; // what is inside gets its styles again

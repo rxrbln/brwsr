@@ -4,8 +4,11 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 namespace brwsr {
 
@@ -46,10 +49,58 @@ const char* space_name(Space space);
 bool parse_space(std::string_view s, Space& out);
 bool parse_hue_method(std::string_view s, HueMethod& out);
 
-// `w1` parts of one color and `w2` of the other, 1 together, premultiplied by their alpha
-Color mix_colors(Space space, HueMethod method, Color c1, Color c2, float w1, float w2);
+// A color with the numbers of its space: RGB from 0 to 1, angles in degrees, the others as they are written
+struct Tone {
+    Space space = Space::Srgb;
+    std::array<double, 3> v{};
+    double alpha = 1.0;
+    uint8_t none = 0;    // a bit for each part that is missing, the fourth for alpha
+    bool legacy = false; // rgb(), hsl(), hwb() and names, which have eight bits for each part
+    bool operator==(const Tone&) const = default;
+};
 
 } // namespace color_detail
+
+// A computed color: what is drawn, and the numbers of those that are no legacy colors (CSS Color 4, 15)
+class CssColor : public Color {
+public:
+    constexpr CssColor() = default;
+    constexpr CssColor(const Color& c) : Color(c) {}
+    explicit CssColor(const color_detail::Tone& t);
+    CssColor(const CssColor& o) : Color(o), _exact(o._exact) { if (_exact) _exact->users.fetch_add(1, std::memory_order_relaxed); }
+    CssColor(CssColor&& o) noexcept : Color(o), _exact(std::exchange(o._exact, nullptr)) {}
+    CssColor& operator=(CssColor o) noexcept {
+        static_cast<Color&>(*this) = o;
+        std::swap(_exact, o._exact);
+        return *this;
+    }
+    ~CssColor() { if (_exact && _exact->users.fetch_sub(1, std::memory_order_acq_rel) == 1) delete _exact; }
+
+    const color_detail::Tone* exact() const { return _exact ? &_exact->tone : nullptr; }
+    color_detail::Tone tone() const;
+    bool operator==(const Color& o) const { return Color::operator==(o); }
+    bool operator==(const CssColor& o) const {
+        return Color::operator==(o) && (_exact == o._exact || (_exact && o._exact && _exact->tone == o._exact->tone));
+    }
+
+private:
+    struct Shared {
+        color_detail::Tone tone;
+        std::atomic<uint32_t> users{1};
+    };
+    Shared* _exact = nullptr;
+};
+
+namespace color_detail {
+
+// `w1` parts of one color and `w2` of the other, 1 together, premultiplied by their alpha
+Color mix_colors(Space space, HueMethod method, const CssColor& c1, const CssColor& c2, float w1, float w2);
+
+} // namespace color_detail
+
+// A step between two colors, in Oklab if one of them is no legacy color (CSS Color 4, 12.1), and their sum
+CssColor mix_css_colors(const CssColor& a, const CssColor& b, float t);
+CssColor add_css_colors(const CssColor& a, const CssColor& b);
 
 // Which colors light-dark() and the names of the system mean, as long as one of these is in place
 class DarkScheme {
@@ -65,6 +116,8 @@ Color canvas_color(bool dark);
 
 // False for what is no color, `currentColor` included
 bool parse_css_color(std::string_view text, Color& out);
-bool parse_css_color_with_current(std::string_view text, Color current_color, Color& out);
+bool parse_css_color(std::string_view text, CssColor& out);
+bool parse_css_color_with_current(std::string_view text, const CssColor& current_color, Color& out);
+bool parse_css_color_with_current(std::string_view text, const CssColor& current_color, CssColor& out);
 
 } // namespace brwsr

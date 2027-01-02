@@ -191,7 +191,7 @@ bool is_push_button(const Node& n) {
 // The own colors of a menu and of a disabled button are for the frames of pages
 FrameColors frame_colors(const Node& n, const ComputedStyle& st) {
     const bool button = is_push_button(n), off = st.background.a < 255, menu = n.tag == "select";
-    if (!st.dark) return {menu && !off ? Color::white() : button && off ? Color::rgb(238, 238, 238) : st.background, Color::rgba(118, 118, 118, st.border_top_color.a)};
+    if (!st.dark) return {menu && !off ? Color::white() : button && off ? Color::rgb(238, 238, 238) : Color(st.background), Color::rgba(118, 118, 118, st.border_top_color.a)};
     if (button) return off ? FrameColors{kDarkOff, kDarkOff} : FrameColors{st.background, st.background};
     if (menu && off) return {Color::rgb(46, 46, 46), Color::rgb(74, 74, 74)};
     return {kDark, off ? kDarkOffLine : kDarkLine};
