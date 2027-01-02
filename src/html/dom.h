@@ -150,7 +150,7 @@ struct StringViewEq {
 };
 
 // Element state other than attributes that pseudo-classes test
-enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Picture, DefaultButton, Count };
+enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Picture, DefaultButton, Fullscreen, Count };
 
 struct SelectorDeps;
 struct ShadowSheetStore;
@@ -218,7 +218,8 @@ struct Node {
     bool focused : 1;
     bool focus_within : 1;
     bool focus_visible : 1; // focused in a way that the user should see
-    bool top_layer : 1; // a modal dialog or an open popover
+    bool top_layer : 1; // a modal dialog, an open popover or what fills the window
+    bool fullscreen : 1;
     bool custom_defined : 1;
     bool dirty_style_subtree : 1;
     bool dirty_style_listed : 1; // in the list of its document
@@ -310,7 +311,7 @@ struct Node {
     } media_ui;
 
     Node()
-        : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
+        : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false), fullscreen(false),
           custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
@@ -623,9 +624,15 @@ struct Document {
 
     void set_focused(Node* node);
     void set_top_layer(Node* node, bool on);
+    void set_fullscreen(Node* node, bool on);
     void set_picture_failed(Node* img, bool failed);
     uint32_t top_order = 0; // the last one given
     std::vector<NodeRef> modal_dialogs; // from the first to the last one opened
+    struct Fullscreen {
+        NodeRef node;
+        bool asked = false; // else a frame that only holds such an element
+    };
+    std::vector<Fullscreen> fullscreen; // elements with the flag, the last one is seen
     bool pointer_input = false; // the last input was made with a pointer, not with the keyboard
 
     void define_custom_element(std::string_view tag);

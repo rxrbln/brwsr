@@ -4511,7 +4511,7 @@ void test_agent3_web_platform_apis() {
         // Verify zero-dep build setters compile and link cleanly
         js.set_clipboard_read_handler([](std::string&) { return false; });
         js.set_clipboard_write_handler([](std::string_view) { return false; });
-        js.set_fullscreen_handler([](brwsr::Node*, bool) { return false; });
+        js.set_fullscreen_handler([](brwsr::JsEngine::FullscreenAsk, brwsr::Node&, uint32_t, bool) -> brwsr::Node* { return nullptr; });
         return;
     }
 
@@ -4530,7 +4530,6 @@ void test_agent3_web_platform_apis() {
             <div id="outside">Outside</div>
             <div id="ed" contenteditable="true">Hello World</div>
             <div id="range-box"><span id="r1">Alpha</span><span id="r2">Beta</span></div>
-            <div id="fs-box">Fullscreen Target</div>
             <video id="vid"></video>
         </body></html>
     )HTML");
@@ -5020,34 +5019,12 @@ void test_agent3_web_platform_apis() {
         CHECK(js.eval("globalThis.__r5", &res) && res == "true|true|true|true|true|true|true|true|true|true|true|true");
     }
 
-    // 6. Fullscreen API & Picture-in-Picture API
+    // 6. Picture-in-Picture API; full screen has its own file
     {
-        bool allow_fs = true;
-        int fs_enters = 0, fs_exits = 0;
-        js.set_fullscreen_handler([&](brwsr::Node*, bool enter) -> bool {
-            if (enter) {
-                if (!allow_fs) return false;
-                ++fs_enters;
-                return true;
-            }
-            ++fs_exits;
-            return true;
-        });
-
         std::string res, err;
         bool ok = js.eval(R"JS(
             globalThis.__r6 = '';
             (async function() {
-                const box = document.getElementById('fs-box');
-                let fsChanges = 0;
-                document.addEventListener('fullscreenchange', () => { fsChanges++; });
-                const fsEn = document.fullscreenEnabled === true && document.fullscreenElement === null;
-                await box.requestFullscreen();
-                const fsIn = document.fullscreenElement === box && document.fullscreen === true;
-                await document.exitFullscreen();
-                const fsOut = document.fullscreenElement === null && document.fullscreen === false;
-
-                // Picture-in-Picture
                 const vid = document.getElementById('vid');
                 let pipEvs = [];
                 vid.addEventListener('enterpictureinpicture', (e) => pipEvs.push('enter:' + e.pictureInPictureWindow.width));
@@ -5058,29 +5035,12 @@ void test_agent3_web_platform_apis() {
                 await document.exitPictureInPicture();
                 const pipOut = document.pictureInPictureElement === null;
 
-                globalThis.__r6 = [fsEn, fsIn, fsOut, fsChanges === 2, pipEn, pipIn, pipOut, pipEvs.join(',')].join('|');
+                globalThis.__r6 = [pipEn, pipIn, pipOut, pipEvs.join(',')].join('|');
             })();
         )JS", &res, &err);
-        if (!ok) std::fprintf(stderr, "Agent3 Fullscreen/PiP error: %s\n", err.c_str());
+        if (!ok) std::fprintf(stderr, "Agent3 PiP error: %s\n", err.c_str());
         CHECK(ok);
-        CHECK(fs_enters == 1 && fs_exits == 1);
-        CHECK(js.eval("globalThis.__r6", &res) && res == "true|true|true|true|true|true|true|enter:320,leave");
-
-        // Verify FullscreenHandler denial fires fullscreenerror and rejects
-        allow_fs = false;
-        ok = js.eval(R"JS(
-            globalThis.__r6deny = '';
-            (async function() {
-                const box = document.getElementById('fs-box');
-                let errFired = false;
-                box.addEventListener('fullscreenerror', () => { errFired = true; });
-                let rejected = false;
-                try { await box.requestFullscreen(); } catch (_) { rejected = true; }
-                globalThis.__r6deny = String(errFired && rejected && document.fullscreenElement === null);
-            })();
-        )JS", &res, &err);
-        CHECK(ok);
-        CHECK(js.eval("globalThis.__r6deny", &res) && res == "true");
+        CHECK(js.eval("globalThis.__r6", &res) && res == "true|true|true|enter:320,leave");
     }
 
     // 7. SharedArrayBuffer & Atomics
@@ -10085,6 +10045,7 @@ void run_net_tests();
 void set_up_net_tests();
 void run_frame_tests();
 void run_window_tests();
+void run_fullscreen_tests();
 void run_web_crypto_tests();
 void run_answer_tests();
 void run_editing_forms_tests();
@@ -11433,6 +11394,7 @@ int main(int argc, char** argv) {
     part(test_stacking_hit_test_and_flex_modal_regressions);
     part(test_crash_oob_uaf_safety_regressions);
     part(run_window_tests);
+    part(run_fullscreen_tests);
     part(run_web_crypto_tests);
     part(run_answer_tests);
 

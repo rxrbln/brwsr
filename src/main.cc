@@ -26,6 +26,20 @@
 
 namespace {
 
+// The window is full screen for a page, too; what the user had before comes back after it
+class FullScreen {
+public:
+    void follow(brwsr::PlatformWindow& win, bool wanted) {
+        if (wanted == _page) return;
+        if (wanted) _before = win.is_fullscreen();
+        _page = wanted;
+        if (win.is_fullscreen() != (wanted || _before)) win.set_fullscreen(wanted || _before);
+    }
+
+private:
+    bool _page = false, _before = false;
+};
+
 void dump_layout_rec(const brwsr::Browser& browser, const brwsr::LayoutBox* b, int depth) {
     if (!b) return;
     for (int i = 0; i < depth; ++i) std::printf("  ");
@@ -298,6 +312,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    FullScreen full_screen;
     std::vector<brwsr::InputEvent> events;
     std::string last_title = host.window_title();
     std::string last_cursor;
@@ -316,7 +331,8 @@ int main(int argc, char** argv) {
         }
         for (const auto& ev : events) {
             if (ev.type == brwsr::EventType::KeyDown && ev.key == brwsr::KeyCode::F11) {
-                win.set_fullscreen(!win.is_fullscreen());
+                if (host.fills_window()) host.leave_fullscreen();
+                else win.set_fullscreen(!win.is_fullscreen());
                 continue;
             }
             if (!host.handle_event(ev)) {
@@ -333,6 +349,7 @@ int main(int argc, char** argv) {
         last_frame_time = now;
 
         const bool rendered = host.tick_compositor(true, dt_sec);
+        full_screen.follow(win, host.fills_window());
         if (rendered) {
             std::string cur_title = host.window_title();
             if (cur_title != last_title) {
@@ -380,6 +397,7 @@ int main(int argc, char** argv) {
     if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);
     win.set_title(browser.window_title());
 
+    FullScreen full_screen;
     std::vector<brwsr::InputEvent> events;
     std::string last_title = browser.window_title();
     auto krnl_now_ms = []() -> int64_t {
@@ -400,7 +418,8 @@ int main(int argc, char** argv) {
         }
         for (const auto& ev : events) {
             if (ev.type == brwsr::EventType::KeyDown && ev.key == brwsr::KeyCode::F11) {
-                win.set_fullscreen(!win.is_fullscreen());
+                if (browser.fills_window()) browser.leave_fullscreen();
+                else win.set_fullscreen(!win.is_fullscreen());
                 continue;
             }
             if (!browser.handle_event(ev)) {
@@ -413,6 +432,7 @@ int main(int argc, char** argv) {
         int64_t now_frame_ms = krnl_now_ms();
         float dt_sec = std::clamp(static_cast<float>(now_frame_ms - prev_frame_ms) * 0.001f, 0.001f, 0.1f);
         prev_frame_ms = now_frame_ms;
+        full_screen.follow(win, browser.fills_window());
         if (browser.tick_frame(true, dt_sec)) {
             std::string cur_title = browser.window_title();
             if (cur_title != last_title) {

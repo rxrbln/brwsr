@@ -40,6 +40,7 @@ struct WindowState {
     bool  user_scalable = true;
     std::string title;
     std::string cursor = "default";
+    bool  fills_window = false; // full screen: no toolbar
     std::string url;
     bool  can_back = false;
     bool  can_forward = false;
@@ -100,6 +101,8 @@ public:
     void render_software();
     const SoftwareRenderer& software_renderer() const { return _sw; }
     std::string window_title() const;
+    bool fills_window() const { return _active_snap && _active_snap->fills_window; }
+    void leave_fullscreen();
     std::string cursor() const { return _active_snap ? _active_snap->cursor : "default"; }
     float scroll_y() const { return _scroll_y; }
     float zoom_scale() const { return _zoom; }
@@ -133,6 +136,7 @@ private:
         CycleTab,
         ToggleBookmark,
         OpenFind,
+        LeaveFullscreen,
         CloseFind,
         SetFindQuery,
         FindNext,

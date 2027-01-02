@@ -206,6 +206,7 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         case K::Open: attr("open"); break;
         case K::Modal:
         case K::PopoverOpen: state(StyleState::TopLayer); break;
+        case K::Fullscreen: state(StyleState::Fullscreen); break;
         case K::DirLtr:
         case K::DirRtl:
         case K::Lang: from_around(kind == K::Lang ? "lang" : "dir"); break;

@@ -1,0 +1,20 @@
+var out = [];
+(async () => {
+  const t = async (n, f) => { let r; try { r = await f(); } catch (e) { r = '! ' + e.name + ' ' + e.message; } out.push(n + ' ' + (r && typeof r === 'object' ? JSON.stringify(r) : String(r))); };
+  const names = (o) => { const l = []; for (; o; o = Object.getPrototypeOf(o)) l.push(...Object.getOwnPropertyNames(o)); return [...new Set(l)].filter((k) => /full/i.test(k)).sort(); };
+  const rest = () => new Promise((f) => setTimeout(f, 50)), d = document.createElement('div'), l = [];
+  document.body.append(d);
+  for (const type of ['fullscreenchange', 'fullscreenerror', 'webkitfullscreenchange', 'webkitfullscreenerror']) document.addEventListener(type, (e) => l.push([e.type, e.target === d ? 'd' : e.target === document ? 'doc' : e.target && e.target.id, e.bubbles, e.composed, e.cancelable, e.isTrusted]), true);
+  const seen = async (f) => { l.length = 0; let r; try { r = await f(); } catch (e) { r = e.name + ' ' + e.message; } await rest(); return [r === undefined ? 'undefined' : r, l.splice(0), document.fullscreenElement === null]; };
+  await t('element', () => names(d)); await t('document', () => names(document)); await t('video', () => names(document.createElement('video'))); await t('shadow', () => { const e = document.createElement('div'); return names(e.attachShadow({ mode: 'open' })); }); await t('window', () => names(window));
+  await t('enabled', () => [document.fullscreenEnabled, document.webkitFullscreenEnabled, document.fullscreen, document.webkitIsFullScreen, document.fullscreenElement, document.webkitFullscreenElement, document.webkitCurrentFullScreenElement]);
+  await t('lengths', () => [d.requestFullscreen.length, d.webkitRequestFullscreen.length, document.exitFullscreen.length, document.webkitExitFullscreen.length]);
+  await t('no gesture', () => seen(() => d.requestFullscreen())); await t('no gesture webkit', () => seen(() => d.webkitRequestFullscreen())); await t('not connected', () => seen(() => document.createElement('p').requestFullscreen()));
+  await t('dialog', () => seen(() => { const e = document.createElement('dialog'); e.id = 'dialog'; document.body.append(e); return e.requestFullscreen(); }));
+  await t('exit', () => seen(() => document.exitFullscreen())); await t('exit webkit', () => seen(() => document.webkitExitFullscreen()));
+  await t('bad options', () => seen(() => d.requestFullscreen({ navigationUI: 'x' }))); await t('handlers', () => [d.onfullscreenchange, d.onfullscreenerror, document.onfullscreenchange, document.onwebkitfullscreenchange]);
+  const frame = async (n, html, attrs) => { const f = document.createElement('iframe'); for (const k in attrs) f.setAttribute(k, attrs[k]); f.srcdoc = html; const done = new Promise((r) => { f.onload = r; }); document.body.append(f); await done; await t('frame ' + n, () => [f.contentDocument ? f.contentDocument.fullscreenEnabled : null, f.allowFullscreen, f.contentDocument && f.contentDocument.fullscreenElement]); f.remove(); };
+  await frame('plain', 'a', {}); await frame('allowed', 'a', { allowfullscreen: '' }); await frame('none', 'a', { allow: "fullscreen 'none'" }); await frame('allow', 'a', { allow: 'camera; fullscreen' });
+  await t('selector', () => [d.matches(':fullscreen'), d.matches(':-webkit-full-screen'), CSS.supports('selector(:fullscreen)')]);
+  out.push('end');
+})();

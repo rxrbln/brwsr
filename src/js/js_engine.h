@@ -302,7 +302,9 @@ public:
     using ImageLoaderHandler = std::function<bool(Node* img_node, std::string_view url, int& out_w, int& out_h)>;
     using ClipboardReadHandler = std::function<bool(std::string& out_text)>;
     using ClipboardWriteHandler = std::function<bool(std::string_view text)>;
-    using FullscreenHandler = std::function<bool(Node* target, bool enter)>;
+    enum class FullscreenAsk : uint8_t { Allowed, Element, Enter, Leave };
+    // Of an element, or of a document by its root. Null for no; later comes answer_fullscreen() with `id`
+    using FullscreenHandler = std::function<Node*(FullscreenAsk what, Node& node, uint32_t id, bool prefixed)>;
     using CookieGetterHandler = std::function<std::string(const std::string& url)>;
     using CookieListHandler = std::function<std::vector<ScriptCookie>(const std::string& url)>;
     using CookieSetterHandler = std::function<void(const std::string& url, const std::string& cookie)>;
@@ -405,6 +407,7 @@ public:
     // HTML 6.4: before an event by which the user acts in the document; and when that was used up, as by a new tab
     void note_user_activation(const Document& doc);
     bool was_activated(const Document& doc) const; // ever: HTML "sticky activation"
+    bool is_user_active(const Document& doc) const; // in the last seconds
     void consume_user_activation();
     // Document whose origin about:blank and srcdoc have in this frame
     uint32_t blank_frame_owner(const Node& iframe) const;
@@ -503,6 +506,8 @@ public:
     // What a form sends, after its "formdata" event; false if it is sent by a script of that event already
     bool form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out);
     void close_dialog_of(Node* form, Node* submitter);
+    void answer_fullscreen(Node* at, uint32_t id, bool ok);
+    void fullscreen_changed(Node* target, bool failed, bool prefixed); // sends the event
     void field_selected(Node* field, bool some); // queues "selectionchange", and "select" if some text is selected
     bool validate_form(Node* form); // and tells the user what is wrong
     bool dispatch_submit_event(Node* form, Node* submitter = nullptr);

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/paint.h"
+#include "layout/media_bar.h"
 #include "layout/space3d.h"
 #include "core/stack.h"
 #include "core/str.h"
@@ -1184,13 +1185,11 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         (box.node->tag == "video" || box.node->tag == "audio") &&
         box.node->has_attr("controls") && bb.w >= 80.0f && bb.h >= 24.0f) {
         const auto& mui = box.node->media_ui;
-        const float bar_h = (box.node->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
-        const float bar_y = bb.y + bb.h - bar_h;
-        DisplayList::fill_rect_into(out, {bb.x, bar_y, bb.w, bar_h}, Color::rgba(15, 23, 42, 215),
-                                    (box.node->tag == "audio") ? radii : CornerRadii::zero(), op);
+        const MediaBar bar(bb, box.node->tag == "video");
+        DisplayList::fill_rect_into(out, bar.bar, Color::rgba(15, 23, 42, 215), (box.node->tag == "audio") ? radii : CornerRadii::zero(), op);
 
         // Play / Pause button
-        const float btn_y = bar_y + (bar_h - 16.0f) * 0.5f;
+        const float btn_y = bar.bar.y + (bar.bar.h - 16.0f) * 0.5f;
         if (mui.playing) {
             DisplayList::fill_rect_into(out, {bb.x + 12.0f, btn_y + 2.0f, 3.5f, 12.0f}, Color::white(), 0.5f, op);
             DisplayList::fill_rect_into(out, {bb.x + 18.5f, btn_y + 2.0f, 3.5f, 12.0f}, Color::white(), 0.5f, op);
@@ -1207,22 +1206,29 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
 
         // Mute / Unmute icon on right
-        const float mute_x = bb.x + bb.w - 26.0f;
+        const float mute_x = bar.mute.x + 8.0f;
         DisplayList::fill_rect_into(out, {mute_x, btn_y + 4.0f, 6.0f, 8.0f},
                                     mui.muted ? Color::rgb(248, 113, 113) : Color::rgb(226, 232, 240), 1.0f, op);
         DisplayList::fill_rect_into(out, {mute_x + 7.0f, btn_y + 2.0f, 4.0f, 12.0f},
                                     mui.muted ? Color::rgb(248, 113, 113) : Color::rgb(226, 232, 240), 1.0f, op);
 
-        // Timeline scrub bar
-        const float track_x = bb.x + 36.0f;
-        const float track_w = std::max(16.0f, bb.w - 72.0f);
-        const float track_y = bar_y + bar_h * 0.5f - 2.5f;
-        DisplayList::fill_rect_into(out, {track_x, track_y, track_w, 5.0f}, Color::rgb(71, 85, 105), 2.5f, op);
-        const float fill_w = track_w * std::clamp(mui.progress, 0.0f, 1.0f);
-        if (fill_w > 0.5f) {
-            DisplayList::fill_rect_into(out, {track_x, track_y, fill_w, 5.0f}, Color::rgb(56, 189, 248), 2.5f, op);
+        // Four corners: full screen and back
+        if (bar.full.w > 0.0f) {
+            const float x0 = bar.full.x + 9.0f, y0 = btn_y + 1.0f, size = 14.0f, arm = 5.0f, line = 2.0f;
+            const bool back = box.node->fullscreen;
+            for (const bool right : {false, true}) for (const bool low : {false, true}) {
+                const float x = x0 + (right ? size - arm : 0.0f), y = y0 + (low ? size - arm : 0.0f);
+                DisplayList::fill_rect_into(out, {x, low != back ? y + arm - line : y, arm, line}, Color::rgb(226, 232, 240), 0.0f, op);
+                DisplayList::fill_rect_into(out, {right != back ? x + arm - line : x, y, line, arm}, Color::rgb(226, 232, 240), 0.0f, op);
+            }
         }
-        DisplayList::fill_rect_into(out, {track_x + fill_w - 4.0f, track_y - 2.5f, 8.0f, 10.0f}, Color::white(), 4.0f, op);
+
+        // Timeline scrub bar
+        const Rect line{bar.track.x, bar.bar.y + bar.bar.h * 0.5f - 2.5f, bar.track.w, 5.0f};
+        DisplayList::fill_rect_into(out, line, Color::rgb(71, 85, 105), 2.5f, op);
+        const float fill_w = line.w * std::clamp(mui.progress, 0.0f, 1.0f);
+        if (fill_w > 0.5f) DisplayList::fill_rect_into(out, {line.x, line.y, fill_w, line.h}, Color::rgb(56, 189, 248), 2.5f, op);
+        DisplayList::fill_rect_into(out, {line.x + fill_w - 4.0f, line.y - 2.5f, 8.0f, 10.0f}, Color::white(), 4.0f, op);
     }
 }
 

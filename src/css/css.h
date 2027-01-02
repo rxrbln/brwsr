@@ -497,6 +497,7 @@ struct ParsedPseudo {
         Modal,
         Open,
         PopoverOpen,
+        Fullscreen,
         FocusWithin,
         Root,
         FirstChild,

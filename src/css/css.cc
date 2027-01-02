@@ -136,7 +136,7 @@ bool is_position_try_property(std::string_view p) {
 bool is_unmatched_pseudo_class(std::string_view p) {
     static constexpr std::string_view kNames[] = {
         "autofill", "-webkit-autofill",
-        "fullscreen", "-webkit-full-screen", "picture-in-picture", "past", "future", "target-current", "active-view-transition", "active-view-transition-type(",
+        "picture-in-picture", "past", "future", "target-current", "active-view-transition", "active-view-transition-type(",
         // Parts of ::-webkit-scrollbar
         "horizontal", "vertical", "increment", "decrement", "start", "end", "double-button", "single-button", "no-button", "corner-present",
         "window-inactive"};
@@ -169,6 +169,7 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
         switch (p[0]) {
         case '-':
             if (p == "-webkit-any-link") pp.kind = ParsedPseudo::Kind::Link;
+            else if (p == "-webkit-full-screen") pp.kind = ParsedPseudo::Kind::Fullscreen;
             else if (p == "-brwsr-no-picture") pp.kind = ParsedPseudo::Kind::NoPicture;
             break;
         case 'a':
@@ -193,6 +194,7 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             else if (p == "focus-within") pp.kind = ParsedPseudo::Kind::FocusWithin;
             else if (p == "first-child") pp.kind = ParsedPseudo::Kind::FirstChild;
             else if (p == "first-of-type") pp.kind = ParsedPseudo::Kind::FirstOfType;
+            else if (p == "fullscreen") pp.kind = ParsedPseudo::Kind::Fullscreen;
             break;
         case 'h':
             if (p == "hover") pp.kind = ParsedPseudo::Kind::Hover;
@@ -2380,7 +2382,10 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if ((node->tag != "dialog" && node->tag != "details") || !node->has_attr("open")) return false;
             break;
         case ParsedPseudo::Kind::PopoverOpen:
-            if (!node->top_layer || !node->has_attr("popover")) return false;
+            if (!node->top_layer || node->fullscreen || !node->has_attr("popover")) return false;
+            break;
+        case ParsedPseudo::Kind::Fullscreen:
+            if (!node->fullscreen) return false;
             break;
         case ParsedPseudo::Kind::FocusWithin:
             if (!node->focus_within) return false;

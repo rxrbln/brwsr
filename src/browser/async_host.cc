@@ -43,7 +43,7 @@ void AsyncBrowserHost::shutdown() {
 }
 
 bool AsyncBrowserHost::show_tab_bar() const {
-    return _active_snap && _active_snap->tab_titles && _active_snap->tab_titles->size() > 1 && _w >= 320 && _h >= 240;
+    return !fills_window() && _active_snap && _active_snap->tab_titles && _active_snap->tab_titles->size() > 1 && _w >= 320 && _h >= 240;
 }
 
 float AsyncBrowserHost::tab_bar_height() const {
@@ -51,11 +51,12 @@ float AsyncBrowserHost::tab_bar_height() const {
 }
 
 float AsyncBrowserHost::toolbar_height() const {
+    if (fills_window()) return 0.0f;
     return (_profile != DeviceProfile::Desktop) ? Browser::kTouchChromeHeight : Browser::kChromeHeight;
 }
 
 float AsyncBrowserHost::find_bar_height() const {
-    return _find_open ? Browser::kFindBarHeight : 0.0f;
+    return _find_open && !fills_window() ? Browser::kFindBarHeight : 0.0f;
 }
 
 float AsyncBrowserHost::chrome_height() const {
@@ -196,6 +197,7 @@ WindowState AsyncBrowserHost::window_state(const Browser& browser, const WindowS
     st.user_scalable = browser.user_scalable();
     st.title = browser.window_title();
     st.cursor = browser.cursor();
+    st.fills_window = browser.fills_window();
     st.url = browser.current_url().valid ? browser.current_url().str() : std::string();
     st.can_back = browser.can_go_back();
     st.can_forward = browser.can_go_forward();
@@ -641,6 +643,11 @@ void AsyncBrowserHost::engine_loop() {
                 batch_needs_update = true;
                 force_publish = true;
                 break;
+            case CmdKind::LeaveFullscreen:
+                browser->leave_fullscreen();
+                batch_needs_update = true;
+                force_publish = true;
+                break;
             case CmdKind::OpenFind:
                 browser->open_find();
                 batch_needs_update = true;
@@ -853,6 +860,7 @@ void AsyncBrowserHost::send_scroll_sync() {
 
 void AsyncBrowserHost::paint_chrome_into(std::vector<DrawCmd>& dst) const {
     dst.clear();
+    if (fills_window()) return;
     const float ch = chrome_height();
     const float tbh = tab_bar_height();
     const float tlh = toolbar_height();
@@ -1297,6 +1305,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         return true;
     }
     if (ev.ctrl && ev.key == KeyCode::CharL) {
+        leave_fullscreen();
         _address.select_all();
         _autocomplete_idx = -1;
         _url_focused = true;
@@ -2041,6 +2050,13 @@ void AsyncBrowserHost::render_software() {
     const DisplayList& page_dl = _active_page_dl ? *_active_page_dl : _empty_dl;
     _sw.render_tiled(_tiles, page_dl, *_fonts, view_transform(), &_chrome_cmds);
     _dirty_present = false;
+}
+
+void AsyncBrowserHost::leave_fullscreen() {
+    if (!fills_window()) return;
+    UiCmd c;
+    c.kind = CmdKind::LeaveFullscreen;
+    enqueue(std::move(c));
 }
 
 std::string AsyncBrowserHost::window_title() const {

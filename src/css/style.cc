@@ -7600,7 +7600,11 @@ constexpr std::string_view kUaCss = R"CSS(
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
         dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: Canvas; color: CanvasText; }
         dialog:modal { position: fixed; top: 0; bottom: 0; overflow: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
-        dialog::backdrop, [popover]::backdrop { display: block; position: fixed; top: 0; right: 0; bottom: 0; left: 0; }
+        :fullscreen:not(:root) { position: fixed !important; top: 0 !important; right: 0 !important; bottom: 0 !important; left: 0 !important; margin: 0 !important; box-sizing: border-box !important;
+            min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; object-fit: contain; }
+        iframe:fullscreen { border: none !important; padding: 0 !important; }
+        :fullscreen:not(:root)::backdrop { background: black; }
+        dialog::backdrop, [popover]::backdrop, :fullscreen::backdrop { display: block; position: fixed; top: 0; right: 0; bottom: 0; left: 0; }
         dialog:modal::backdrop { background-color: rgba(0, 0, 0, .1); }
         [popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: .25em; overflow: auto; background-color: Canvas; color: CanvasText; }
 

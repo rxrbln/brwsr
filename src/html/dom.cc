@@ -45,6 +45,7 @@ void set_state(Node* n, StyleState state, bool on) {
     case StyleState::FocusWithin: old = n->focus_within; n->focus_within = on; break;
     case StyleState::TopLayer:    old = n->top_layer; n->top_layer = on; break;
     case StyleState::Defined:     old = n->custom_defined; n->custom_defined = on; break;
+    case StyleState::Fullscreen:  old = n->fullscreen; n->fullscreen = on; break;
     case StyleState::Picture:     old = n->img_failed; n->img_failed = on; break;
     default: return;
     }
@@ -2167,6 +2168,12 @@ void Document::set_top_layer(Node* node, bool on) {
     }
     if (on != node->top_layer && node->connected) dirty_layout = dirty_paint = true;
     set_state(node, StyleState::TopLayer, on);
+}
+
+void Document::set_fullscreen(Node* node, bool on) {
+    set_state(node, StyleState::Fullscreen, on);
+    if (!node->is_document_element()) set_top_layer(node, on);
+    else if (node->connected) dirty_layout = dirty_paint = true;
 }
 
 void Document::set_picture_failed(Node* img, bool failed) { set_state(img, StyleState::Picture, failed); }

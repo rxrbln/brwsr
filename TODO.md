@@ -67,7 +67,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] SVG: animations (`<animate>`, `SVGAnimateElement` and others) are missing, and `calc()` in lengths that scripts read.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
 - [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.
-- [ ] [checked] Full screen is not shown: `requestFullscreen()` resolves and sends its event, but the element keeps its place and `:fullscreen` never matches.
+- [ ] Picture in picture is only said to work: `requestPictureInPicture()` resolves and sends its events, but no second window shows the video.
 - [ ] Trusted Types: policies and values are there, but `require-trusted-types-for` of a CSP is not enforced.
 - [ ] `cookieStore`: partitioned cookies are kept as ordinary ones and say `partitioned: false`.
 - [ ] [checked] `Intl` lacks the calendars `chinese`, `dangi`, `islamic` and `islamic-rgsa`.

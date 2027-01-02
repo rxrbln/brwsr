@@ -325,6 +325,7 @@ struct DomBridge {
     u32         pid_classList = UINT32_MAX;
     u32         pid_dataset = UINT32_MAX;
     // Cached event property IDs (initialized once in init_dom_bindings)
+    u32         pid_on_mutation = UINT32_MAX;
     u32         pid_ev_type = UINT32_MAX;
     u32         pid_ev_bubbles = UINT32_MAX;
     u32         pid_ev_cancelable = UINT32_MAX;
@@ -372,20 +373,8 @@ struct DomBridge {
     u32         pid_ev_inputType = UINT32_MAX;
     u32         pid_ev_dataTransfer = UINT32_MAX;
     u32         pid_ev_submitter = UINT32_MAX;
-    u32         pid_on_mousemove = UINT32_MAX;
-    u32         pid_on_pointermove = UINT32_MAX;
-    u32         pid_on_mousedown = UINT32_MAX;
-    u32         pid_on_mouseup = UINT32_MAX;
-    u32         pid_on_pointerdown = UINT32_MAX;
-    u32         pid_on_pointerup = UINT32_MAX;
-    u32         pid_on_click = UINT32_MAX;
-    u32         pid_on_mouseover = UINT32_MAX;
-    u32         pid_on_mouseout = UINT32_MAX;
-    u32         pid_on_pointerover = UINT32_MAX;
-    u32         pid_on_pointerout = UINT32_MAX;
     u32         gid_proxy = UINT32_MAX;
     u32         pid_ws_dispatch = UINT32_MAX;
-    u32         pid_on_mutation = UINT32_MAX;
     uint32_t    wrapping_node_id = 0;
     uint32_t    loaded_lazy_mask = 0;
     std::unordered_map<std::string, JSObject*> tag_protos;
@@ -505,6 +494,12 @@ struct DomBridge {
     double listener_limit_ms = 0.0; // for each listener of the event that the browser fires, 0 = the time of its caller
     uint64_t scroll_listeners_version = 0; // of the listeners which can stop scrolling; unique among all pages
     std::unordered_set<uint32_t> scroll_handler_nodes; // on<type> was set by a script
+    struct HandlerName { // the on… attribute of an event (HTML 8.1.8.2)
+        std::string attr;                     // "onclick"
+        u32 prop = UINT32_MAX, slot = UINT32_MAX; // of the window, and the hidden one of elements and documents
+        bool content = false, window = false; // elements have it in their markup; windows have it
+    };
+    std::unordered_map<std::string, HandlerName> handler_names; // by type of the event; other on… properties are just properties
     std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> frame_window_blocks; // by document id: not passive ones
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
     std::unordered_map<JSObject*, std::unique_ptr<LiveRange>> live_ranges; // of the Range objects that a script still has
@@ -4270,9 +4265,28 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std
     return p;
 }
 
-// el.on<type>
-JSVal get_idl_handler(DomBridge* b, JSObject* wrapper, u32 pid_idl) {
-    return b->rt->getProp(fromPtr(TAG_OBJ, wrapper), pid_idl);
+const DomBridge::HandlerName* handler_name(const DomBridge& b, const std::string& type) {
+    const auto it = b.handler_names.find(type);
+    return it == b.handler_names.end() ? nullptr : &it->second;
+}
+
+// What was set as el.on<type>: undefined if nothing was, null if it was taken away
+JSVal get_idl_handler(DomBridge* b, JSObject* wrapper, const DomBridge::HandlerName* name) {
+    return name ? b->rt->getProp(fromPtr(TAG_OBJ, wrapper), name->slot) : JS_UNDEF;
+}
+
+// Those of the window that <body> has are not handlers of <body>
+bool has_handler_attr(const Node& n, const DomBridge::HandlerName* name) {
+    return name && name->content && n.is_element() && n.has_attr(name->attr) &&
+           !((n.tag == "body" || n.tag == "frameset") && is_body_window_event(std::string_view(name->attr).substr(2)));
+}
+
+// DOM 2.9: the older name of an event, for listeners of an element that has none for the present one
+const std::string* legacy_type(const std::string& type) {
+    static const std::unordered_map<std::string, std::string> kTypes = {{"animationend", "webkitAnimationEnd"},
+        {"animationiteration", "webkitAnimationIteration"}, {"animationstart", "webkitAnimationStart"}, {"transitionend", "webkitTransitionEnd"}};
+    const auto it = kTypes.find(type);
+    return it == kTypes.end() ? nullptr : &it->second;
 }
 } // namespace
 static bool frame_own_global(DomBridge* b, Node* iframe, std::string_view url, JSVal& own);
@@ -4634,35 +4648,22 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     u32 pid_stop_prop = b->pid_ev_stopProp;
     u32 pid_stop_imm = b->pid_ev_stopImm;
     u32 pid_cpath = b->pid_ev_composedPath;
-    std::string on_attr_name = "on" + ev_type;
-    u32 pid_idl = rt->internProp(on_attr_name);
+    const std::string* const legacy = isTruthy(rt->getObjProp(ev, b->pid_ev_trusted)) ? legacy_type(ev_type) : nullptr;
 
-    // Fast path: if zero addEventListener handlers exist for ev_type AND no node on the
-    // path has an inline on<type> attribute or IDL handler, skip composedPath & traversal.
-    bool has_any_listener = is_iframe_event && isTag(roots[4], TAG_OBJ);
-    if (!has_any_listener && b->listener_type_counts.count(ev_type) && b->listener_type_counts[ev_type] > 0) {
-        has_any_listener = true;
-    } else if (!has_any_listener) {
-        for (uint32_t pnid : path) {
-            if (pnid == kWinNodeId) {
-                if (is_callable(rt->getProp(rt->globalThisVal, pid_idl))) {
-                    has_any_listener = true; break;
-                }
-            } else if (pnid == kDocNodeId) {
-                if (b->doc_obj && is_callable(rt->getProp(fromPtr(TAG_OBJ, b->doc_obj), pid_idl))) {
-                    has_any_listener = true; break;
-                }
-            } else {
-                if (auto wit = b->node_wrappers.find(pnid); wit != b->node_wrappers.end() && wit->second &&
-                    is_callable(get_idl_handler(b, wit->second, pid_idl))) {
-                    has_any_listener = true; break;
-                }
-                if (Node* nd = find_node(b, pnid); nd && nd->is_element() && nd->has_attr(on_attr_name)) {
-                    has_any_listener = true; break;
-                }
-            }
-        }
-    }
+    // Fast path: without a listener for the event, and without an on<type> attribute or handler
+    // on the path, skip composedPath & traversal.
+    const auto is_heard = [&](const std::string& type) {
+        if (const auto it = b->listener_type_counts.find(type); it != b->listener_type_counts.end() && it->second > 0) return true;
+        const DomBridge::HandlerName* const name = handler_name(*b, type);
+        return name && std::any_of(path.begin(), path.end(), [&](uint32_t id) {
+            if (id == kWinNodeId) return name->window && is_callable(rt->getProp(rt->globalThisVal, name->prop));
+            if (id == kDocNodeId) return b->doc_obj && is_callable(get_idl_handler(b, b->doc_obj, name));
+            if (const auto it = b->node_wrappers.find(id); it != b->node_wrappers.end() && it->second && is_callable(get_idl_handler(b, it->second, name))) return true;
+            const Node* const n = find_node(b, id);
+            return n && has_handler_attr(*n, name);
+        });
+    };
+    const bool has_any_listener = (is_iframe_event && isTag(roots[4], TAG_OBJ)) || is_heard(ev_type) || (legacy && is_heard(*legacy));
     auto run_default_actions = [&]() {
         if (b->detached || isTruthy(rt->getObjProp(ev, b->pid_ev_defaultPrevented))) return;
         if (ev_type == "click") {
@@ -4744,13 +4745,16 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     const double own_ms = rt->callDepth == 0 ? b->listener_limit_ms : 0.0; // not for events that a listener fires
 
     // phase: 1=capture, 2=target, 3=bubble
-    auto invoke_at = [&](size_t step, int phase, bool capture) -> bool {
+    const auto invoke_as = [&](const std::string& type, size_t step, int phase, bool capture, bool& found) -> bool {
+        const DomBridge::HandlerName* const name = handler_name(*b, type);
         const uint32_t nid = path[step];
         std::vector<ListenerList::Ptr> snap;
         std::vector<JSVal> fns;
         if (auto mit = b->listeners_by_node.find(nid); mit != b->listeners_by_node.end()) {
             for (const auto& [seq, l] : mit->second) {
-                if (l->capture != capture || l->type != ev_type) continue;
+                if (l->type != type) continue;
+                found = true;
+                if (l->capture != capture) continue;
                 snap.push_back(l);
                 fns.push_back(l->fn);
             }
@@ -4774,22 +4778,22 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         const auto find_handler = [&] {
             idl_fn = JS_UNDEF;
             attr_code.clear();
-            if (isTag(this_val, TAG_OBJ)) {
-                JSVal v = get_idl_handler(b, asPtr<JSObject>(this_val), pid_idl);
+            if (!name || !isTag(this_val, TAG_OBJ)) return false;
+            if (nid == kWinNodeId) {
+                const JSVal v = name->window ? rt->getProp(this_val, name->prop) : JS_UNDEF;
                 if (is_callable(v)) idl_fn = v;
-                else if (v != JS_UNDEF && nid != kWinNodeId) idl_fn = JS_NULL; // cleared, or an object that cannot be called
-            }
-            if (idl_fn == JS_UNDEF) {
-                if (nid != kWinNodeId && nid != kDocNodeId) attr_node = find_node(b, nid);
-                if (attr_node && attr_node->is_element()) {
-                    std::string aname = "on" + ev_type;
-                    if (attr_node->has_attr(aname)) attr_code = std::string(attr_node->attr(aname));
-                }
+            } else if (const JSVal v = get_idl_handler(b, asPtr<JSObject>(this_val), name); v != JS_UNDEF) {
+                idl_fn = is_callable(v) ? v : JS_NULL; // cleared, or an object that cannot be called
+            } else if (nid != kDocNodeId) {
+                attr_node = find_node(b, nid);
+                if (attr_node && has_handler_attr(*attr_node, name)) attr_code = std::string(attr_node->attr(name->attr));
             }
             return is_callable(idl_fn) || !attr_code.empty();
         };
 
-        bool handler_due = !capture && find_handler();
+        bool handler_due = (!capture || (legacy && !found)) && find_handler();
+        found = found || handler_due;
+        handler_due = handler_due && !capture;
         if (fns.empty() && !handler_due) {
             pop_local();
             return true;
@@ -4797,8 +4801,8 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         // HTML 8.1.8.1: a handler stands among the listeners where it was first set
         uint64_t handler_seq = 0;
         if (handler_due && !fns.empty())
-            if (const JSVal v = nid == kWinNodeId ? rt->getObjProp(b->doc_obj, hidden_prop(*rt, "window_since_" + ev_type))
-                                                  : rt->getProp(this_val, hidden_prop(*rt, "since_" + ev_type)); isNum(v)) handler_seq = static_cast<uint64_t>(asNum(v));
+            if (const JSVal v = nid == kWinNodeId ? rt->getObjProp(b->doc_obj, hidden_prop(*rt, "window_since_" + name->attr.substr(2)))
+                                                  : rt->getProp(this_val, hidden_prop(*rt, "since_" + name->attr.substr(2))); isNum(v)) handler_seq = static_cast<uint64_t>(asNum(v));
 
         show_targets(step);
         if (!seen.empty()) { // DOM 2.9: no window.event for listeners in a shadow tree
@@ -4811,21 +4815,21 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         const auto run_handler = [&](bool first) {
             handler_due = false;
             if (!first && !find_handler()) return; // a listener took it away
-            const bool passive = default_passive(b, nid, ev_type);
+            const bool passive = default_passive(b, nid, type);
             if (passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
             const ListenerTime time(*rt, own_ms);
             ErrFrame ef;
             rt->pushErrFrame(ef);
             if (setjmp(ef.env) == 0) {
                 local_roots[2] = is_callable(idl_fn) ? idl_fn
-                    : inline_handler(b, attr_node, on_attr_name, attr_code);
+                    : inline_handler(b, attr_node, name->attr, attr_code);
                 if (is_callable(local_roots[2])) {
-                    const bool is_report = nid == kWinNodeId && ev_type == "error" && instance_of_event(*b, ev, "ErrorEvent");
+                    const bool is_report = nid == kWinNodeId && type == "error" && instance_of_event(*b, ev, "ErrorEvent");
                     JSVal ret = is_report ? call_onerror(*rt, local_roots[2], this_val, ev) : rt->call(local_roots[2], this_val, &roots[0], 1);
-                    if (ret == (is_report ? JS_TRUE : JS_FALSE) && !passive && (is_report || nid != kWinNodeId || ev_type != "error") && ev_type != "beforeunload" &&
+                    if (ret == (is_report ? JS_TRUE : JS_FALSE) && !passive && (is_report || nid != kWinNodeId || type != "error") && type != "beforeunload" &&
                         isTruthy(rt->getObjProp(ev, b->pid_ev_cancelable)))
                         rt->setObjProp(ev, b->pid_ev_defaultPrevented, JS_TRUE);
-                    if (nid == kWinNodeId && ev_type == "beforeunload" && instance_of_event(*b, ev, "BeforeUnloadEvent")) {
+                    if (nid == kWinNodeId && type == "beforeunload" && instance_of_event(*b, ev, "BeforeUnloadEvent")) {
                         JSVal args[3] = {roots[0], ret, get_hook(b, rt, "__brwsr_unload_answer")};
                         GcFrame gf{rt->gcTop, args, 3};
                         rt->gcTop = &gf;
@@ -4865,6 +4869,16 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         bool cont_prop = !b->detached && !(isTruthy(rt->getObjProp(ev, pid_stop_prop)) || isTruthy(rt->getObjProp(ev, pid_stop_imm)));
         pop_local();
         return cont_prop;
+    };
+
+    const auto invoke_at = [&](size_t step, int phase, bool capture) {
+        bool found = false;
+        if (!invoke_as(ev_type, step, phase, capture, found)) return false;
+        if (found || !legacy) return true;
+        rt->setObjProp(ev, b->pid_ev_type, fromPtr(TAG_STR, rt->newString(*legacy)));
+        const bool on = invoke_as(*legacy, step, phase, capture, found);
+        rt->setObjProp(ev, b->pid_ev_type, fromPtr(TAG_STR, rt->newString(ev_type)));
+        return on;
     };
 
     // Capturing listeners from the top down, then the others upwards; a host is the target for its own tree
@@ -5504,7 +5518,6 @@ R"JS(
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
   }
   const _openPopovers = [];
-  let _fullscreenEl = null;
   let _pipEl = null;
   let _pipWin = null;
   function _syncTopLayerFlag() {
@@ -7581,6 +7594,7 @@ R"JS(
       throw new G.DOMException("Failed to execute 'showPopover' on 'HTMLElement': Cannot show a disconnected popover.", 'InvalidStateError');
     }
     if (this._brwsr_popover_open) return;
+    if (this.matches(':fullscreen')) throw new G.DOMException("Failed to execute 'showPopover' on 'HTMLElement': The element is already in fullscreen mode, and therefore cannot be opened as a popover.", 'InvalidStateError');
     const invoker = (opts && typeof opts === 'object' && opts.source) ? opts.source : null;
     if (this.localName === 'dialog' && _hasAttribute(this, 'open')) {
       throw new G.DOMException("Failed to execute 'showPopover' on 'HTMLElement': The dialog is already open as a dialog, and therefore cannot be opened as a popover.", 'InvalidStateError');
@@ -7727,23 +7741,6 @@ R"JS(
     set(v) { _setAttribute(this, 'draggable', v ? 'true' : 'false'); },
     configurable: true
   });
-
-  // --- Fullscreen API (W3C Fullscreen Living Standard) ---
-  Element.prototype.requestFullscreen = function() {
-    if (!this.isConnected) {
-      return Promise.reject(new TypeError('Fullscreen request failed: element is not connected.'));
-    }
-    if (_fullscreenEl === this) return Promise.resolve();
-    const ok = (typeof _H.__brwsr_fullscreen === 'function') ? !!_H.__brwsr_fullscreen(this, true) : true;
-    if (!ok) {
-      this.dispatchEvent(_own('Event', 'fullscreenerror', { bubbles: true, cancelable: false }));
-      return Promise.reject(new TypeError('Fullscreen request denied.'));
-    }
-    _fullscreenEl = this;
-    this.dispatchEvent(_own('Event', 'fullscreenchange', { bubbles: true, cancelable: false }));
-    return Promise.resolve();
-  };
-  Element.prototype.webkitRequestFullscreen = Element.prototype.requestFullscreen;
 
   G.Node = Node; G.Element = Element; G.HTMLElement = HTMLElement;
   G.HTMLScriptElement = HTMLScriptElement; G.HTMLDivElement = HTMLDivElement;
@@ -9926,6 +9923,8 @@ R"JS(
   const _bodyWindowEvents = new Set(['blur','error','focus','load','resize','scroll','afterprint','beforeprint',
     'beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow',
     'popstate','rejectionhandled','storage','unhandledrejection','unload']);
+  const _windowHandlers = new Map(); // type of an event -> name of its handler
+  const _legacyTypes = { animationend: 'webkitAnimationEnd', animationiteration: 'webkitAnimationIteration', animationstart: 'webkitAnimationStart', transitionend: 'webkitTransitionEnd' };
   _H.__brwsr_frame_missing = (own, name) => own._missing(name); // value of a name that the global object of a frame does not have
   // ECMA-262 9.3 and WebAssembly: what each window has of its own. Made when a script runs in the frame or the page asks for one of them
   const _intrinsics = ('AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array Boolean DataView Date DisposableStack Error EvalError ' +
@@ -10124,15 +10123,18 @@ R"JS(
       },
       dispatchEvent(ev) {
         if (!ev) return true;
-        const k = String(ev.type || '');
+        const sent = String(ev.type || '');
+        let k = sent;
         const phase = ev.eventPhase; // 0: sent to the window itself
         if (!phase) { _H.__brwsr_event_sent(ev); _evSet(ev, 'target', ev.isTrusted && /^(load|unload|pageshow|pagehide)$/.test(k) ? d : iwinProxy); }
         _evSet(ev, 'currentTarget', iwinProxy);
         const prevCtx = _setDocument(docId);
         try {
-          let onProp = own['on' + k];
-          if (phase === 1) onProp = null;
-          const body = phase !== 1 && !onProp && !Object.hasOwn(own, 'on' + k) && _bodyWindowEvents.has(k) ? d.body : null;
+          const older = ev.isTrusted && _legacyTypes[k]; // DOM 2.9: for a window that has no listener for the present name
+          if (older && !(iListeners.get(k) || []).length && !own[_windowHandlers.get(k)]) _evSet(ev, 'type', k = older);
+          const prop = _windowHandlers.get(k);
+          let onProp = prop && phase !== 1 ? own[prop] : null;
+          const body = phase !== 1 && !onProp && prop && !Object.hasOwn(own, prop) && _bodyWindowEvents.has(k) ? d.body : null;
           if (body) {
             onProp = body['on' + k];
             const code = !onProp ? body.getAttribute('on' + k) : null;
@@ -10159,6 +10161,7 @@ R"JS(
             }
           }
         } finally {
+          if (k !== sent) _evSet(ev, 'type', sent);
           _evSet(ev, 'inPassive', false);
           _setDocument(prevCtx);
         }
@@ -13368,26 +13371,9 @@ R"JS(
       if (forget) forget();
     };
 
-    // --- Fullscreen API on Document ---
-    _docAccessor('fullscreenEnabled', function() { return this === doc; });
-    _docAccessor('webkitFullscreenEnabled', function() { return this === doc; });
-    _docAccessor('fullscreenElement', function() { return this === doc ? _fullscreenEl : null; });
-    _docAccessor('webkitFullscreenElement', function() { return this === doc ? _fullscreenEl : null; });
-    _docAccessor('fullscreen', function() { return this === doc && _fullscreenEl !== null; });
-    _docMethod('exitFullscreen', function() {
-      if (!_fullscreenEl) {
-        return Promise.reject(new TypeError('Document not active in fullscreen.'));
-      }
-      const prev = _fullscreenEl;
-      _fullscreenEl = null;
-      if (typeof _H.__brwsr_fullscreen === 'function') _H.__brwsr_fullscreen(prev, false);
-      const target = (prev && prev.isConnected) ? prev : doc;
-      target.dispatchEvent(_own('Event', 'fullscreenchange', { bubbles: true, cancelable: false }));
-      return Promise.resolve();
-    });
-    _docMethod('webkitExitFullscreen', doc.exitFullscreen);
-
-    // --- Picture-in-Picture API on Document ---
+)JS"
+#include "fullscreen.js.h"
+R"JS(    // --- Picture-in-Picture API on Document ---
     _docAccessor('pictureInPictureEnabled', function() { return this === doc; });
     _docAccessor('pictureInPictureElement', function() { return this === doc ? _pipEl : null; });
     _docMethod('exitPictureInPicture', function() {
@@ -13757,10 +13743,10 @@ R"JS(
     // HTML §8.1.7.2 GlobalEventHandlers & WindowEventHandlers IDL attributes
     const _globalEventNames = [
       'abort','animationcancel','animationend','animationiteration','animationstart',
-      'auxclick','beforeinput','blur','cancel','canplay','canplaythrough','change',
+      'auxclick','beforeinput','beforetoggle','blur','cancel','canplay','canplaythrough','change',
       'click','close','contextmenu','copy','cut','dblclick','drag','dragend',
       'dragenter','dragleave','dragover','dragstart','drop','durationchange',
-      'emptied','ended','error','focus','focusin','focusout','formdata',
+      'emptied','ended','error','focus','formdata',
       'gotpointercapture','input','invalid','keydown','keypress','keyup','load',
       'loadeddata','loadedmetadata','loadstart','lostpointercapture','mousedown',
       'mouseenter','mouseleave','mousemove','mouseout','mouseover','mouseup',
@@ -13769,18 +13755,23 @@ R"JS(
       'ratechange','reset','resize','scroll','scrollend','securitypolicyviolation',
       'seeked','seeking','select','selectionchange','selectstart','slotchange',
       'stalled','submit','suspend','timeupdate','toggle','transitioncancel',
-      'transitionend','transitionrun','transitionstart','volumechange','waiting','wheel'
+      'transitionend','transitionrun','transitionstart','volumechange','waiting','wheel',
+      'webkitanimationend','webkitanimationiteration','webkitanimationstart','webkittransitionend'
     ];
+    const _eventOfHandler = { webkitanimationend: 'webkitAnimationEnd', webkitanimationiteration: 'webkitAnimationIteration', webkitanimationstart: 'webkitAnimationStart', webkittransitionend: 'webkitTransitionEnd' };
     const _windowExtraEventNames = [
       'afterprint','beforeprint','beforeunload','hashchange','languagechange','message','messageerror','offline','online',
       'pagehide','pageshow','popstate','rejectionhandled','storage',
       'unhandledrejection','unload'
     ];
-    const _docExtraEventNames = ['readystatechange','visibilitychange','fullscreenchange','fullscreenerror'];
+    const _docExtraEventNames = ['readystatechange','visibilitychange'];
     if (_coarse) _globalEventNames.push('touchcancel', 'touchend', 'touchmove', 'touchstart');
     const _defEvProp = (proto, ev, compileAttr) => {
       const prop = 'on' + ev;
       if (Object.prototype.hasOwnProperty.call(proto, prop)) return;
+      const type = _eventOfHandler[ev] || ev;
+      _H.__brwsr_handler_name(type, ev, compileAttr, proto === Window.prototype);
+      if (proto === Window.prototype) _windowHandlers.set(type, prop);
       // Those of the window are kept in its document, and it has them itself, as a global object does
       const own = proto === Window.prototype, slot = _hidden + (own ? 'window_on_' : 'on_') + ev, since = _hidden + (own ? 'window_since_' : 'since_') + ev;
       const at = (o) => o === G ? doc : o, bodyOf = (o) => o === G && _bodyWindowEvents.has(ev) ? doc.body : null;
@@ -13818,10 +13809,16 @@ R"JS(
       const ev = _globalEventNames[i];
       _defEvProp(HTMLElement.prototype, ev, true);
       _defEvProp(SVGElement.prototype, ev, true);
+      _defEvProp(G.MathMLElement.prototype, ev, true);
       _defEvProp(Document.prototype, ev, false);
       _defEvProp(Window.prototype, ev, false);
     }
     for (const ev of ['encrypted', 'waitingforkey']) _defEvProp(HTMLMediaElement.prototype, ev, true);
+    for (const ev of ['fullscreenchange', 'fullscreenerror', 'webkitfullscreenchange', 'webkitfullscreenerror']) {
+      _defEvProp(Element.prototype, ev, false); // not in the markup (Fullscreen API 6)
+      _defEvProp(Document.prototype, ev, false);
+    }
+    for (const ev of ['focusin', 'focusout']) _H.__brwsr_handler_name(ev, ev, true, false); // in the markup only, as Blink has them
     for (let i = 0; i < _windowExtraEventNames.length; i++) {
       _defEvProp(Window.prototype, _windowExtraEventNames[i], false);
     }
@@ -21160,17 +21157,6 @@ void init_dom_bindings(DomBridge* b) {
     b->pid_ev_inputType = event_key(b, "inputType");
     b->pid_ev_dataTransfer = event_key(b, "dataTransfer");
     b->pid_ev_submitter = event_key(b, "submitter");
-    b->pid_on_mousemove        = rt->internProp("onmousemove");
-    b->pid_on_pointermove      = rt->internProp("onpointermove");
-    b->pid_on_mousedown        = rt->internProp("onmousedown");
-    b->pid_on_mouseup          = rt->internProp("onmouseup");
-    b->pid_on_pointerdown      = rt->internProp("onpointerdown");
-    b->pid_on_pointerup        = rt->internProp("onpointerup");
-    b->pid_on_click            = rt->internProp("onclick");
-    b->pid_on_mouseover        = rt->internProp("onmouseover");
-    b->pid_on_mouseout         = rt->internProp("onmouseout");
-    b->pid_on_pointerover      = rt->internProp("onpointerover");
-    b->pid_on_pointerout       = rt->internProp("onpointerout");
     b->gid_proxy     = rt->internGlobal("Proxy");
     // Remove all Node.js host APIs and globals so untrusted web scripts cannot access host OS.
     sandbox_js_runtime(rt);
@@ -24719,6 +24705,20 @@ void init_dom_bindings(DomBridge* b) {
         return id ? fromNum(static_cast<double>(id)) : JS_UNDEF;
     }, "__brwsr_node_id"));
 
+    // (type, name, content, window): event of a handler, its name without "on", and who has it
+    set_hook(b, rt, "__brwsr_handler_name", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 4) return JS_UNDEF;
+        const std::string name = r->toString(a[1]);
+        DomBridge::HandlerName& h = br->handler_names[r->toString(a[0])];
+        h.attr = "on" + name;
+        h.prop = r->internProp(h.attr);
+        h.slot = hidden_prop(*r, "on_" + name);
+        h.content = h.content || isTruthy(a[2]);
+        h.window = h.window || isTruthy(a[3]);
+        return JS_UNDEF;
+    }, "__brwsr_handler_name"));
+
     // (node, type): on<type> was set; (document, type, added): listeners of a frame's window which are not passive
     set_hook(b, rt, "__brwsr_scroll_listener", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -25920,15 +25920,13 @@ void init_dom_bindings(DomBridge* b) {
         return JS_TRUE;
     }, "__brwsr_clipboard_write"));
 
+    // (what, node, number of the promise, whether a method with a prefix asks)
     set_hook(b, rt, "__brwsr_fullscreen", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br) return JS_FALSE;
-        Node* target = (argc >= 1) ? unwrap_node(r, a[0]) : nullptr;
-        bool enter = (argc >= 2) ? isTruthy(a[1]) : true;
-        if (br->fullscreen_handler && *br->fullscreen_handler) {
-            return (*br->fullscreen_handler)(target, enter) ? JS_TRUE : JS_FALSE;
-        }
-        return JS_TRUE;
+        Node* node = br && !br->detached && argc > 1 && isNum(a[0]) ? unwrap_node(r, a[1]) : nullptr;
+        if (!node || !br->fullscreen_handler || !*br->fullscreen_handler) return JS_NULL;
+        Node* n = (*br->fullscreen_handler)(static_cast<JsEngine::FullscreenAsk>(static_cast<int>(asNum(a[0]))), *node, argc > 2 && isNum(a[2]) ? static_cast<uint32_t>(asNum(a[2])) : 0u, argc > 3 && a[3] == JS_TRUE);
+        return n ? wrap_node(br, n) : JS_NULL;
     }, "__brwsr_fullscreen"));
 
     set_hook(b, rt, "__brwsr_set_top_layer_open", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -26586,6 +26584,12 @@ void JsEngine::note_user_activation(const Document& doc) { note_activation(_impl
 bool JsEngine::was_activated(const Document& doc) const {
     const EngineState& e = _impl->state;
     return e.page && doc.root && e.activated.count(shown_document_id(e, doc));
+}
+
+bool JsEngine::is_user_active(const Document& doc) const {
+    const EngineState& e = _impl->state;
+    const auto it = e.page && doc.root ? e.activated.find(shown_document_id(e, doc)) : e.activated.end();
+    return it != e.activated.end() && vmNowMs() - it->second < kTransientActivationMs;
 }
 
 void JsEngine::consume_user_activation() {
@@ -27510,25 +27514,6 @@ bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
 
 namespace {
 
-inline u32 cached_on_event_pid(DomBridge& br, JSRuntime& rt, std::string_view event_type) {
-    if (event_type == "mousemove")   return br.pid_on_mousemove;
-    if (event_type == "pointermove") return br.pid_on_pointermove;
-    if (event_type == "mousedown")   return br.pid_on_mousedown;
-    if (event_type == "mouseup")     return br.pid_on_mouseup;
-    if (event_type == "pointerdown") return br.pid_on_pointerdown;
-    if (event_type == "pointerup")   return br.pid_on_pointerup;
-    if (event_type == "click")       return br.pid_on_click;
-    if (event_type == "mouseover")   return br.pid_on_mouseover;
-    if (event_type == "mouseout")    return br.pid_on_mouseout;
-    if (event_type == "pointerover") return br.pid_on_pointerover;
-    if (event_type == "pointerout")  return br.pid_on_pointerout;
-    std::string on_name;
-    on_name.reserve(2 + event_type.size());
-    on_name.append("on");
-    on_name.append(event_type);
-    return rt.internProp(on_name);
-}
-
 // Fast zero-allocation pre-check for mouse/pointer events: skips JSObject allocation
 // and 25+ property writes when no addEventListener, inline on* attr, or IDL on* handler exists.
 bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type) {
@@ -27543,39 +27528,21 @@ bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target
     if (is_click && br.has_top_layer_open) return true;
     if (target && target->owner_doc && target->owner_doc != br.doc) return true; // listeners of the frame's window are not known here
 
-    const u32 pid_idl = cached_on_event_pid(br, rt, event_type);
-    if (is_callable(rt.getProp(rt.globalThisVal, pid_idl))) return true;
-    if (br.doc_obj && is_callable(rt.getProp(fromPtr(TAG_OBJ, br.doc_obj), pid_idl))) return true;
+    const DomBridge::HandlerName* const name = handler_name(br, std::string(event_type));
+    if (name && name->window && is_callable(rt.getProp(rt.globalThisVal, name->prop))) return true;
+    if (br.doc_obj && is_callable(get_idl_handler(&br, br.doc_obj, name))) return true;
 
-    char on_buf[64];
-    std::string on_heap;
-    std::string_view on_attr;
-    if (event_type.size() + 2 <= sizeof(on_buf)) {
-        on_buf[0] = 'o';
-        on_buf[1] = 'n';
-        std::memcpy(on_buf + 2, event_type.data(), event_type.size());
-        on_attr = std::string_view(on_buf, event_type.size() + 2);
-    } else {
-        on_heap.reserve(event_type.size() + 2);
-        on_heap.append("on");
-        on_heap.append(event_type);
-        on_attr = on_heap;
-    }
-
-    if (br.doc) {
-        if (Node* bd = br.doc->body(); bd && bd->is_element() && bd->has_attr(on_attr)) return true;
-    }
     const Node* doc_root = (br.doc && br.doc->root) ? br.doc->root.get() : nullptr;
     for (Node* cur = target; cur && cur != doc_root; ) {
         if (!br.node_wrappers.empty()) {
             if (auto wit = br.node_wrappers.find(cur->id);
                 wit != br.node_wrappers.end() && wit->second &&
-                is_callable(get_idl_handler(&br, wit->second, pid_idl))) {
+                is_callable(get_idl_handler(&br, wit->second, name))) {
                 return true;
             }
         }
         if (cur->is_element()) {
-            if (cur->has_attr(on_attr)) return true;
+            if (has_handler_attr(*cur, name)) return true;
             if (is_click && cur->has_attr("popovertarget")) return true;
         }
         cur = cur->parent ? cur->parent : cur->shadow_host;
@@ -28203,12 +28170,12 @@ static bool blocking_listeners_of(const std::shared_ptr<State>& state, std::stri
     }
     if (!br.scroll_handler_nodes.empty()) {
         const std::vector<uint32_t> set(br.scroll_handler_nodes.begin(), br.scroll_handler_nodes.end());
-        host_call(state, false, [&](DomBridge& b, JSRuntime& rt) {
-            const u32 pid = rt.internProp("on" + std::string(type));
+        host_call(state, false, [&](DomBridge& b, JSRuntime&) {
+            const DomBridge::HandlerName* const name = handler_name(b, std::string(type));
             for (const uint32_t id : set) {
                 const auto w = b.node_wrappers.find(id);
                 if (w == b.node_wrappers.end() || !w->second) b.scroll_handler_nodes.erase(id);
-                else if (!default_passive(&b, id, type) && is_callable(get_idl_handler(&b, w->second, pid))) ids.push_back(id);
+                else if (!default_passive(&b, id, type) && is_callable(get_idl_handler(&b, w->second, name))) ids.push_back(id);
             }
             return true;
         });
@@ -28375,6 +28342,27 @@ void JsEngine::field_selected(Node* field, bool some) {
         roots[1] = wrap_node(&br, field);
         if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
         rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
+void JsEngine::answer_fullscreen(Node* at, uint32_t id, bool ok) {
+    host_call(_impl->of(at), true, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal args[2] = {fromNum(id), ok ? JS_TRUE : JS_FALSE};
+        rt.call(get_hook(&br, &rt, "__brwsr_fullscreen_done"), JS_UNDEF, args, 2);
+        if (rt.callDepth == 0) rt.drainMicrotasks();
+        return true;
+    });
+}
+
+void JsEngine::fullscreen_changed(Node* target, bool failed, bool prefixed) {
+    host_call(_impl->of(target), true, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal args[3] = {wrap_node(&br, target), failed ? JS_TRUE : JS_FALSE, prefixed ? JS_TRUE : JS_FALSE};
+        GcFrame gf{rt.gcTop, args, 3};
+        rt.gcTop = &gf;
+        rt.call(get_hook(&br, &rt, "__brwsr_fullscreen_event"), JS_UNDEF, args, 3);
+        rt.gcTop = gf.prev;
+        if (rt.callDepth == 0) rt.drainMicrotasks();
         return true;
     });
 }
@@ -29284,6 +29272,7 @@ uint32_t JsEngine::blank_frame_owner(const Node&) const { return 0; }
 Node* JsEngine::frame_element(const Document&) const { return nullptr; }
 void JsEngine::note_user_activation(const Document&) {}
 bool JsEngine::was_activated(const Document&) const { return false; }
+bool JsEngine::is_user_active(const Document&) const { return false; }
 void JsEngine::consume_user_activation() {}
 uint32_t JsEngine::responsible_document_id(const Document& doc) const { return doc.root ? static_cast<uint32_t>(doc.root->id) : 0u; }
 void JsEngine::detach() {}
@@ -29414,6 +29403,8 @@ void JsEngine::page_step(std::string_view, Node*) {}
 void JsEngine::form_was_reset(Node*) {}
 void JsEngine::close_dialog_of(Node*, Node*) {}
 void JsEngine::field_selected(Node*, bool) {}
+void JsEngine::answer_fullscreen(Node*, uint32_t, bool) {}
+void JsEngine::fullscreen_changed(Node*, bool, bool) {}
 bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out) {
     out = form_entries_of(*form, submitter, charset);
     return true;

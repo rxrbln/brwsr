@@ -5,6 +5,7 @@
 #include "browser/browser.h"
 #include "browser/rendered_text.h"
 #include "browser/typed_address.h"
+#include "layout/media_bar.h"
 #include "layout/field_text.h"
 #include "layout/space3d.h"
 #include "core/bytes.h"
@@ -1441,6 +1442,8 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _pending_nav = {};
     _page_dialogs = {};
     _loaded = false;
+    _fullscreen_asks.clear();
+    _fills_window = false;
     _referrer = referrer;
     _last_modified = last_modified;
     _current_url = base_url;
@@ -1848,6 +1851,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         _pending_nav.push_history = !replace;
         set_pending_nav_client(_js.active_document_id());
     });
+    _js.set_fullscreen_handler([this](FullscreenAsk what, Node& n, uint32_t id, bool prefixed) { return ask_fullscreen(what, n, id, prefixed); });
     _js.set_busy_nodes_handler([this](std::vector<uint32_t>& ids) { busy_nodes(ids); });
     _js.set_task_handler([this] { pause_removed_media(); });
     _js.set_cancel_check([this] { return (_is_cancelled && _is_cancelled()) || (_page_is_left && _page_is_left()); });
@@ -6469,6 +6473,7 @@ void Page::reload(bool from_page) {
 void Page::resize(int width, int height) {
     _w = std::max(1, width);
     _h = std::max(1, height);
+    _fullscreen_deadline = 0;
     _sw.resize(_w, _h);
     update_viewport_metrics();
     sheet_cache_clear();
@@ -7397,6 +7402,7 @@ void Page::update_page(bool load_page_iframes) {
 }
 
 void Page::paint_chrome(std::vector<DrawCmd>& dst) {
+    if (_fills_window) return;
     const float ch = chrome_height();
     const float tbh = tab_bar_height();
     const float tlh = toolbar_height();
@@ -8899,6 +8905,7 @@ static void take_media(std::vector<NodeRef>& from, std::vector<NodeRef>& to) {
 void Page::run_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
     pause_removed_media(); // a timer may look whether it has
     if (const uint64_t n = _http.cookie_changes(); n != _cookies_seen) _cookies_seen = n, _js.cookies_changed();
+    tick_fullscreen();
     _js.tick_timers(advance_ms, budget_ms, run_frames);
 }
 
@@ -11665,9 +11672,7 @@ void Page::update_hover(int mx, int my, const InputEvent* src_ev) {
         if (const LayoutBox* mb = box_of(_scrubbing_media, dx, dy)) {
             if (MediaElementPlayer* mp = ensure_media_player(_scrubbing_media)) {
                 if (mp->duration > 0.0) {
-                    const Rect bb = mb->border_box;
-                    float frac = std::clamp((dx - bb.x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
-                    mp->seek(static_cast<double>(frac) * mp->duration, _scrubbing_media);
+                    mp->seek(static_cast<double>(MediaBar(mb->border_box, _scrubbing_media->tag == "video").moment(dx)) * mp->duration, _scrubbing_media);
                     _doc->dirty_paint = true;
                     _dirty_present = true;
                     _js.dispatch_event(_scrubbing_media, "timeupdate");
@@ -12032,16 +12037,12 @@ void Page::handle_mouse_down(const InputEvent& ev) {
         for (NodeRef cur = hit; cur && _layout; cur = cur->parent) {
             if (cur->is_element() && (cur->tag == "video" || cur->tag == "audio") && cur->has_attr("controls")) {
                 if (const LayoutBox* mb = box_of(cur, dx, dy)) {
-                    const Rect bb = mb->border_box;
-                    const float rel_x = dx - bb.x;
-                    const float bar_h = (cur->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
-                    const float bar_y = bb.y + bb.h - bar_h;
-                    if (dy >= bar_y && dy <= bb.y + bb.h && rel_x >= 34.0f && rel_x <= bb.w - 34.0f) {
+                    const MediaBar bar(mb->border_box, cur->tag == "video");
+                    if (bar.on(bar.track, dx, dy)) {
                         if (MediaElementPlayer* mp = ensure_media_player(cur); mp && mp->duration > 0.0) {
                             _scrubbing_media = cur;
-                            float frac = std::clamp((rel_x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
                             _js.dispatch_event(cur, "seeking");
-                            if (cur) mp->seek(static_cast<double>(frac) * mp->duration, cur);
+                            if (cur) mp->seek(static_cast<double>(bar.moment(dx)) * mp->duration, cur);
                             _doc->dirty_paint = true;
                             _dirty_present = true;
                         }
@@ -12409,23 +12410,23 @@ void Page::open_control(NodeRef cur, float dx, float dy) {
         _dirty_chrome = true;
     } else if ((cur->tag == "audio" || cur->tag == "video") && _layout) {
         if (const LayoutBox* mb = box_of(cur, dx, dy)) {
+            const MediaBar bar(mb->border_box, cur->tag == "video");
+            if (bar.on(bar.full, dx, dy)) {
+                const bool shown = ask_fullscreen(FullscreenAsk::Element, *cur, 0, false) == cur.get();
+                ask_fullscreen(shown ? FullscreenAsk::Leave : FullscreenAsk::Enter, *cur, 0, false);
+                return;
+            }
             MediaElementPlayer* mp = ensure_media_player(cur);
             if (mp) {
-                const Rect bb = mb->border_box;
-                const float rel_x = dx - bb.x;
-                const float bar_h = (cur->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
-                const float bar_y = bb.y + bb.h - bar_h;
-                const bool in_bar = (dy >= bar_y && dy <= bb.y + bb.h);
-                if (in_bar && rel_x >= bb.w - 30.0f) {
+                if (bar.on(bar.mute, dx, dy)) {
                     mp->muted = !mp->muted;
                     mp->sync_node_ui(cur);
                     _doc->dirty_paint = true;
                     _js.dispatch_event(cur, "volumechange");
-                } else if (in_bar && rel_x >= 34.0f && rel_x <= bb.w - 34.0f && mp->duration > 0.0) {
-                    float frac = std::clamp((rel_x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
+                } else if (bar.on(bar.track, dx, dy) && mp->duration > 0.0) {
                     _js.dispatch_event(cur, "seeking");
                     if (!cur) return;
-                    mp->seek(static_cast<double>(frac) * mp->duration, cur);
+                    mp->seek(static_cast<double>(bar.moment(dx)) * mp->duration, cur);
                     _doc->dirty_paint = true;
                     _js.dispatch_event(cur, "seeked");
                     _js.dispatch_event(cur, "timeupdate");
@@ -12694,6 +12695,7 @@ void Page::handle_key_event(const InputEvent& ev, bool is_down) {
             close_context_menu();
             return;
         }
+        if (ev.key == KeyCode::Escape && _fills_window) return leave_fullscreen();
         if (ev.key == KeyCode::F12 || (ev.ctrl && ev.shift && ev.key == KeyCode::CharI)) {
             toggle_devtools();
             return;
@@ -13555,6 +13557,7 @@ void Browser::cycle_tab(bool backwards) {
 // ---------------------------------------------------------------------------
 
 void Page::open_find() {
+    if (_fills_window) leave_fullscreen();
     const bool was_open = _find_open;
     _find_open = true;
     _find_focused = true;
@@ -14213,7 +14216,7 @@ bool Page::has_active_work() const {
     for (const auto& kv : _media_players) {
         if (kv.second && (!kv.second->paused || (kv.second->is_live_stream() && kv.second->network_state == 2))) return true;
     }
-    if (_js.has_pending_work() || _js_fetches.has_ready()) return true;
+    if (_js.has_pending_work() || _js_fetches.has_ready() || !_fullscreen_asks.empty()) return true;
     return false;
 }
 

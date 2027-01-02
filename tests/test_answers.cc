@@ -48,7 +48,10 @@ void compare(const std::filesystem::path& script) {
     const std::string started = eval(browser, code);
     if (started.starts_with("error: ")) std::printf("  %s: %s\n", script.c_str(), started.c_str());
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (eval(browser, "/^(?:end$|broken)/.test(out[out.length - 1])") != "true" && std::chrono::steady_clock::now() < end) browser.tick_frame(true, 0.016f);
+    while (eval(browser, "/^(?:end$|broken)/.test(out[out.length - 1])") != "true" && std::chrono::steady_clock::now() < end) {
+        browser.tick_frame(true, 0.016f);
+        browser.update(); // animations start with the style
+    }
     const std::string all = eval(browser, "out.join('\\n')");
     std::string_view got = all, want = answers;
     while (!got.empty() || !want.empty()) {

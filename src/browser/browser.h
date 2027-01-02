@@ -252,10 +252,11 @@ public:
     bool is_touch_device() const { return _profile != DeviceProfile::Desktop; }
     void set_dpr(float dpr);
     float dpr() const { return _dpr; }
-    bool show_tab_bar() const { return !_headless && _tabs.size() > 1 && _w >= 320 && _h >= 240; }
+    bool fills_window() const { return _fills_window; }
+    bool show_tab_bar() const { return !_headless && !_fills_window && _tabs.size() > 1 && _w >= 320 && _h >= 240; }
     float tab_bar_height() const { return show_tab_bar() ? kTabBarHeight : 0.0f; }
-    float toolbar_height() const { return _headless ? 0.0f : (is_touch_device() ? kTouchChromeHeight : kChromeHeight); }
-    float find_bar_height() const { return (!_headless && _find_open) ? kFindBarHeight : 0.0f; }
+    float toolbar_height() const { return _headless || _fills_window ? 0.0f : (is_touch_device() ? kTouchChromeHeight : kChromeHeight); }
+    float find_bar_height() const { return (!_headless && !_fills_window && _find_open) ? kFindBarHeight : 0.0f; }
     float chrome_height() const {
         if (_headless) return 0.0f;
         return tab_bar_height() + toolbar_height() + find_bar_height();
@@ -484,6 +485,24 @@ private:
     };
     uint64_t script_font(Document& doc, JsEngine::FontQuery& q);
     bool svg_query(Node& n, int what, float at, std::vector<float>& out);
+
+    // --- fullscreen.cc ---
+    using FullscreenAsk = JsEngine::FullscreenAsk;
+    struct FullscreenRequest { NodeRef node, root; uint32_t id; bool enter, prefixed; };
+    struct FullscreenEvent { NodeRef node, root; bool prefixed, failed = false; };
+    Node* ask_fullscreen(FullscreenAsk what, Node& n, uint32_t id, bool prefixed);
+    bool may_fill_window(const Document& doc) const;
+    bool can_fill_window(const Node& n) const;
+    bool fullscreen_holds(const Document& doc) const;
+    std::vector<Document*> documents_to_leave(Document& doc) const;
+    void enter_fullscreen(Node& n, bool prefixed, std::vector<FullscreenEvent>& events);
+    void leave_fullscreen(Document& doc, bool prefixed, std::vector<FullscreenEvent>& events);
+    void leave_fullscreen(); // all of it, for the user
+    void fill_window(bool on);
+    void tick_fullscreen();
+    std::vector<FullscreenRequest> _fullscreen_asks;
+    bool _fills_window = false;       // the window shows nothing but the page
+    int64_t _fullscreen_deadline = 0; // until then it waits for the new size of the window
     void declare_script_fonts(std::vector<FontFaceDecl>& decls);
     void step_script_fonts();
     // Loads the fonts that text needs, true if one of them is there now.
@@ -1548,6 +1567,8 @@ public:
     void click_at(int mx, int my) { _page->click_at(mx, my); }
     std::string window_title() const { return _page->window_title(); }
     std::string cursor() const { return _page->cursor(); }
+    bool fills_window() const { return _page->fills_window(); }
+    void leave_fullscreen() { _page->leave_fullscreen(); }
 
 private:
     friend class Page;
