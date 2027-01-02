@@ -6016,6 +6016,7 @@ bool Page::write_markup(Document& doc, std::string_view text) {
 
 // document.open() (HTML 8.4.1). False if the document is not shown, or its own markup is still read
 bool Page::open_markup(Document& doc) {
+    doc.first_blank = false;
     if (const auto parser = parser_of(doc); parser && (!parser->opened() || parser->in_script())) return false;
     Node* frame = nullptr;
     std::shared_ptr<Document> keep;
@@ -8508,6 +8509,7 @@ bool Page::start_frame(PendingFrame& item, int64_t deadline, bool allow_remote) 
     const uint32_t blank_owner = item.navigated ? item.client_document : _js.blank_frame_owner(*n);
     n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
     const std::shared_ptr<Document> doc = st.doc_keepalive = n->iframe_doc;
+    doc->first_blank = !item.navigated && !srcdoc && st.url.scheme == "about";
     // about:blank, about:srcdoc and blob: have the origin of another document, a sandboxed frame an opaque one
     const bool inherits = srcdoc || st.url.scheme == "about";
     const Url frame_url = !item.sandbox.allows("allow-same-origin") ? Url{} : inherits || st.url.scheme == "blob" ? client_url(blank_owner) : st.url;

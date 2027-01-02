@@ -10335,7 +10335,7 @@ R"JS(
       if (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0]) return _navigateWindow(_windowNumber(iframe), next.href, replace);
       iloc = next;
       iHistState = null;
-      if (!replace && next.href !== prev.href) iHistLen++;
+      if (!replace && next.href !== prev.href && !_H.__brwsr_first_blank(iframe)) iHistLen++;
       if (_H.__brwsr_frame_fragment(iframe, next.hash)) _atPlace((e) => _H.__brwsr_window_send.call(iwinProxy, e), null, prev.href, next.href);
     });
     const makeLocation = _forAny(() => Object.create(Location.prototype, Object.getOwnPropertyDescriptors({
@@ -10365,18 +10365,18 @@ R"JS(
     const makeHistory = _forAny(() => _makeHistory(
       () => _H.__brwsr_history_length() + iHistLen - 1, // the entries of the page count, too
       () => iHistState,
-      function pushState(st, _u, url) { iSetState(st, url); iHistLen++; },
-      function replaceState(st, _u, url) { iSetState(st, url); },
+      _forAny((st, _u, url) => { _inWindow(own, () => iSetState(st, url)); if (!_H.__brwsr_first_blank(iframe)) iHistLen++; }),
+      _forAny((st, _u, url) => _inWindow(own, () => iSetState(st, url))),
       (manual) => manual === undefined ? iManual : (iManual = manual)
     ));
-    const iSetState = (st, url) => {
+    const iSetState = _forAny((st, url) => {
       st = st === undefined ? null : G.structuredClone(st);
       const next = _rewritten(url, d.baseURI, iloc);
       iHistState = st;
       if (next === iloc) return;
       iloc = next;
       _H.__brwsr_frame_url(iframe, next.href);
-    };
+    });
     const iListeners = new Map();
     _frameListeners.set(d, () => { for (const [type, list] of iListeners) for (const entry of list.slice()) own.removeEventListener(type, entry.fn, entry.capture); });
     const _capture = (opts) => !!(opts && typeof opts === "object" ? opts.capture : opts);
@@ -20758,6 +20758,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
             blank->sandbox = sandbox_of(*n);
             if (const Url maker = Url::parse(document_url(br, embedding_document_id(br, n))); maker.scheme == "http" || maker.scheme == "https")
                 blank->referrer = maker.str();
+            blank->first_blank = true;
             n->iframe_doc = std::shared_ptr<Document>(std::move(blank));
             br->doc->resources_dirty = true; // the browser has to show it
         }
@@ -25456,6 +25457,10 @@ void init_dom_bindings(DomBridge* b) {
         const Node* n = argc > 0 ? unwrap_node(r, a[0]) : nullptr;
         return n && n->iframe_doc && n->iframe_doc->root ? fromNum(static_cast<uint32_t>(n->iframe_doc->root->id)) : JS_UNDEF;
     }, "__brwsr_frame_document"));
+    set_hook(b, rt, "__brwsr_first_blank", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc > 0 ? unwrap_node(r, a[0]) : nullptr;
+        return n && n->iframe_doc && n->iframe_doc->first_blank ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_first_blank"));
     // That of the document which a frame shows, whatever its attributes say by now
     set_hook(b, rt, "__brwsr_frame_address", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);

@@ -484,6 +484,7 @@ struct Document {
     void note_named(Node& n, bool on);
     mutable bool _id_map_valid = false;
     bool leaving = false; // its scripts hear that it goes away
+    bool first_blank = false; // HTML "is initial about:blank": that of a frame which nobody has navigated
     bool _has_iframes = false;
     bool has_selected_content = false; // or had: a <selectedcontent>
     mutable bool _base_known = false; // _base is current; cleared when a <base> or its href changes

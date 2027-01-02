@@ -1,0 +1,13 @@
+state frame,frame,true,false,{"a":[1]}
+scrolling auto
+scrolling manual auto
+state of the page page
+function DataCloneError frame
+other site SecurityError frame
+page DataCloneError page
+length 0
+popstate true,true,,,0
+at once null
+microtask about:blank#q
+hashchange true,true,about:blank#q
+end
