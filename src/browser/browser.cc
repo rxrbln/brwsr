@@ -2292,24 +2292,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         };
 
         if (prop == "display") {
-            switch (st.display) {
-            case Display::None:        out = "none"; break;
-            case Display::Contents:    out = "contents"; break;
-            case Display::Block:       out = "block"; break;
-            case Display::Inline:      out = "inline"; break;
-            case Display::InlineBlock: out = "inline-block"; break;
-            case Display::Flex:        out = "flex"; break;
-            case Display::InlineFlex:  out = "inline-flex"; break;
-            case Display::Grid:        out = "grid"; break;
-            case Display::InlineGrid:  out = "inline-grid"; break;
-            case Display::Table:       out = "table"; break;
-            case Display::TableRow:    out = "table-row"; break;
-            case Display::TableCell:   out = "table-cell"; break;
-            case Display::TableRowGroup: out = "table-row-group"; break;
-            case Display::TableCaption: out = "table-caption"; break;
-            case Display::TableColumn: out = "table-column"; break;
-            case Display::ListItem:    out = "list-item"; break;
-            }
+            out = display_name(st.display);
             if (const std::string* said = st.svg.find("display")) out = *said;
             // CSS Display 3 2.7: boxes that leave the lines, and items of flex and grid, are blocks
             if (st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed || is_item()) {

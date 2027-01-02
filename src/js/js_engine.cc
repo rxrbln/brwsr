@@ -7418,7 +7418,12 @@ R"JS(
     getTiming() { return Object.assign({}, this._timing); }
     updateTiming(t) {
       this._timing = _animTiming(this._timing, t);
-      if (this._animation) this._animation._changed(false);
+      this._retimed = true;
+      const a = this._animation;
+      if (!a) return;
+      const steered = a._steered;
+      a._changed(false);
+      a._steered = steered;
     }
     _active() { const t = this._timing; return t.duration === 'auto' || !t.duration || !t.iterations ? 0 : t.duration * t.iterations; }
     _end() { return Math.max(0, this._timing.delay + this._active() + this._timing.endDelay); }
@@ -7748,6 +7753,7 @@ R"JS(
     _show(state) {
       if (this._style) {
         if (this._due) return;
+        this._steered = true;
         const idle = state === 'idle', number = this._style;
         if (idle) { _animOfStyles.delete(number); _animRunning.delete(number); }
         else _animRunning.set(number, this);
@@ -7789,7 +7795,13 @@ R"JS(
   function _animOfStyle(r) {
     const [target, number, transition, paused, current, duration, delay, iterations, direction, fill, pseudo, name, easing] = r;
     let a = _animOfStyles.get(number);
-    if (a) return a;
+    if (a) { // what the style says holds until a script says something else
+      const e = a._effect;
+      if (e && !transition && !e._retimed) e._timing = _animTiming(e._timing, { duration, delay, iterations, direction: _animDirections[direction], fill: _animFills[fill] });
+      if (!a._steered && paused) { a._hold = current; a._start = null; }
+      else if (!a._steered && a._start === null) { a._hold = null; a._start = _animClock() - current; }
+      return a;
+    }
     a = new (transition ? CSSTransition : CSSAnimation)(_animMade);
     const frames = [];
     for (let i = 13; i < r.length;) {

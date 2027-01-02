@@ -1,0 +1,22 @@
+to only: {"composite":"replace","computedOffset":0,"easing":"ease","offset":0,"width":"5px"},{"composite":"auto","computedOffset":1,"easing":"ease","offset":1,"width":"20px"}
+from only: {"composite":"auto","computedOffset":0,"easing":"ease-in","offset":0,"width":"20px"},{"composite":"replace","computedOffset":1,"easing":"ease-in","offset":1,"width":"5px"}
+middle: {"composite":"replace","computedOffset":0,"easing":"ease","marginLeft":"0px","offset":0,"width":"5px"},{"composite":"auto","computedOffset":0.5,"easing":"ease","marginLeft":"3px","offset":0.5,"width":"20px"},{"composite":"replace","computedOffset":1,"easing":"ease","marginLeft":"0px","offset":1,"width":"5px"}
+partly: {"composite":"auto","computedOffset":0,"easing":"ease","offset":0,"opacity":"1","width":"1px"},{"composite":"auto","computedOffset":0.5,"easing":"ease","offset":0.5,"opacity":"0.5"},{"composite":"auto","computedOffset":1,"easing":"ease","offset":1,"opacity":"0","width":"9px"}
+partly with easing: {"composite":"auto","computedOffset":0,"easing":"linear","offset":0,"width":"1px"},{"composite":"replace","computedOffset":0,"easing":"ease","offset":0,"opacity":"1"},{"composite":"auto","computedOffset":1,"easing":"ease","offset":1,"opacity":"0","width":"9px"}
+partly with composition: {"composite":"add","computedOffset":0,"easing":"ease","offset":0,"width":"1px"},{"composite":"replace","computedOffset":0,"easing":"ease","offset":0,"opacity":"1"},{"composite":"auto","computedOffset":1,"easing":"ease","offset":1,"opacity":"0","width":"9px"}
+logical: {"composite":"replace","computedOffset":0,"easing":"ease","marginLeft":"0px","offset":0},{"composite":"auto","computedOffset":1,"easing":"ease","marginLeft":"3px","offset":1}
+whole: {"composite":"auto","computedOffset":0,"easing":"ease","offset":0,"width":"16px"},{"composite":"auto","computedOffset":1,"easing":"ease","offset":1,"width":"32px"}
+timing 9000,0,1,normal,none,running
+paused 9000,0,1,normal,none,paused true
+runs 9000,0,1,normal,none,running
+changed running 4000,1000,3,reverse,both,running true
+held by script 4000,1000,3,reverse,both,paused
+still 4000,1000,3,reverse,both,paused
+played 4000,1000,3,reverse,both,running
+and paused by the style 4000,1000,3,reverse,both,running
+margin-bottom marginBottom,0px to marginBottom,4px | margin-left marginLeft,2px to marginLeft,4px | margin-right marginRight,2px to marginRight,4px | margin-top marginTop,0px to marginTop,4px | width width,10px to width,30%
+background-color backgroundColor,rgb(255, 0, 0) to backgroundColor,rgba(0, 0, 0, 0.5) | border-bottom-color borderBottomColor,rgb(255, 0, 0) to borderBottomColor,rgb(0, 0, 255) | border-bottom-left-radius borderBottomLeftRadius,2px 3px to borderBottomLeftRadius,10% | border-bottom-right-radius borderBottomRightRadius,2px 3px to borderBottomRightRadius,10% | border-left-color borderLeftColor,rgb(255, 0, 0) to borderLeftColor,rgb(0, 0, 255) | border-right-color borderRightColor,rgb(255, 0, 0) to borderRightColor,rgb(0, 0, 255) | border-top-color borderTopColor,rgb(255, 0, 0) to borderTopColor,rgb(0, 0, 255) | border-top-left-radius borderTopLeftRadius,2px 3px to borderTopLeftRadius,10% | border-top-right-radius borderTopRightRadius,2px 3px to borderTopRightRadius,10%
+box-shadow boxShadow,rgb(255, 0, 0) 0px 0px 1px 0px to boxShadow,rgb(0, 0, 255) 1px 2px 3px 4px | clip-path clipPath,inset(1px) to clipPath,inset(3px) | filter filter,blur(1px) to filter,blur(3px)
+letter-spacing letterSpacing,1px to letterSpacing,2px | line-height lineHeight,10px to lineHeight,20px | text-indent textIndent,1px to textIndent,10px | z-index zIndex,1 to zIndex,4
+column-gap columnGap,1px to columnGap,3px | flex-grow flexGrow,1 to flexGrow,2 | left left,1px to left,20px | opacity opacity,0.2 to opacity,0.5 | row-gap rowGap,1px to rowGap,3px | transform transform,rotate(3deg) to transform,none
+end

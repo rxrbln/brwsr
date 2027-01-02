@@ -1039,7 +1039,7 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
             a.fill = AnimationFill::Backwards;
             for (const ComputedStyle* st : {t.from.get(), t.to.get()}) {
                 std::vector<std::pair<std::string, std::string>> value;
-                svg_field_values(*st, FieldSet::of(field), value);
+                field_values(*st, FieldSet::of(field), value);
                 a.frames.push_back({st == t.to.get() ? 1.0 : 0.0, "linear", "auto", std::move(value)});
             }
         }
@@ -1069,20 +1069,7 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
                 a.iterations = AnimationStyle::at(s.iterations, r.index, 1.0f);
                 a.direction = AnimationStyle::at(s.directions, r.index, AnimationDirection::Normal);
                 a.current = r.clock ? r.clock->current(_timeline_ms) : (r.paused ? r.time : _anim_time_sec - r.time) * 1000.0;
-                const KeyframesRule* rule = nullptr;
-                for (const Stylesheet& sheet : *at.sheets) for (const KeyframesRule& k : sheet.keyframes) if (k.name == r.name) rule = &k;
-                const std::string easing = AnimationStyle::at(s.timings, r.index, TimingFunction{}).str();
-                if (rule) for (const KeyframeStop& k : rule->stops) {
-                    JsEngine::StyleAnimation::Frame& f = a.frames.emplace_back();
-                    f.offset = k.offset;
-                    f.easing = easing;
-                    f.composite = "auto";
-                    for (const Declaration& d : k.declarations) {
-                        if (d.prop_id == PropId::AnimationTimingFunction) f.easing = d.value;
-                        else if (d.prop_id == PropId::AnimationComposition) f.composite = d.value;
-                        else f.values.emplace_back(d.property, d.value);
-                    }
-                }
+                for (KeyframeText& k : keyframe_texts(r.effect, part->base)) a.frames.push_back({k.offset, std::move(k.easing), std::move(k.composite), std::move(k.values)});
                 out.push_back(std::move(a));
             }
         }

@@ -1,0 +1,22 @@
+0 opacity
+moved 0 opacity
+moved again 0 opacity
+removed  0
+in 0
+plain opacity
+plain moved 0 
+plain moved and changed 1 
+anim 0.25
+anim moved false 0 idle
+anim removed 0 idle
+em 20px
+em 60px
+states running,running
+none running,idle
+no transition idle null,idle null
+paused paused
+hidden idle
+at once idle,idle
+events of a removed one: animationcancel k,animationstart k,transitioncancel opacity,transitionrun opacity
+back: animationstart k 1
+end

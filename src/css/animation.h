@@ -138,6 +138,7 @@ struct KeyframeEffect {
         TimingFunction timing;
         AnimationComposition composition = AnimationComposition::Replace;
         std::shared_ptr<const ComputedStyle> style;
+        bool own_composition = false; // the keyframe tells it, not the animation
     };
     // A custom property; what is declared with a syntax may have values in between
     struct Custom {
@@ -172,6 +173,17 @@ std::string_view field_name(size_t field);
 bool mix_fields(ComputedStyle& st, const ComputedStyle& from, const ComputedStyle& to, const FieldSet& fields, float t, float root_font, const MediaEnv& env);
 // The values of some fields as an element inside an <svg> is painted with them
 void svg_field_values(const ComputedStyle& st, const FieldSet& fields, std::vector<std::pair<std::string, std::string>>& out);
+
+// The same for all fields
+void field_values(const ComputedStyle& st, const FieldSet& fields, std::vector<std::pair<std::string, std::string>>& out);
+
+// Keyframes as scripts see them, with the values of the style itself where the first or the last one lacks something (CSS Animations 2, 4.2)
+struct KeyframeText {
+    float offset = 0.0f;
+    std::string easing, composite;
+    std::vector<std::pair<std::string, std::string>> values;
+};
+std::vector<KeyframeText> keyframe_texts(const KeyframeEffect& effect, const ComputedStyle& base);
 // Whether children that inherit get other values
 bool inherited_values_differ(const ComputedStyle& a, const ComputedStyle& b);
 

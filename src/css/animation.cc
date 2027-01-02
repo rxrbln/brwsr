@@ -1340,7 +1340,7 @@ KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunct
     for (const KeyframeStop& s : rule.stops) {
         // Rules for the same place add up
         const bool more = !out.stops.empty() && out.stops.back().offset == s.offset;
-        KeyframeEffect::Stop stop = more ? out.stops.back() : KeyframeEffect::Stop{s.offset, {}, timing, composition, nullptr};
+        KeyframeEffect::Stop stop = more ? out.stops.back() : KeyframeEffect::Stop{s.offset, {}, timing, composition, nullptr, false};
         ComputedStyle st = more ? *stop.style : base;
         std::vector<const Declaration*> decls;
         for (const Declaration& d : s.declarations) {
@@ -1348,7 +1348,7 @@ KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunct
             if (d.prop_id == PropId::AnimationTimingFunction) {
                 parse_timing_function(trim_view(d.value), stop.timing);
             } else if (d.prop_id == PropId::AnimationComposition) {
-                parse_composition(trim_view(d.value), stop.composition);
+                stop.own_composition |= parse_composition(trim_view(d.value), stop.composition);
             } else if (d.prop_id == PropId::Custom) {
                 std::string value;
                 if (!contains_var(d.value)) value = trim_view(d.value);
@@ -1500,6 +1500,81 @@ void svg_field_values(const ComputedStyle& st, const FieldSet& fields, std::vect
         }
         out.emplace_back(field_name(f), std::move(value));
     });
+}
+
+void field_values(const ComputedStyle& st, const FieldSet& fields, std::vector<std::pair<std::string, std::string>>& out) {
+    const std::pair<size_t, const Length*> lengths[] = {
+        {kWidth, &st.width}, {kHeight, &st.height}, {kMinWidth, &st.min_width}, {kMaxWidth, &st.max_width}, {kMinHeight, &st.min_height}, {kMaxHeight, &st.max_height},
+        {kTop, &st.top}, {kRight, &st.right}, {kBottom, &st.bottom}, {kLeft, &st.left}, {kMarginTop, &st.margin.top}, {kMarginRight, &st.margin.right},
+        {kMarginBottom, &st.margin.bottom}, {kMarginLeft, &st.margin.left}, {kPaddingTop, &st.padding.top}, {kPaddingRight, &st.padding.right},
+        {kPaddingBottom, &st.padding.bottom}, {kPaddingLeft, &st.padding.left}, {kTextIndent, &st.text_indent}, {kFlexBasis, &st.flex_basis},
+        {kRowGap, &st.row_gap}, {kColGap, &st.col_gap}};
+    const auto text = [&](size_t f) -> std::string {
+        for (const auto& [field, l] : lengths)
+            if (field == f) return l->is_auto() && (f == kMaxWidth || f == kMaxHeight) ? "none" : l->is_auto() && (f == kRowGap || f == kColGap) ? "normal" : length_text(*l, st.font_size);
+        switch (f) {
+        case kBackgroundColor: return css_color_text(st.background);
+        case kBorderTopColor: return css_color_text(st.border_top_color);
+        case kBorderRightColor: return css_color_text(st.border_right_color);
+        case kBorderBottomColor: return css_color_text(st.border_bottom_color);
+        case kBorderLeftColor: return css_color_text(st.border_left_color);
+        case kBorderTopWidth: return css_px_text(st.border_top);
+        case kBorderRightWidth: return css_px_text(st.border_right);
+        case kBorderBottomWidth: return css_px_text(st.border_bottom);
+        case kBorderLeftWidth: return css_px_text(st.border_left);
+        case kTopLeftRadius: case kTopRightRadius: case kBottomRightRadius: case kBottomLeftRadius: {
+            const CornerStyle c = st.corners.get();
+            const std::string x = length_text(c.x[f - kTopLeftRadius], st.font_size), y = length_text(c.y[f - kTopLeftRadius], st.font_size);
+            return x == y ? x : x + " " + y;
+        }
+        case kFontSize: return css_px_text(st.font_size);
+        case kLineHeight: return st.line_height < 0.0f ? "normal" : st.line_height_px >= 0.0f ? css_px_text(st.line_height_px) : css_px_text(st.line_height * st.font_size);
+        case kFontWeight: return number_text(static_cast<float>(st.font_weight));
+        case kZIndex: return st.z_index_auto ? "auto" : std::to_string(st.z_index);
+        case kFlexGrow: return number_text(st.flex_grow);
+        case kFlexShrink: return number_text(st.flex_shrink);
+        case kPointerEvents: return st.pointer_events_none ? "none" : "auto";
+        case kDisplay: return std::string(display_name(st.display));
+        default: {
+            std::string out;
+            painted_property_text(st, f == kMask ? "mask-image" : field_name(f), nullptr, [](std::string_view url) { return std::string(url); }, out);
+            return out;
+        }
+        }
+    };
+    for_each_field(fields, [&](size_t f) {
+        const size_t count = out.size();
+        svg_field_values(st, FieldSet::of(f), out);
+        if (out.size() == count) out.emplace_back(field_name(f), text(f));
+        if (f < kFields && st.zoom != 1.0f) out.back().second = unzoomed_text(out.back().second, st.zoom);
+    });
+}
+
+std::vector<KeyframeText> keyframe_texts(const KeyframeEffect& effect, const ComputedStyle& base) {
+    std::vector<KeyframeText> out;
+    const std::string easing = effect.timing.str();
+    for (const KeyframeEffect::Stop& s : effect.stops) {
+        KeyframeText& k = out.emplace_back(KeyframeText{s.offset, s.timing.str(), s.own_composition ? std::string(kCompositions[static_cast<size_t>(s.composition)]) : "auto", {}});
+        field_values(*s.style, s.fields, k.values);
+        for (const KeyframeEffect::Custom& c : effect.customs)
+            for (const auto& v : c.stops) if (v.offset == s.offset) k.values.emplace_back(c.name, v.value);
+    }
+    for (const float end : {0.0f, 1.0f}) {
+        FieldSet there;
+        for (const KeyframeEffect::Stop& s : effect.stops) if (s.offset == end) there |= s.fields;
+        std::vector<std::pair<std::string, std::string>> missing;
+        field_values(base, effect.fields & ~there, missing);
+        for (const KeyframeEffect::Custom& c : effect.customs) {
+            if (std::any_of(c.stops.begin(), c.stops.end(), [&](const auto& v) { return v.offset == end; })) continue;
+            const std::string* v = base.custom_props ? base.custom_props->lookup(c.name) : nullptr;
+            missing.emplace_back(c.name, v ? *v : std::string());
+        }
+        if (missing.empty()) continue;
+        auto at = std::find_if(out.begin(), out.end(), [&](const KeyframeText& k) { return k.offset == end && k.composite == "auto" && k.easing == easing; });
+        if (at == out.end()) at = out.insert(std::find_if(out.begin(), out.end(), [&](const KeyframeText& k) { return k.offset > end; }), {end, easing, "replace", {}});
+        at->values.insert(at->values.end(), missing.begin(), missing.end());
+    }
+    return out;
 }
 
 bool inherited_values_differ(const ComputedStyle& a, const ComputedStyle& b) {

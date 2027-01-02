@@ -533,6 +533,28 @@ static std::string with_absolute_urls(const std::string& text, const std::functi
     return out + text.substr(from);
 }
 
+std::string_view display_name(Display d) {
+    switch (d) {
+    case Display::None: return "none";
+    case Display::Contents: return "contents";
+    case Display::Block: return "block";
+    case Display::Inline: return "inline";
+    case Display::InlineBlock: return "inline-block";
+    case Display::Flex: return "flex";
+    case Display::InlineFlex: return "inline-flex";
+    case Display::Grid: return "grid";
+    case Display::InlineGrid: return "inline-grid";
+    case Display::Table: return "table";
+    case Display::TableRow: return "table-row";
+    case Display::TableCell: return "table-cell";
+    case Display::TableRowGroup: return "table-row-group";
+    case Display::TableCaption: return "table-caption";
+    case Display::TableColumn: return "table-column";
+    case Display::ListItem: return "list-item";
+    }
+    return {};
+}
+
 std::string gradient_text(const CssGradient& g, float font) { return gradient_of(g, font); }
 
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
