@@ -6974,7 +6974,6 @@ colw: U0,0,1000,490 L0,0,306,490 I0,0,306,490 L336.7,0,306,490 I336.7,0,306,490 
 ifl: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490)");
 }
 
-// CSS Sizing 4, 6.1: `stretch` as width, height, limit and flex basis. The boxes are those of Chromium, from the corner of the parent
 // What a script says about a page, line by line to name those that differ
 void check_lines(const std::string& page, std::string_view script, const std::string& want) {
     Browser b(1265, 744, true);
@@ -7148,6 +7147,67 @@ void test_item_sizes() {
 15: 0,0,200,18 0,0,86,18)_");
 }
 
+// CSS Flexbox 9.2.3, pictures in a row with limits of their own: what Chromium 140 makes of these
+void test_picture_items() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:60px;position:relative}section>div{display:flex}p{margin:0}</style>
+<script>const I=(s,w=300,h=200)=>`<img style="${s}" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}'/%3E">`,T='<p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p>';
+const S=['max-width:100px;min-width:0','max-width:100px','max-width:100px;max-height:50px;min-width:0','max-height:50px;min-width:0','max-width:50%;min-width:0','max-width:100%;min-width:0','max-width:100%','min-width:350px','max-width:100px;height:60px;min-width:0','max-width:100px;padding:5px;border:1px solid;min-width:0','max-width:100px;padding:5px;box-sizing:border-box;min-width:0','width:150px;max-width:100px;min-width:0','max-width:100px;flex-grow:1;min-width:0','max-width:100px;align-self:start;min-width:0','max-width:100px;overflow:hidden','flex-basis:120px;max-width:100px;min-width:0','max-width:max-content;min-width:0'];
+for(const s of S)document.write('<section><div>'+I(s)+T+'</div></section>');
+for(const s of S)document.write('<section><div>'+I(s)+'</div></section>');
+for(const s of S)document.write('<section><div>'+I(s,30,20)+T+'</div></section>');</script>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,64.6 0,0,200,64.6 96.9,0,103.1,64.6
+1: 0,0,200,66.7 0,0,200,66.7 100,0,100,66.7
+2: 0,0,200,25.4 0,0,200,25.4 38.1,0,161.9,25.4
+3: 0,0,200,25.4 0,0,200,25.4 38.1,0,161.9,25.4
+4: 0,0,200,64.6 0,0,200,64.6 96.9,0,103.1,64.6
+5: 0,0,200,64.6 0,0,200,64.6 96.9,0,103.1,64.6
+6: 0,0,200,216 0,0,200,216 200,0,12,216
+7: 0,0,200,233.3 0,0,200,233.3 350,0,12,233.3
+8: 0,0,200,60 0,0,200,60 44,0,156,60
+9: 0,0,200,72.7 0,0,200,72.7 103.1,0,96.9,72.7
+10: 0,0,200,70 0,0,200,70 100,0,100,70
+11: 0,0,200,42.6 0,0,200,42.6 64,0,136,42.6
+12: 0,0,200,64.6 0,0,200,64.6 96.9,0,103.1,64.6
+13: 0,0,200,64.6 0,0,200,64.6 96.9,0,103.1,64.6
+14: 0,0,200,64.6 0,0,200,64.6 96.9,0,103.1,64.6
+15: 0,0,200,36.4 0,0,200,36.4 54.7,0,145.3,36.4
+16: 0,0,200,64.6 0,0,200,64.6 96.9,0,103.1,64.6
+17: 0,0,200,66.7 0,0,200,66.7
+18: 0,0,200,66.7 0,0,200,66.7
+19: 0,0,200,50 0,0,200,50
+20: 0,0,200,50 0,0,200,50
+21: 0,0,200,66.7 0,0,200,66.7
+22: 0,0,200,133.3 0,0,200,133.3
+23: 0,0,200,133.3 0,0,200,133.3
+24: 0,0,200,233.3 0,0,200,233.3
+25: 0,0,200,60 0,0,200,60
+26: 0,0,200,78.7 0,0,200,78.7
+27: 0,0,200,70 0,0,200,70
+28: 0,0,200,66.7 0,0,200,66.7
+29: 0,0,200,66.7 0,0,200,66.7
+30: 0,0,200,66.7 0,0,200,66.7
+31: 0,0,200,66.7 0,0,200,66.7
+32: 0,0,200,66.7 0,0,200,66.7
+33: 0,0,200,133.3 0,0,200,133.3
+34: 0,0,200,24 0,0,200,24 17.2,0,182.8,24
+35: 0,0,200,24 0,0,200,24 30,0,170,24
+36: 0,0,200,24 0,0,200,24 17.2,0,182.8,24
+37: 0,0,200,24 0,0,200,24 17.2,0,182.8,24
+38: 0,0,200,24 0,0,200,24 17.2,0,182.8,24
+39: 0,0,200,24 0,0,200,24 17.2,0,182.8,24
+40: 0,0,200,24 0,0,200,24 30,0,170,24
+41: 0,0,200,233.3 0,0,200,233.3 350,0,12,233.3
+42: 0,0,200,60 0,0,200,60 44,0,156,60
+43: 0,0,200,24 0,0,200,24 28.2,0,171.8,24
+44: 0,0,200,24 0,0,200,24 26.3,0,173.7,24
+45: 0,0,200,42.6 0,0,200,42.6 64,0,136,42.6
+46: 0,0,200,24 0,0,200,24 17.2,0,182.8,24
+47: 0,0,200,24 0,0,200,24 17.2,0,182.8,24
+48: 0,0,200,24 0,0,200,24 17.2,0,182.8,24
+49: 0,0,200,36.4 0,0,200,36.4 54.7,0,145.3,36.4
+50: 0,0,200,24 0,0,200,24 17.2,0,182.8,24)_");
+}
+
+// CSS Sizing 4, 6.1: `stretch` as width, height, limit and flex basis. The boxes are those of Chromium, from the corner of the parent
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13383,6 +13443,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_picture_items();
     test_item_sizes();
     test_ratio_sizes();
     test_timing_functions();

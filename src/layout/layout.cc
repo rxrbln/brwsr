@@ -1768,7 +1768,7 @@ struct LayoutCtx {
         const bool whole = st.box_sizing == BoxSizing::BorderBox;
         const auto limit = [&](const Length& l, bool across, float none) {
             const float base = across ? containing_w : containing_h;
-            if (!has_definite_h(l, base)) return none;
+            if (!has_definite_h(l, base) || (across && n == bare)) return none;
             return std::max(0.0f, (across ? width_of(st, l, std::max(0.0f, base)) : height_of(n, st, l, std::max(0.0f, base), std::max(0.0f, containing_w))) - (!whole ? 0.0f : across ? horiz_pb : vert_pb));
         };
         const float ratio = w / h;
