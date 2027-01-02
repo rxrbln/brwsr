@@ -137,6 +137,7 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
             case 13: case 78: ie.key = KeyCode::Plus;  ie.key_name = ie.shift ? "+" : "="; ie.key_code = "Equal"; ie.dom_key_code = 187; break;
             case 14: ie.key = KeyCode::Backspace; ie.key_name = "Backspace";  ie.key_code = "Backspace";  ie.dom_key_code = 8; break;
             case 15: ie.key = KeyCode::Tab;       ie.key_name = "Tab";        ie.key_code = "Tab";        ie.dom_key_code = 9; break;
+            case 16: ie.key = KeyCode::CharQ; break;
             case 17: ie.key = KeyCode::CharW; break;
             case 19: ie.key = KeyCode::CharR; break;
             case 20: ie.key = KeyCode::CharT; break;
@@ -181,6 +182,7 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
                     ie.dom_key_code = static_cast<int>(ev.c);
                 }
             }
+            if (ie.quits()) ie.type = EventType::Quit;
             out.push_back(ie);
             if (ev.b != 0 && ev.c >= 32 && ev.c < 127 && !ie.ctrl && !ie.alt && !ie.meta) {
                 InputEvent ti;

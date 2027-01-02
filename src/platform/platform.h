@@ -55,6 +55,7 @@ enum class KeyCode : uint16_t {
     CharF,
     CharI,
     CharL,
+    CharQ,
     CharR,
     CharS,
     CharT,
@@ -89,6 +90,9 @@ struct InputEvent {
     std::string key_name;       // W3C KeyboardEvent.key (e.g. "Enter", "a", "ArrowDown")
     std::string key_code;       // W3C KeyboardEvent.code (e.g. "Enter", "KeyA", "ArrowDown")
     std::string text;
+
+    // Ctrl-Q closes the window; AltGr-Q writes @
+    bool quits() const { return type == EventType::KeyDown && key == KeyCode::CharQ && ctrl && !alt && !repeat; }
 };
 
 using PlatformEvent = InputEvent;

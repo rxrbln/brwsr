@@ -340,6 +340,7 @@ void translate_sdl_event(const SDL_Event& ev, int& win_w, int& win_h, std::vecto
         case SDLK_f:         ie.key = KeyCode::CharF; break;
         case SDLK_i:         ie.key = KeyCode::CharI; break;
         case SDLK_l:         ie.key = KeyCode::CharL; break;
+        case SDLK_q:         ie.key = KeyCode::CharQ; break;
         case SDLK_r:         ie.key = KeyCode::CharR; break;
         case SDLK_s:         ie.key = KeyCode::CharS; break;
         case SDLK_t:         ie.key = KeyCode::CharT; break;
@@ -372,6 +373,7 @@ void translate_sdl_event(const SDL_Event& ev, int& win_w, int& win_h, std::vecto
                 ie.key_name = nm;
             }
         }
+        if (ie.quits()) ie.type = EventType::Quit;
         out.push_back(ie);
         break;
     }
