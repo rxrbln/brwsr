@@ -581,6 +581,24 @@ void Browser::leave_document(Node* frame) {
     doc->leaving = false;
 }
 
+void Browser::set_hidden(bool hidden) {
+    if (std::exchange(_hidden, hidden) == hidden) return;
+    _js.set_hidden(hidden);
+    if (!_doc || !_doc->root) return;
+    const char* state = hidden ? "hidden" : "visible";
+    std::vector<NodeRef> frames;
+    const auto collect = [&](const auto& self, Document& doc) -> void {
+        if (doc._has_iframes && doc.root) walk_nodes(doc.root.get(), true, [&](Node* n) {
+            if (!n->iframe_doc) return;
+            frames.emplace_back(n);
+            self(self, *n->iframe_doc);
+        }, false);
+    };
+    collect(collect, *_doc);
+    _js.page_step(state);
+    for (const NodeRef& f : frames) if (f && f->connected) _js.page_step(state, f.get()); // a handler may remove some
+}
+
 void Browser::close_document() {
     _parser.reset();
     if (_doc) _doc->on_node_destroyed = nullptr;

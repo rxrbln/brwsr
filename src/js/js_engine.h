@@ -552,6 +552,8 @@ public:
     void set_resource_log(std::shared_ptr<ResourceLog> log); // of the page that is attached
     // How long virtual time may still stand idle for requests, all of them together; no limit by default
     void set_fetch_patience(double ms);
+    // Nobody sees the page: document.hidden, and no animation frames. page_step("hidden" or "visible") tells each document
+    void set_hidden(bool hidden);
     // run_frames: also run animation frames which become due; callers of run_animation_frame() pass false.
     void tick_timers(double advance_ms = 0.0, int64_t budget_ms = 0, bool run_frames = true);
     // requestAnimationFrame callbacks, once per rendered frame before style and layout

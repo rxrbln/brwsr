@@ -252,6 +252,7 @@ public:
     // Without one nobody can be asked: confirm() is false, prompt() null, and a page is left without a question
     void set_dialog_handler(DialogHandler cb) { _dialogs = std::move(cb); }
     bool may_leave(Node* frame = nullptr); // asks the documents in the page or frame; false if the user wants to stay
+    void set_hidden(bool hidden);            // HTML 6.2: nobody sees the page, as in a tab behind
     bool close_page();                       // with the window: false if the user wants to stay
     // One that leaves the document; history.back() to another entry of it does not, and scripts go on
     bool has_pending_navigation() const;
@@ -1066,6 +1067,7 @@ private:
     void ask_for_handlers();
     void save_handlers() const;
     Url openable(Url url, std::string_view written) const; // the page for an address of another kind, if the user allowed one
+    bool _hidden = false;
     int _unloading = 0; // beforeunload, pagehide or unload run: no dialogs
     JsEngine::DialogResult script_dialog(const JsEngine::DialogCall& call);
     DialogAnswer ask(Dialog d);
