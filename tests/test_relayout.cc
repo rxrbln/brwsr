@@ -283,6 +283,30 @@ void test_any_changes(const std::string& more, int kinds) {
     for (int i = 0; i < 400; ++i) p.after(i % 3 ? "change()" : "change(); change(); document.body.offsetHeight; change()");
 }
 
+// A frame of an animation that moves something lays out the way to it, not the page
+void test_animated_layouts() {
+    TestPage p("<style>@keyframes grow { to { width: 300px; height: 90px } } @keyframes big { to { font-size: 40px; color: red } } @keyframes pad { to { padding: 20px; transform: translate(9px) } } @keyframes gap { to { margin-left: 40px } }"
+               ".grow { width: 100px; height: 20px; animation: grow 1s linear } .big, .line { animation: big 1s linear } .line { text-decoration: underline } .pad { animation: pad 1s linear } .gap b { animation: gap 1s linear }"
+               ".part::before { content: 'x'; display: inline-block; width: 50px; height: 20px; animation: grow 1s linear } .t { height: 20px; transition: height 1s linear }</style>" + rows(50) + "<div id=x>some <b>text <i>in it</i></b></div><p id=end>end</p>");
+    for (const std::string kind : {"grow", "big", "pad", "gap", "part", "t", "line"}) {
+        p.after("at('x').className = '" + kind + "'; at('x').offsetHeight; at('x').style.height = '" + (kind == "t" ? "200px" : "") + "'");
+        uint64_t most = 0, all = 0;
+        for (int i = 0; i < 6; ++i) {
+            const auto was = p.b.layout_stats();
+            p.b.tick_frame(false, 0.05f);
+            p.b.update();
+            const uint64_t made = p.b.layout_stats().elements - was.elements;
+            most = std::max(most, made);
+            all += made;
+            CHECK(p.b.layout_stats().differences == was.differences);
+        }
+        const bool few = all > 0 && (most < 30 || kind == "line");
+        if (!few) std::fprintf(stderr, "  %s: %u at most, %u in all\n", kind.c_str(), static_cast<unsigned>(most), static_cast<unsigned>(all));
+        CHECK(few);
+        p.after("at('x').className = ''; at('x').style.height = ''");
+    }
+}
+
 // Query containers and contents that wait for the window do not make the rest of the page change
 void test_kept_containers() {
     std::string html = "<style>.q { container-type: inline-size } @container (min-width: 200px) { .row { padding: 7px } } .far { content-visibility: auto; contain-intrinsic-height: 2000px }</style>";
@@ -370,6 +394,7 @@ void run_relayout_tests() {
     test_any_changes(".c21 { container-type: inline-size } .c22 { container: box / size; height: 90px; display: flex } .c23 { width: 50cqw; height: 9cqh } @container (min-width: 300px) { p { padding: 7px } .c3 { gap: 20px } } @container box (height > 50px) { i { font-size: 30px } }", 24);
     test_any_changes(".c21 { content-visibility: auto; contain-intrinsic-size: 70px } .c22 { content-visibility: auto; display: flex } .c23 { content-visibility: hidden }", 24);
     test_kept_containers();
+    test_animated_layouts();
     test_many_moves();
     test_many_rounds();
     test_typing();

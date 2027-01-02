@@ -836,7 +836,10 @@ private:
     struct AnimationTick {
         StyleScope at;
         float root_font = 16.0f;
-        bool  changed = false, svg_changed = false, restyled = false, keep_layout = false;
+        bool  changed = false, svg_changed = false, restyled = false;
+        bool  in_place = false; // the boxes are up to date, so they can show what changes without a layout
+        bool  lines = false;    // lines at a text, which all elements inside show
+        std::vector<const Node*> moved; // these need a layout
         std::vector<const Node*> repaint;
         std::vector<BoxMove> moves;
         Recolored recolored;
@@ -848,6 +851,7 @@ private:
     void show_animated_effects(AnimationTick& tick, const Node* n, const ComputedStyle& st);
     void show_animated_svg(AnimationTick& tick, const Node* n, const ComputedStyle& old, const ComputedStyle& st);
     bool finish_ticks(std::vector<AnimationTick>& ticks);
+    static void mark_moved(const AnimationTick& t);
     bool is_near_view(const Node* n) const;
     void restyle_children(const Node* n);
     bool tick_css_animations(float dt_sec, double at_ms);

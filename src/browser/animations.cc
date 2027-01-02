@@ -678,13 +678,15 @@ void Page::catch_up_timeline() {
     if (const double now = _js.page_time_ms(); now > _timeline_ms + 1000.0 / 60.0) _timeline_ms = now;
 }
 
+static bool has_lines(const ComputedStyle& st) { return st.underline || st.line_through || st.overline; }
+
 Page::AnimationTick& Page::tick_of(std::vector<AnimationTick>& ticks, const Document* doc) {
     for (AnimationTick& t : ticks) if (t.at.doc == doc) return t;
     AnimationTick t;
     t.at = style_scope(doc);
     t.at.doc = const_cast<Document*>(doc);
     if (t.at.styles) t.root_font = root_font_size(t.at);
-    t.keep_layout = t.at.layout && !doc->dirty_layout && (t.at.frame || !_layout_node_died);
+    t.in_place = t.at.layout && !doc->dirty_layout && (t.at.frame || !_layout_node_died);
     return ticks.emplace_back(std::move(t));
 }
 
@@ -692,7 +694,7 @@ void Page::show_animated_svg(AnimationTick& t, const Node* n, const ComputedStyl
     if (st == old) return;
     note_svg_values(n, *t.at.styles);
     t.svg_changed = true;
-    t.keep_layout = t.keep_layout && !t.at.frame && mark_svg(n);
+    if (!t.in_place || t.at.frame || !mark_svg(n)) t.moved.push_back(n);
     if (inherited_values_differ(old, st) || old.color != st.color) restyle_children(n);
 }
 
@@ -700,7 +702,7 @@ void Page::show_animated_svg(AnimationTick& t, const Node* n, const ComputedStyl
 void Page::show_animated_effects(AnimationTick& t, const Node* n, const ComputedStyle& st) {
     if (st.opacity == _old_effects.opacity && same_transform(st, _old_effects)) return;
     t.changed = true;
-    t.keep_layout = t.keep_layout && show_effects(const_cast<LayoutBox*>(t.at.layout->find_box(n)), _old_effects, st, t.moves);
+    if (!t.in_place || !show_effects(const_cast<LayoutBox*>(t.at.layout->find_box(n)), _old_effects, st, t.moves)) t.moved.push_back(n);
 }
 
 void Page::note_placed(EffectWatch& watch, const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
@@ -719,7 +721,10 @@ void Page::show_animated(AnimationTick& t, const Node* n, const ComputedStyle& o
     t.changed = true;
     const CssColor color = st.color;
     st.color = old.color;
-    t.keep_layout = t.keep_layout && !t.at.frame && show_animated_style(n, old, t.repaint, t.moves);
+    if (!t.in_place || t.at.frame || !show_animated_style(n, old, t.repaint, t.moves)) {
+        t.moved.push_back(n);
+        t.lines |= has_lines(old) || has_lines(st);
+    }
     set_animated_color(n, color, t.recolored, *t.at.styles);
     if (inherited_values_differ(old, st)) restyle_children(n);
 }
@@ -746,8 +751,17 @@ void Page::show_animated_part(AnimationTick& t, const Node* n, size_t part, Comp
     const bool after = part == kAfter, generated = after || part == kBefore;
     if (_on_gpu && generated && !same_place(old, *next)) (t.at.frame ? _iframes.find(t.at.frame)->second.watch : _effect_watch).placed(n->id, after ? LayoutBox::After : LayoutBox::Before);
     t.changed = true;
-    t.keep_layout = t.keep_layout && generated && show_part(const_cast<LayoutBox*>(t.at.layout->find_generated(n, after)), old, *next, t.moves);
+    if (!t.in_place || !generated || !show_part(const_cast<LayoutBox*>(t.at.layout->find_generated(n, after)), old, *next, t.moves)) t.moved.push_back(n);
     set_part_style(st, part, std::move(next));
+}
+
+// Has the next layout make these boxes anew, also those that were to be changed in place
+void Page::mark_moved(const AnimationTick& t) {
+    Document& doc = *t.at.doc;
+    if (t.lines) doc.dirty_layout = true;
+    for (const auto* list : {&t.moved, &t.repaint}) for (const Node* n : *list) doc.mark_layout_dirty(n, true);
+    for (const auto& [n, c] : t.recolored) doc.mark_layout_dirty(n, true);
+    for (const BoxMove& m : t.moves) if (m.box->node) doc.mark_layout_dirty(m.box->node, true);
 }
 
 bool Page::finish_ticks(std::vector<AnimationTick>& ticks) {
@@ -758,14 +772,14 @@ bool Page::finish_ticks(std::vector<AnimationTick>& ticks) {
             if (!t.changed && !t.svg_changed) continue;
             const auto it = _iframes.find(t.at.frame);
             it->second.animated |= !t.at.doc->dirty_layout && !t.at.doc->dirty_paint && !t.at.doc->needs_style_recompute();
-            if (t.keep_layout && !t.moves.empty()) move_boxes(t.moves);
-            else if (!t.keep_layout) t.at.doc->dirty_layout = true;
+            if (!t.moved.empty()) mark_moved(t);
+            else if (!t.moves.empty()) move_boxes(t.moves);
             t.at.doc->dirty_paint = any = true;
             continue;
         }
-        if (t.keep_layout ? draw_marked_svgs() : t.svg_changed) t.changed = true;
+        if (t.moved.empty() ? draw_marked_svgs() : t.svg_changed) t.changed = true;
         if (!t.changed) continue;
-        if (!t.keep_layout || !repaint_in_place(t.repaint) || !recolor_boxes(t.recolored)) _doc->dirty_layout = true;
+        if (!t.moved.empty() || !repaint_in_place(t.repaint) || !recolor_boxes(t.recolored)) mark_moved(t);
         else move_animated_boxes(t.moves);
         _doc->dirty_paint = any = true;
     }
@@ -1276,7 +1290,8 @@ void Page::show_changed(const FoundTransition& f) {
         follow_parts(n, own, at, true);
         restyle_children(n);
     }
-    n->owner_doc->dirty_layout = n->owner_doc->dirty_paint = true;
+    if (has_lines(old) || has_lines(own)) n->owner_doc->dirty_layout = true;
+    n->owner_doc->mark_layout_dirty(n, true);
 }
 
 // updateTiming() and the like: what the style says counts only for the rest (CSS Animations 2, 4)
