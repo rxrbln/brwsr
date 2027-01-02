@@ -8949,6 +8949,11 @@ R"JS(
   if (typeof _registerCeHooksNative === 'function') {
     _registerCeHooksNative(_upgradeSubtree, _disconnectSubtree, _notifyAttrChanged);
   }
+  function _checkCeName(name) {
+    if (!/^[a-z][^A-Z\0\t\n\f\r />]*$/.test(name) || !name.includes('-') ||
+        /^(annotation-xml|color-profile|font-face(-src|-uri|-format|-name)?|missing-glyph)$/.test(name))
+      throw new G.DOMException("'" + name + "' is not a valid custom element name", 'SyntaxError');
+  }
   class CustomElementRegistry {
     constructor(ownerDoc) {
       this._doc = ownerDoc || null;
@@ -8962,9 +8967,7 @@ R"JS(
     define(name, ctor) {
       const k = String(name);
       if (typeof ctor !== 'function' || !ctor.prototype) throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not a constructor.");
-      if (!/^[a-z][^A-Z\0\t\n\f\r />]*$/.test(k) || k.indexOf('-') < 0 ||
-          /^(annotation-xml|color-profile|font-face(-src|-uri|-format|-name)?|missing-glyph)$/.test(k))
-        throw new G.DOMException("'" + k + "' is not a valid custom element name", 'SyntaxError');
+      _checkCeName(k);
       if (this._defs.has(k) || this._ctorToTag.has(ctor))
         throw new G.DOMException("the name '" + k + "' or this constructor has already been used with this registry", 'NotSupportedError');
       this._defs.set(k, ctor);
@@ -8993,22 +8996,21 @@ R"JS(
       const ws = this._waiters.get(k);
       if (ws) {
         this._waiters.delete(k);
-        for (const res of ws) res(ctor);
+        ws.resolve(ctor);
       }
     }
-    get(name) { return this._defs.get(String(name).toLowerCase()); }
+    get(name) { return this._defs.get(String(name)); }
     getName(ctor) { return this._ctorToTag.get(ctor) || null; }
     upgrade(root) {
       if (!root || typeof root !== 'object') return;
       _upgradeSubtree(root, !!root.isConnected, null, this);
     }
     whenDefined(name) {
-      const k = String(name).toLowerCase();
+      const k = String(name);
+      try { _checkCeName(k); } catch (e) { return Promise.reject(e); }
       if (this._defs.has(k)) return Promise.resolve(this._defs.get(k));
-      return new Promise(res => {
-        if (!this._waiters.has(k)) this._waiters.set(k, []);
-        this._waiters.get(k).push(res);
-      });
+      if (!this._waiters.has(k)) this._waiters.set(k, Promise.withResolvers());
+      return this._waiters.get(k).promise;
     }
   }
   G.CustomElementRegistry = CustomElementRegistry;
@@ -28495,6 +28497,7 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     for (size_t i = 0; i < br.frame_running.size() && !br.detached; ++i) {
         JSVal v[3] = { br.frame_running[i].fn, fromNum(ts), rt.alsContext };
         if (!is_callable(v[0])) continue; // cancelled by an earlier callback
+        if (const uint32_t window = br.frame_running[i].window; window && !window_open(*br.engine, window)) continue;
         GcFrame gf{rt.gcTop, v, 3};
         rt.gcTop = &gf;
         ScopedExecDeadline guard(rt);
@@ -28918,6 +28921,12 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 advance_clock(rt, br, wait);
                 remaining -= wait;
                 --fired; // moving the clock is not a callback
+                continue;
+            }
+            // Its frame was removed since the tick began
+            if (const auto own = br.frame_timers.find(tm.id); own != br.frame_timers.end() && !window_open(*br.engine, own->second)) {
+                br.frame_timers.erase(own);
+                rt.cancelledTimers.erase(tm.id);
                 continue;
             }
 
