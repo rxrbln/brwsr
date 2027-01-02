@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <unordered_map>
 
 namespace brwsr {
 
@@ -426,7 +427,10 @@ const std::vector<std::string_view>& computed_longhands() {
             "text-align-last", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-indent", "text-overflow", "text-shadow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
             "transform", "transform-origin", "transform-style", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
             "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "word-spacing", "writing-mode", "z-index", "zoom", "-webkit-border-image", "-webkit-line-clamp", "-webkit-text-fill-color",
-            "-webkit-text-stroke-color", "-webkit-text-stroke-width"};
+            "-webkit-text-stroke-color", "-webkit-text-stroke-width",
+            "animation-composition", "animation-range-end", "animation-range-start", "animation-timeline", "font-variant-numeric", "position-anchor", "position-area", "position-try-fallbacks",
+            "position-try-order", "quotes", "scroll-timeline-axis", "scroll-timeline-name", "text-box-edge", "text-box-trim", "text-underline-offset", "timeline-scope", "unicode-bidi",
+            "view-timeline-axis", "view-timeline-inset", "view-timeline-name"};
         add_text_properties(v);
         // What the cascade keeps as text comes in between
         std::sort(v.begin(), v.end(), [](std::string_view a, std::string_view b) { return (a[0] == '-') != (b[0] == '-') ? b[0] == '-' : a < b; });
@@ -434,6 +438,40 @@ const std::vector<std::string_view>& computed_longhands() {
         return v;
     }();
     return names;
+}
+
+const std::vector<StyleName>& style_names() {
+    static const std::vector<StyleName> names = [] {
+        std::vector<StyleName> v;
+        for (std::string& css : property_names()) {
+            std::string script;
+            for (const char c : std::string_view(css).substr(css[0] == '-')) {
+                if (!script.empty() && script.back() == '-') script.back() = static_cast<char>(c - 'a' + 'A');
+                else script += c;
+            }
+            v.push_back({std::move(css), std::move(script)});
+        }
+        std::sort(v.begin(), v.end(), [](const StyleName& a, const StyleName& b) { return a.script < b.script; });
+        return v;
+    }();
+    return names;
+}
+
+const StyleName* find_style_name(std::string_view key) {
+    // CSSOM 6.7.1: -webkit-filter is also webkitFilter, WebkitFilter and webkit-filter
+    static const std::unordered_map<std::string, const StyleName*, StringViewHash, StringViewEq> spellings = [] {
+        std::unordered_map<std::string, const StyleName*, StringViewHash, StringViewEq> m;
+        for (const StyleName& name : style_names()) {
+            m.emplace(name.css, &name);
+            m.emplace(name.script, &name);
+            if (name.css[0] != '-') continue;
+            m.emplace(name.css.substr(1), &name);
+            m.emplace("W" + name.script.substr(1), &name);
+        }
+        return m;
+    }();
+    const auto it = spellings.find(key);
+    return it == spellings.end() ? nullptr : it->second;
 }
 
 } // namespace brwsr

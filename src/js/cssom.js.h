@@ -292,21 +292,17 @@ R"JS(
   function _ruleStyle(d) {
     if (d.style) return d.style;
     d.element = _rawCreateElement.call(_mainDoc, 'span'); // an attribute holds the declarations
-    const base = d.element.style;
-    base.cssText = _ruleDecls(d);
-    const changed = () => { d.decls = base.cssText; _ruleChanged(d); };
-    const own = {
-      setProperty(...args) { base.setProperty(...args); changed(); },
-      removeProperty(name) { const old = base.removeProperty(name); changed(); return old; },
-      getPropertyValue: (name) => base.getPropertyValue(name),
-      getPropertyPriority: (name) => base.getPropertyPriority(name),
-      item: (i) => base.item(i)
-    };
-    return d.style = new Proxy(base, {
-      get(_t, name) { return name === 'parentRule' ? d.rule : typeof name === 'string' && Object.hasOwn(own, name) ? own[name] : base[name]; },
-      set(_t, name, value) { base[name] = value; changed(); return true; }
-    });
+    d.element.style.cssText = _ruleDecls(d);
+    _styleRules.set(d.element, d);
+    return d.style = _H.__brwsr_rule_block(d.element);
   }
+  const _styleRules = new WeakMap();
+  // The rule whose declarations this element has
+  _H.__brwsr_rule_style = (element, changed) => {
+    const d = _styleRules.get(element);
+    if (changed) { d.decls = d.style.cssText; _ruleChanged(d); }
+    return d.rule;
+  };
   // Descriptors of @font-face and @property, which are no properties
   function _declarations(text) {
     const out = [], items = _cssItems(text);

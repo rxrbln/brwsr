@@ -12,7 +12,7 @@
 namespace brwsr {
 
 std::string css_value_text(std::string_view prop, std::string_view val);
-// Properties that the engine does not know are valid with any value
+// Whether a known property takes this value
 bool is_valid_declaration(std::string_view prop, std::string_view val, bool quirks);
 // The valid declarations of a style attribute, each property once
 std::vector<Declaration> style_declarations(std::string_view style, bool quirks);

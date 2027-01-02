@@ -394,6 +394,7 @@ enum class PropId : uint16_t {
 };
 
 PropId lookup_prop_id(std::string_view prop);
+std::vector<std::string> property_names(); // all that lookup_prop_id() knows, with the old names that Chromium has too
 bool zoom_seen(); // some page has used this property, which few do
 std::string_view separate_tokens(std::string_view value, std::string& buf); // puts spaces where they were left out
 std::string_view standard_name(std::string_view prop); // -webkit-filter: filter

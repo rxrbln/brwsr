@@ -6,13 +6,16 @@
 #include "css/rules.h"
 #include "css/invalidation.h"
 #include "css/style.h"
+#include "css/svg_values.h"
 #include "core/str.h"
 #include "core/url.h"
 #include "html/form_values.h"
 #include "platform/display_geometry.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <functional>
@@ -2808,30 +2811,37 @@ static bool is_mask_property(std::string_view p) {
     return std::find(std::begin(kNames), std::end(kNames), p) != std::end(kNames);
 }
 
+// Groups of properties that had a name with -webkit- before the later ones came
+static bool has_webkit_group(std::string_view p) {
+    return (p.starts_with("animation") && !p.starts_with("animation-range") && p != "animation-composition" && p != "animation-timeline") ||
+           (p.starts_with("transition") && p != "transition-behavior") || (is_mask_property(p) && p != "mask-mode");
+}
+
 static PropId lookup_box_prop_id(std::string_view p);
 
 // Compatibility Standard 3 and CSS Cascade 2.1: old names of properties of today
+static constexpr std::pair<std::string_view, std::string_view> kRenamed[] = {
+    {"word-wrap", "overflow-wrap"}, {"grid-gap", "gap"}, {"grid-row-gap", "row-gap"}, {"grid-column-gap", "column-gap"},
+    {"page-break-after", "break-after"}, {"page-break-before", "break-before"}, {"page-break-inside", "break-inside"}};
+static constexpr std::pair<std::string_view, std::string_view> kWebkit[] = {
+    {"border-after", "border-block-end"}, {"border-after-color", "border-block-end-color"}, {"border-after-style", "border-block-end-style"}, {"border-after-width", "border-block-end-width"},
+    {"border-before", "border-block-start"}, {"border-before-color", "border-block-start-color"}, {"border-before-style", "border-block-start-style"}, {"border-before-width", "border-block-start-width"},
+    {"border-end", "border-inline-end"}, {"border-end-color", "border-inline-end-color"}, {"border-end-style", "border-inline-end-style"}, {"border-end-width", "border-inline-end-width"},
+    {"border-start", "border-inline-start"}, {"border-start-color", "border-inline-start-color"}, {"border-start-style", "border-inline-start-style"}, {"border-start-width", "border-inline-start-width"},
+    {"column-break-after", "break-after"}, {"column-break-before", "break-before"}, {"column-break-inside", "break-inside"},
+    {"logical-height", "block-size"}, {"logical-width", "inline-size"}, {"max-logical-height", "max-block-size"}, {"max-logical-width", "max-inline-size"},
+    {"min-logical-height", "min-block-size"}, {"min-logical-width", "min-inline-size"},
+    {"margin-after", "margin-block-end"}, {"margin-before", "margin-block-start"}, {"margin-end", "margin-inline-end"}, {"margin-start", "margin-inline-start"},
+    {"padding-after", "padding-block-end"}, {"padding-before", "padding-block-start"}, {"padding-end", "padding-inline-end"}, {"padding-start", "padding-inline-start"}};
+static constexpr std::string_view kSame[] = {
+    "align-content", "align-items", "align-self", "app-region", "appearance", "backface-visibility", "background-clip", "background-origin", "background-size",
+    "border-bottom-left-radius", "border-bottom-right-radius", "border-image", "border-radius", "border-top-left-radius", "border-top-right-radius", "box-decoration-break", "box-shadow", "box-sizing", "clip-path",
+    "column-count", "column-gap", "column-rule", "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "columns", "filter",
+    "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap", "font-feature-settings", "hyphenate-character", "justify-content",
+    "opacity", "order", "perspective", "perspective-origin", "print-color-adjust", "shape-image-threshold", "shape-margin", "shape-outside",
+    "text-emphasis", "text-emphasis-color", "text-emphasis-position", "text-emphasis-style", "text-size-adjust", "transform", "transform-origin", "transform-style", "user-select"};
+
 std::string_view standard_name(std::string_view p) {
-    static constexpr std::pair<std::string_view, std::string_view> kRenamed[] = {
-        {"word-wrap", "overflow-wrap"}, {"grid-gap", "gap"}, {"grid-row-gap", "row-gap"}, {"grid-column-gap", "column-gap"},
-        {"page-break-after", "break-after"}, {"page-break-before", "break-before"}, {"page-break-inside", "break-inside"}};
-    static constexpr std::pair<std::string_view, std::string_view> kWebkit[] = {
-        {"border-after", "border-block-end"}, {"border-after-color", "border-block-end-color"}, {"border-after-style", "border-block-end-style"}, {"border-after-width", "border-block-end-width"},
-        {"border-before", "border-block-start"}, {"border-before-color", "border-block-start-color"}, {"border-before-style", "border-block-start-style"}, {"border-before-width", "border-block-start-width"},
-        {"border-end", "border-inline-end"}, {"border-end-color", "border-inline-end-color"}, {"border-end-style", "border-inline-end-style"}, {"border-end-width", "border-inline-end-width"},
-        {"border-start", "border-inline-start"}, {"border-start-color", "border-inline-start-color"}, {"border-start-style", "border-inline-start-style"}, {"border-start-width", "border-inline-start-width"},
-        {"column-break-after", "break-after"}, {"column-break-before", "break-before"}, {"column-break-inside", "break-inside"},
-        {"logical-height", "block-size"}, {"logical-width", "inline-size"}, {"max-logical-height", "max-block-size"}, {"max-logical-width", "max-inline-size"},
-        {"min-logical-height", "min-block-size"}, {"min-logical-width", "min-inline-size"},
-        {"margin-after", "margin-block-end"}, {"margin-before", "margin-block-start"}, {"margin-end", "margin-inline-end"}, {"margin-start", "margin-inline-start"},
-        {"padding-after", "padding-block-end"}, {"padding-before", "padding-block-start"}, {"padding-end", "padding-inline-end"}, {"padding-start", "padding-inline-start"}};
-    static constexpr std::string_view kSame[] = {
-        "align-content", "align-items", "align-self", "app-region", "appearance", "backface-visibility", "background-clip", "background-origin", "background-size",
-        "border-bottom-left-radius", "border-bottom-right-radius", "border-image", "border-radius", "border-top-left-radius", "border-top-right-radius", "box-decoration-break", "box-shadow", "box-sizing", "clip-path",
-        "column-count", "column-gap", "column-rule", "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "columns", "filter",
-        "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap", "font-feature-settings", "hyphenate-character", "justify-content",
-        "opacity", "order", "perspective", "perspective-origin", "print-color-adjust", "shape-image-threshold", "shape-margin", "shape-outside",
-        "text-emphasis", "text-emphasis-color", "text-emphasis-position", "text-emphasis-style", "text-size-adjust", "transform", "transform-origin", "transform-style", "user-select"};
     if (p.size() < 8 || (p[0] != '-' && p[0] != 'g' && p[0] != 'p' && p[0] != 'w')) return p;
     const auto renamed = [&](const auto& names, std::string_view name) {
         const auto it = std::find_if(std::begin(names), std::end(names), [&](const auto& n) { return n.first == name; });
@@ -2844,7 +2854,7 @@ std::string_view standard_name(std::string_view p) {
     }
     if (!p.starts_with("-webkit-")) return p;
     const std::string_view name = p.substr(8);
-    if (name.starts_with("animation") || name.starts_with("transition") || is_mask_property(name) || std::find(std::begin(kSame), std::end(kSame), name) != std::end(kSame)) return name;
+    if (has_webkit_group(name) || std::find(std::begin(kSame), std::end(kSame), name) != std::end(kSame)) return name;
     return renamed(kWebkit, name);
 }
 
@@ -2863,397 +2873,170 @@ PropId lookup_prop_id(std::string_view p) {
     p = standard_name(p);
     if (p.empty()) return PropId::Unknown;
     const PropId id = lookup_box_prop_id(p);
+    if (id == PropId::Zoom) g_zoom_seen.store(true, std::memory_order_relaxed);
     return id == PropId::Unknown && is_svg_property(p) ? PropId::SvgStyle : id;
 }
 
-static PropId lookup_box_prop_id(std::string_view p) {
-    switch (p[0]) {
-    case '-':
-        if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
-        if (p == "-moz-tab-size") return PropId::TabSize;
-        if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
-        if (p == "-webkit-text-stroke") return PropId::WebkitTextStroke;
-        if (p == "-webkit-text-stroke-width") return PropId::WebkitTextStrokeWidth;
-        if (p == "-webkit-text-stroke-color") return PropId::WebkitTextStrokeColor;
-        return PropId::Unknown;
-    case 'a':
-        if (p == "align-items") return PropId::AlignItems;
-        if (p == "all") return PropId::All;
-        if (p == "appearance") return PropId::Appearance;
-        if (p == "align-self") return PropId::AlignSelf;
-        if (p == "align-content") return PropId::AlignContent;
-        if (p == "aspect-ratio") return PropId::AspectRatio;
-        if (p == "animation") return PropId::Animation;
-        if (p == "anchor-name") return PropId::AnchorName;
-        if (p == "anchor-scope") return PropId::AnchorScope;
-        if (p == "animation-name") return PropId::AnimationName;
-        if (p == "animation-duration") return PropId::AnimationDuration;
-        if (p == "animation-delay") return PropId::AnimationDelay;
-        if (p == "animation-iteration-count") return PropId::AnimationIterationCount;
-        if (p == "animation-direction") return PropId::AnimationDirection;
-        if (p == "animation-fill-mode") return PropId::AnimationFillMode;
-        if (p == "animation-composition") return PropId::AnimationComposition;
-        if (p == "animation-timeline") return PropId::AnimationTimeline;
-        if (p == "animation-range-start") return PropId::AnimationRangeStart;
-        if (p == "animation-range-end") return PropId::AnimationRangeEnd;
-        if (p == "animation-range") return PropId::AnimationRange;
-        if (p == "animation-play-state") return PropId::AnimationPlayState;
-        if (p == "animation-timing-function") return PropId::AnimationTimingFunction;
-        return PropId::Unknown;
-    case 'b':
-        if (p == "backface-visibility") return PropId::BackfaceVisibility;
-        if (p == "background") return PropId::Background;
-        if (p == "background-color") return PropId::BackgroundColor;
-        if (p == "background-image") return PropId::BackgroundImage;
-        if (p == "background-size") return PropId::BackgroundSize;
-        if (p == "background-position") return PropId::BackgroundPosition;
-        if (p == "background-position-x") return PropId::BackgroundPositionX;
-        if (p == "background-position-y") return PropId::BackgroundPositionY;
-        if (p == "background-repeat") return PropId::BackgroundRepeat;
-        if (p == "background-clip") return PropId::BackgroundClip;
-        if (p == "background-origin") return PropId::BackgroundOrigin;
-        if (p == "background-attachment") return PropId::BackgroundAttachment;
-        if (p == "background-blend-mode") return PropId::BackgroundBlendMode;
-        if (p == "border") return PropId::Border;
-        if (p == "border-radius") return PropId::BorderRadius;
-        if (p == "border-color") return PropId::BorderColor;
-        if (p == "border-width") return PropId::BorderWidth;
-        if (p == "border-style") return PropId::BorderStyle;
-        if (p == "border-top") return PropId::BorderTop;
-        if (p == "border-right") return PropId::BorderRight;
-        if (p == "border-bottom") return PropId::BorderBottom;
-        if (p == "border-left") return PropId::BorderLeft;
-        if (p == "border-top-color") return PropId::BorderTopColor;
-        if (p == "border-right-color") return PropId::BorderRightColor;
-        if (p == "border-bottom-color") return PropId::BorderBottomColor;
-        if (p == "border-left-color") return PropId::BorderLeftColor;
-        if (p == "border-top-width") return PropId::BorderTopWidth;
-        if (p == "border-right-width") return PropId::BorderRightWidth;
-        if (p == "border-bottom-width") return PropId::BorderBottomWidth;
-        if (p == "border-left-width") return PropId::BorderLeftWidth;
-        if (p == "border-top-style") return PropId::BorderTopStyle;
-        if (p == "border-right-style") return PropId::BorderRightStyle;
-        if (p == "border-bottom-style") return PropId::BorderBottomStyle;
-        if (p == "border-left-style") return PropId::BorderLeftStyle;
-        if (p == "border-top-left-radius") return PropId::BorderTopLeftRadius;
-        if (p == "border-top-right-radius") return PropId::BorderTopRightRadius;
-        if (p == "border-bottom-left-radius") return PropId::BorderBottomLeftRadius;
-        if (p == "border-bottom-right-radius") return PropId::BorderBottomRightRadius;
-        if (p == "border-spacing") return PropId::BorderSpacing;
-        if (p == "border-image") return PropId::BorderImage;
-        if (p == "border-image-source") return PropId::BorderImageSource;
-        if (p == "border-image-slice") return PropId::BorderImageSlice;
-        if (p == "border-image-width") return PropId::BorderImageWidth;
-        if (p == "border-image-outset") return PropId::BorderImageOutset;
-        if (p == "border-image-repeat") return PropId::BorderImageRepeat;
-        if (p == "border-collapse") return PropId::BorderCollapse;
-        if (p == "border-block") return PropId::BorderBlock;
-        if (p == "border-inline") return PropId::BorderInline;
-        if (p == "border-block-start") return PropId::BorderBlockStart;
-        if (p == "border-block-end") return PropId::BorderBlockEnd;
-        if (p == "border-inline-start") return PropId::BorderInlineStart;
-        if (p == "border-inline-end") return PropId::BorderInlineEnd;
-        if (p == "border-block-width") return PropId::BorderBlockWidth;
-        if (p == "border-block-start-width") return PropId::BorderBlockStartWidth;
-        if (p == "border-block-end-width") return PropId::BorderBlockEndWidth;
-        if (p == "border-block-style") return PropId::BorderBlockStyle;
-        if (p == "border-block-start-style") return PropId::BorderBlockStartStyle;
-        if (p == "border-block-end-style") return PropId::BorderBlockEndStyle;
-        if (p == "border-block-color") return PropId::BorderBlockColor;
-        if (p == "border-block-start-color") return PropId::BorderBlockStartColor;
-        if (p == "border-block-end-color") return PropId::BorderBlockEndColor;
-        if (p == "border-inline-width") return PropId::BorderInlineWidth;
-        if (p == "border-inline-start-width") return PropId::BorderInlineStartWidth;
-        if (p == "border-inline-end-width") return PropId::BorderInlineEndWidth;
-        if (p == "border-inline-style") return PropId::BorderInlineStyle;
-        if (p == "border-inline-start-style") return PropId::BorderInlineStartStyle;
-        if (p == "border-inline-end-style") return PropId::BorderInlineEndStyle;
-        if (p == "border-inline-color") return PropId::BorderInlineColor;
-        if (p == "border-inline-start-color") return PropId::BorderInlineStartColor;
-        if (p == "border-inline-end-color") return PropId::BorderInlineEndColor;
-        if (p == "border-start-start-radius") return PropId::BorderStartStartRadius;
-        if (p == "border-start-end-radius") return PropId::BorderStartEndRadius;
-        if (p == "border-end-start-radius") return PropId::BorderEndStartRadius;
-        if (p == "border-end-end-radius") return PropId::BorderEndEndRadius;
-        if (p == "bottom") return PropId::Bottom;
-        if (p == "box-sizing") return PropId::BoxSizing;
-        if (p == "box-shadow") return PropId::BoxShadow;
-        if (p == "block-size") return PropId::BlockSize;
-        if (p == "backdrop-filter") return PropId::BackdropFilter;
-        if (p == "break-inside") return PropId::BreakInside;
-        return PropId::Unknown;
-    case 'c':
-        if (p == "color") return PropId::Color;
-        if (p == "color-scheme") return PropId::ColorScheme;
-        if (p == "container") return PropId::ContainerShorthand;
-        if (p == "container-type") return PropId::ContainerType;
-        if (p == "container-name") return PropId::ContainerName;
-        if (p == "content") return PropId::Content;
-        if (p == "clear") return PropId::Clear;
-        if (p == "clip") return PropId::Clip;
-        if (p == "clip-path") return PropId::ClipPath;
-        if (p == "caption-side") return PropId::CaptionSide;
-        if (p == "column-gap") return PropId::ColumnGap;
-        if (p == "column-count") return PropId::ColumnCount;
-        if (p == "column-width") return PropId::ColumnWidth;
-        if (p == "columns") return PropId::Columns;
-        if (p == "column-rule") return PropId::ColumnRule;
-        if (p == "column-rule-width") return PropId::ColumnRuleWidth;
-        if (p == "column-rule-style") return PropId::ColumnRuleStyle;
-        if (p == "column-rule-color") return PropId::ColumnRuleColor;
-        if (p == "column-span") return PropId::ColumnSpan;
-        if (p == "contain") return PropId::Contain;
-        if (p == "content-visibility") return PropId::ContentVisibility;
-        if (p == "contain-intrinsic-size") return PropId::ContainIntrinsicSize;
-        if (p == "contain-intrinsic-width" || p == "contain-intrinsic-inline-size") return PropId::ContainIntrinsicWidth;
-        if (p == "contain-intrinsic-height" || p == "contain-intrinsic-block-size") return PropId::ContainIntrinsicHeight;
-        if (p == "counter-reset") return PropId::CounterReset;
-        if (p == "counter-increment") return PropId::CounterIncrement;
-        if (p == "counter-set") return PropId::CounterSet;
-        return PropId::Unknown;
-    case 'd':
-        if (p == "display") return PropId::Display;
-        if (p == "direction") return PropId::Direction;
-        return PropId::Unknown;
-    case 'e':
-        return p == "empty-cells" ? PropId::EmptyCells : PropId::Unknown;
-    case 'f':
-        if (p == "field-sizing") return PropId::FieldSizing;
-        if (p == "font-size") return PropId::FontSize;
-        if (p == "font-weight") return PropId::FontWeight;
-        if (p == "font-family") return PropId::FontFamily;
-        if (p == "font-style") return PropId::FontStyle;
-        if (p == "font") return PropId::Font;
-        if (p == "font-variant") return PropId::FontVariant;
-        if (p == "font-variant-ligatures") return PropId::FontVariantLigatures;
-        if (p == "font-variant-numeric") return PropId::FontVariantNumeric;
-        if (p == "font-kerning") return PropId::FontKerning;
-        if (p == "font-feature-settings") return PropId::FontFeatureSettings;
-        if (p == "font-synthesis") return PropId::FontSynthesis;
-        if (p == "font-synthesis-weight") return PropId::FontSynthesisWeight;
-        if (p == "font-synthesis-style") return PropId::FontSynthesisStyle;
-        if (p == "font-synthesis-small-caps") return PropId::FontSynthesisSmallCaps;
-        if (p == "font-stretch") return PropId::FontStretch;
-        if (p == "font-variation-settings") return PropId::FontVariationSettings;
-        if (p == "font-optical-sizing") return PropId::FontOpticalSizing;
-        if (p == "flex") return PropId::Flex;
-        if (p == "flex-direction") return PropId::FlexDirection;
-        if (p == "flex-wrap") return PropId::FlexWrap;
-        if (p == "flex-flow") return PropId::FlexFlow;
-        if (p == "flex-grow") return PropId::FlexGrow;
-        if (p == "flex-shrink") return PropId::FlexShrink;
-        if (p == "flex-basis") return PropId::FlexBasis;
-        if (p == "float") return PropId::Float;
-        if (p == "fill") return PropId::Fill;
-        if (p == "filter") return PropId::Filter;
-        return PropId::Unknown;
-    case 'g':
-        if (p == "gap") return PropId::Gap;
-        if (p == "grid-template-columns") return PropId::GridTemplateColumns;
-        if (p == "grid-template-rows") return PropId::GridTemplateRows;
-        if (p == "grid-template-areas") return PropId::GridTemplateAreas;
-        if (p == "grid-template") return PropId::GridTemplate;
-        if (p == "grid") return PropId::Grid;
-        if (p == "grid-auto-rows") return PropId::GridAutoRows;
-        if (p == "grid-column") return PropId::GridColumn;
-        if (p == "grid-column-start") return PropId::GridColumnStart;
-        if (p == "grid-column-end") return PropId::GridColumnEnd;
-        if (p == "grid-row") return PropId::GridRow;
-        if (p == "grid-row-start") return PropId::GridRowStart;
-        if (p == "grid-row-end") return PropId::GridRowEnd;
-        if (p == "grid-area") return PropId::GridArea;
-        if (p == "grid-auto-flow") return PropId::GridAutoFlow;
-        if (p == "grid-auto-columns") return PropId::GridAutoColumns;
-        return PropId::Unknown;
-    case 'h':
-        if (p == "height") return PropId::Height;
-        if (p == "hyphens") return PropId::Hyphens;
-        if (p == "hyphenate-character") return PropId::HyphenateCharacter;
-        return PropId::Unknown;
-    case 'i':
-        if (p == "inset") return PropId::Inset;
-        if (p == "inset-inline") return PropId::InsetInline;
-        if (p == "inset-block") return PropId::InsetBlock;
-        if (p == "inset-block-start") return PropId::InsetBlockStart;
-        if (p == "inset-block-end") return PropId::InsetBlockEnd;
-        if (p == "inset-inline-start") return PropId::InsetInlineStart;
-        if (p == "inset-inline-end") return PropId::InsetInlineEnd;
-        if (p == "inline-size") return PropId::InlineSize;
-        if (p == "isolation") return PropId::Isolation;
-        return PropId::Unknown;
-    case 'j':
-        if (p == "justify-content") return PropId::JustifyContent;
-        if (p == "justify-items") return PropId::JustifyItems;
-        if (p == "justify-self") return PropId::JustifySelf;
-        return PropId::Unknown;
-    case 'l':
-        if (p == "left") return PropId::Left;
-        if (p == "line-height") return PropId::LineHeight;
-        if (p == "letter-spacing") return PropId::LetterSpacing;
-        if (p == "list-style") return PropId::ListStyle;
-        if (p == "list-style-type") return PropId::ListStyleType;
-        if (p == "list-style-position") return PropId::ListStylePosition;
-        if (p == "list-style-image") return PropId::ListStyleImage;
-        if (p == "line-clamp") return PropId::LineClamp;
-        return PropId::Unknown;
-    case 'm':
-        if (p == "margin") return PropId::Margin;
-        if (p == "margin-top") return PropId::MarginTop;
-        if (p == "margin-right") return PropId::MarginRight;
-        if (p == "margin-bottom") return PropId::MarginBottom;
-        if (p == "margin-left") return PropId::MarginLeft;
-        if (p == "margin-inline") return PropId::MarginInline;
-        if (p == "margin-block") return PropId::MarginBlock;
-        if (p == "margin-block-start") return PropId::MarginBlockStart;
-        if (p == "margin-block-end") return PropId::MarginBlockEnd;
-        if (p == "margin-inline-start") return PropId::MarginInlineStart;
-        if (p == "margin-inline-end") return PropId::MarginInlineEnd;
-        if (p == "max-width") return PropId::MaxWidth;
-        if (p == "min-width") return PropId::MinWidth;
-        if (p == "max-height") return PropId::MaxHeight;
-        if (p == "min-height") return PropId::MinHeight;
-        if (p == "max-inline-size") return PropId::MaxInlineSize;
-        if (p == "min-inline-size") return PropId::MinInlineSize;
-        if (p == "max-block-size") return PropId::MaxBlockSize;
-        if (p == "min-block-size") return PropId::MinBlockSize;
-        if (p == "mix-blend-mode") return PropId::MixBlendMode;
-        if (is_mask_property(p)) return PropId::SvgStyle;
-        if (p == "mask-type" || p == "marker" || p == "marker-start" || p == "marker-mid" || p == "marker-end") return PropId::SvgStyle;
-        return PropId::Unknown;
-    case 'o':
-        if (p == "overscroll-behavior") return PropId::OverscrollBehavior;
-        if (p == "overscroll-behavior-x" || p == "overscroll-behavior-inline") return PropId::OverscrollBehaviorX;
-        if (p == "overscroll-behavior-y" || p == "overscroll-behavior-block") return PropId::OverscrollBehaviorY;
-        if (p == "opacity") return PropId::Opacity;
-        if (p == "overflow") return PropId::Overflow;
-        if (p == "overflow-x") return PropId::OverflowX;
-        if (p == "overflow-y") return PropId::OverflowY;
-        if (p == "overflow-wrap") return PropId::OverflowWrap;
-        if (p == "outline") return PropId::Outline;
-        if (p == "outline-width") return PropId::OutlineWidth;
-        if (p == "outline-style") return PropId::OutlineStyle;
-        if (p == "outline-color") return PropId::OutlineColor;
-        if (p == "outline-offset") return PropId::OutlineOffset;
-        if (p == "object-fit") return PropId::ObjectFit;
-        if (p == "object-position") return PropId::ObjectPosition;
-        if (p == "order") return PropId::Order;
-        return PropId::Unknown;
-    case 'p':
-        if (p == "padding") return PropId::Padding;
-        if (p == "perspective") return PropId::Perspective;
-        if (p == "perspective-origin") return PropId::PerspectiveOrigin;
-        if (p == "padding-top") return PropId::PaddingTop;
-        if (p == "padding-right") return PropId::PaddingRight;
-        if (p == "padding-bottom") return PropId::PaddingBottom;
-        if (p == "padding-left") return PropId::PaddingLeft;
-        if (p == "padding-inline") return PropId::PaddingInline;
-        if (p == "padding-block") return PropId::PaddingBlock;
-        if (p == "padding-block-start") return PropId::PaddingBlockStart;
-        if (p == "padding-block-end") return PropId::PaddingBlockEnd;
-        if (p == "padding-inline-start") return PropId::PaddingInlineStart;
-        if (p == "padding-inline-end") return PropId::PaddingInlineEnd;
-        if (p == "position") return PropId::Position;
-        if (p == "position-anchor") return PropId::PositionAnchor;
-        if (p == "position-area") return PropId::PositionArea;
-        if (p == "position-try") return PropId::PositionTry;
-        if (p == "position-try-fallbacks") return PropId::PositionTryFallbacks;
-        if (p == "position-try-order") return PropId::PositionTryOrder;
-        if (p == "pointer-events") return PropId::PointerEvents;
-        if (p == "place-items") return PropId::PlaceItems;
-        if (p == "place-content") return PropId::PlaceContent;
-        if (p == "place-self") return PropId::PlaceSelf;
-        return PropId::Unknown;
-    case 'q':
-        return p == "quotes" ? PropId::Quotes : PropId::Unknown;
-    case 'r':
-        if (p == "right") return PropId::Right;
-        if (p == "row-gap") return PropId::RowGap;
-        if (p == "resize") return PropId::Resize;
-        if (p == "rotate") return PropId::Rotate;
-        return PropId::Unknown;
-    case 's':
-        if (p == "scale") return PropId::Scale;
-        if (p == "scroll-behavior") return PropId::ScrollBehavior;
-        if (p == "scrollbar-width") return PropId::ScrollbarWidth;
-        if (p == "scrollbar-color") return PropId::ScrollbarColor;
-        if (p == "scrollbar-gutter") return PropId::ScrollbarGutter;
-        if (p == "scroll-snap-type") return PropId::ScrollSnapType;
-        if (p == "scroll-snap-align") return PropId::ScrollSnapAlign;
-        if (p == "scroll-timeline") return PropId::ScrollTimeline;
-        if (p == "scroll-timeline-name") return PropId::ScrollTimelineName;
-        if (p == "scroll-timeline-axis") return PropId::ScrollTimelineAxis;
-        if (p == "scroll-snap-stop") return PropId::ScrollSnapStop;
-        if (p.starts_with("scroll-padding") || p.starts_with("scroll-margin")) {
-            static constexpr std::string_view kEdges[] = {"", "-top", "-right", "-bottom", "-left", "-block", "-inline",
-                                                          "-block-start", "-inline-end", "-block-end", "-inline-start"};
-            const bool margin = p[7] == 'm';
-            const auto it = std::find(std::begin(kEdges), std::end(kEdges), p.substr(margin ? 13 : 14));
-            if (it == std::end(kEdges)) return PropId::Unknown;
-            const auto at = it - std::begin(kEdges);
-            return static_cast<PropId>(static_cast<int>(margin ? PropId::ScrollMargin : PropId::ScrollPadding) + (at < 7 ? at : at - 6));
-        }
-        return PropId::Unknown;
-    case 't':
-        if (p == "top") return PropId::Top;
-        if (p == "table-layout") return PropId::TableLayout;
-        if (p == "tab-size") return PropId::TabSize;
-        if (p == "text-align") return PropId::TextAlign;
-        if (p == "text-align-last") return PropId::TextAlignLast;
-        if (p == "text-wrap-mode") return PropId::TextWrapMode;
-        if (p == "text-decoration") return PropId::TextDecoration;
-        if (p == "text-decoration-line") return PropId::TextDecorationLine;
-        if (p == "text-decoration-style") return PropId::TextDecorationStyle;
-        if (p == "text-decoration-skip-ink") return PropId::TextDecorationSkipInk;
-        if (p == "text-decoration-color") return PropId::TextDecorationColor;
-        if (p == "text-decoration-thickness") return PropId::TextDecorationThickness;
-        if (p == "text-underline-offset") return PropId::TextUnderlineOffset;
-        if (p == "text-box") return PropId::TextBox;
-        if (p == "text-box-trim") return PropId::TextBoxTrim;
-        if (p == "text-box-edge") return PropId::TextBoxEdge;
-        if (p == "text-transform") return PropId::TextTransform;
-        if (p == "text-shadow") return PropId::TextShadow;
-        if (p == "text-wrap" || p == "text-wrap-mode") return PropId::TextWrap;
-        if (p == "text-wrap-style") return PropId::TextWrapStyle;
-        if (p == "text-overflow") return PropId::TextOverflow;
-        if (p == "text-indent") return PropId::TextIndent;
-        if (p == "transform") return PropId::Transform;
-        if (p == "translate") return PropId::Translate;
-        if (p == "transform-origin") return PropId::TransformOrigin;
-        if (p == "transform-style") return PropId::TransformStyle;
-        if (p == "transition") return PropId::Transition;
-        if (p == "transition-duration") return PropId::TransitionDuration;
-        if (p == "transition-delay") return PropId::TransitionDelay;
-        if (p == "transition-timing-function") return PropId::TransitionTimingFunction;
-        if (p == "transition-property") return PropId::TransitionProperty;
-        if (p == "timeline-scope") return PropId::TimelineScope;
-        return PropId::Unknown;
-    case 'u':
-        if (p == "unicode-bidi") return PropId::UnicodeBidi;
-        return PropId::Unknown;
-    case 'v':
-        if (p == "visibility") return PropId::Visibility;
-        if (p == "vertical-align") return PropId::VerticalAlign;
-        if (p == "view-timeline") return PropId::ViewTimeline;
-        if (p == "view-timeline-name") return PropId::ViewTimelineName;
-        if (p == "view-timeline-axis") return PropId::ViewTimelineAxis;
-        if (p == "view-timeline-inset") return PropId::ViewTimelineInset;
-        return PropId::Unknown;
-    case 'w':
-        if (p == "width") return PropId::Width;
-        if (p == "white-space") return PropId::WhiteSpace;
-        if (p == "white-space-collapse") return PropId::WhiteSpaceCollapse;
-        if (p == "word-break") return PropId::WordBreak;
-        if (p == "word-spacing") return PropId::WordSpacing;
-        if (p == "writing-mode") return PropId::WritingMode;
-        if (p == "will-change") return PropId::WillChange;
-        return PropId::Unknown;
-    case 'z':
-        if (p == "z-index") return PropId::ZIndex;
-        if (p == "zoom") { g_zoom_seen.store(true, std::memory_order_relaxed); return PropId::Zoom; }
-        return PropId::Unknown;
-    default:
-        return PropId::Unknown;
+static constexpr std::pair<std::string_view, PropId> kPropNames[] = {
+    {"-moz-tab-size", PropId::TabSize}, {"-webkit-line-clamp", PropId::WebkitLineClamp}, {"-webkit-text-fill-color", PropId::WebkitTextFillColor},
+    {"-webkit-text-stroke", PropId::WebkitTextStroke}, {"-webkit-text-stroke-color", PropId::WebkitTextStrokeColor},
+    {"-webkit-text-stroke-width", PropId::WebkitTextStrokeWidth}, {"align-content", PropId::AlignContent}, {"align-items", PropId::AlignItems},
+    {"align-self", PropId::AlignSelf}, {"all", PropId::All}, {"anchor-name", PropId::AnchorName}, {"anchor-scope", PropId::AnchorScope}, {"animation", PropId::Animation},
+    {"animation-composition", PropId::AnimationComposition}, {"animation-delay", PropId::AnimationDelay}, {"animation-direction", PropId::AnimationDirection},
+    {"animation-duration", PropId::AnimationDuration}, {"animation-fill-mode", PropId::AnimationFillMode}, {"animation-iteration-count", PropId::AnimationIterationCount},
+    {"animation-name", PropId::AnimationName}, {"animation-play-state", PropId::AnimationPlayState}, {"animation-range", PropId::AnimationRange},
+    {"animation-range-end", PropId::AnimationRangeEnd}, {"animation-range-start", PropId::AnimationRangeStart}, {"animation-timeline", PropId::AnimationTimeline},
+    {"animation-timing-function", PropId::AnimationTimingFunction}, {"appearance", PropId::Appearance}, {"aspect-ratio", PropId::AspectRatio},
+    {"backdrop-filter", PropId::BackdropFilter}, {"backface-visibility", PropId::BackfaceVisibility}, {"background", PropId::Background},
+    {"background-attachment", PropId::BackgroundAttachment}, {"background-blend-mode", PropId::BackgroundBlendMode}, {"background-clip", PropId::BackgroundClip},
+    {"background-color", PropId::BackgroundColor}, {"background-image", PropId::BackgroundImage}, {"background-origin", PropId::BackgroundOrigin},
+    {"background-position", PropId::BackgroundPosition}, {"background-position-x", PropId::BackgroundPositionX}, {"background-position-y", PropId::BackgroundPositionY},
+    {"background-repeat", PropId::BackgroundRepeat}, {"background-size", PropId::BackgroundSize}, {"block-size", PropId::BlockSize}, {"border", PropId::Border},
+    {"border-block", PropId::BorderBlock}, {"border-block-color", PropId::BorderBlockColor}, {"border-block-end", PropId::BorderBlockEnd},
+    {"border-block-end-color", PropId::BorderBlockEndColor}, {"border-block-end-style", PropId::BorderBlockEndStyle},
+    {"border-block-end-width", PropId::BorderBlockEndWidth}, {"border-block-start", PropId::BorderBlockStart},
+    {"border-block-start-color", PropId::BorderBlockStartColor}, {"border-block-start-style", PropId::BorderBlockStartStyle},
+    {"border-block-start-width", PropId::BorderBlockStartWidth}, {"border-block-style", PropId::BorderBlockStyle}, {"border-block-width", PropId::BorderBlockWidth},
+    {"border-bottom", PropId::BorderBottom}, {"border-bottom-color", PropId::BorderBottomColor}, {"border-bottom-left-radius", PropId::BorderBottomLeftRadius},
+    {"border-bottom-right-radius", PropId::BorderBottomRightRadius}, {"border-bottom-style", PropId::BorderBottomStyle},
+    {"border-bottom-width", PropId::BorderBottomWidth}, {"border-collapse", PropId::BorderCollapse}, {"border-color", PropId::BorderColor},
+    {"border-end-end-radius", PropId::BorderEndEndRadius}, {"border-end-start-radius", PropId::BorderEndStartRadius}, {"border-image", PropId::BorderImage},
+    {"border-image-outset", PropId::BorderImageOutset}, {"border-image-repeat", PropId::BorderImageRepeat}, {"border-image-slice", PropId::BorderImageSlice},
+    {"border-image-source", PropId::BorderImageSource}, {"border-image-width", PropId::BorderImageWidth}, {"border-inline", PropId::BorderInline},
+    {"border-inline-color", PropId::BorderInlineColor}, {"border-inline-end", PropId::BorderInlineEnd}, {"border-inline-end-color", PropId::BorderInlineEndColor},
+    {"border-inline-end-style", PropId::BorderInlineEndStyle}, {"border-inline-end-width", PropId::BorderInlineEndWidth},
+    {"border-inline-start", PropId::BorderInlineStart}, {"border-inline-start-color", PropId::BorderInlineStartColor},
+    {"border-inline-start-style", PropId::BorderInlineStartStyle}, {"border-inline-start-width", PropId::BorderInlineStartWidth},
+    {"border-inline-style", PropId::BorderInlineStyle}, {"border-inline-width", PropId::BorderInlineWidth}, {"border-left", PropId::BorderLeft},
+    {"border-left-color", PropId::BorderLeftColor}, {"border-left-style", PropId::BorderLeftStyle}, {"border-left-width", PropId::BorderLeftWidth},
+    {"border-radius", PropId::BorderRadius}, {"border-right", PropId::BorderRight}, {"border-right-color", PropId::BorderRightColor},
+    {"border-right-style", PropId::BorderRightStyle}, {"border-right-width", PropId::BorderRightWidth}, {"border-spacing", PropId::BorderSpacing},
+    {"border-start-end-radius", PropId::BorderStartEndRadius}, {"border-start-start-radius", PropId::BorderStartStartRadius}, {"border-style", PropId::BorderStyle},
+    {"border-top", PropId::BorderTop}, {"border-top-color", PropId::BorderTopColor}, {"border-top-left-radius", PropId::BorderTopLeftRadius},
+    {"border-top-right-radius", PropId::BorderTopRightRadius}, {"border-top-style", PropId::BorderTopStyle}, {"border-top-width", PropId::BorderTopWidth},
+    {"border-width", PropId::BorderWidth}, {"bottom", PropId::Bottom}, {"box-shadow", PropId::BoxShadow}, {"box-sizing", PropId::BoxSizing},
+    {"break-inside", PropId::BreakInside}, {"caption-side", PropId::CaptionSide}, {"clear", PropId::Clear}, {"clip", PropId::Clip}, {"clip-path", PropId::ClipPath},
+    {"color", PropId::Color}, {"color-scheme", PropId::ColorScheme}, {"column-count", PropId::ColumnCount}, {"column-gap", PropId::ColumnGap},
+    {"column-rule", PropId::ColumnRule}, {"column-rule-color", PropId::ColumnRuleColor}, {"column-rule-style", PropId::ColumnRuleStyle},
+    {"column-rule-width", PropId::ColumnRuleWidth}, {"column-span", PropId::ColumnSpan}, {"column-width", PropId::ColumnWidth}, {"columns", PropId::Columns},
+    {"contain", PropId::Contain}, {"contain-intrinsic-block-size", PropId::ContainIntrinsicHeight}, {"contain-intrinsic-height", PropId::ContainIntrinsicHeight},
+    {"contain-intrinsic-inline-size", PropId::ContainIntrinsicWidth}, {"contain-intrinsic-size", PropId::ContainIntrinsicSize},
+    {"contain-intrinsic-width", PropId::ContainIntrinsicWidth}, {"container", PropId::ContainerShorthand}, {"container-name", PropId::ContainerName},
+    {"container-type", PropId::ContainerType}, {"content", PropId::Content}, {"content-visibility", PropId::ContentVisibility},
+    {"counter-increment", PropId::CounterIncrement}, {"counter-reset", PropId::CounterReset}, {"counter-set", PropId::CounterSet}, {"direction", PropId::Direction},
+    {"display", PropId::Display}, {"empty-cells", PropId::EmptyCells}, {"field-sizing", PropId::FieldSizing}, {"fill", PropId::Fill}, {"filter", PropId::Filter},
+    {"flex", PropId::Flex}, {"flex-basis", PropId::FlexBasis}, {"flex-direction", PropId::FlexDirection}, {"flex-flow", PropId::FlexFlow},
+    {"flex-grow", PropId::FlexGrow}, {"flex-shrink", PropId::FlexShrink}, {"flex-wrap", PropId::FlexWrap}, {"float", PropId::Float}, {"font", PropId::Font},
+    {"font-family", PropId::FontFamily}, {"font-feature-settings", PropId::FontFeatureSettings}, {"font-kerning", PropId::FontKerning},
+    {"font-optical-sizing", PropId::FontOpticalSizing}, {"font-size", PropId::FontSize}, {"font-stretch", PropId::FontStretch}, {"font-style", PropId::FontStyle},
+    {"font-synthesis", PropId::FontSynthesis}, {"font-synthesis-small-caps", PropId::FontSynthesisSmallCaps}, {"font-synthesis-style", PropId::FontSynthesisStyle},
+    {"font-synthesis-weight", PropId::FontSynthesisWeight}, {"font-variant", PropId::FontVariant}, {"font-variant-ligatures", PropId::FontVariantLigatures},
+    {"font-variant-numeric", PropId::FontVariantNumeric}, {"font-variation-settings", PropId::FontVariationSettings}, {"font-weight", PropId::FontWeight},
+    {"gap", PropId::Gap}, {"grid", PropId::Grid}, {"grid-area", PropId::GridArea}, {"grid-auto-columns", PropId::GridAutoColumns},
+    {"grid-auto-flow", PropId::GridAutoFlow}, {"grid-auto-rows", PropId::GridAutoRows}, {"grid-column", PropId::GridColumn}, {"grid-column-end", PropId::GridColumnEnd},
+    {"grid-column-start", PropId::GridColumnStart}, {"grid-row", PropId::GridRow}, {"grid-row-end", PropId::GridRowEnd}, {"grid-row-start", PropId::GridRowStart},
+    {"grid-template", PropId::GridTemplate}, {"grid-template-areas", PropId::GridTemplateAreas}, {"grid-template-columns", PropId::GridTemplateColumns},
+    {"grid-template-rows", PropId::GridTemplateRows}, {"height", PropId::Height}, {"hyphenate-character", PropId::HyphenateCharacter}, {"hyphens", PropId::Hyphens},
+    {"inline-size", PropId::InlineSize}, {"inset", PropId::Inset}, {"inset-block", PropId::InsetBlock}, {"inset-block-end", PropId::InsetBlockEnd},
+    {"inset-block-start", PropId::InsetBlockStart}, {"inset-inline", PropId::InsetInline}, {"inset-inline-end", PropId::InsetInlineEnd},
+    {"inset-inline-start", PropId::InsetInlineStart}, {"isolation", PropId::Isolation}, {"justify-content", PropId::JustifyContent},
+    {"justify-items", PropId::JustifyItems}, {"justify-self", PropId::JustifySelf}, {"left", PropId::Left}, {"letter-spacing", PropId::LetterSpacing},
+    {"line-clamp", PropId::LineClamp}, {"line-height", PropId::LineHeight}, {"list-style", PropId::ListStyle}, {"list-style-image", PropId::ListStyleImage},
+    {"list-style-position", PropId::ListStylePosition}, {"list-style-type", PropId::ListStyleType}, {"margin", PropId::Margin}, {"margin-block", PropId::MarginBlock},
+    {"margin-block-end", PropId::MarginBlockEnd}, {"margin-block-start", PropId::MarginBlockStart}, {"margin-bottom", PropId::MarginBottom},
+    {"margin-inline", PropId::MarginInline}, {"margin-inline-end", PropId::MarginInlineEnd}, {"margin-inline-start", PropId::MarginInlineStart},
+    {"margin-left", PropId::MarginLeft}, {"margin-right", PropId::MarginRight}, {"margin-top", PropId::MarginTop}, {"marker", PropId::SvgStyle},
+    {"marker-end", PropId::SvgStyle}, {"marker-mid", PropId::SvgStyle}, {"marker-start", PropId::SvgStyle}, {"mask", PropId::SvgStyle}, {"mask-clip", PropId::SvgStyle},
+    {"mask-composite", PropId::SvgStyle}, {"mask-image", PropId::SvgStyle}, {"mask-mode", PropId::SvgStyle}, {"mask-origin", PropId::SvgStyle},
+    {"mask-position", PropId::SvgStyle}, {"mask-position-x", PropId::SvgStyle}, {"mask-position-y", PropId::SvgStyle}, {"mask-repeat", PropId::SvgStyle},
+    {"mask-size", PropId::SvgStyle}, {"mask-type", PropId::SvgStyle}, {"max-block-size", PropId::MaxBlockSize}, {"max-height", PropId::MaxHeight},
+    {"max-inline-size", PropId::MaxInlineSize}, {"max-width", PropId::MaxWidth}, {"min-block-size", PropId::MinBlockSize}, {"min-height", PropId::MinHeight},
+    {"min-inline-size", PropId::MinInlineSize}, {"min-width", PropId::MinWidth}, {"mix-blend-mode", PropId::MixBlendMode}, {"object-fit", PropId::ObjectFit},
+    {"object-position", PropId::ObjectPosition}, {"opacity", PropId::Opacity}, {"order", PropId::Order}, {"outline", PropId::Outline},
+    {"outline-color", PropId::OutlineColor}, {"outline-offset", PropId::OutlineOffset}, {"outline-style", PropId::OutlineStyle}, {"outline-width", PropId::OutlineWidth},
+    {"overflow", PropId::Overflow}, {"overflow-wrap", PropId::OverflowWrap}, {"overflow-x", PropId::OverflowX}, {"overflow-y", PropId::OverflowY},
+    {"overscroll-behavior", PropId::OverscrollBehavior}, {"overscroll-behavior-block", PropId::OverscrollBehaviorY},
+    {"overscroll-behavior-inline", PropId::OverscrollBehaviorX}, {"overscroll-behavior-x", PropId::OverscrollBehaviorX},
+    {"overscroll-behavior-y", PropId::OverscrollBehaviorY}, {"padding", PropId::Padding}, {"padding-block", PropId::PaddingBlock},
+    {"padding-block-end", PropId::PaddingBlockEnd}, {"padding-block-start", PropId::PaddingBlockStart}, {"padding-bottom", PropId::PaddingBottom},
+    {"padding-inline", PropId::PaddingInline}, {"padding-inline-end", PropId::PaddingInlineEnd}, {"padding-inline-start", PropId::PaddingInlineStart},
+    {"padding-left", PropId::PaddingLeft}, {"padding-right", PropId::PaddingRight}, {"padding-top", PropId::PaddingTop}, {"perspective", PropId::Perspective},
+    {"perspective-origin", PropId::PerspectiveOrigin}, {"place-content", PropId::PlaceContent}, {"place-items", PropId::PlaceItems}, {"place-self", PropId::PlaceSelf},
+    {"pointer-events", PropId::PointerEvents}, {"position", PropId::Position}, {"position-anchor", PropId::PositionAnchor}, {"position-area", PropId::PositionArea},
+    {"position-try", PropId::PositionTry}, {"position-try-fallbacks", PropId::PositionTryFallbacks}, {"position-try-order", PropId::PositionTryOrder},
+    {"quotes", PropId::Quotes}, {"resize", PropId::Resize}, {"right", PropId::Right}, {"rotate", PropId::Rotate}, {"row-gap", PropId::RowGap}, {"scale", PropId::Scale},
+    {"scroll-behavior", PropId::ScrollBehavior}, {"scroll-margin", PropId::ScrollMargin}, {"scroll-margin-block", PropId::ScrollMarginBlock},
+    {"scroll-margin-block-end", PropId::ScrollMarginBottom}, {"scroll-margin-block-start", PropId::ScrollMarginTop}, {"scroll-margin-bottom", PropId::ScrollMarginBottom},
+    {"scroll-margin-inline", PropId::ScrollMarginInline}, {"scroll-margin-inline-end", PropId::ScrollMarginRight},
+    {"scroll-margin-inline-start", PropId::ScrollMarginLeft}, {"scroll-margin-left", PropId::ScrollMarginLeft}, {"scroll-margin-right", PropId::ScrollMarginRight},
+    {"scroll-margin-top", PropId::ScrollMarginTop}, {"scroll-padding", PropId::ScrollPadding}, {"scroll-padding-block", PropId::ScrollPaddingBlock},
+    {"scroll-padding-block-end", PropId::ScrollPaddingBottom}, {"scroll-padding-block-start", PropId::ScrollPaddingTop},
+    {"scroll-padding-bottom", PropId::ScrollPaddingBottom}, {"scroll-padding-inline", PropId::ScrollPaddingInline},
+    {"scroll-padding-inline-end", PropId::ScrollPaddingRight}, {"scroll-padding-inline-start", PropId::ScrollPaddingLeft},
+    {"scroll-padding-left", PropId::ScrollPaddingLeft}, {"scroll-padding-right", PropId::ScrollPaddingRight}, {"scroll-padding-top", PropId::ScrollPaddingTop},
+    {"scroll-snap-align", PropId::ScrollSnapAlign}, {"scroll-snap-stop", PropId::ScrollSnapStop}, {"scroll-snap-type", PropId::ScrollSnapType},
+    {"scroll-timeline", PropId::ScrollTimeline}, {"scroll-timeline-axis", PropId::ScrollTimelineAxis}, {"scroll-timeline-name", PropId::ScrollTimelineName},
+    {"scrollbar-color", PropId::ScrollbarColor}, {"scrollbar-gutter", PropId::ScrollbarGutter}, {"scrollbar-width", PropId::ScrollbarWidth},
+    {"tab-size", PropId::TabSize}, {"table-layout", PropId::TableLayout}, {"text-align", PropId::TextAlign}, {"text-align-last", PropId::TextAlignLast},
+    {"text-box", PropId::TextBox}, {"text-box-edge", PropId::TextBoxEdge}, {"text-box-trim", PropId::TextBoxTrim}, {"text-decoration", PropId::TextDecoration},
+    {"text-decoration-color", PropId::TextDecorationColor}, {"text-decoration-line", PropId::TextDecorationLine},
+    {"text-decoration-skip-ink", PropId::TextDecorationSkipInk}, {"text-decoration-style", PropId::TextDecorationStyle},
+    {"text-decoration-thickness", PropId::TextDecorationThickness}, {"text-indent", PropId::TextIndent}, {"text-overflow", PropId::TextOverflow},
+    {"text-shadow", PropId::TextShadow}, {"text-transform", PropId::TextTransform}, {"text-underline-offset", PropId::TextUnderlineOffset},
+    {"text-wrap", PropId::TextWrap}, {"text-wrap-mode", PropId::TextWrap}, {"text-wrap-style", PropId::TextWrapStyle}, {"timeline-scope", PropId::TimelineScope},
+    {"top", PropId::Top}, {"transform", PropId::Transform}, {"transform-origin", PropId::TransformOrigin}, {"transform-style", PropId::TransformStyle},
+    {"transition", PropId::Transition}, {"transition-delay", PropId::TransitionDelay}, {"transition-duration", PropId::TransitionDuration},
+    {"transition-property", PropId::TransitionProperty}, {"transition-timing-function", PropId::TransitionTimingFunction}, {"translate", PropId::Translate},
+    {"unicode-bidi", PropId::UnicodeBidi}, {"vertical-align", PropId::VerticalAlign}, {"view-timeline", PropId::ViewTimeline},
+    {"view-timeline-axis", PropId::ViewTimelineAxis}, {"view-timeline-inset", PropId::ViewTimelineInset}, {"view-timeline-name", PropId::ViewTimelineName},
+    {"visibility", PropId::Visibility}, {"white-space", PropId::WhiteSpace}, {"white-space-collapse", PropId::WhiteSpaceCollapse}, {"width", PropId::Width},
+    {"will-change", PropId::WillChange}, {"word-break", PropId::WordBreak}, {"word-spacing", PropId::WordSpacing}, {"writing-mode", PropId::WritingMode},
+    {"z-index", PropId::ZIndex}, {"zoom", PropId::Zoom},
+};
+
+static constexpr uint32_t name_hash(std::string_view name) {
+    uint32_t h = 2166136261u;
+    for (const char c : name) h = (h ^ static_cast<unsigned char>(c)) * 16777619u;
+    return h ^ h >> 15;
+}
+
+// Places in kPropNames + 1 by hash, the next free one is taken
+static constexpr auto kPropPlaces = [] {
+    std::array<uint16_t, std::bit_ceil(std::size(kPropNames) * 2)> places{};
+    for (size_t i = 0; i < std::size(kPropNames); ++i) {
+        size_t at = name_hash(kPropNames[i].first) % places.size();
+        while (places[at]) at = (at + 1) % places.size();
+        places[at] = static_cast<uint16_t>(i + 1);
     }
+    return places;
+}();
+
+static PropId lookup_box_prop_id(std::string_view p) {
+    for (size_t at = name_hash(p) % kPropPlaces.size(); kPropPlaces[at]; at = (at + 1) % kPropPlaces.size()) {
+        const auto& [name, id] = kPropNames[kPropPlaces[at] - 1];
+        if (name == p) return id;
+    }
+    return PropId::Unknown;
+}
+
+std::vector<std::string> property_names() {
+    std::vector<std::string_view> known;
+    for (const auto& [name, id] : kPropNames)
+        if (!name.starts_with("-moz-")) known.push_back(name);
+    add_text_properties(known);
+    std::vector<std::string> names(known.begin(), known.end());
+    for (const auto& [old, name] : kRenamed) names.emplace_back(old);
+    for (const auto& [old, name] : kWebkit) names.push_back("-webkit-" + std::string(old));
+    for (const std::string_view name : kSame) names.push_back("-webkit-" + std::string(name));
+    for (const std::string_view name : known)
+        if (has_webkit_group(name)) names.push_back("-webkit-" + std::string(name));
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    std::erase_if(names, [](const std::string& name) {
+        const std::string_view now = standard_name(name);
+        return name.starts_with("-brwsr-") || (lookup_box_prop_id(now) == PropId::Unknown && !is_svg_property(now));
+    });
+    return names;
 }
 
 std::string_view close_blocks(std::string_view s, std::string& buf) {

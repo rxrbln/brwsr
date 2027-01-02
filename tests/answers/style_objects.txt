@@ -1,0 +1,49 @@
+keys 0,1,accentColor,zIndex,zoom,true,true,true
+has keys 111111110000
+indices true,true,true
+for in zoom,cssText,length,parentRule,cssFloat,getPropertyPriority,getPropertyValue,item,removeProperty,setProperty
+copies red,color,block,display,block
+prototype true,[object CSSStyleDeclaration],true,get cssText,2,1
+spread color,margin-top,color,--own,true
+names color:11:string background-color:11:string cssFloat:10:string float:11:string WebkitTransform:11:string -webkit-transform:11:string webkit-transform:11:string MozTransform:00:undefined --own:00:undefined 1:11:string 99:00:undefined Color:00:undefined background-Color:00:undefined all:11:string cssText:10:string toString:10:function zIndex :00:undefined wordWrap:11:string gridGap:11:string inset:11:string foo:00:undefined
+descriptors red/1/1/1 color/0/1/1 /1/1/1 none none none | rgb(255, 0, 0)/1/1/1 accent-color/0/1/1 1/1/1/1 none none none | red/1/1/1 color/0/1/1 /1/1/1 none none none
+added 1,true,1/1/1/1,true,color: red;,true,undefined
+added to computed 1,true,undefined
+computed color ! NoModificationAllowedError
+computed cssText ! NoModificationAllowedError
+computed setProperty ! NoModificationAllowedError
+computed removeProperty ! NoModificationAllowedError
+computed index ! TypeError
+computed text "","",null
+index ! TypeError
+index behind ! TypeError
+loose index color
+length ! TypeError
+parentRule ! TypeError
+delete true,red,false,color,true,true
+delete index ! TypeError
+define true,color: lime;,true,undefined,true,5
+no element 0,true,"",undefined,false,/1/1/1
+pseudo rgb(0, 255, 0),"x",true
+borrowed rgb(255, 0, 0),red,color
+illegal ! TypeError
+illegal length ! TypeError
+illegal proxy ! TypeError
+constructor ! TypeError
+too few Failed to execute 'getPropertyValue' on 'CSSStyleDeclaration': 1 argument required, but only 0 present. | Failed to execute 'setProperty' on 'CSSStyleDeclaration': 2 arguments required, but only 1 present. | Failed to execute 'item' on 'CSSStyleDeclaration': 1 argument required, but only 0 present. | Failed to execute 'removeProperty' on 'CSSStyleDeclaration': 1 argument required, but only 0 present. | Failed to execute 'getPropertyPriority' on 'CSSStyleDeclaration': 1 argument required, but only 0 present.
+inherits blue,red,color,x1,true
+item "",color,margin-top,"",""
+priority important,1px,color: red; width: 1px !important;,""
+cssFloat left,left,float: left;,""
+rule color: green; --own: 1; top: 1px; background-color: red;,#d { color: green; --own: 1; top: 1px; background-color: red; },4,1px,1,true,true,rgb(255, 0, 0)
+rule text #d { width: 7px; },7px,1
+values "","red","red","red","red","","blue"
+symbol ! TypeError
+throws ! RangeError
+setProperty "","color: blue;","color: blue;","color: blue;","color: blue;","color: blue; --X: a b;"
+value of "",rgba(0, 0, 0, 0),,""
+extensible true,false
+assign color: red; width: 3px;
+identity true,false,1
+kept color: red; width: 2px;
+end

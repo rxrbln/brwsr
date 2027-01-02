@@ -322,7 +322,7 @@ const bytes = (more, strategy) => { let c; const s = new ReadableStream({ type: 
 void test_style_names() {
     Page p("<html><body><div id='d' style='color: red; --x: 1'></div></body></html>");
     CHECK(p.expect("const s = document.getElementById('d').style, names = ['transform', 'backgroundColor', 'background-color', 'cssFloat', 'float', 'webkitLineClamp', 'WebkitLineClamp', 'cssText', 'setProperty', '0', '--x'];"
-                   " names.filter(n => !(n in s)).join() + '|' + names.filter(n => s[n] === undefined).join()", "|"));
+                   " names.filter(n => !(n in s)).join() + '|' + names.filter(n => s[n] === undefined).join()", "--x|--x"));
     CHECK(p.expect("['nonsense', 'OTransform', 'msTransform', '7'].map(n => (n in s) + ' ' + s[n]).join()", "false undefined,false undefined,false undefined,false undefined"));
     CHECK(p.expect("s.cssFloat = 'left'; s.float + s.getPropertyValue('float') + s[0]", "leftleftcolor"));
     CHECK(p.expect("const c = getComputedStyle(document.body); ['transform' in c, 'nonsense' in c, c.nonsense, CSS.supports('mask-image', 'none'), CSS.supports('nonsense', '1')].join()", "true,false,,true,false"));
@@ -1428,7 +1428,7 @@ void test_css_texts() {
                    "@layer a, b; | @keyframes k { \n  0% { top: 0px; }\n  50%, 100% { top: 1px; }\n} | @container n (width > 1px) {\n  a { }\n} | @scope (.a > .b) to (.c) {\n  d { }\n}"));
     CHECK(p.expect("all('@font-face{font-family:\"X Y\";src:url(a.woff) format(\"woff\"),local(Z)}@font-face{}@namespace p url(u);')", "@font-face { font-family: \"X Y\"; src: url(\"a.woff\") format(\"woff\"), local(\"Z\"); } | @font-face { }"));
     // Broken rules are not there, and what they swallow neither
-    CHECK(p.expect("all('.c::foo{} .d:bar{} @nothing x{} ; f{} }a{} b{} @layer a b{} @keyframes{} @property x{} @import \"late.css\"; c{x:(; } d{}')", "b { } | c { x: (; } d{}); }"));
+    CHECK(p.expect("all('.c::foo{} .d:bar{} @nothing x{} ; f{} }a{} b{} @layer a b{} @keyframes{} @property x{} @import \"late.css\"; c{--x:(; } d{}')", "b { } | c { --x: (; } d{}); }"));
     CHECK(p.expect("[CSSRule, CSSStyleRule, MediaList].map((C) => { try { new C(); } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError"));
 }
 

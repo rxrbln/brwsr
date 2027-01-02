@@ -301,6 +301,8 @@ struct DomBridge {
     JSObject*   dom_token_list_proto = nullptr;
     JSObject*   style_proto = nullptr;
     JSObject*   style_handler = nullptr;
+    JSVal       style_keys = JS_UNDEF; // what every style object lists, see style_names()
+    std::unordered_set<std::string> pseudo_names; // that computed styles were asked for
     JSObject*   dataset_proto = nullptr;
     JSObject*   dataset_handler = nullptr;
     JSObject*   classlist_handler = nullptr;
@@ -465,14 +467,15 @@ struct DomBridge {
     JSVal                       iframe_win_factory = JS_UNDEF;
     std::unordered_map<uint32_t, JSObject*> node_wrappers;
     // Which node an object stands for, by address: scripts can neither see nor change it. Pruned in every GC sweep
-    enum class Bound : uint8_t { Node, Style, Dataset, ClassList };
-    // attr: of a DOMTokenList; at: its place in page_objects, or its tree while a collection runs
-    struct Binding { uint32_t nid = 0; Bound kind = Bound::Node; const char* attr = "class"; uint32_t at = 0; };
+    enum class Bound : uint8_t { Node, Style, RuleStyle, ComputedStyle, Dataset, ClassList };
+    // attr: of a DOMTokenList, or the pseudo-element of computed styles; at: its place in page_objects, or its tree while a collection runs;
+    // hidden: a script has put an accessor in front of a property of this style object
+    struct Binding { uint32_t nid = 0; Bound kind = Bound::Node; bool hidden = false; const char* attr = "class"; uint32_t at = 0; };
     std::unordered_map<const JSObject*, Binding> bound_objects;
     // Those that live as long as their node is in the page; a collection looks nothing up for them. The others are loose
     std::vector<JSObject*> page_objects, loose_objects;
     void bind(JSObject* o, uint32_t nid, Bound kind, const char* attr = "class") {
-        if (bound_objects.insert_or_assign(o, Binding{nid, kind, attr}).second) loose_objects.push_back(o);
+        if (bound_objects.insert_or_assign(o, Binding{nid, kind, false, attr}).second) loose_objects.push_back(o);
     }
     std::unordered_map<uint32_t, JSObject*> iframe_doc_wrappers;
     std::unordered_map<uint32_t, Node*>     iframe_root_to_el;
@@ -1133,12 +1136,6 @@ std::string style_key_to_css(std::string_view key) {
     if (key == "cssFloat") return "float";
     std::string prop = camel_to_kebab(key);
     return prop.starts_with("webkit-") ? "-" + prop : prop;
-}
-
-// Scripts find out by `name in element.style` what the browser supports
-bool is_style_property(std::string_view prop) {
-    const PropId id = lookup_prop_id(prop);
-    return id != PropId::Unknown && id != PropId::Custom;
 }
 
 std::string kebab_to_camel(std::string_view s) {
@@ -2657,27 +2654,6 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
     commit(rebuilt, std::string(match_val));
 }
 
-JSVal nat_style_set(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
-    if (argc < 3 || isSym(a[1])) return JS_TRUE;
-    DomBridge* b = get_bridge(rt);
-    if (!b || !b->doc || !isTag(a[0], TAG_OBJ)) return JS_TRUE;
-    NodeRef n_ref(bound_node(b, a[0], DomBridge::Bound::Style));
-    if (!n_ref.get()) return JS_TRUE;
-
-    std::string key = rt->toString(a[1]);
-    std::string val = (a[2] == JS_NULL || a[2] == JS_UNDEF) ? std::string{} : rt->toString(a[2]);
-    Node* n = n_ref.get();
-    if (!n || !b->doc) return JS_TRUE;
-    if (key == "cssText") {
-        val = declarations_text(style_declarations(val, in_quirks_mode(n)));
-        if (n->attr("style") != val) change_attribute(b, n, "style", val);
-        return JS_TRUE;
-    }
-    const std::string prop = style_key_to_css(key);
-    set_inline_style_prop(b, n, prop, val);
-    return JS_TRUE;
-}
-
 bool parse_nonneg_index(std::string_view s, size_t& out) {
     if (s.empty() || (s.size() > 1 && s[0] == '0')) return false;
     size_t v = 0;
@@ -2690,46 +2666,330 @@ bool parse_nonneg_index(std::string_view s, size_t& out) {
     return true;
 }
 
-JSVal nat_style_get(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
-    if (argc < 2) return fromPtr(TAG_STR, rt->emptyStr);
-    if (isSym(a[1])) {
-        if (isTag(a[0], TAG_OBJ))
-            return rt->getObjProp(asPtr<JSObject>(a[0]), rt->propKeyId(a[1]), nullptr, argc > 2 ? a[2] : a[0]);
-        return JS_UNDEF;
-    }
-    DomBridge* b = get_bridge(rt);
-    if (!b || !b->doc) return fromPtr(TAG_STR, rt->emptyStr);
+// What a style object of CSSOM 6.6 shows: the declarations of an attribute, which for a rule belongs to an element of
+// its own, or computed values
+struct StyleBlock {
+    Node* node = nullptr;
+    DomBridge::Bound kind = DomBridge::Bound::Node; // of something else
+    const char* pseudo = "";
+    bool hidden = false;
+    explicit operator bool() const { return kind != DomBridge::Bound::Node; }
+    bool computed() const { return kind == DomBridge::Bound::ComputedStyle; }
+};
 
-    std::string key = rt->toString(a[1]);
-    // Return methods from target / shared CSSStyleDeclaration.prototype (setProperty, getPropertyValue, removeProperty, item, etc.)
-    if (isTag(a[0], TAG_OBJ)) {
-        JSVal own = rt->getObjProp(asPtr<JSObject>(a[0]), rt->internProp(key));
-        if (own != JS_UNDEF) return own;
-    }
-
-    Node* n = bound_node(b, a[0], DomBridge::Bound::Style);
-    if (!n) return fromPtr(TAG_STR, rt->emptyStr);
-
-    if (key == "cssText") return fromPtr(TAG_STR, rt->newString(declarations_text(style_declarations(n->attr("style"), in_quirks_mode(n)))));
-    if (key == "length") return fromNum(static_cast<double>(style_declarations(n->attr("style"), in_quirks_mode(n)).size()));
-
-    if (size_t index; parse_nonneg_index(key, index)) {
-        const auto decls = style_declarations(n->attr("style"), in_quirks_mode(n));
-        return index < decls.size() ? fromPtr(TAG_STR, rt->newString(decls[index].property)) : JS_UNDEF;
-    }
-    const std::string prop = style_key_to_css(key), val = get_inline_style_prop(n, prop);
-    return val.empty() && !is_style_property(prop) ? JS_UNDEF : fromPtr(TAG_STR, rt->newString(val));
+StyleBlock style_block(DomBridge* b, JSVal v) {
+    if (const auto* proxy = asNativeVal<JSProxy, NK_PROXY>(v)) v = proxy->target;
+    if (!b || !b->doc || !isTag(v, TAG_OBJ)) return {};
+    const auto it = b->bound_objects.find(asPtr<JSObject>(v));
+    if (it == b->bound_objects.end()) return {};
+    const DomBridge::Binding& bound = it->second;
+    if (bound.kind != DomBridge::Bound::Style && bound.kind != DomBridge::Bound::RuleStyle && bound.kind != DomBridge::Bound::ComputedStyle) return {};
+    return {find_node(b, bound.nid), bound.kind, bound.attr, bound.hidden};
 }
 
-JSVal make_style_proxy(DomBridge* b, uint32_t nid) {
+StyleBlock need_style(JSRuntime* rt, JSVal v) {
+    const StyleBlock s = style_block(get_bridge(rt), v);
+    if (!s) rt->throwTypeError("Illegal invocation");
+    return s;
+}
+
+bool query_computed_style(JSRuntime* rt, DomBridge& b, Node* n, const std::string& prop, const std::string& pseudo, std::string& val) {
+    if (!b.computed_style_query || !*b.computed_style_query) return false;
+    const NodeRef ref(n);
+    return with_layout_grace(*rt, b, [&] { return ref.get() && (*b.computed_style_query)(ref.get(), prop, pseudo, val); });
+}
+
+std::vector<Declaration> style_block_declarations(const StyleBlock& s) {
+    return s.node ? style_declarations(s.node->attr("style"), in_quirks_mode(s.node)) : std::vector<Declaration>{};
+}
+
+std::string style_value(JSRuntime* rt, const StyleBlock& s, std::string_view prop) {
+    if (!s.computed()) return get_inline_style_prop(s.node, prop);
+    std::string val;
+    if (s.node && s.node->connected) query_computed_style(rt, *get_bridge(rt), s.node, std::string(prop), s.pseudo, val); // CSSOM View 9: no values outside of the document
+    return val;
+}
+
+size_t style_length(JSRuntime* rt, const StyleBlock& s) {
+    if (!s.computed()) return style_block_declarations(s).size();
+    return s.node && s.node->connected && (!*s.pseudo || !style_value(rt, s, "display").empty()) ? computed_longhands().size() : 0;
+}
+
+// Empty behind the last one
+std::string style_item(JSRuntime* rt, const StyleBlock& s, size_t index) {
+    if (s.computed()) return index < style_length(rt, s) ? std::string(computed_longhands()[index]) : std::string();
+    const auto decls = style_block_declarations(s);
+    return index < decls.size() ? decls[index].property : std::string();
+}
+
+// Nobody can change computed values
+void need_writable_style(JSRuntime* rt, const StyleBlock& s, const char* what, std::string_view prop) {
+    if (!s.computed()) return;
+    rt->throwVal(makeDomError(rt, "NoModificationAllowedError", std::string("Failed to ") + what + " on 'CSSStyleDeclaration': These styles are computed, and therefore " +
+        (prop.empty() ? std::string("read-only.") : "the '" + std::string(prop) + "' property is read-only.")));
+}
+
+// [LegacyNullToEmptyString] CSSOMString
+JSVal style_text(JSRuntime* rt, JSVal v) { return v == JS_NULL ? fromPtr(TAG_STR, rt->emptyStr) : toStrVal(rt, v); }
+
+// Changes the attribute of a style object, and tells the rule that it belongs to
+template <typename Change> void change_style(JSRuntime* rt, const StyleBlock& s, Change&& change) {
+    if (!s.node) return;
+    bool tell = false;
+    {
+        const NodeRef ref(s.node);
+        const std::string before(s.kind == DomBridge::Bound::RuleStyle ? s.node->attr("style") : std::string_view());
+        change(s.node);
+        tell = s.kind == DomBridge::Bound::RuleStyle && ref.get() && ref->attr("style") != before;
+    }
+    if (!tell) return;
+    const JSVal args[2] = {wrap_node(get_bridge(rt), s.node), JS_TRUE};
+    rt->call(get_hook(get_bridge(rt), rt, "__brwsr_rule_style"), JS_UNDEF, args, 2);
+}
+
+void set_style_value(JSRuntime* rt, JSVal style, std::string_view prop, JSVal v, const char* what, bool important = false) {
+    need_writable_style(rt, need_style(rt, style), what, prop);
+    JSVal text = style_text(rt, v); // may run a script
+    GcFrame gf{rt->gcTop, &text, 1};
+    rt->gcTop = &gf;
+    change_style(rt, need_style(rt, style), [&](Node* n) { set_inline_style_prop(get_bridge(rt), n, std::string(prop), std::string(strView(asPtr<JSString>(text))), important); });
+    rt->gcTop = gf.prev;
+}
+
+// The property of CSS that a key of the target means, unless a script has defined another one there
+const StyleName* style_name_of(JSRuntime* rt, JSVal target, JSVal key, const StyleBlock& s) {
+    const StyleName* const name = isTag(key, TAG_STR) ? find_style_name(strView(asPtr<JSString>(key))) : nullptr;
+    if (!name || !s.hidden) return name;
+    const JSObject* const own = asPtr<JSObject>(target);
+    const u32 pid = rt->propKeyId(key);
+    return rt->objHasOwn(own, pid) || rt->objHasOwnAcc(own, pid) ? nullptr : name;
+}
+bool style_index_of(JSVal key, size_t& index) { return isTag(key, TAG_STR) && parse_nonneg_index(strView(asPtr<JSString>(key)), index); }
+JSVal js_text(JSRuntime* rt, const std::string& text) { return fromPtr(TAG_STR, text.empty() ? rt->emptyStr : rt->newString(text)); }
+
+// The traps of a style object. Its target has what scripts add, and its prototype the attributes that are not of CSS
+JSVal nat_style_get(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    if (argc < 2 || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
+    const StyleBlock s = style_block(get_bridge(rt), a[0]);
+    if (const StyleName* name = style_name_of(rt, a[0], a[1], s)) return js_text(rt, style_value(rt, s, name->css));
+    if (size_t index; style_index_of(a[1], index)) {
+        const std::string item = style_item(rt, s, index);
+        return item.empty() ? JS_UNDEF : js_text(rt, item);
+    }
+    return rt->getObjProp(asPtr<JSObject>(a[0]), rt->propKeyId(a[1]), nullptr, argc > 2 ? a[2] : a[0]);
+}
+
+JSVal nat_style_set(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    if (argc < 4 || !isTag(a[0], TAG_OBJ)) return JS_FALSE;
+    const auto* proxy = asNativeVal<JSProxy, NK_PROXY>(a[3]);
+    const bool own = proxy && proxy->target == a[0]; // not an object that inherits from it
+    const StyleBlock s = style_block(get_bridge(rt), a[0]);
+    if (const StyleName* name = own ? style_name_of(rt, a[0], a[1], s) : nullptr) {
+        set_style_value(rt, a[0], name->css, a[2], "set a named property");
+        return JS_TRUE;
+    }
+    if (size_t index; style_index_of(a[1], index) && (own || index < style_length(rt, s))) return JS_FALSE;
+    return rt->setWithReceiver(a[0], a[1], a[2], a[3]) ? JS_TRUE : JS_FALSE;
+}
+
+JSVal nat_style_has(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    if (argc < 2 || !isTag(a[0], TAG_OBJ)) return JS_FALSE;
+    const StyleBlock s = style_block(get_bridge(rt), a[0]);
+    if (style_name_of(rt, a[0], a[1], s)) return JS_TRUE;
+    if (size_t index; style_index_of(a[1], index)) return index < style_length(rt, s) ? JS_TRUE : JS_FALSE;
+    return rt->evalBin(B_IN, a[1], a[0]);
+}
+
+JSVal nat_style_delete(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    if (argc < 2 || !isTag(a[0], TAG_OBJ)) return JS_FALSE;
+    const StyleBlock s = style_block(get_bridge(rt), a[0]);
+    if (style_name_of(rt, a[0], a[1], s)) return JS_TRUE; // and it is still there
+    if (size_t index; style_index_of(a[1], index)) return index < style_length(rt, s) ? JS_FALSE : JS_TRUE;
+    return rt->delElem(a[0], a[1]);
+}
+
+JSVal nat_style_define(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    if (argc < 3 || !isTag(a[0], TAG_OBJ) || !isTag(a[2], TAG_OBJ)) return JS_FALSE;
+    if (size_t index; style_index_of(a[1], index)) return JS_FALSE;
+    DomBridge* const b = get_bridge(rt);
+    const StyleName* name = style_name_of(rt, a[0], a[1], style_block(b, a[0]));
+    JSObject* const desc = asPtr<JSObject>(a[2]);
+    if (!name || rt->objHasOwn(desc, rt->internProp("get")) || rt->objHasOwn(desc, rt->internProp("set"))) {
+        if (!definePropertyCore(rt, a[0], a[1], a[2], false)) return JS_FALSE;
+        if (const auto it = b->bound_objects.find(asPtr<JSObject>(a[0])); name && it != b->bound_objects.end()) it->second.hidden = true;
+        return JS_TRUE;
+    }
+    if (const u32 value = rt->internProp("value"); rt->objHasOwn(desc, value)) set_style_value(rt, a[0], name->css, rt->getObjProp(desc, value), "set a named property");
+    return JS_TRUE;
+}
+
+JSVal nat_style_own(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    if (argc < 2 || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
+    size_t index = 0;
+    JSVal val = JS_UNDEF;
+    const StyleBlock s = style_block(get_bridge(rt), a[0]);
+    const StyleName* const name = style_name_of(rt, a[0], a[1], s);
+    if (name) {
+        val = js_text(rt, style_value(rt, s, name->css));
+    } else if (style_index_of(a[1], index)) {
+        const std::string item = style_item(rt, s, index);
+        if (item.empty()) return JS_UNDEF;
+        val = js_text(rt, item);
+    } else {
+        return natObjectGetOwnPropDesc(rt, JS_UNDEF, a, 2);
+    }
+    GcFrame gf{rt->gcTop, &val, 1};
+    rt->gcTop = &gf;
+    const JSVal desc = makeDataDesc(rt, val, name != nullptr, true, true);
+    rt->gcTop = gf.prev;
+    return desc;
+}
+
+// The indices, what scripts added, all properties of CSS
+JSVal nat_style_keys(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
+    DomBridge* const b = get_bridge(rt);
+    JSVal roots[2] = {fromPtr(TAG_ARR, rt->newArray(0)), JS_UNDEF};
+    GcFrame gf{rt->gcTop, roots, 2};
+    rt->gcTop = &gf;
+    if (b && argc > 0 && isTag(a[0], TAG_OBJ)) {
+        if (b->style_keys == JS_UNDEF) {
+            b->style_keys = fromPtr(TAG_ARR, rt->newArray(0));
+            for (const StyleName& name : style_names()) rt->arrAppend(asPtr<JSArray>(b->style_keys), fromPtr(TAG_STR, rt->newString(name.script)));
+        }
+        JSArray* const keys = asPtr<JSArray>(roots[0]);
+        for (size_t i = 0, n = style_length(rt, style_block(b, a[0])); i < n; ++i) rt->arrAppend(keys, fromPtr(TAG_STR, rt->newString(std::to_string(i))));
+        roots[1] = natReflectOwnKeys(rt, JS_UNDEF, a, 1);
+        const auto add = [&](JSVal from, auto&& wanted) {
+            JSArray* const list = asPtr<JSArray>(from);
+            for (u32 i = 0; i < list->len; ++i)
+                if (const JSVal key = rt->arrGetAt(list, i); wanted(key)) rt->arrAppend(keys, key);
+        };
+        add(roots[1], [](JSVal key) { return !isSym(key) && !find_style_name(strView(asPtr<JSString>(key))); });
+        add(b->style_keys, [](JSVal) { return true; });
+        add(roots[1], [](JSVal key) { return isSym(key); });
+    }
+    rt->gcTop = gf.prev;
+    return roots[0];
+}
+
+constexpr std::pair<const char*, JSNativeFn> kStyleTraps[] = {
+    {"get", nat_style_get}, {"set", nat_style_set}, {"has", nat_style_has}, {"deleteProperty", nat_style_delete}, {"defineProperty", nat_style_define},
+    {"getOwnPropertyDescriptor", nat_style_own}, {"ownKeys", nat_style_keys}, {"preventExtensions", [](JSRuntime*, JSVal, const JSVal*, u32) -> JSVal { return JS_FALSE; }}};
+
+void need_style_args(JSRuntime* rt, u32 argc, u32 need, const char* method) {
+    if (argc >= need) return;
+    rt->throwTypeError(std::string("Failed to execute '") + method + "' on 'CSSStyleDeclaration': " + (need == 1 ? "1 argument" : "2 arguments") + " required, but only " + std::to_string(argc) + " present.");
+}
+
+// The name that a script gives to a method
+std::string style_method_name(JSVal text) {
+    const std::string_view name = strView(asPtr<JSString>(text));
+    return name.starts_with("--") ? std::string(name) : name.starts_with("-brwsr-") ? std::string() : ascii_lower(name);
+}
+
+// CSSStyleDeclaration.prototype, in the order of its interface
+void define_style_members(JSRuntime* rt, JSObject* proto) {
+    const auto attribute = [&](const char* name, const char* get_name, JSNativeFn get, const char* set_name, JSNativeFn set) {
+        rt->defineAccessor(proto, rt->internProp(name), make_native_fn(rt, get, get_name), false);
+        if (!set) return;
+        const JSVal fn = make_native_fn(rt, set, set_name);
+        asPtr<JSClosure>(fn)->nativeLen = 1;
+        rt->defineAccessor(proto, rt->internProp(name), fn, true);
+    };
+    const auto method = [&](const char* name, int8_t length, JSNativeFn run) {
+        const JSVal fn = make_native_fn(rt, run, name);
+        asPtr<JSClosure>(fn)->nativeLen = length;
+        rt->setObjProp(proto, rt->internProp(name), fn);
+    };
+    attribute("cssText", "get cssText", [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+        const StyleBlock s = need_style(r, th);
+        return js_text(r, s.computed() ? std::string() : declarations_text(style_block_declarations(s)));
+    }, "set cssText", [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        need_writable_style(r, need_style(r, th), "set the 'cssText' property", {});
+        JSVal text = style_text(r, argc ? a[0] : JS_UNDEF);
+        GcFrame gf{r->gcTop, &text, 1};
+        r->gcTop = &gf;
+        change_style(r, need_style(r, th), [&](Node* n) {
+            const std::string val = declarations_text(style_declarations(strView(asPtr<JSString>(text)), in_quirks_mode(n)));
+            if (n->attr("style") != val) change_attribute(get_bridge(r), n, "style", val);
+        });
+        r->gcTop = gf.prev;
+        return JS_UNDEF;
+    });
+    attribute("length", "get length", [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+        return fromNum(static_cast<double>(style_length(r, need_style(r, th))));
+    }, nullptr, nullptr);
+    attribute("parentRule", "get parentRule", [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+        const StyleBlock s = need_style(r, th);
+        if (s.kind != DomBridge::Bound::RuleStyle || !s.node) return JS_NULL;
+        const JSVal element = wrap_node(get_bridge(r), s.node);
+        return r->call(get_hook(get_bridge(r), r, "__brwsr_rule_style"), JS_UNDEF, &element, 1);
+    }, nullptr, nullptr);
+    attribute("cssFloat", "get cssFloat", [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+        return js_text(r, style_value(r, need_style(r, th), "float"));
+    }, "set cssFloat", [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        set_style_value(r, th, "float", argc ? a[0] : JS_UNDEF, "set the 'cssFloat' property");
+        return JS_UNDEF;
+    });
+    method("getPropertyPriority", 1, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        need_style(r, th);
+        need_style_args(r, argc, 1, "getPropertyPriority");
+        const std::string name = r->toString(a[0]);
+        bool important = false;
+        if (const StyleBlock s = need_style(r, th); !s.computed()) get_inline_style_prop(s.node, name, &important);
+        return js_text(r, important ? "important" : "");
+    });
+    method("getPropertyValue", 1, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        need_style(r, th);
+        need_style_args(r, argc, 1, "getPropertyValue");
+        const std::string name = style_method_name(toStrVal(r, a[0]));
+        return js_text(r, name.empty() ? name : style_value(r, need_style(r, th), name));
+    });
+    method("item", 1, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        need_style(r, th);
+        need_style_args(r, argc, 1, "item");
+        const u32 index = static_cast<u32>(toInt32(a[0]));
+        return js_text(r, style_item(r, need_style(r, th), index));
+    });
+    method("removeProperty", 1, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        need_style(r, th);
+        need_style_args(r, argc, 1, "removeProperty");
+        JSVal roots[2] = {toStrVal(r, a[0]), JS_UNDEF};
+        GcFrame gf{r->gcTop, roots, 2};
+        r->gcTop = &gf;
+        const StyleBlock s = need_style(r, th);
+        need_writable_style(r, s, "execute 'removeProperty'", strView(asPtr<JSString>(roots[0])));
+        roots[1] = js_text(r, get_inline_style_prop(s.node, strView(asPtr<JSString>(roots[0]))));
+        change_style(r, s, [&](Node* n) { set_inline_style_prop(get_bridge(r), n, std::string(strView(asPtr<JSString>(roots[0]))), ""); });
+        r->gcTop = gf.prev;
+        return roots[1];
+    });
+    method("setProperty", 2, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        need_style(r, th);
+        need_style_args(r, argc, 2, "setProperty");
+        JSVal roots[3] = {JS_UNDEF, JS_UNDEF, fromPtr(TAG_STR, r->emptyStr)};
+        GcFrame gf{r->gcTop, roots, 3};
+        r->gcTop = &gf;
+        roots[0] = toStrVal(r, a[0]);
+        roots[1] = style_text(r, a[1]);
+        if (argc > 2 && a[2] != JS_UNDEF) roots[2] = style_text(r, a[2]);
+        need_writable_style(r, need_style(r, th), "execute 'setProperty'", strView(asPtr<JSString>(roots[0])));
+        const std::string_view priority = strView(asPtr<JSString>(roots[2]));
+        if (priority.empty() || ascii_ieq(priority, "important")) // other ones are ignored
+            set_style_value(r, th, strView(asPtr<JSString>(roots[0])), roots[1], "execute 'setProperty'", !priority.empty());
+        r->gcTop = gf.prev;
+        return JS_UNDEF;
+    });
+}
+
+JSVal make_style_proxy(DomBridge* b, uint32_t nid, DomBridge::Bound kind = DomBridge::Bound::Style, const char* pseudo = "") {
     JSRuntime* rt = b->rt;
     JSObject* target = rt->newObject(0, b->style_proto ? b->style_proto : rt->objProto);
     JSVal roots[2] = {fromPtr(TAG_OBJ, target), fromPtr(TAG_OBJ, b->style_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
-    b->bind(target, nid, DomBridge::Bound::Style);
-    JSVal res = rt->construct(rt->globals[b->gid_proxy], roots, 2);
-    if (isTag(res, TAG_OBJ)) b->bind(asPtr<JSObject>(res), nid, DomBridge::Bound::Style);
+    b->bind(target, nid, kind, pseudo);
+    const JSVal res = rt->construct(rt->globals[b->gid_proxy], roots, 2);
     rt->gcTop = gf.prev;
     return res;
 }
@@ -2763,135 +3023,9 @@ JSVal make_token_list(DomBridge* b, uint32_t nid, const char* attr) {
 void init_shared_dom_proxy_handlers(DomBridge* b) {
     JSRuntime* rt = b->rt;
 
-    // 1. Shared CSSStyleDeclaration prototype + style Proxy handler (zero per-element closures)
-    if (!b->style_proto) b->style_proto = rt->newObject(0, rt->objProto);
-    rt->setObjProp(b->style_proto, rt->internProp("setProperty"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 2 || !isTag(th, TAG_OBJ)) return JS_UNDEF;
-        NodeRef n_ref(bound_node(br, th, DomBridge::Bound::Style));
-        if (!n_ref.get()) return JS_UNDEF;
-        std::string prop = r->toString(a[0]);
-        std::string val = (a[1] == JS_NULL || a[1] == JS_UNDEF) ? std::string{} : r->toString(a[1]);
-        const std::string priority = argc > 2 && a[2] != JS_NULL && a[2] != JS_UNDEF ? r->toString(a[2]) : std::string{};
-        if (!priority.empty() && !ascii_ieq(priority, "important")) return JS_UNDEF;
-        if (Node* n = n_ref.get()) set_inline_style_prop(br, n, prop, val, !priority.empty());
-        return JS_UNDEF;
-    }, "setProperty"));
-    rt->setObjProp(b->style_proto, rt->internProp("getPropertyValue"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 1 || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
-        NodeRef n_ref(bound_node(br, th, DomBridge::Bound::Style));
-        if (!n_ref.get()) return fromPtr(TAG_STR, r->emptyStr);
-        std::string prop = r->toString(a[0]);
-        Node* n = n_ref.get();
-        if (!n) return fromPtr(TAG_STR, r->emptyStr);
-        return fromPtr(TAG_STR, r->newString(get_inline_style_prop(n, prop)));
-    }, "getPropertyValue"));
-    rt->setObjProp(b->style_proto, rt->internProp("getPropertyPriority"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        NodeRef n_ref(br && argc > 0 && isTag(th, TAG_OBJ) ? bound_node(br, th, DomBridge::Bound::Style) : nullptr);
-        bool important = false;
-        if (n_ref.get()) {
-            const std::string name = r->toString(a[0]);
-            get_inline_style_prop(n_ref.get(), name, &important);
-        }
-        return fromPtr(TAG_STR, r->newString(important ? "important" : ""));
-    }, "getPropertyPriority"));
-    rt->setObjProp(b->style_proto, rt->internProp("removeProperty"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 1 || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
-        NodeRef n_ref(bound_node(br, th, DomBridge::Bound::Style));
-        if (!n_ref.get()) return fromPtr(TAG_STR, r->emptyStr);
-        std::string prop = r->toString(a[0]);
-        Node* n = n_ref.get();
-        if (!n) return fromPtr(TAG_STR, r->emptyStr);
-        std::string old = get_inline_style_prop(n, prop);
-        set_inline_style_prop(br, n, prop, "");
-        return fromPtr(TAG_STR, r->newString(old));
-    }, "removeProperty"));
-    rt->setObjProp(b->style_proto, rt->internProp("item"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 1 || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
-        Node* n = bound_node(br, th, DomBridge::Bound::Style);
-        if (!n) return fromPtr(TAG_STR, r->emptyStr);
-        auto decls = style_declarations(n->attr("style"), in_quirks_mode(n));
-        int64_t idx = static_cast<int64_t>(toNumber(a[0]));
-        if (idx < 0 || static_cast<size_t>(idx) >= decls.size()) return fromPtr(TAG_STR, r->emptyStr);
-        return fromPtr(TAG_STR, r->newString(decls[static_cast<size_t>(idx)].property));
-    }, "item"));
-
+    // 1. Shared CSSStyleDeclaration handler
     b->style_handler = rt->newObject(0, rt->objProto);
-    rt->setObjProp(b->style_handler, rt->internProp("get"), make_native_fn(rt, nat_style_get, "get"));
-    rt->setObjProp(b->style_handler, rt->internProp("set"), make_native_fn(rt, nat_style_set, "set"));
-    rt->setObjProp(b->style_handler, rt->internProp("deleteProperty"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 2 || isSym(a[1]) || !isTag(a[0], TAG_OBJ)) return JS_TRUE;
-        auto* br = get_bridge(r);
-        if (!br) return JS_TRUE;
-        NodeRef n_ref(bound_node(br, a[0], DomBridge::Bound::Style));
-        if (!n_ref.get()) return JS_TRUE;
-        std::string key = r->toString(a[1]);
-        if (Node* n = n_ref.get()) {
-            const std::string prop = style_key_to_css(key);
-            set_inline_style_prop(br, n, prop, "");
-        }
-        return JS_TRUE;
-    }, "deleteProperty"));
-    rt->setObjProp(b->style_handler, rt->internProp("has"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 2 || !isTag(a[0], TAG_OBJ)) return JS_FALSE;
-        if (isSym(a[1])) return r->evalBin(B_IN, a[1], a[0]);
-        auto* br = get_bridge(r);
-        if (!br) return JS_FALSE;
-        std::string key = r->toString(a[1]);
-        if (key == "cssText" || key == "length") return JS_TRUE;
-        if (r->evalBin(B_IN, a[1], a[0]) == JS_TRUE) return JS_TRUE;
-        Node* n = bound_node(br, a[0], DomBridge::Bound::Style);
-        if (!n) return JS_FALSE;
-        const std::string prop = style_key_to_css(key);
-        if (is_style_property(prop) || !get_inline_style_prop(n, prop).empty()) return JS_TRUE;
-        size_t index;
-        return parse_nonneg_index(key, index) && index < style_declarations(n->attr("style"), in_quirks_mode(n)).size() ? JS_TRUE : JS_FALSE;
-    }, "has"));
-    rt->setObjProp(b->style_handler, rt->internProp("ownKeys"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        JSArray* arr = r->newArray(0);
-        JSVal arr_v = fromPtr(TAG_ARR, arr);
-        if (argc < 1 || !isTag(a[0], TAG_OBJ)) return arr_v;
-        auto* br = get_bridge(r);
-        if (!br) return arr_v;
-        Node* n = bound_node(br, a[0], DomBridge::Bound::Style);
-        if (!n) return arr_v;
-        GcFrame gf{r->gcTop, &arr_v, 1};
-        r->gcTop = &gf;
-        auto decls = style_declarations(n->attr("style"), in_quirks_mode(n));
-        r->arrEnsure(arr, static_cast<u32>(decls.size()));
-        for (const auto& d : decls) {
-            r->arrAppend(arr, fromPtr(TAG_STR, r->newString(d.property)));
-        }
-        r->gcTop = gf.prev;
-        return arr_v;
-    }, "ownKeys"));
-    rt->setObjProp(b->style_handler, rt->internProp("getOwnPropertyDescriptor"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 2 || isSym(a[1]) || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
-        auto* br = get_bridge(r);
-        if (!br) return JS_UNDEF;
-        NodeRef n_ref(bound_node(br, a[0], DomBridge::Bound::Style));
-        if (!n_ref.get()) return JS_UNDEF;
-        std::string key = r->toString(a[1]);
-        Node* n = n_ref.get();
-        if (!n) return JS_UNDEF;
-        const std::string prop = style_key_to_css(key);
-        std::string val = get_inline_style_prop(n, prop);
-        if (val.empty()) return JS_UNDEF;
-        JSObject* desc = r->newObject(0, r->objProto);
-        JSVal desc_v = fromPtr(TAG_OBJ, desc);
-        GcFrame gf{r->gcTop, &desc_v, 1};
-        r->gcTop = &gf;
-        r->setObjProp(desc, r->internProp("value"), fromPtr(TAG_STR, r->newString(val)));
-        r->setObjProp(desc, r->internProp("writable"), JS_TRUE);
-        r->setObjProp(desc, r->internProp("enumerable"), JS_TRUE);
-        r->setObjProp(desc, r->internProp("configurable"), JS_TRUE);
-        r->gcTop = gf.prev;
-        return desc_v;
-    }, "getOwnPropertyDescriptor"));
+    for (const auto& [name, fn] : kStyleTraps) rt->setObjProp(b->style_handler, rt->internProp(name), make_native_fn(rt, fn, name));
 
     // 2. Shared DOMStringMap dataset Proxy handler
     b->dataset_handler = rt->newObject(0, rt->objProto);
@@ -6359,7 +6493,7 @@ R"JS(
     return null;
   };
   class StyleSheetList {}
-  class CSSStyleDeclaration {}
+  class CSSStyleDeclaration { constructor() { throw new TypeError("Failed to construct 'CSSStyleDeclaration': Illegal constructor"); } }
   class DOMRectReadOnly {
     constructor(x = 0, y = 0, w = 0, h = 0) { this._x = +x; this._y = +y; this._width = +w; this._height = +h; }
     get top() { return Math.min(this._y, this._y + this._height); }
@@ -10303,50 +10437,10 @@ R"JS(
 )JS"
 #include "dialogs.js.h"
 R"JS(
-  function _camelToKebab(k) {
-    return String(k).replace(/^webkit(?=[A-Z])/, '-webkit').replace(/[A-Z]/g, m => '-' + m.toLowerCase());
-  }
-  function _readComputedStyleProp(el, ps, rawName) {
-    const name = String(rawName || '');
-    let k = name.startsWith('--') ? name : _camelToKebab(name);
-    if (k === 'css-float') k = 'float';
-    if (k.startsWith('webkit-')) k = '-' + k;
-    if (!el || !el.isConnected) return ''; // CSSOM View 9: no values outside of the document
-    const v = _H.__brwsr_computed_style(el, k, ps);
-    return v === null || v === undefined ? '' : String(v);
-  }
-  const _computedNames = _H.__brwsr_computed_names();
-  const _ComputedStyleProto = Object.create(CSSStyleDeclaration.prototype);
-  _ComputedStyleProto.getPropertyValue = function(name) { return _readComputedStyleProp(this._el, this._ps, name); };
-  const _readOnlyStyle = function(name) {
-    throw new G.DOMException(`Failed to execute '${name}' on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.`, 'NoModificationAllowedError');
-  };
-  _ComputedStyleProto.setProperty = function setProperty() { _readOnlyStyle('setProperty'); };
-  _ComputedStyleProto.removeProperty = function removeProperty() { _readOnlyStyle('removeProperty'); };
-  _ComputedStyleProto.getPropertyPriority = function getPropertyPriority() { return ''; };
-  _ComputedStyleProto.item = function(i) { return _hasComputed(this) && _computedNames[i >>> 0] || ''; };
-  const _hasComputed = s => s._el.isConnected && (!s._ps || _readComputedStyleProp(s._el, s._ps, 'display') !== '');
-  Object.defineProperty(_ComputedStyleProto, 'length', { get() { return _hasComputed(this) ? _computedNames.length : 0; }, enumerable: true, configurable: true });
-  Object.defineProperty(_ComputedStyleProto, 'cssText', { get() { return ''; }, set() { _readOnlyStyle('cssText'); }, enumerable: true, configurable: true });
-  _ComputedStyleProto[Symbol.iterator] = function*() { for (let i = 0; i < this.length; i++) yield this.item(i); };
-  const _computedStyleHandler = {
-    get(target, prop) {
-      if (prop in target) return target[prop];
-      if (typeof prop === 'symbol') return undefined;
-      if (/^\d+$/.test(prop)) return target.item(prop) || undefined;
-      const v = _readComputedStyleProp(target._el, target._ps, prop);
-      return v === '' && !_H.__brwsr_css_property(prop) ? undefined : v;
-    },
-    has(target, prop) {
-      return prop in target || (typeof prop === 'string' && (_H.__brwsr_css_property(prop) || _readComputedStyleProp(target._el, target._ps, prop) !== ''));
-    }
-  };
-  G.getComputedStyle = function(el, pseudo) {
+  Object.defineProperty(CSSStyleDeclaration.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
+  G.getComputedStyle = function getComputedStyle(el, pseudo = null) {
     if (!(el instanceof G.Element)) throw new TypeError("Failed to execute 'getComputedStyle': parameter 1 is not of type 'Element'");
-    const base = Object.create(_ComputedStyleProto);
-    base._el = el;
-    base._ps = pseudo !== undefined && pseudo !== null ? String(pseudo) : '';
-    return new Proxy(base, _computedStyleHandler);
+    return _H.__brwsr_computed_block(el, pseudo === null ? '' : String(pseudo));
   };
   const _mediaLists = new Set(); // with listeners, they live as long as the page
   let _reportMedia;
@@ -25245,33 +25339,22 @@ void init_dom_bindings(DomBridge* b) {
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
         return n && n->is_checked() ? JS_TRUE : JS_FALSE;
     }, "__brwsr_checked"));
-    set_hook(b, rt, "__brwsr_css_property", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        return argc && is_style_property(style_key_to_css(r->toString(a[0]))) ? JS_TRUE : JS_FALSE;
-    }, "__brwsr_css_property"));
-    set_hook(b, rt, "__brwsr_computed_names", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
-        const auto& names = computed_longhands();
-        JSArray* arr = r->newArray(0);
-        JSVal root = fromPtr(TAG_ARR, arr);
-        GcFrame gf{r->gcTop, &root, 1};
-        r->gcTop = &gf;
-        r->arrEnsure(arr, static_cast<u32>(names.size()));
-        for (const std::string_view name : names) arr->data[arr->len++] = fromPtr(TAG_STR, r->newString(std::string(name)));
-        r->gcTop = gf.prev;
-        return root;
-    }, "__brwsr_computed_names"));
+    set_hook(b, rt, "__brwsr_computed_block", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const Node* n = br && argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        return n ? make_style_proxy(br, n->id, DomBridge::Bound::ComputedStyle, br->pseudo_names.insert(r->toString(a[1])).first->c_str()) : JS_UNDEF;
+    }, "__brwsr_computed_block"));
+    set_hook(b, rt, "__brwsr_rule_block", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return n ? make_style_proxy(get_bridge(r), n->id, DomBridge::Bound::RuleStyle) : JS_UNDEF;
+    }, "__brwsr_rule_block"));
     set_hook(b, rt, "__brwsr_computed_style", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->computed_style_query || !(*br->computed_style_query) || argc < 2) return JS_NULL;
-        NodeRef n_ref(unwrap_node(r, a[0]));
-        if (!n_ref.get()) return JS_NULL;
-        std::string prop = r->toString(a[1]);
-        std::string pseudo = (argc >= 3 && a[2] != JS_NULL && a[2] != JS_UNDEF) ? r->toString(a[2]) : std::string();
-        Node* n = n_ref.get();
-        if (!n) return JS_NULL;
+        if (!br || argc < 2) return JS_NULL;
+        const std::string prop = r->toString(a[1]), pseudo = argc >= 3 && a[2] != JS_NULL && a[2] != JS_UNDEF ? r->toString(a[2]) : std::string();
+        Node* n = unwrap_node(r, a[0]);
         std::string val;
-        const bool ok = with_layout_grace(*r, *br, [&] { return (*br->computed_style_query)(n, prop, pseudo, val); });
-        if (!ok) return JS_NULL;
-        return fromPtr(TAG_STR, r->newString(val));
+        return n && query_computed_style(r, *br, n, prop, pseudo, val) ? fromPtr(TAG_STR, r->newString(val)) : JS_NULL;
     }, "__brwsr_computed_style"));
 
     set_hook(b, rt, "__brwsr_decode_bytes", make_native_fn(rt, js_decode_bytes, "__brwsr_decode_bytes"));
@@ -26006,6 +26089,7 @@ void init_dom_bindings(DomBridge* b) {
     if (b->html_collection_proto) rt->markProtoChain(b->html_collection_proto);
     if (b->node_list_proto) rt->markProtoChain(b->node_list_proto);
     init_shared_dom_proxy_handlers(b);
+    if (b->style_proto) define_style_members(rt, b->style_proto);
 
     if (!html_proto) {
         html_proto = rt->newObject(0, rt->objProto);
@@ -26455,6 +26539,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->dom_token_list_proto) rt->markObj(b->dom_token_list_proto);
     if (b->style_proto) rt->markObj(b->style_proto);
     if (b->style_handler) rt->markObj(b->style_handler);
+    rt->markVal(b->style_keys);
     if (b->dataset_proto) rt->markObj(b->dataset_proto);
     if (b->dataset_handler) rt->markObj(b->dataset_handler);
     if (b->classlist_handler) rt->markObj(b->classlist_handler);

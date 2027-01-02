@@ -239,7 +239,8 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
 bool is_valid_declaration(std::string_view prop, std::string_view val, bool quirks) {
     if (prop.starts_with("--")) return true;
     const PropId id = lookup_prop_id(prop);
-    if (id == PropId::Unknown || (id == PropId::SvgStyle && prop != "marker" && !is_svg_property(prop)) || (quirks && has_length_quirk(id) && lacks_unit(prop, val))) return true;
+    if (id == PropId::Unknown) return false;
+    if ((id == PropId::SvgStyle && prop != "marker" && !is_svg_property(prop)) || (quirks && has_length_quirk(id) && lacks_unit(prop, val))) return true;
     return supports_declaration(prop, ascii_lower(val));
 }
 

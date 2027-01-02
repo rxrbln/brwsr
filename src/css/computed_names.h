@@ -17,4 +17,10 @@ bool computed_text(std::string_view prop, const PropertyText& longhand, std::str
 // The longhands that CSSStyleDeclaration lists, in order
 const std::vector<std::string_view>& computed_longhands();
 
+struct StyleName {
+    std::string css, script; // background-color, backgroundColor
+};
+const std::vector<StyleName>& style_names(); // all properties, in the order of their names for scripts
+const StyleName* find_style_name(std::string_view key); // in any of the spellings that a style object has
+
 } // namespace brwsr
