@@ -87,8 +87,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] An iframe that is removed and put back within one script keeps its document; it has to load again.
 - [ ] Places of errors differ from Chromium for attributes set by scripts, in `eval` and with `//# sourceURL`.
 - [ ] Resource timing has no entries for Workers, media streams, cancelled requests and unused preloads.
-- [ ] Frames of the same origin have the built-in objects of ECMAScript and `console` of their own, but share those of the browser: `frame.HTMLElement === HTMLElement`, also `URL`
-      and `WebAssembly`. What a frame adds to their prototypes is seen in the page and can keep the frame in memory. The browser's own scripts have to
+- [ ] Frames of the same origin have the built-in objects of ECMAScript, `WebAssembly` and `console` of their own, but share those of the browser: `frame.HTMLElement === HTMLElement`, also
+      `URL`. What a frame adds to their prototypes is seen in the page and can keep the frame in memory. The browser's own scripts have to
       run once for each window, or its interfaces have to be made for each. Until then they are interpreted in such frames, compiled only for the page (`JSRuntime::mayRunCompiled`).
       `navigator` and the interfaces of storage, activation, credentials, media session, media capabilities and wake lock are their own since 2 January, those of `permissions`, `clipboard`, `geolocation`, `locks`, `plugins` and others on it are not.
       What the page calls at an object of a frame answers with promises and errors of the page, Chromium with those of the frame.
