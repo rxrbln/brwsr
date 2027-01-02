@@ -1425,6 +1425,16 @@ void test_frame_keeps_its_additions() {
     CHECK(got == "first 01extra | second 01 | page 01"); // as Chromium
 }
 
+// A frame that a loaded script writes: all of its scripts run, also if the first does not run where the text is read
+void test_frame_written_by_loaded_script() {
+    Framed p(R"HTML(<iframe id=f></iframe><script>var log = [];
+        const file = text => URL.createObjectURL(new Blob([text], { type: 'text/javascript' })), part = n => `<script src="${file(`parent.log.push('${n}')`)}"></` + 'script>';
+        function later() { const d = f.contentDocument; d.open(); d.write('<body>' + part('first') + part('second') + "<script>parent.log.push('rest')</" + 'script>'); d.close(); f.onload = () => log.push('load'); }</script>)HTML");
+    p.eval("{ const s = document.createElement('script'); s.src = file('later()'); document.body.append(s); } 0");
+    p.settle(10);
+    CHECK(p.expect(p.eval("log.join() + ' ' + f.contentDocument.readyState"), "first,second,rest,load complete")); // as Chromium
+}
+
 // HTML: a frame that is taken out of the page while it loads is destroyed, so no script of it runs and no event comes
 void test_removed_frame_is_silent() {
     brwsr::Browser b(800, 600, true);
@@ -2062,6 +2072,7 @@ void run_frame_tests() {
     test_shared_frames_are_collected();
     test_frame_has_own_intrinsics();
     test_frame_keeps_its_additions();
+    test_frame_written_by_loaded_script();
     test_iframe_properties();
     test_removed_frame_is_silent();
     test_frame_after_scripts();

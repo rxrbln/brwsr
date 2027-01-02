@@ -5987,6 +5987,7 @@ bool Browser::run_opened_document(uint32_t frame_id, int64_t deadline_ms) {
     };
     auto& noted = doc.inserted_scripts;
     const auto blocked = [&] { return std::any_of(noted.begin(), noted.end(), blocks_parser); };
+    if (!blocked() && !parser->done()) read_written(doc, parser); // tick() has run the script that the text waited for
     while (now() && blocked() && mono_ms() < deadline_ms) {
         run(true);
         if (now() && !blocked()) read_written(doc, parser);
