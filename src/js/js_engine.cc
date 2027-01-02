@@ -10335,6 +10335,7 @@ R"JS(
       if (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0]) return _navigateWindow(_windowNumber(iframe), next.href, replace);
       iloc = next;
       iHistState = null;
+      if (!replace && next.href !== prev.href) iHistLen++;
       if (_H.__brwsr_frame_fragment(iframe, next.hash)) _atPlace((e) => _H.__brwsr_window_send.call(iwinProxy, e), null, prev.href, next.href);
     });
     const makeLocation = _forAny(() => Object.create(Location.prototype, Object.getOwnPropertyDescriptors({
