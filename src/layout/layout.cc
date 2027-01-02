@@ -2446,6 +2446,7 @@ struct LayoutCtx {
         size_t added = 0;     // bytes of a hyphen or an ellipsis, which are not in the text
         bool cut = false;     // those of an ellipsis
         bool behind = false;  // an absolute box after content of its line
+        bool right = false;   // or one between text from right to left
         bool is_text() const { return kind == InlinePiece::Kind::Text; }
         bool is_content() const { return kind == InlinePiece::Kind::Text || kind == InlinePiece::Kind::Box; }
     };
@@ -2545,7 +2546,7 @@ struct LayoutCtx {
                 begin(*p.style);
             }
             o.stretches.push_back({&p, 0, o.text.size()});
-            if (p.kind == Kind::Box) o.text += "\uFFFC";
+            if (p.kind == Kind::Box || p.kind == Kind::Oof) o.text += "\uFFFC";
             else if (p.kind == Kind::Br) forced_break();
             if (p.kind != Kind::Text) continue;
             const bool breaks = p.style->white_space != WhiteSpace::Normal && p.style->white_space != WhiteSpace::NoWrap;
@@ -2596,12 +2597,10 @@ struct LayoutCtx {
                 if (!scopes[cur].used) add(nullptr, 0, 0);
                 scopes[cur].ends = true;
                 cur = scopes[cur].outer;
-            } else if (it.kind == Kind::Box) {
+            } else if (it.kind == Kind::Box || it.kind == Kind::Oof) {
                 add(&it, it.at, it.at + 3);
             } else if (it.kind == Kind::Br) {
                 br = &it;
-            } else if (it.kind == Kind::Oof) {
-                add(&it, 0, 0);
             } else if (it.is_text()) {
                 const size_t to = it.at + it.run.text.size() - it.added, n = it.run.hang > 0.0f ? hanging_spaces(it) : 0;
                 if (to - n > it.at || n == 0) add(&it, it.at, to - n, false, n == 0);
@@ -2689,6 +2688,7 @@ struct LayoutCtx {
             if (!from.is_text()) {
                 out.push_back(std::move(*g.item));
                 out.back().seq = static_cast<size_t>(seen[i] - cut.data());
+                out.back().right = runs[g.run].right();
                 continue;
             }
             const bool right = runs[g.run].right(), apart = g.end && from.cut && right != base;
@@ -3034,6 +3034,7 @@ struct LayoutCtx {
             std::string_view word;
             float w = 0.0f, space_w = 0.0f, lead = 0.0f; // lead: of w, the kerning with the space before
             bool break_before = false, space = false, newline = false, tab = false;
+            bool free = false; // an absolute box where the line can end
         };
         std::vector<Tok> toks;
         // Words go on through inline elements, so the breaks are those of the whole text. A box is a control character there
@@ -3098,7 +3099,7 @@ struct LayoutCtx {
             }
             base += text_of(p).size();
             Tok t{&p, {}};
-            if (order) order->add_word(p.kind == Kind::Box ? place_in_order(p, 0) : order->words.empty() ? 0 : order->words.back().to, 0, 0.0f);
+            if (order) order->add_word(p.kind == Kind::Box || p.kind == Kind::Oof ? place_in_order(p, 0) : order->words.empty() ? 0 : order->words.back().to, 0, 0.0f);
             t.newline = p.kind == Kind::Br;
             t.w = p.kind == Kind::Box ? p.box->border_box.w + p.box->mar_l + p.box->mar_r : p.w;
             if (p.kind == Kind::Box || t.newline) {
@@ -3117,6 +3118,8 @@ struct LayoutCtx {
             } else if (p.kind == Kind::Wbr) {
                 opened.clear();
                 must = true;
+            } else if (p.kind == Kind::Oof && opened.empty()) {
+                t.free = must || (at_box ? wraps(ps) : text_before && after && wraps(*text_before));
             }
             toks.push_back(t);
         }
@@ -3126,6 +3129,10 @@ struct LayoutCtx {
         const auto more_follows = [&](size_t at) {
             while (at < toks.size() && !toks[at].newline && (toks[at].space || (toks[at].piece->kind != Kind::Text && toks[at].piece->kind != Kind::Box))) ++at;
             return at < toks.size() && !toks[at].newline;
+        };
+        const auto newline_follows = [&](size_t at) { // and nothing else before it
+            while (at < toks.size() && !toks[at].newline && toks[at].piece->kind != Kind::Text && toks[at].piece->kind != Kind::Box) ++at;
+            return at < toks.size() && toks[at].newline;
         };
         const auto unit_at = [&](size_t at) {
             Unit u{at, 0.0f, 0.0f};
@@ -3227,7 +3234,11 @@ struct LayoutCtx {
                     continue;
                 }
                 if (p.kind != Kind::Text) {
-                    place(p, t.w).behind = content;
+                    // A line that is too long already ends before an absolute box, if it can
+                    if (t.free && content && cur_x > lines.back().avail - kept + kFitTolerance && !(toks[ti - 1].space && newline_follows(ti))) wrap_line();
+                    LineItem& it = place(p, t.w);
+                    it.behind = content;
+                    if (order) it.at = order->words[ti].from;
                     continue;
                 }
                 const ComputedStyle& st = *p.style;
@@ -3485,8 +3496,7 @@ struct LayoutCtx {
                         for (size_t i = open.size(); i-- > 0;) if (open[i].piece->pending) { list = open[i].piece->pending.get(); break; }
                     // A block starts below the line that it interrupts
                     const bool block = is_block_level(p.style->display), below = block && it.behind;
-                    const ComputedStyle& around = block ? ps : p.pseudo || !p.node->parent ? style_of(p.node) : style_of(p.node->parent);
-                    const bool right = around.direction == Direction::Rtl;
+                    const bool right = block ? ps.direction == Direction::Rtl : it.right;
                     if (list) list->push_back({&into, p.pseudo ? stand_in_for(p.node, *p.pseudo, p.after, false) : p.node,
                                                (!block ? x : right ? bl.lx + bl.avail : bl.lx) - into.content_box.x, (below ? y + line_h : y) - into.content_box.y, right});
                 } else if (it.is_text() && indent > -500.0f) {

@@ -7533,6 +7533,100 @@ void test_foreign_order() {
 605,5:  | html)_");
 }
 
+// CSS 2.1, 10.3.7: where an absolute box would be after a line that is too long: what Chromium 140 makes of these
+void test_place_after_long_lines() {
+    check_lines(R"_(<!DOCTYPE html><style>body{margin:0}section{font:10px/12px monospace;width:10px;height:50px;position:relative}i{position:absolute;font-style:normal}b{display:inline-block;width:20px;height:12px}</style>
+<section>aa <i>x</i></section>
+<section>aa <i>x</i>b</section>
+<section>aa<i>x</i> b</section>
+<section>aa <i>x</i><br>b</section>
+<section>aa <i>x</i><b></b></section>
+<section><b></b><i>x</i></section>
+<section><b></b><i>x</i><b></b></section>
+<section><b></b><i>x</i>a</section>
+<section><b></b> <i>x</i>a</section>
+<section>aa <span><i>x</i>b</span></section>
+<section>aa <span>b<i>x</i></span></section>
+<section>aa <i>x</i> b</section>
+<section style="width:12px">aa <i>x</i>b</section>
+<section style="width:12px">aa <i>x</i></section>
+<section style="white-space:nowrap">aa <i>x</i>b</section>
+<section style="white-space:pre-wrap">aa <i>x</i>b</section>
+<section style="white-space:pre-wrap;width:14px">aa <i>x</i>b</section>
+<section>aa <div style="position:absolute">x</div>b</section>
+<section>aa <div style="position:absolute">x</div></section>
+<section>aa <i>x</i><i>y</i>b</section>
+<section><b></b><div style="position:absolute">x</div><b></b></section>
+<section>aa-<i>x</i>b</section>
+<section>aa<wbr><i>x</i>b</section>
+<section style="text-align:right">aa <i>x</i>b</section>
+<section style="width:30px"><b></b><i>x</i><b></b></section>
+<section style="width:30px">aa <i>x</i>bbb</section>
+<section style="width:30px">aaaaa <i>x</i><div style="float:left;width:5px;height:5px"></div>bbb</section>
+<section><b></b><i>x</i><br>a</section>
+<section style="white-space:nowrap"><b></b><i>x</i><b></b></section>
+<section>aa <span>bb </span><i>x</i>cc</section>
+<section>aa <i>x</i><span>bb</span></section>
+<section style="width:30px"><b></b><b></b><i>x</i></section>
+<section style="width:30px">aa bb <i>x</i></section>
+<section style="width:30px;direction:rtl">aa bbb <i>x</i>c</section>)_", R"_((()=>[...document.querySelectorAll('section')].map((s,i)=>i+': '+[...s.querySelectorAll('i,div[style*=abs]')].map(e=>e.offsetLeft+','+e.offsetTop).join(' ')).join('\n'))())_", R"_(0: 0,12
+1: 0,12
+2: 12,0
+3: 12,0
+4: 0,12
+5: 0,15
+6: 0,15
+7: 0,15
+8: 0,15
+9: 0,12
+10: 6,12
+11: 0,12
+12: 0,12
+13: 0,12
+14: 18,0
+15: 0,12
+16: 0,12
+17: 0,12
+18: 0,12
+19: 0,12 0,12
+20: 0,15
+21: 0,12
+22: 0,12
+23: 4,12
+24: 20,0
+25: 12,0
+26: 5,12
+27: 0,15
+28: 20,0
+29: 0,24
+30: 0,12
+31: 20,15
+32: 12,12
+33: 30,12)_");
+}
+
+// UAX 9: an absolute box between words counts as an object there: what Chromium 140 makes of these
+void test_place_between_directions() {
+    check_lines(R"_(<!DOCTYPE html><style>body{margin:0 50px}section{font:10px/12px monospace;width:60px;height:50px;position:relative;direction:rtl}i{position:absolute;font-style:normal}</style>
+<section>a<i>x</i>b</section>
+<section>bbb <i>x</i>c</section>
+<section>bbb<i>x</i></section>
+<section><i>x</i>bbb</section>
+<section>bbb <span>c<i>x</i>c</span></section>
+<section>bbb <i style="direction:ltr">x</i>c</section>
+<section style="direction:ltr">&#1488;&#1488;<i>x</i>&#1489;</section>
+<section>bb <i>xx</i>c</section>
+<section>bb <b>c</b><i>xx</i>c</section>)_", R"_((()=>[...document.querySelectorAll('section')].map((s,i)=>i+': '+[...s.querySelectorAll('i,div[style*=abs]')].map(e=>e.offsetLeft+','+e.offsetTop).join(' ')).join('\n'))())_", R"_(0: 54,0
+1: 54,0
+2: 36,0
+3: 54,0
+4: 54,0
+5: 54,0
+6: 0,0
+7: 54,0
+8: 54,0)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13768,6 +13862,8 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_place_between_directions();
+    test_place_after_long_lines();
     test_foreign_order();
     test_percentages_in_items();
     test_table_baselines();
