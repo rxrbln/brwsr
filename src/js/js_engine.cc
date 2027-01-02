@@ -4689,11 +4689,11 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     JSVal roots[5] = { ev_val, JS_NULL, rt->globals[gid_event], JS_NULL, JS_NULL };
     GcFrame gf_ev{rt->gcTop, roots, 5};
     rt->gcTop = &gf_ev;
-    storeGlobalSlot(rt, gid_event, ev_val);
+    rt->storeGlobalSlot(gid_event, ev_val);
     const JSVal prev_context = rt->alsContext;
     auto pop_gf = [&]() {
         rt->alsContext = prev_context;
-        storeGlobalSlot(rt, gid_event, roots[2]);
+        rt->storeGlobalSlot(gid_event, roots[2]);
         rt->gcTop = gf_ev.prev;
     };
 
@@ -4957,7 +4957,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         show_targets(step);
         if (!seen.empty()) { // DOM 2.9: no window.event for listeners in a shadow tree
             const Node* const here = nid == kWinNodeId || nid == kDocNodeId ? nullptr : find_node(b, nid);
-            storeGlobalSlot(rt, gid_event, here && here->tree_root()->shadow_host ? JS_UNDEF : roots[0]);
+            rt->storeGlobalSlot(gid_event, here && here->tree_root()->shadow_host ? JS_UNDEF : roots[0]);
         }
         rt->setObjProp(ev, pid_phase, fromNum(static_cast<double>(phase)));
         rt->setObjProp(ev, pid_curr, this_val);
@@ -18693,263 +18693,6 @@ void run_lazy_prelude_chunk(DomBridge* br, JSRuntime* rt, int chunk_id) {
     rt->gcTop = gf.prev;
 }
 
-bool has_target_accessor(JSRuntime* rt, JSObject* tObj, u32 pid) {
-    return tObj && (tObj->flags & OBJ_HAS_ACC) &&
-           rt->accessors.count(tObj) && rt->accessors[tObj].count(pid);
-}
-
-// Write an own data slot directly on gtTarget without walking its prototype chain
-// (preventing Object.prototype setters such as __proto__ or user-installed accessors from firing).
-void set_target_own_raw(JSRuntime* rt, JSObject* tObj, u32 pid, JSVal val) {
-    u32 saved_flags = tObj->flags & (OBJ_HAS_META | OBJ_FROZEN);
-    JSObject* saved_proto = tObj->proto;
-    tObj->flags &= ~(OBJ_HAS_META | OBJ_FROZEN);
-    tObj->proto = nullptr;
-    rt->setObjProp(tObj, pid, val);
-    tObj->proto = saved_proto;
-    tObj->flags |= saved_flags;
-}
-
-// Coordinated globalThis/window Proxy traps so Object.defineProperty(globalThis, ...)
-// (e.g. core-js polyfills doing `delete globalThis.RegExp; Object.defineProperty(globalThis, 'RegExp', ...)`)
-// keeps rt->globals[] in sync instead of stranding the global at JS_TDZ.
-JSVal brwsr_global_get(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
-    if (n >= 2 && !isSym(a[1]) && isTag(a[0], TAG_OBJ)) {
-        JSObject* tObj = asPtr<JSObject>(a[0]);
-        u32 pid = rt->internProp(rt->toString(a[1]));
-        if (has_target_accessor(rt, tObj, pid))
-            return rt->getObjProp(tObj, pid, nullptr, n > 2 ? a[2] : rt->globalThisVal);
-    }
-    return natGlobalGet(rt, th, a, n);
-}
-
-JSVal brwsr_global_set(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
-    if (n >= 3 && !isSym(a[1]) && isTag(a[0], TAG_OBJ)) {
-        JSObject* tObj = asPtr<JSObject>(a[0]);
-        std::string k = rt->toString(a[1]);
-        u32 pid = rt->internProp(k);
-        JSVal receiver = (n > 3) ? a[3] : rt->globalThisVal;
-        if (has_target_accessor(rt, tObj, pid))
-            return rt->setObjPropBool(tObj, pid, a[2], nullptr, receiver) ? JS_TRUE : JS_FALSE;
-        if (rt->objHasOwn(tObj, pid)) {
-            if ((tObj->flags & OBJ_FROZEN) || ((tObj->flags & OBJ_HAS_META) && !rt->isPropWritable(tObj, pid)))
-                return JS_FALSE;
-            set_target_own_raw(rt, tObj, pid, a[2]);
-            u32 gid = rt->internGlobal(k);
-            storeGlobalSlot(rt, gid, a[2]);
-            return JS_TRUE;
-        }
-    }
-    return natGlobalSet(rt, th, a, n);
-}
-
-JSVal brwsr_global_has(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
-    if (n >= 2 && isTag(a[0], TAG_OBJ)) {
-        JSObject* tObj = asPtr<JSObject>(a[0]);
-        if (isSym(a[1])) {
-            u32 pid = rt->propKeyId(a[1]);
-            return (rt->objHasOwn(tObj, pid) || has_target_accessor(rt, tObj, pid)) ? JS_TRUE : JS_FALSE;
-        }
-        std::string k = rt->toString(a[1]);
-        u32 pid = rt->internProp(k);
-        if (has_target_accessor(rt, tObj, pid)) return JS_TRUE;
-        if (natGlobalHas(rt, th, a, n) == JS_TRUE) return JS_TRUE;
-        for (JSObject* p = tObj->proto; p; p = p->proto) {
-            if (rt->objHasOwn(p, pid) || has_target_accessor(rt, p, pid)) return JS_TRUE;
-        }
-        return JS_FALSE;
-    }
-    return natGlobalHas(rt, th, a, n);
-}
-
-JSVal brwsr_global_del(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
-    if (n >= 2 && isTag(a[0], TAG_OBJ)) {
-        JSObject* tObj = asPtr<JSObject>(a[0]);
-        if (isSym(a[1])) {
-            return rt->delProp(a[0], rt->propKeyId(a[1]), false);
-        }
-        std::string k = rt->toString(a[1]);
-        auto it = rt->globalIds.find(k);
-        if (it != rt->globalIds.end() && it->second < rt->globalNonConfig.size() && rt->globalNonConfig[it->second])
-            return JS_FALSE;
-        u32 pid = rt->internProp(k);
-        if (has_target_accessor(rt, tObj, pid) || rt->objHasOwn(tObj, pid)) {
-            if (rt->delProp(a[0], pid, false) == JS_FALSE) return JS_FALSE;
-        }
-    }
-    return natGlobalDel(rt, th, a, n);
-}
-
-JSVal brwsr_global_get_own_prop_desc(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
-    if (n >= 2 && !isSym(a[1]) && isTag(a[0], TAG_OBJ)) {
-        JSObject* tObj = asPtr<JSObject>(a[0]);
-        std::string k = rt->toString(a[1]);
-        u32 pid = rt->internProp(k);
-        if (has_target_accessor(rt, tObj, pid)) {
-            JSVal na[2] = {a[0], a[1]};
-            return natObjectGetOwnPropDesc(rt, JS_UNDEF, na, 2);
-        }
-        if (rt->objHasOwn(tObj, pid)) {
-            auto it = rt->globalIds.find(k);
-            if (it != rt->globalIds.end() && rt->globals[it->second] != JS_TDZ) {
-                set_target_own_raw(rt, tObj, pid, rt->globals[it->second]);
-                JSVal na[2] = {a[0], a[1]};
-                return natObjectGetOwnPropDesc(rt, JS_UNDEF, na, 2);
-            }
-            return JS_UNDEF;
-        }
-    }
-    return natGlobalGetOwnPropDesc(rt, th, a, n);
-}
-
-[[gnu::noinline]] JSVal brwsr_global_define_prop(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
-    if (n < 3) return JS_FALSE;
-    if (isSym(a[1])) return definePropertyCore(rt, a[0], a[1], a[2], false) ? JS_TRUE : JS_FALSE;
-
-    std::string k = rt->toString(a[1]);
-    u32 pid = rt->internProp(k);
-    JSObject* tObj = isTag(a[0], TAG_OBJ) ? asPtr<JSObject>(a[0]) : nullptr;
-
-    // Reconcile gtTarget with rt->globals[] before applying descriptor updates
-    if (tObj) {
-        auto it = rt->globalIds.find(k);
-        u32 existing_gid = UINT32_MAX;
-        if (it != rt->globalIds.end()) existing_gid = it->second;
-        else if (rt->lazyGlobalsReady) existing_gid = rt->internGlobal(k);
-
-        bool has_global = (existing_gid != UINT32_MAX && rt->globals[existing_gid] != JS_TDZ);
-        if (!has_global && rt->objHasOwn(tObj, pid) && !has_target_accessor(rt, tObj, pid)) {
-            // Clear stale own data slot left by unqualified `delete`
-            rt->delProp(a[0], pid, false);
-        } else if (has_global && !has_target_accessor(rt, tObj, pid)) {
-            if (!rt->objHasOwn(tObj, pid)) {
-                // Seed gtTarget with existing global attributes so partial descriptors preserve them
-                bool is_imm = (k == "undefined" || k == "NaN" || k == "Infinity");
-                bool non_cfg = existing_gid < rt->globalNonConfig.size() && rt->globalNonConfig[existing_gid] != 0;
-                bool wr = !is_imm && !(existing_gid < rt->globalIsConst.size() && rt->globalIsConst[existing_gid]);
-                bool en = existing_gid >= rt->builtinGlobalCount;
-                set_target_own_raw(rt, tObj, pid, rt->globals[existing_gid]);
-                tObj->flags |= OBJ_HAS_META;
-                rt->propMeta[tObj][pid] = PropMeta{wr, en, !non_cfg && !is_imm};
-            } else {
-                // Sync any unqualified global assignment into gtTarget's raw slot
-                set_target_own_raw(rt, tObj, pid, rt->globals[existing_gid]);
-            }
-        }
-    }
-
-    JSObject* saved_proto = nullptr;
-    if (tObj) {
-        saved_proto = tObj->proto;
-        tObj->proto = nullptr;
-    }
-    bool ok = false;
-    {
-        ErrFrame ef;
-        rt->pushErrFrame(ef);
-        if (setjmp(ef.env) == 0) {
-            ok = definePropertyCore(rt, a[0], a[1], a[2], false);
-            rt->errTop = ef.prev;
-            if (tObj) tObj->proto = saved_proto;
-        } else {
-            rt->errTop = ef.prev;
-            if (tObj) tObj->proto = saved_proto;
-            rt->throwVal(rt->thrownVal);
-        }
-    }
-    if (!ok) return JS_FALSE;
-
-    u32 gid = rt->internGlobal(k);
-    bool wr = true, cfg = true;
-    if (tObj && (tObj->flags & OBJ_HAS_META)) {
-        auto mit = rt->propMeta.find(tObj);
-        if (mit != rt->propMeta.end()) {
-            auto pit = mit->second.find(pid);
-            if (pit != mit->second.end()) {
-                wr = pit->second.writable;
-                cfg = pit->second.configurable;
-            }
-        }
-    }
-    // Check actual post-define state on tObj (not just descriptor keys) so applying a generic
-    // descriptor (e.g. { enumerable: false }) to an existing accessor never invokes its getter.
-    bool now_acc = has_target_accessor(rt, tObj, pid);
-    if (now_acc) {
-        clearGlobalSlot(rt, gid);
-        if (gid < rt->globalNonConfig.size()) rt->globalNonConfig[gid] = cfg ? 0 : 1;
-    } else {
-        JSVal cur_val = JS_UNDEF;
-        if (tObj) rt->objGetOwn(tObj, pid, cur_val);
-        storeGlobalSlot(rt, gid, cur_val);
-        if (gid < rt->globalIsConst.size()) rt->globalIsConst[gid] = wr ? 0 : 1;
-        if (gid < rt->globalNonConfig.size()) rt->globalNonConfig[gid] = cfg ? 0 : 1;
-    }
-    return JS_TRUE;
-}
-
-JSVal brwsr_global_own_keys(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
-    JSArray* out = rt->newArray(0);
-    JSVal ov = fromPtr(TAG_ARR, out);
-    GcFrame gf{rt->gcTop, &ov, 1};
-    rt->gcTop = &gf;
-    std::unordered_set<u32> seen;
-
-    for (const auto& kv : rt->globalIds) {
-        if (rt->globals[kv.second] == JS_TDZ) continue;
-        u32 pid = rt->internProp(kv.first);
-        if (seen.insert(pid).second) {
-            rt->arrAppend(out, fromPtr(TAG_STR, rt->newString(kv.first)));
-        }
-    }
-    if (n >= 1 && isTag(a[0], TAG_OBJ)) {
-        JSObject* tObj = asPtr<JSObject>(a[0]);
-        if (tObj->flags & OBJ_HAS_ACC) {
-            auto ait = rt->accessors.find(tObj);
-            if (ait != rt->accessors.end()) {
-                for (const auto& kv : ait->second) {
-                    if (!rt->propIsSym[kv.first] && seen.insert(kv.first).second) {
-                        rt->arrAppend(out, fromPtr(TAG_STR, rt->propStrs[kv.first]));
-                    }
-                }
-            }
-        }
-        auto own = rt->objOwnKeys(tObj);
-        for (u32 pid : own) {
-            if (rt->propIsSym[pid] == 1 && seen.insert(pid).second) {
-                rt->arrAppend(out, fromSym(rt->propSymId[pid]));
-            }
-        }
-        if (tObj->flags & OBJ_HAS_ACC) {
-            auto ait = rt->accessors.find(tObj);
-            if (ait != rt->accessors.end()) {
-                for (const auto& kv : ait->second) {
-                    if (rt->propIsSym[kv.first] == 1 && seen.insert(kv.first).second) {
-                        rt->arrAppend(out, fromSym(rt->propSymId[kv.first]));
-                    }
-                }
-            }
-        }
-    }
-    rt->gcTop = gf.prev;
-    return ov;
-}
-
-void install_global_proxy_traps(JSRuntime* rt) {
-    if (!isTag(rt->globalThisVal, TAG_OBJ)) return;
-    JSObject* gtProxy = asPtr<JSObject>(rt->globalThisVal);
-    if (!(gtProxy->flags & OBJ_PROXY)) return;
-    auto* pr = rt->requireProxy(gtProxy);
-    if (!isTag(pr->handler, TAG_OBJ)) return;
-    JSObject* h = asPtr<JSObject>(pr->handler);
-    rt->setObjProp(h, rt->internProp("get"), make_native_fn(rt, brwsr_global_get, "get"));
-    rt->setObjProp(h, rt->internProp("set"), make_native_fn(rt, brwsr_global_set, "set"));
-    rt->setObjProp(h, rt->internProp("has"), make_native_fn(rt, brwsr_global_has, "has"));
-    rt->setObjProp(h, rt->internProp("deleteProperty"), make_native_fn(rt, brwsr_global_del, "deleteProperty"));
-    rt->setObjProp(h, rt->internProp("getOwnPropertyDescriptor"), make_native_fn(rt, brwsr_global_get_own_prop_desc, "getOwnPropertyDescriptor"));
-    rt->setObjProp(h, rt->internProp("defineProperty"), make_native_fn(rt, brwsr_global_define_prop, "defineProperty"));
-    rt->setObjProp(h, rt->internProp("ownKeys"), make_native_fn(rt, brwsr_global_own_keys, "ownKeys"));
-}
-
 // --- Standards-Conformant HTTP ES Module Loader + HTML5 Import Maps (§8.1.6.5) ---
 
 // "Parse a URL-like module specifier" (HTML 8.1.5.2): relative ones begin with /, ./ or ../
@@ -21273,7 +21016,6 @@ void init_dom_bindings(DomBridge* b) {
     // Remove all Node.js host APIs and globals so untrusted web scripts cannot access host OS.
     sandbox_js_runtime(rt);
     install_timers(rt);
-    install_global_proxy_traps(rt);
 
     b->pid_ws_dispatch = rt->internProp("__brwsr_ws_dispatch");
     b->pid_on_mutation = rt->internProp("__brwsr_on_mutation");
@@ -21619,7 +21361,7 @@ void init_dom_bindings(DomBridge* b) {
         GcFrame gf{r->gcTop, &text, 1};
         r->gcTop = &gf;
         r->checkEvalAllowed(strView(asPtr<JSString>(text)));
-        const JSVal res = r->evalSource(strView(asPtr<JSString>(text)), true, {}, a[0]);
+        const JSVal res = r->evalInScope(strView(asPtr<JSString>(text)), true, ~0u, r->scriptScopeFor(a[0], JS_UNDEF), JSRuntime::CodeKind::Eval);
         r->gcTop = gf.prev;
         return res;
     }, "__brwsr_eval_in"));
@@ -27551,7 +27293,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     if (state->bridge.doc == iframe->iframe_doc.get())
         return host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
             if (event_type.empty()) {
-                for (const char* name : {"scrollY", "pageYOffset"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(scroll_y));
+                for (const char* name : {"scrollY", "pageYOffset"}) rt.storeGlobalSlot(rt.internGlobal(name), fromNum(scroll_y));
                 return true;
             }
             if (new_url.empty()) return fire_window_event(br, rt, event_type);
@@ -27996,10 +27738,10 @@ void sync_viewport(DomBridge& br, JSRuntime& rt, bool in_script, float offset_x,
     rt.setObjProp(o, hidden_prop(rt, "width"), fromNum(width));
     rt.setObjProp(o, hidden_prop(rt, "height"), fromNum(height));
     rt.setObjProp(o, hidden_prop(rt, "scale"), fromNum(scale));
-    storeGlobalSlot(&rt, rt.internGlobal("scrollX"), fromNum(page_x));
-    storeGlobalSlot(&rt, rt.internGlobal("scrollY"), fromNum(page_y));
-    storeGlobalSlot(&rt, rt.internGlobal("pageXOffset"), fromNum(page_x));
-    storeGlobalSlot(&rt, rt.internGlobal("pageYOffset"), fromNum(page_y));
+    rt.storeGlobalSlot(rt.internGlobal("scrollX"), fromNum(page_x));
+    rt.storeGlobalSlot(rt.internGlobal("scrollY"), fromNum(page_y));
+    rt.storeGlobalSlot(rt.internGlobal("pageXOffset"), fromNum(page_x));
+    rt.storeGlobalSlot(rt.internGlobal("pageYOffset"), fromNum(page_y));
     const bool resized = std::fabs(prev_s - scale) > 1e-3 || std::fabs(prev_w - width) > 0.5 || std::fabs(prev_h - height) > 0.5;
     const bool scrolled = std::fabs(prev_px - page_x) > 0.5 || std::fabs(prev_py - page_y) > 0.5;
     if (in_script) {
@@ -28734,8 +28476,8 @@ void JsEngine::page_resized(int vw, int vh) {
     host_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
         br.vw = vw;
         br.vh = vh;
-        storeGlobalSlot(&rt, rt.internGlobal("innerWidth"), fromNum(vw));
-        storeGlobalSlot(&rt, rt.internGlobal("innerHeight"), fromNum(vh));
+        rt.storeGlobalSlot(rt.internGlobal("innerWidth"), fromNum(vw));
+        rt.storeGlobalSlot(rt.internGlobal("innerHeight"), fromNum(vh));
         return true;
     });
 }
