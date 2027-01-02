@@ -5491,12 +5491,23 @@ void compute_registered(ComputedStyle& st, const std::vector<MatchedDecl>& decls
     }
 }
 
+// Custom properties by those inherited and the declarations: most elements of a page share both with many others,
+// as frameworks declare all theirs for every element
+struct CustomPropMemo {
+    struct Made {
+        std::shared_ptr<const CustomPropMap> from, to;
+        std::vector<const Declaration*> decls;
+    };
+    std::unordered_multimap<size_t, Made> made;
+    std::vector<const Declaration*> decls; // of the element at hand
+};
+
 // Computes the custom properties of one element from its declarations in cascade order (CSS Variables L1 §2.2-2.3).
 // Values are stored with every var() substituted, so descendants inherit what the declaring element saw.
 // Properties in a dependency cycle and failed substitutions are invalid at computed-value time.
-void resolve_custom_props(ComputedStyle& st, const ComputedStyle* parent, const std::vector<MatchedDecl>& decls,
+void compute_custom_props(ComputedStyle& st, const ComputedStyle* parent, const std::vector<MatchedDecl>& decls,
                           const RegisteredPropMap& reg_props, float root_font, float vw, float vh,
-                          ExpansionBudget& budget, const Document::CustomValues* animated = nullptr) {
+                          ExpansionBudget& budget, const Document::CustomValues* animated) {
     struct Winner {
         std::string_view name, value;
         uint32_t index = 0, low = 0; // Tarjan visit order; index 0 = not visited
@@ -5611,6 +5622,29 @@ void resolve_custom_props(ComputedStyle& st, const ComputedStyle* parent, const 
             } while (member != v);
         }
     }
+}
+
+void resolve_custom_props(ComputedStyle& st, const ComputedStyle* parent, const std::vector<MatchedDecl>& decls,
+                          const RegisteredPropMap& reg_props, float root_font, float vw, float vh,
+                          ExpansionBudget& budget, CustomPropMemo& memo, const Document::CustomValues* animated = nullptr) {
+    memo.decls.clear();
+    bool keeps = !animated;
+    size_t hash = std::hash<const void*>{}(st.custom_props.get());
+    for (const MatchedDecl& m : decls) {
+        if (m.decl->prop_id != PropId::Custom) continue;
+        memo.decls.push_back(m.decl);
+        // Style attributes live as long as their element is at hand, compute_registered() goes on with registered ones
+        keeps &= m.origin != 2 && !reg_props.count(m.decl->property);
+        hash = (hash ^ std::hash<const void*>{}(m.decl)) * 1099511628211ull;
+    }
+    if (memo.decls.empty() && !animated) return;
+    if (!keeps) return compute_custom_props(st, parent, decls, reg_props, root_font, vw, vh, budget, animated);
+    const std::shared_ptr<const CustomPropMap> from = st.custom_props;
+    const auto [first, last] = memo.made.equal_range(hash);
+    for (auto it = first; it != last; ++it)
+        if (it->second.from == from && it->second.decls == memo.decls) return void(st.custom_props = it->second.to);
+    compute_custom_props(st, parent, decls, reg_props, root_font, vw, vh, budget, nullptr);
+    memo.made.emplace(hash, CustomPropMemo::Made{from, st.custom_props, memo.decls});
 }
 
 using HostSheetsMap = std::unordered_map<const Node*, std::vector<const Stylesheet*>>;
@@ -6052,6 +6086,7 @@ struct StyleWalker {
         }
     }
 
+    CustomPropMemo custom_memo{};
     bool counters_touched = false; // counters of an element (or its old style) reach past its subtree
     bool sprites = false;          // styles only what <use> may refer to
     bool hidden_too = false;       // goes on below display: none
@@ -6590,7 +6625,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             const auto it = node->owner_doc->animated_custom.find(node);
             return it != node->owner_doc->animated_custom.end() ? &it->second[part] : nullptr;
         };
-        resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget, animated_of(0));
+        resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget, custom_memo, animated_of(0));
         const std::unique_ptr<ComputedStyle> zoomed_parent = enter_zoom(st, parent, matched);
         if (zoomed_parent) parent = zoomed_parent.get();
         unit_scope.parent = parent;
@@ -7055,7 +7090,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
                 begin_borders(*ps);
                 start_over(*ps, &st, pseudo_reset);
-                resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget,
+                resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget, custom_memo,
                                      pe == PseudoElement::Before ? animated_of(1) : pe == PseudoElement::After ? animated_of(2) : nullptr);
                 const std::unique_ptr<ComputedStyle> own_zoomed = enter_zoom(*ps, &st, pdecls);
                 const ComputedStyle* const from = own_zoomed ? own_zoomed.get() : &st;
