@@ -79,7 +79,7 @@ const std::set<std::string> kOpen = {
     "fetch", "setTimeout", "addEventListener", "document.addEventListener", "new URL(\"a:b\")", "new URL(\"a:b\").searchParams", "new Blob([])",
     "new Blob([]).text()", "new Blob([]).stream()", "new Response(\"\")", "new Response(\"\").json()", "new Headers", "new FormData",
     "new AbortController().signal", "AbortSignal.abort().reason", "new Event(\"x\")", "new MessageChannel().port1", "new TextEncoder().encode(\"a\")",
-    "performance", "performance.getEntries()", "performance.mark(\"m\")", "navigator", "navigator.languages", "crypto", "location", "history",
+    "performance", "performance.getEntries()", "performance.mark(\"m\")", "navigator.languages", "crypto", "location", "history",
     "screen", "localStorage", "customElements", "customElements.whenDefined(\"a-b\")", "document", "document.body", "document.body.childNodes",
     "document.querySelectorAll(\"p\")", "document.body.attributes", "document.body.classList", "document.body.style", "document.body.dataset",
     "document.body.getBoundingClientRect()", "getComputedStyle(document.body)", "document.createRange()", "getSelection()", "matchMedia(\"all\")",
@@ -96,7 +96,7 @@ const std::set<std::string> kOpen = {
 };
 // Number of wrong objects and their globals; in Chromium "0 "
 constexpr const char* kOpenWalk = "60 addEventListener,blur,cancelAnimationFrame,clearInterval,clearTimeout,close,console,customElements,dispatchEvent,document,fetch,focus,history,location,performance,postMessage,queueMicrotask,removeEventListener,requestAnimationFrame,scroll,scrollBy,scrollTo,setInterval,setTimeout";
-constexpr int kOpenShared = 327; // interfaces and functions that are the same in both windows
+constexpr int kOpenShared = 313; // interfaces and functions that are the same in both windows
 
 // What each window has for itself
 constexpr const char* kState = R"JS(var out = [], done = false;
@@ -149,7 +149,7 @@ const std::map<std::string, std::string> kStateOfChromium = {
     {"end", ""},
 };
 const std::set<std::string> kOpenState = {
-    "navigator", "screen", "crypto", "storage", "names", "attributes", "additions", "changes", "Notification", "active",
+    "screen", "crypto", "storage", "names", "attributes", "additions", "changes", "Notification", "active",
 };
 
 std::string eval(brwsr::Browser& browser, const std::string& code) {
