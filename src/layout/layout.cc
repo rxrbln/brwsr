@@ -1945,7 +1945,7 @@ struct LayoutCtx {
         // CSS Flexbox 8.5, Grid 10.6: there is always one with an item, the same as first and as last one
         if (b.baseline_child < b.children.size()) {
             const LayoutBox& item = *b.children[b.baseline_child];
-            y = item.border_box.y - item.mar_t + item_baseline(item);
+            y = item.border_box.y - item.rel_y - item.mar_t + item_baseline(item); // CSS 2.1 9.4.3: as if it were not moved
             return true;
         }
         bool found = false;
@@ -1966,11 +1966,11 @@ struct LayoutCtx {
             const bool atomic = d == Display::InlineBlock || d == Display::InlineFlex || d == Display::InlineGrid ||
                                 (d == Display::Inline && ch->node && (replaced(ch->node) || is_control(ch->node)));
             if (atomic && in_lines) continue;
-            if (atomic && d != Display::Inline && is_flex_or_grid(b.style->display)) add(find_baseline(*ch, last, v) ? v : ch->border_box.y + ch->border_box.h); // blocks there
-            else if (atomic) add(ch->border_box.y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
+            if (atomic && d != Display::Inline && is_flex_or_grid(b.style->display)) add((find_baseline(*ch, last, v) ? v : ch->border_box.y + ch->border_box.h) - ch->rel_y); // blocks there
+            else if (atomic) add(ch->border_box.y - ch->rel_y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
             else if (ch->node && ch->node->is_element() && replaced(ch->node)) continue;
-            else if (last && has_scroll_overflow(ch->style) && !is_flex_or_grid(d)) add(ch->border_box.y + ch->border_box.h + ch->mar_b); // CSS Align 9.1
-            else if (find_baseline(*ch, last, v)) add(seen_baseline(*ch, v));
+            else if (last && has_scroll_overflow(ch->style) && !is_flex_or_grid(d)) add(ch->border_box.y - ch->rel_y + ch->border_box.h + ch->mar_b); // CSS Align 9.1
+            else if (find_baseline(*ch, last, v)) add(seen_baseline(*ch, v) - ch->rel_y);
         }
         return found;
     }

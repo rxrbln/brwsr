@@ -7342,6 +7342,16 @@ void test_absolute_in_lines() {
 23: 0,0,200,12 0,0,10,12 0,12,6,12)_");
 }
 
+// CSS 2.1 9.4.3: position: relative leaves the baseline where it was: what Chromium 140 makes of these
+void test_moved_baselines() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:40px;position:relative;display:flow-root}</style>
+<section>x<div style="display:inline-flex;flex-direction:column;height:80px"><div style="position:relative;top:5px">cccc</div></div></section>
+<section>x<div style="display:inline-grid"><div style="overflow:hidden"><div style="position:relative;bottom:3px">cccc</div></div></div></section>
+<section>x<div style="display:inline-block"><div style="position:relative;top:5px">cccc</div></div></section>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,80 6,0,24.1,80 6,5,24.1,12
+1: 0,0,200,12 6,0,24.1,12 6,0,24.1,12 6,-3,24.1,12
+2: 0,0,200,12 6,0,24.1,12 6,5,24.1,12)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13577,6 +13587,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_moved_baselines();
     test_absolute_in_lines();
     test_line_before_float();
     test_beside_floats();
