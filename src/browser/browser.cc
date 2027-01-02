@@ -2578,10 +2578,11 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             else out = fmt_px(far ? cb.y + cb.h - (box->border_box.y - box->moved_y + box->border_box.h + box->mar_b) : box->border_box.y - box->moved_y - box->mar_t - cb.y);
             return true;
         }
+        const bool own_box = box && !box->inline_fragment; // CSSOM 9: an inline element has the computed values
         // The layout moves a box by its automatic margins and keeps none for them
         const auto took_auto = [&](bool across, bool far) {
             const Length &own = across ? (far ? st.margin.right : st.margin.left) : far ? st.margin.bottom : st.margin.top;
-            if (!box || !own.is_auto() || !box->parent) return false;
+            if (!own_box || !own.is_auto() || !box->parent) return false;
             const bool absolute = st.position == Position::Absolute || st.position == Position::Fixed;
             const Display in = box->parent->style->display;
             if (!absolute && (in == Display::Flex || in == Display::InlineFlex)) return out = fmt_px(across ? box->auto_x : box->auto_y), true;
@@ -2599,14 +2600,14 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         if (prop == "margin-right" && took_auto(true, true)) return true;
         if (prop == "margin-top" && took_auto(false, false)) return true;
         if (prop == "margin-bottom" && took_auto(false, true)) return true;
-        if (prop == "margin-top")    { out = box && st.display != Display::Table ? fmt_px(box->mar_t) : fmt_len(st.margin.top); return true; }
-        if (prop == "margin-right")  { out = box ? fmt_px(box->mar_r) : fmt_len(st.margin.right); return true; }
-        if (prop == "margin-bottom") { out = box && st.display != Display::Table ? fmt_px(box->mar_b) : fmt_len(st.margin.bottom); return true; }
-        if (prop == "margin-left")   { out = box ? fmt_px(box->mar_l) : fmt_len(st.margin.left); return true; }
-        if (prop == "padding-top")    { out = box ? fmt_px(box->pad_t) : fmt_len(st.padding.top); return true; }
-        if (prop == "padding-right")  { out = box ? fmt_px(box->pad_r) : fmt_len(st.padding.right); return true; }
-        if (prop == "padding-bottom") { out = box ? fmt_px(box->pad_b) : fmt_len(st.padding.bottom); return true; }
-        if (prop == "padding-left")   { out = box ? fmt_px(box->pad_l) : fmt_len(st.padding.left); return true; }
+        if (prop == "margin-top")    { out = own_box && st.display != Display::Table ? fmt_px(box->mar_t) : fmt_len(st.margin.top); return true; }
+        if (prop == "margin-right")  { out = own_box ? fmt_px(box->mar_r) : fmt_len(st.margin.right); return true; }
+        if (prop == "margin-bottom") { out = own_box && st.display != Display::Table ? fmt_px(box->mar_b) : fmt_len(st.margin.bottom); return true; }
+        if (prop == "margin-left")   { out = own_box ? fmt_px(box->mar_l) : fmt_len(st.margin.left); return true; }
+        if (prop == "padding-top")    { out = own_box ? fmt_px(box->pad_t) : fmt_len(st.padding.top); return true; }
+        if (prop == "padding-right")  { out = own_box ? fmt_px(box->pad_r) : fmt_len(st.padding.right); return true; }
+        if (prop == "padding-bottom") { out = own_box ? fmt_px(box->pad_b) : fmt_len(st.padding.bottom); return true; }
+        if (prop == "padding-left")   { out = own_box ? fmt_px(box->pad_l) : fmt_len(st.padding.left); return true; }
         if (prop == "border-top-width")    { out = fmt_px(st.border_top); return true; }
         if (prop == "border-right-width")  { out = fmt_px(st.border_right); return true; }
         if (prop == "border-bottom-width") { out = fmt_px(st.border_bottom); return true; }

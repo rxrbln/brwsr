@@ -7242,6 +7242,17 @@ void test_used_margins() {
     CHECK(got == want);
 }
 
+// CSSOM 9: an inline element has its computed margins and paddings, also on several lines. As in Chromium
+void test_inline_margins() {
+    Browser b(1000, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>div{width:200px;font:10px monospace}span{margin:10% 5%;padding:3% 2%}.a span{margin:auto}.e span{margin:1em 2em;padding:1px 2px;border:3px solid}</style>
+<div><span>x</span></div><div><span><b>x</b></span></div><div><span>aaaaaaaaaaaaaaa aaaaaaaaaaaaaaaaaaa aaaaaaaaaaaaaaa<b>x</b></span></div><div class=a><span><b>x</b></span></div>
+<div class=e><span><b>aaaaaaaaaaaaaaa aaaaaaaaaaaaaaaaaaaaa</b></span></div><div class=e><span><p>x</p></span></div><div class=e><span></span></div>)_", Url{});
+    std::string got, err;
+    b.js_engine().eval("[...document.querySelectorAll('span')].map(e=>{const c=getComputedStyle(e);return c.margin+' | '+c.padding}).join('\\n')", &got, &err);
+    CHECK(got == "10% 5% | 3% 2%\n10% 5% | 3% 2%\n10% 5% | 3% 2%\nauto | 3% 2%\n10px 20px | 1px 2px\n10px 20px | 1px 2px\n10px 20px | 1px 2px");
+}
+
 // CSS Shapes 1, 3.1.1.2 and 3.4: a quarter of the way between two values
 void test_clip_path_mixes() {
     static constexpr const char* kCases[][3] = {
@@ -13195,6 +13206,7 @@ void run_css_tests() {
     test_painted_texts();
     test_clip_path_mixes();
     test_used_margins();
+    test_inline_margins();
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
