@@ -7352,6 +7352,60 @@ void test_moved_baselines() {
 2: 0,0,200,12 6,0,24.1,12 6,5,24.1,12)_");
 }
 
+// CSS Flexbox 7.2.3, 9.4: percentages as basis without a height, and lines higher than their box: what Chromium 140 makes of these
+void test_flex_by_content() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:40px;position:relative;display:flow-root}</style>
+<section><div style="display:flex;flex-wrap:wrap;height:35px"><div style="max-height:50px"><div style="height:80px"></div></div><div>b</div></div></section>
+<section><div style="display:flex;height:35px"><div style="max-height:50px"><div style="height:80px"></div></div><div>b</div></div></section>
+<section><div style="display:flex;flex-wrap:wrap;height:35px"><div style="display:flex"><div style="height:50px"></div></div><div>b</div></div></section>
+<section><div style="display:flex;flex-wrap:wrap;height:35px"><div>a</div><div><div style="height:50%">b</div></div></div></section>
+<section><div style="display:flex;flex-wrap:wrap;height:35px;width:10px"><div>aaa</div><div>bbb</div></div></section>
+<section><div style="display:flex;flex-wrap:wrap;height:80px;width:10px"><div>aaa</div><div><div style="height:50%">b</div></div></div></section>
+<section><div style="display:flex;flex-wrap:wrap;height:35px;align-content:start"><div style="max-height:50px"><div style="height:80px"></div></div><div>b</div></div></section>
+<section><div style="display:flex;flex-wrap:wrap;height:35px"><img style="min-width:0" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='20'/%3E"><div>b</div></div></section>
+<section><div style="display:flex;flex-wrap:wrap;height:35px"><div style="aspect-ratio:2"></div><div>b</div></div></section>
+<section><div style="display:flex;flex-wrap:wrap;height:35px"><div style="display:flex;flex-direction:column"><div style="flex:1">b</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;flex:2">aa</div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;flex:1 1 30%">aa</div><div style="height:20px;flex:1">b</div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;flex:1 1 content">aa</div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:10px;flex:1">aa<br>bb</div></div></section>
+<section><div style="display:flex;flex-direction:column;min-height:50px"><div style="height:80px;flex:1">aa</div></div></section>
+<section><div style="display:flex;flex-direction:column;max-height:50px"><div style="height:80px;flex:1">aa</div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;min-height:20px;flex:1">aa</div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;max-height:10px;flex:1">aa</div></div></section>
+<section><div style="display:flex;flex-direction:column"><img style="height:10px;flex:1" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='20'/%3E"></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;flex:1;overflow:hidden">aa</div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;flex:1;padding:3px;border:1px solid;box-sizing:border-box">aa</div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;flex:1"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;flex:1;display:flex;flex-direction:column"><div style="flex:1">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><table style="height:80px;flex:1"><tr><td style="padding:0">aa</table></div></section>
+<section><div style="display:flex;flex-direction:column"><button style="height:80px;flex:1;padding:0;border:0;font:inherit">aa</button></div></section>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,35 0,0,200,35 0,0,0,50 0,0,0,80 0,0,6,50
+1: 0,0,200,35 0,0,200,35 0,0,0,35 0,0,0,80 0,0,6,35
+2: 0,0,200,35 0,0,200,35 0,0,0,50 0,0,0,50 0,0,6,50
+3: 0,0,200,35 0,0,200,35 0,0,6,35 6,0,6,35 6,0,6,17.5
+4: 0,0,200,35 0,0,10,35 0,0,18.1,17.5 0,17.5,18.1,17.5
+5: 0,0,200,80 0,0,10,80 0,0,18.1,40 0,40,6,40 0,40,6,20
+6: 0,0,200,35 0,0,200,35 0,0,0,50 0,0,0,80 0,0,6,50
+7: 0,0,200,35 0,0,200,35 30,0,6,35
+8: 0,0,200,35 0,0,200,35 0,0,0,35 0,0,6,35
+9: 0,0,200,35 0,0,200,35 0,0,6,35 0,0,6,35
+10: 0,0,200,12 0,0,200,12 0,0,200,12
+11: 0,0,200,24 0,0,200,24 0,0,200,12 0,12,200,12
+12: 0,0,200,12 0,0,200,12 0,0,200,12
+13: 0,0,200,24 0,0,200,24 0,0,200,24
+14: 0,0,200,50 0,0,200,50 0,0,200,50
+15: 0,0,200,12 0,0,200,12 0,0,200,12
+16: 0,0,200,20 0,0,200,20 0,0,200,20
+17: 0,0,200,10 0,0,200,10 0,0,200,10
+18: 0,0,200,133.3 0,0,200,133.3
+19: 0,0,200,12 0,0,200,12 0,0,200,12
+20: 0,0,200,20 0,0,200,20 0,0,200,20
+21: 0,0,200,12 0,0,200,12 0,0,200,12 0,0,200,12
+22: 0,0,200,12 0,0,200,12 0,0,200,12 0,0,200,12
+23: 0,0,200,16 0,0,200,16
+24: 0,0,200,12 0,0,200,12)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13587,6 +13641,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_flex_by_content();
     test_moved_baselines();
     test_absolute_in_lines();
     test_line_before_float();

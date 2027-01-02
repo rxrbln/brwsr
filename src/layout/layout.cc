@@ -4862,7 +4862,9 @@ struct LayoutCtx {
                     const bool has_def_height_basis = !has_explicit_basis && cst.flex_basis.is_auto() &&
                                                       has_definite_h(cst.height, base_h) &&
                                                       cst.display != Display::Table && n->tag != "table";
-                    ci.has_def_basis = has_explicit_basis || has_def_height_basis;
+                    const bool definite = has_definite_h(cst.height, base_h);
+                    const bool by_content = definite && !has_explicit_basis && !cst.flex_basis.is_auto(); // 7.2.3: also a percentage of no height
+                    ci.has_def_basis = has_explicit_basis || has_def_height_basis || by_content;
                     auto natural_h = [&]() {
                         const int h_key = has_pct_height(cst)
                             ? (base_h >= 0.0f ? static_cast<int>(std::round(base_h)) : -2)
@@ -4876,11 +4878,12 @@ struct LayoutCtx {
                         return h;
                     };
                     // Automatic minimum size (CSS Flexbox L1 §4.5)
-                    const bool definite = has_definite_h(cst.height, base_h);
                     const bool auto_min = cst.min_height.is_auto() && !has_scroll_overflow(cst) && !definite;
                     if (definite && is_img(n) && cst.min_height.is_auto())
                         ci.min_h = std::min({picture_side(n, cst, true), height_of(nullptr, cst, cst.height, std::max(0.0f, base_h), content_w), ci.max_h});
-                    if (ci.has_def_basis) {
+                    if (by_content) {
+                        ci.raw_basis = height_by_content(n, content_w, base_h, ci.shrink_x, ci.forced_w);
+                    } else if (ci.has_def_basis) {
                         const Length& blen = has_explicit_basis ? cst.flex_basis : cst.height;
                         float b = height_of(nullptr, cst, blen, std::max(0.0f, base_h), content_w);
                         if (cst.box_sizing == BoxSizing::ContentBox) b += vpb;
@@ -5084,7 +5087,7 @@ struct LayoutCtx {
         // Border box height of an item that is stretched to a height known before, or -1 (CSS Flexbox 9.8)
         auto stretched_h = [&](const ComputedStyle& cst) {
             const AlignItems al = (cst.align_self != AlignItems::Auto) ? cst.align_self : st.align_items;
-            if (content_h <= 0.0f || al != AlignItems::Stretch || (st.flex_wrap != FlexWrap::NoWrap && st.align_content != JustifyContent::Stretch) ||
+            if (content_h <= 0.0f || al != AlignItems::Stretch || st.flex_wrap != FlexWrap::NoWrap ||
                 !cst.height.is_auto() || cst.margin.top.is_auto() || cst.margin.bottom.is_auto()) return -1.0f;
             float h = std::max(0.0f, content_h - len(cst.margin.top, content_w, cst.font_size) - len(cst.margin.bottom, content_w, cst.font_size));
             const float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
@@ -5220,7 +5223,7 @@ struct LayoutCtx {
                     // CSS Flexbox L1 §9.8: single-line flex container with definite cross size gives
                     // stretched auto-height items a definite cross size before laying out their children.
                     const auto& cst = style_of(fi.node);
-                    const float forced_h = lines.size() == 1 ? stretched_h(cst) : -1.0f;
+                    const float forced_h = stretched_h(cst);
                     fi.laid = layout_item(fi.node, {content_w, base_h, false, std::max(0.0f, target_w[i]), forced_h, forced_h < 0.0f && stretches(fi.node, st)}, fi.pending_abs, fi.pending_fixed);
                 }
                 if (!fi.laid) continue;
