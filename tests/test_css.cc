@@ -7499,6 +7499,40 @@ void test_percentages_in_items() {
 14: 0,0,200,60 0,0,200,60 0,0,200,60 0,0,200,30)_");
 }
 
+// SVG 2, 3.4: shapes over and under the boxes of a <foreignObject>: what Chromium 140 makes of these
+void test_foreign_order() {
+    check_lines(R"_(<!DOCTYPE html><style>body{margin:0}svg{position:absolute}.h{width:100%;height:100%;background:#0c0}</style>
+<svg id=s1 width=100 height=100 style="left:0;top:0"><rect id=under width=100 height=100 fill="#ccc"/><foreignObject id=f1 x=10 y=10 width=60 height=60><div id=d1 class=h></div></foreignObject><circle id=over cx=70 cy=70 r=20 fill="#00f"/></svg>
+<svg id=s2 width=100 height=100 style="left:120px;top:0"><foreignObject id=f2 x=10 y=10 width=60 height=60><div id=d2 style="height:20px;background:#0c0"></div></foreignObject><rect id=line x=0 y=20 width=100 height=5 fill=none stroke="#f00" /></svg>
+<svg id=s3 width=100 height=100 style="left:240px;top:0"><foreignObject id=f3 x=10 y=10 width=60 height=60 pointer-events="none"><div id=d3 style="height:20px;background:#0c0"></div><div id=d4 style="height:20px;background:#0cc;pointer-events:auto"></div></foreignObject></svg>
+<svg id=s4 width=100 height=100 style="left:360px;top:0"><g><foreignObject id=f4 x=10 y=10 width=60 height=60><div id=d5 class=h></div></foreignObject></g><g><rect id=r4 x=40 y=40 width=50 height=50 fill="#00f"/></g><foreignObject id=f5 x=60 y=60 width=30 height=30><div id=d6 class=h style="background:#fc0"></div></foreignObject></svg>
+<svg id=s5 width=100 height=100 style="left:480px;top:0"><foreignObject id=f6 x=10 y=10 width=40 height=40 style="overflow:visible"><div id=d7 style="width:70px;height:30px;background:#0c0"></div></foreignObject><rect id=r5 x=60 y=30 width=30 height=30 fill="#00f" style="pointer-events:none"/></svg>
+<svg id=s6 width=100 height=100 style="left:600px;top:0;pointer-events:none"><foreignObject id=f7 x=10 y=10 width=60 height=60><div id=d8 class=h></div></foreignObject></svg>)_", R"_((()=>{const q=(x,y)=>document.elementsFromPoint(x,y).map(e=>e.id||e.localName).join(',');return [[5,5],[20,20],[65,65],[80,80],[65,30],[140,15],[140,22],[140,40],[160,15],[255,20],[255,40],[255,60],[380,20],[405,45],[425,65],[405,80],[430,95],[500,20],[540,20],[550,35],[545,45],[520,45],[620,20],[605,5]].map(p=>p+': '+document.elementFromPoint(...p)?.id+' | '+q(...p)).join('\n')})())_", R"_(5,5: under | under,s1,html
+20,20: d1 | d1,f1,under,s1,html
+65,65: over | over,d1,f1,under,s1,html
+80,80: over | over,under,s1,html
+65,30: d1 | d1,f1,under,s1,html
+140,15: d2 | d2,f2,s2,html
+140,22: d2 | d2,f2,s2,html
+140,40: f2 | f2,s2,html
+160,15: d2 | d2,f2,s2,html
+255,20: s3 | s3,html
+255,40: d4 | d4,s3,html
+255,60: s3 | s3,html
+380,20: d5 | d5,f4,s4,html
+405,45: r4 | r4,d5,f4,s4,html
+425,65: d6 | d6,f5,r4,d5,f4,s4,html
+405,80: r4 | r4,s4,html
+430,95: s4 | s4,html
+500,20: d7 | d7,f6,s5,html
+540,20: d7 | d7,s5,html
+550,35: d7 | d7,s5,html
+545,45: s5 | s5,html
+520,45: f6 | f6,s5,html
+620,20:  | html
+605,5:  | html)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13734,6 +13768,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_foreign_order();
     test_percentages_in_items();
     test_table_baselines();
     test_grid_ceiling();

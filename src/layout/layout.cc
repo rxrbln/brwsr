@@ -9091,6 +9091,11 @@ struct HitLayer {
     bool enter_fixed = false;
 };
 
+// The picture of an <svg> asks for these itself, as shapes can be over them
+bool is_foreign_part(const LayoutBox& parent, const LayoutBox& ch) {
+    return parent.node && parent.node->tag == "svg" && ch.node && ch.node->tag == "foreignobject";
+}
+
 void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, float sy,
                         bool in_fixed, bool holds_fixed, // the view is not the containing block of fixed boxes
                         std::vector<HitClip>& active_clips, uint32_t& seq,
@@ -9099,7 +9104,7 @@ void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, f
     if (stack_low()) return;
     const bool pfg = hit_is_flex_or_grid(parent);
     hit_for_each_child(parent, px, py, sx, sy, in_fixed, false, [&](const LayoutBox* ch) -> bool {
-        if (!ch || ch->style->visually_hidden || ch->top_layer) return false;
+        if (!ch || ch->style->visually_hidden || ch->top_layer || is_foreign_part(parent, *ch)) return false;
         if (!hit_visual_bounds_may_hit(*ch, px, py, sx, sy, in_fixed)) return false;
 
         const auto& cst = *ch->style;
@@ -9186,10 +9191,16 @@ const Node* hit_test_self_runs(const LayoutBox& box, float px, float py, const H
     return nullptr;
 }
 
+const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, float sy, bool in_fixed, bool holds_fixed, bool is_root, const HitAsk& ask, PlanePart part = PlanePart::None);
+
 const Node* hit_test_self_box(const LayoutBox& box, float px, float py, const HitAsk& ask) {
+    const auto foreign = [&](const Node* n) -> const Node* {
+        for (const auto& ch : box.children) if (ch->node == n) return hit_test_sc(*ch, px, py, 0.0f, 0.0f, true, true, false, ask);
+        return nullptr;
+    };
     if (ask.svg && box.node && box.node->tag == "svg" && !box.style->visually_hidden &&
         ((box.style->overflow_x == Overflow::Visible && box.style->overflow_y == Overflow::Visible) || (box.content_box.contains(px, py) && !outside_corners(box, px, py))))
-        if (const Node* hit = (*ask.svg)(box, px - box.content_box.x, py - box.content_box.y, ask.all)) return hit;
+        if (const Node* hit = (*ask.svg)(box, px - box.content_box.x, py - box.content_box.y, ask.all, foreign)) return hit;
     if (!box.style->visible || box.style->pointer_events_none) return nullptr;
     if (box.border_box.contains(px, py) && !outside_corners(box, px, py)) return take_hit(box.node, ask.all);
     return nullptr;
@@ -9217,7 +9228,7 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
 }
 
 const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, float sy,
-                        bool in_fixed, bool holds_fixed, bool is_root, const HitAsk& ask, PlanePart part = PlanePart::None) {
+                        bool in_fixed, bool holds_fixed, bool is_root, const HitAsk& ask, PlanePart part) {
     const bool as_plane = part != PlanePart::None;
     if (box.style->visually_hidden || stack_low()) return nullptr;
     const bool enter_fixed = (!in_fixed && is_root && box.style->position == Position::Fixed);

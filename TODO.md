@@ -142,7 +142,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `mask-image: url(picture)` on the elements inside of an `<svg>` is ignored; gradients and `<mask>` work.
 - [ ] `backdrop-filter`: `drop-shadow()` draws nothing; at the outer edge of a blur Chromium fades into the page, ours repeats the last pixels.
 - [ ] Canvas 2D: no `fontVariantCaps`, no `lang`; text with "A " or " T" is 1 to 2 px narrower than in Chromium, as we kern with the space.
-- [ ] `<foreignObject>` is drawn above the whole SVG, and not inside `<use>` or SVG files of `<img>`.
+- [ ] `<foreignObject>` is not drawn inside `<use>` or SVG files of `<img>`.
 - [ ] `filter: url(file.svg#id)` with the <filter> of another file does nothing on boxes; `url()` in canvas filters is refused.
 - [ ] `<feImage>` sends no `load` and no `error`.
 - [ ] Cells with collapsed borders have whole pixels, in Chromium the halves of the borders; a collapsed table without rows is as large as its borders, there it is 0.

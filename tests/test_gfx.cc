@@ -1084,6 +1084,13 @@ void test_svg_filter_functions() {
     for (const auto& e : is) CHECK(p.is(e.x, e.y, e.r, e.g, e.b, 4));
 }
 
+// Shapes that come after a <foreignObject> are over its boxes
+void test_foreign_under_shapes() {
+    Page p(R"_(<svg width=200 height=100 style="position:absolute;left:0;top:0"><foreignObject x=10 y=10 width=60 height=60><div style="height:60px;background:#0c0"></div></foreignObject>
+        <g><circle cx=70 cy=70 r=20 fill="#00f"/></g><foreignObject x=80 y=60 width=60 height=20><div style="height:20px;background:#fc0"></div></foreignObject></svg>)_");
+    CHECK(p.is(20, 20, 0, 204, 0) && p.is(64, 64, 0, 0, 255) && p.is(75, 75, 0, 0, 255) && p.is(85, 70, 255, 204, 0) && p.is(120, 70, 255, 204, 0));
+}
+
 // Filter Effects 1, 5: filter: url(#id) on boxes. The colours are those of Chromium 140
 void test_filter_references() {
     Page p(R"_(<!DOCTYPE html><style>body{margin:0;background:#fff}.b{position:absolute;width:60px;height:40px;background:#c04020}</style>
@@ -4076,6 +4083,7 @@ void run_gfx_tests() {
     test_svg_filter();
     test_svg_filter_functions();
     test_filter_references();
+    test_foreign_under_shapes();
     test_svg_hits();
     test_clip_path_references();
     test_svg_gradient_masks();

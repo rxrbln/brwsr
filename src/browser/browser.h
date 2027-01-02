@@ -492,7 +492,7 @@ private:
     };
     uint64_t script_font(Document& doc, JsEngine::FontQuery& q);
     bool svg_query(Node& n, int what, float at, std::vector<float>& out);
-    const Node* hit_svg(const LayoutBox& box, float x, float y, std::vector<const Node*>* all);
+    const Node* hit_svg(const LayoutBox& box, float x, float y, std::vector<const Node*>* all, const std::function<const Node*(const Node*)>& foreign);
 
     // --- fullscreen.cc ---
     using FullscreenAsk = JsEngine::FullscreenAsk;
@@ -1255,7 +1255,7 @@ private:
         std::unique_ptr<SvgHits> hits;
     };
     std::unordered_map<uint32_t, KeptSvgHits> _svg_hits; // of those that the pointer was over
-    const LayoutBox::InsideSvg _inside_svg = [this](const LayoutBox& box, float x, float y, std::vector<const Node*>* all) { return hit_svg(box, x, y, all); };
+    const LayoutBox::InsideSvg _inside_svg = [this](const auto& box, float x, float y, auto* all, const auto& foreign) { return hit_svg(box, x, y, all, foreign); };
     std::unordered_set<const Node*> _svg_shown;   // those with Node::svg_shown
     std::unordered_set<const Node*> _marked_svgs; // whose picture is not up to date
     std::unique_ptr<SvgUsers> _svg_users;         // of the current layout

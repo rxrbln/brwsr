@@ -3033,6 +3033,28 @@ bool svg_geometry(const Node* n, SvgAsk ask, float at, const SvgView& in, FontEn
     return true;
 }
 
+namespace {
+
+// What paints, in this order, and where. Groups are their elements
+struct PaintedPart { const Node* node; Rect area; };
+void list_painted(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx, std::vector<PaintedPart>& out) {
+    if (!n->is_element() || stack_low()) return;
+    if (n->tag != "g" && n->tag != "a" && n->tag != "switch" && n->tag != "svg") {
+        const Bounds b = painted_bounds(n, xf, st, ctx, false, false);
+        if (!b.empty() || n->tag == "foreignobject") out.push_back({n, b.empty() ? Rect{} : Rect{b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0}});
+        return;
+    }
+    SvgEffects fx;
+    apply_svg_style(n, st, ctx, fx);
+    if (fx.display_none) return;
+    Mat2D m = xf.mul(own_transform(n, ctx));
+    SvgViewport viewport(ctx);
+    if (n->tag == "svg" && n != ctx.svg_root) m = m.mul(Mat2D{1, 0, 0, 1, svg_length(n, "x", ctx), svg_length(n, "y", ctx)}).mul(viewport.enter(n, nullptr));
+    for (const auto& ch : n->children) list_painted(ch.get(), m, st, ctx, out);
+}
+
+} // namespace
+
 std::vector<SvgForeign> svg_foreign_objects(const SvgView& in, FontEngine* fonts) {
     std::vector<SvgForeign> out;
     walk_nodes(in.svg, true, [&](const Node* n) {
@@ -3051,6 +3073,15 @@ std::vector<SvgForeign> svg_foreign_objects(const SvgView& in, FontEngine* fonts
         for (size_t i = 0; const float v : {m.a, m.b, m.c, m.d, m.e, m.f}) f.to[i++] = v;
         return !place.shown || !place.drawn || !(f.at.w > 0.0f) || !(f.at.h > 0.0f);
     });
+    // Shapes that come later are painted over them
+    std::vector<PaintedPart> parts;
+    if (!out.empty()) list_painted(in.svg, p.exact(in), p.style, p.ctx, parts);
+    for (SvgForeign& f : out) {
+        auto at = std::find_if(parts.begin(), parts.end(), [&](const PaintedPart& q) { return q.node == f.node; });
+        if (f.cut || at == parts.end()) continue;
+        const Rect area = Planar(f.to).bounds(f.at);
+        f.cut = std::any_of(at + 1, parts.end(), [&](const PaintedPart& q) { return q.node->tag != "foreignobject" && !rect_intersect(area, q.area).empty(); });
+    }
     return out;
 }
 
@@ -3103,7 +3134,8 @@ public:
             SvgStyle painted = st;
             painted.has_fill = true;
             if (takes(painted, true)) take(part, rect_poly({svg_length(n, "x", _ctx), svg_length(n, "y", _ctx), svg_length(n, "width", _ctx), svg_length(n, "height", _ctx)}, m), false);
-            if (!part.areas.empty()) to.push_back(std::move(part));
+            part.foreign = n->tag == "foreignobject" && !as;
+            if (part.foreign || !part.areas.empty()) to.push_back(std::move(part));
             return;
         }
         if (st.pointer == PointerEvents::BoundingBox && !st.clip && n != _ctx.svg_root) {
@@ -3222,15 +3254,22 @@ SvgHits::SvgHits(const SvgView& in, FontEngine* fonts) : _clips(1) {
 
 bool SvgHits::inside(const Part& p, float x, float y) const {
     if (std::none_of(p.areas.begin(), p.areas.end(), [&](const Area& a) { return a.bounds.contains(x, y) && point_in_path(a.edge, a.even_odd, x, y); })) return false;
-    for (size_t c = p.clip; c; c = _clips[c].outer)
-        if (std::none_of(_clips[c].parts.begin(), _clips[c].parts.end(), [&](const Part& q) { return inside(q, x, y); })) return false;
-    return true;
+    return !clipped(p, x, y);
 }
 
-const Node* SvgHits::at(float x, float y, std::vector<const Node*>* all) const {
+bool SvgHits::clipped(const Part& p, float x, float y) const {
+    for (size_t c = p.clip; c; c = _clips[c].outer)
+        if (std::none_of(_clips[c].parts.begin(), _clips[c].parts.end(), [&](const Part& q) { return inside(q, x, y); })) return true;
+    return false;
+}
+
+const Node* SvgHits::at(float x, float y, std::vector<const Node*>* all, const std::function<const Node*(const Node*)>& foreign) const {
     for (size_t i = _parts.size(); i-- > 0;) {
         const Node* n = _parts[i].node;
-        if (!n || !inside(_parts[i], x, y)) continue;
+        if (!n) continue;
+        if (_parts[i].foreign && foreign && !clipped(_parts[i], x, y))
+            if (const Node* hit = foreign(n)) return hit;
+        if (!inside(_parts[i], x, y)) continue;
         if (!all) return n;
         if (std::find(all->begin(), all->end(), n) == all->end()) all->push_back(n);
     }

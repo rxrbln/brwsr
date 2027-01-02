@@ -18,7 +18,7 @@ SvgView view_of(const LayoutBox& box) {
 
 } // namespace
 
-const Node* Page::hit_svg(const LayoutBox& box, float x, float y, std::vector<const Node*>* all) {
+const Node* Page::hit_svg(const LayoutBox& box, float x, float y, std::vector<const Node*>* all, const std::function<const Node*(const Node*)>& foreign) {
     const Document* const doc = box.node->owner_doc;
     if (!doc) return nullptr;
     const SvgView now = view_of(box);
@@ -35,9 +35,9 @@ const Node* Page::hit_svg(const LayoutBox& box, float x, float y, std::vector<co
             else it = _svg_hits.erase(it);
         }
         const auto it = _svg_hits.find(box.node->id);
-        return it != _svg_hits.end() ? it->second.hits->at(x, y, all) : nullptr;
+        return it != _svg_hits.end() ? it->second.hits->at(x, y, all, foreign) : nullptr;
     }
-    return kept.hits->at(x, y, all);
+    return kept.hits->at(x, y, all, foreign);
 }
 
 bool Page::svg_query(Node& n, int what, float at, std::vector<float>& out) {

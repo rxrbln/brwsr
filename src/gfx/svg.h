@@ -58,7 +58,7 @@ struct SvgForeign {
     const Node* node = nullptr;
     Rect at;           // in its user units
     float to[6] = {};  // from these to the content box of the <svg>
-    bool cut = false;  // by a clip, mask, filter or opacity of the <svg>: its picture is a part of that of the <svg>, see Node::media_image
+    bool cut = false;  // by a clip, mask, filter or opacity of the <svg>, or under a shape: its picture is a part of that of the <svg>, see Node::media_image
 };
 // What the box of an <svg> in a page has, and not its picture
 inline bool is_svg_box_property(std::string_view name) {
@@ -71,7 +71,8 @@ class SvgHits {
 public:
     SvgHits(const SvgView& in, FontEngine* fonts);
     // The topmost one at a place in the content box. With `all`, it gets these from the top down, and the result is null.
-    const Node* at(float x, float y, std::vector<const Node*>* all = nullptr) const;
+    // `foreign` asks the same of the boxes in a <foreignObject>.
+    const Node* at(float x, float y, std::vector<const Node*>* all = nullptr, const std::function<const Node*(const Node*)>& foreign = {}) const;
 
     // In pixels of the content box
     struct Area {
@@ -83,6 +84,7 @@ public:
         NodeRef node;
         std::vector<Area> areas;
         size_t clip = 0; // in `clips`, which starts with one that lets all through
+        bool foreign = false; // has boxes, also where it takes nothing itself
     };
     struct Clip {
         size_t outer = 0;
@@ -91,6 +93,7 @@ public:
 
 private:
     bool inside(const Part& p, float x, float y) const;
+    bool clipped(const Part& p, float x, float y) const;
     std::vector<Part> _parts; // in the order of painting
     std::vector<Clip> _clips;
 };

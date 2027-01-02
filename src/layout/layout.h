@@ -204,7 +204,7 @@ struct LayoutBox {
     std::unique_ptr<BoxIndex> box_index;
 
     // What is hit inside of the <svg> of a box, at a place in its content box
-    using InsideSvg = std::function<const Node*(const LayoutBox& box, float x, float y, std::vector<const Node*>* all)>;
+    using InsideSvg = std::function<const Node*(const LayoutBox& box, float x, float y, std::vector<const Node*>* all, const std::function<const Node*(const Node*)>& foreign)>;
     // The element drawn on top; with `all` every one there from the top to the bottom, and no result
     const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f, std::vector<const Node*>* all = nullptr, const InsideSvg* svg = nullptr) const;
     const LayoutBox* find_box(const Node* target) const;
