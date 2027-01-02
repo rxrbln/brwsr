@@ -4198,6 +4198,33 @@ void test_agent5_browser_ux_transitions() {
             b.handle_event(mu);
             CHECK(b.tab_count() == 2);
             CHECK(b.active_tab_index() == 0);
+
+            // A page can keep the link for itself
+            const auto press = [&](int button, bool ctrl, bool shift) {
+                for (brwsr::InputEvent e : {md, mu}) {
+                    e.button = button;
+                    e.ctrl = ctrl, e.shift = shift;
+                    b.handle_event(e);
+                }
+                b.flush_pending_navigation();
+            };
+            CHECK(b.js_engine().eval("var got = []; lnk.onauxclick = (e) => { got.push(e.type + e.button + e.isTrusted); e.preventDefault(); }; addEventListener('click', (e) => got.push(e.type + e.ctrlKey + e.shiftKey)); ''"));
+            press(1, false, false);
+            CHECK(b.tab_count() == 2);
+            // With Ctrl it opens behind the page, with Shift in front of it
+            press(0, true, false);
+            CHECK(b.tab_count() == 3 && b.active_tab_index() == 0);
+            std::string got;
+            CHECK(b.js_engine().eval("got.join()", &got) && got == "auxclick1true,clicktruefalse");
+            press(0, false, true);
+            CHECK(b.tab_count() == 4 && b.active_tab_index() == 3);
+            brwsr::InputEvent close{}; close.type = brwsr::EventType::KeyDown; close.key = brwsr::KeyCode::CharW; close.ctrl = true;
+            b.handle_event(close);
+            b.handle_event(close);
+            brwsr::InputEvent next{}; next.type = brwsr::EventType::KeyDown; next.key = brwsr::KeyCode::Tab; next.ctrl = true;
+            while (b.active_tab_index() != 0) b.handle_event(next);
+            CHECK(b.tab_count() == 2);
+            b.update();
         }
         b.set_scroll_y(180.0f);
 

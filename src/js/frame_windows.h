@@ -125,9 +125,9 @@ std::string origin_of_document(const EngineState& e, const Document* doc) {
     return origin_key(b, doc == b->doc ? b->root_document : responsible_document_id(b, root));
 }
 
-void navigate_window(DomBridge* b, uint32_t window, const std::string& url, bool replace, bool reload) {
+void navigate_window(DomBridge* b, uint32_t window, const std::string& url, bool replace, bool reload, bool push_same = false) {
     if (window == 0) {
-        if (b->navigate_handler && *b->navigate_handler) (*b->navigate_handler)(url, replace, reload);
+        if (b->navigate_handler && *b->navigate_handler) (*b->navigate_handler)(url, replace, reload, push_same);
     } else if (Node* frame = window_element(*b->engine, window); frame && b->frame_navigate_handler && *b->frame_navigate_handler) {
         (*b->frame_navigate_handler)(*frame, url, replace, reload);
     }

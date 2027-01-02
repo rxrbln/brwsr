@@ -1,0 +1,444 @@
+start NavigationHistoryEntry,,k1,i2,0,true,undefined @0 false,false T0 [object Navigation] push NavigationHistoryEntry,,k1,i2,0,true,undefined null true
+same false true true
+-- back at the start
+returned ["committed","finished"] T0
+end of script
+not committed InvalidStateError
+not finished InvalidStateError
+micro
+-- forward at the end
+returned ["committed","finished"] T0
+end of script
+not committed InvalidStateError
+not finished InvalidStateError
+micro
+-- unknown key
+returned ["committed","finished"] T0
+end of script
+not committed InvalidStateError
+not finished InvalidStateError
+micro
+-- bad address
+returned ["committed","finished"] T0
+end of script
+not committed SyntaxError
+not finished SyntaxError
+micro
+-- javascript:
+returned ["committed","finished"] T0
+end of script
+not committed NotSupportedError
+not finished NotSupportedError
+micro
+-- push same
+navigate push NavigationDestination,,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false  T0 true,false
+abort AbortError 
+error AbortError Uncaught ErrorEvent  T0
+returned ["committed","finished"] T0
+end of script
+not committed AbortError
+not finished AbortError
+micro
+-- bad state
+returned ["committed","finished"] T0
+end of script
+not committed DataCloneError
+not finished DataCloneError
+micro
+-- bad history
+! TypeError
+end of script
+micro
+-- no address
+! TypeError
+end of script
+micro
+-- update without
+! TypeError
+end of script
+micro
+-- update
+change null NavigationHistoryEntry,,k1,i2,0,true,[object Object] NavigationHistoryEntry,,k1,i2,0,true,[object Object]  T0 NavigationCurrentEntryChangeEvent
+{"a":1} false null
+end of script
+micro
+-- place
+navigate push NavigationDestination,#a,k"",i"",-1,true,1 can true true user false hash true info i form null dl null ua false src null false  T0 true,false
+change push NavigationHistoryEntry,,k1,i2,0,true,[object Object] NavigationHistoryEntry,#a,k3,i4,1,true,1 #a T0 NavigationCurrentEntryChangeEvent
+popstate null #a
+returned ["committed","finished"] T0
+end of script
+committed NavigationHistoryEntry,#a,k3,i4,1,true,1 T0
+micro
+success #a T0 Event
+finished NavigationHistoryEntry,#a,k3,i4,1,true,1 T0
+hashchange #a
+-- hash
+navigate push NavigationDestination,#b,k"",i"",-1,true,undefined can true true user false hash true info undefined form null dl null ua false src null false #a T0 true,false
+change push NavigationHistoryEntry,#a,k3,i4,1,true,1 NavigationHistoryEntry,#b,k5,i6,2,true,1 #b T0 NavigationCurrentEntryChangeEvent
+popstate null #b
+end of script
+micro
+success #b T0 Event
+hashchange #b
+-- hash replace
+navigate replace NavigationDestination,#c,k"",i"",-1,true,undefined can true true user false hash true info undefined form null dl null ua false src null false #b T0 true,false
+change replace NavigationHistoryEntry,#b,k5,i6,-1,true,1 NavigationHistoryEntry,#c,k5,i7,2,true,1 #c T0 NavigationCurrentEntryChangeEvent
+dispose NavigationHistoryEntry,#b,k5,i6,-1,true,1 Event
+popstate null #c
+end of script
+micro
+success #c T0 Event
+hashchange #c
+-- push
+navigate push NavigationDestination,?p,k"",i"",-1,true,undefined can true true user false hash false info undefined form null dl null ua false src null false #c T0 true,false
+change push NavigationHistoryEntry,#c,k5,i7,2,true,1 NavigationHistoryEntry,?p,k8,i9,3,true,undefined ?p T0 NavigationCurrentEntryChangeEvent
+end of script
+micro
+success ?p T0 Event
+-- replace
+navigate replace NavigationDestination,?r,k"",i"",-1,true,undefined can true true user false hash false info undefined form null dl null ua false src null false ?p T0 true,false
+change replace NavigationHistoryEntry,?p,k8,i9,-1,true,undefined NavigationHistoryEntry,?r,k8,i10,3,true,undefined ?r T0 NavigationCurrentEntryChangeEvent
+dispose NavigationHistoryEntry,?p,k8,i9,-1,true,undefined Event
+end of script
+micro
+success ?r T0 Event
+-- push hash
+navigate push NavigationDestination,?r#ph,k"",i"",-1,true,undefined can true true user false hash false info undefined form null dl null ua false src null false ?r T0 true,false
+change push NavigationHistoryEntry,?r,k8,i10,3,true,undefined NavigationHistoryEntry,?r#ph,k11,i12,4,true,undefined ?r#ph T0 NavigationCurrentEntryChangeEvent
+end of script
+micro
+success ?r#ph T0 Event
+-- back
+returned ["committed","finished"] T0
+end of script
+micro
+navigate traverse NavigationDestination,?r,k8,i10,3,true,undefined can true true user false hash true info 7 form null dl null ua false src null false ?r#ph T0 true,false
+change traverse NavigationHistoryEntry,?r#ph,k11,i12,4,true,undefined NavigationHistoryEntry,?r,k8,i10,3,true,undefined ?r T0 NavigationCurrentEntryChangeEvent
+committed NavigationHistoryEntry,?r,k8,i10,3,true,undefined T0
+success ?r T0 Event
+finished NavigationHistoryEntry,?r,k8,i10,3,true,undefined T0
+popstate 6 ?r
+hashchange ?r
+-- history.back
+end of script
+micro
+navigate traverse NavigationDestination,#c,k5,i7,2,true,1 can true true user false hash false info undefined form null dl null ua false src null false ?r T0 true,false
+change traverse NavigationHistoryEntry,?r,k8,i10,3,true,undefined NavigationHistoryEntry,#c,k5,i7,2,true,1 #c T0 NavigationCurrentEntryChangeEvent
+success #c T0 Event
+popstate null #c
+hashchange #c
+NavigationHistoryEntry,,k1,i2,0,true,[object Object] | NavigationHistoryEntry,#a,k3,i4,1,true,1 | NavigationHistoryEntry,#c,k5,i7,2,true,1 | NavigationHistoryEntry,?r,k8,i10,3,true,undefined | NavigationHistoryEntry,?r#ph,k11,i12,4,true,undefined @2 true,true
+-- forward twice
+returned ["committed","finished"] T0
+returned ["committed","finished"] T0
+end of script
+micro
+navigate traverse NavigationDestination,?r,k8,i10,3,true,undefined can true true user false hash false info undefined form null dl null ua false src null false #c T0 true,false
+change traverse NavigationHistoryEntry,#c,k5,i7,2,true,1 NavigationHistoryEntry,?r,k8,i10,3,true,undefined ?r T0 NavigationCurrentEntryChangeEvent
+committed NavigationHistoryEntry,?r,k8,i10,3,true,undefined T0
+committed NavigationHistoryEntry,?r,k8,i10,3,true,undefined T0
+success ?r T0 Event
+finished NavigationHistoryEntry,?r,k8,i10,3,true,undefined T0
+finished NavigationHistoryEntry,?r,k8,i10,3,true,undefined T0
+popstate 6 ?r
+hashchange ?r
+-- to the current
+returned ["committed","finished"] T0
+end of script
+committed NavigationHistoryEntry,?r,k8,i10,3,true,undefined T0
+finished NavigationHistoryEntry,?r,k8,i10,3,true,undefined T0
+micro
+-- push cuts
+end of script
+micro
+navigate traverse NavigationDestination,#a,k3,i4,1,true,1 can true true user false hash false info undefined form null dl null ua false src null false ?r T0 true,false
+change traverse NavigationHistoryEntry,?r,k8,i10,3,true,undefined NavigationHistoryEntry,#a,k3,i4,1,true,1 #a T0 NavigationCurrentEntryChangeEvent
+success #a T0 Event
+popstate null #a
+hashchange #a
+-- cut
+navigate push NavigationDestination,#cut,k"",i"",-1,true,undefined can true true user false hash false info undefined form null dl null ua false src null false #a T0 true,false
+change push NavigationHistoryEntry,#a,k3,i4,1,true,1 NavigationHistoryEntry,#cut,k13,i14,2,true,undefined #cut T0 NavigationCurrentEntryChangeEvent
+dispose NavigationHistoryEntry,#c,k5,i7,-1,true,1 Event
+dispose NavigationHistoryEntry,?r,k8,i10,-1,true,undefined Event
+dispose NavigationHistoryEntry,?r#ph,k11,i12,-1,true,undefined Event
+end of script
+micro
+success #cut T0 Event
+NavigationHistoryEntry,,k1,i2,0,true,[object Object] | NavigationHistoryEntry,#a,k3,i4,1,true,1 | NavigationHistoryEntry,#cut,k13,i14,2,true,undefined @2 true,false
+-- intercept
+navigate push NavigationDestination,?i1,k"",i"",-1,false,s can true true user false hash false info i form null dl null ua false src null false #cut T0 true,false
+change push NavigationHistoryEntry,#cut,k13,i14,2,true,undefined NavigationHistoryEntry,?i1,k15,i16,3,true,s ?i1 T(push NavigationHistoryEntry,#cut,k13,i14,2,true,undefined) NavigationCurrentEntryChangeEvent
+handler ?i1 T(push NavigationHistoryEntry,#cut,k13,i14,2,true,undefined)
+returned ["committed","finished"] T(push NavigationHistoryEntry,#cut,k13,i14,2,true,undefined)
+end of script
+committed NavigationHistoryEntry,?i1,k15,i16,3,true,s T(push NavigationHistoryEntry,#cut,k13,i14,2,true,undefined)
+micro
+handled
+success ?i1 T(push NavigationHistoryEntry,#cut,k13,i14,2,true,undefined) Event
+finished NavigationHistoryEntry,?i1,k15,i16,3,true,s T0
+-- intercept without
+navigate push NavigationDestination,?i2,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?i1 T0 true,false
+change push NavigationHistoryEntry,?i1,k15,i16,3,true,s NavigationHistoryEntry,?i2,k17,i18,4,true,undefined ?i2 T(push NavigationHistoryEntry,?i1,k15,i16,3,true,s) NavigationCurrentEntryChangeEvent
+returned ["committed","finished"] T(push NavigationHistoryEntry,?i1,k15,i16,3,true,s)
+end of script
+committed NavigationHistoryEntry,?i2,k17,i18,4,true,undefined T(push NavigationHistoryEntry,?i1,k15,i16,3,true,s)
+micro
+success ?i2 T(push NavigationHistoryEntry,?i1,k15,i16,3,true,s) Event
+finished NavigationHistoryEntry,?i2,k17,i18,4,true,undefined T0
+-- intercept href
+navigate push NavigationDestination,?i3,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?i2 T0 true,false
+change push NavigationHistoryEntry,?i2,k17,i18,4,true,undefined NavigationHistoryEntry,?i3,k19,i20,5,true,undefined ?i3 T(push NavigationHistoryEntry,?i2,k17,i18,4,true,undefined) NavigationCurrentEntryChangeEvent
+handler
+end of script
+micro
+success ?i3 T(push NavigationHistoryEntry,?i2,k17,i18,4,true,undefined) Event
+-- two handlers
+navigate replace NavigationDestination,?i4,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?i3 T0 true,false
+change replace NavigationHistoryEntry,?i3,k19,i20,-1,true,undefined NavigationHistoryEntry,?i4,k19,i21,5,true,undefined ?i4 T(replace NavigationHistoryEntry,?i3,k19,i20,-1,true,undefined) NavigationCurrentEntryChangeEvent
+dispose NavigationHistoryEntry,?i3,k19,i20,-1,true,undefined Event
+one
+two
+returned ["committed","finished"] T(replace NavigationHistoryEntry,?i3,k19,i20,-1,true,undefined)
+end of script
+committed NavigationHistoryEntry,?i4,k19,i21,5,true,undefined T(replace NavigationHistoryEntry,?i3,k19,i20,-1,true,undefined)
+micro
+success ?i4 T(replace NavigationHistoryEntry,?i3,k19,i20,-1,true,undefined) Event
+finished NavigationHistoryEntry,?i4,k19,i21,5,true,undefined T0
+-- handler fails
+navigate push NavigationDestination,?i5,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?i4 T0 true,false
+change push NavigationHistoryEntry,?i4,k19,i21,5,true,undefined NavigationHistoryEntry,?i5,k22,i23,6,true,undefined ?i5 T(push NavigationHistoryEntry,?i4,k19,i21,5,true,undefined) NavigationCurrentEntryChangeEvent
+returned ["committed","finished"] T(push NavigationHistoryEntry,?i4,k19,i21,5,true,undefined)
+end of script
+committed NavigationHistoryEntry,?i5,k22,i23,6,true,undefined T(push NavigationHistoryEntry,?i4,k19,i21,5,true,undefined)
+micro
+abort RangeError ?i5
+error RangeError Uncaught ErrorEvent ?i5 T(push NavigationHistoryEntry,?i4,k19,i21,5,true,undefined)
+not finished RangeError
+-- handler throws
+navigate push NavigationDestination,?i6,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?i5 T0 true,false
+change push NavigationHistoryEntry,?i5,k22,i23,6,true,undefined NavigationHistoryEntry,?i6,k24,i25,7,true,undefined ?i6 T(push NavigationHistoryEntry,?i5,k22,i23,6,true,undefined) NavigationCurrentEntryChangeEvent
+returned ["committed","finished"] T(push NavigationHistoryEntry,?i5,k22,i23,6,true,undefined)
+end of script
+committed NavigationHistoryEntry,?i6,k24,i25,7,true,undefined T(push NavigationHistoryEntry,?i5,k22,i23,6,true,undefined)
+micro
+abort RangeError ?i6
+error RangeError Uncaught ErrorEvent ?i6 T(push NavigationHistoryEntry,?i5,k22,i23,6,true,undefined)
+not finished RangeError
+-- prevented
+navigate push NavigationDestination,?i6#no,k"",i"",-1,true,undefined can true true user false hash true info undefined form null dl null ua false src null false ?i6 T0 true,false
+abort AbortError ?i6
+error AbortError Uncaught ErrorEvent ?i6 T0
+returned ["committed","finished"] T0
+end of script
+not committed AbortError
+not finished AbortError
+micro
+-- prevented hash
+navigate push NavigationDestination,?i6#no,k"",i"",-1,true,undefined can true true user false hash true info undefined form null dl null ua false src null false ?i6 T0 true,false
+abort AbortError ?i6
+error AbortError Uncaught ErrorEvent ?i6 T0
+end of script
+micro
+-- prevented push
+navigate push NavigationDestination,?i6#no,k"",i"",-1,true,undefined can true true user false hash false info undefined form null dl null ua false src null false ?i6 T0 true,false
+abort AbortError ?i6
+error AbortError Uncaught ErrorEvent ?i6 T0
+end of script
+micro
+NavigationHistoryEntry,,k1,i2,0,true,[object Object] | NavigationHistoryEntry,#a,k3,i4,1,true,1 | NavigationHistoryEntry,#cut,k13,i14,2,true,undefined | NavigationHistoryEntry,?i1,k15,i16,3,true,s | NavigationHistoryEntry,?i2,k17,i18,4,true,undefined | NavigationHistoryEntry,?i4,k19,i21,5,true,undefined | NavigationHistoryEntry,?i5,k22,i23,6,true,undefined | NavigationHistoryEntry,?i6,k24,i25,7,true,undefined @7 true,false
+-- two at once
+navigate push NavigationDestination,?x1,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?i6 T0 true,false
+change push NavigationHistoryEntry,?i6,k24,i25,7,true,undefined NavigationHistoryEntry,?x1,k26,i27,8,true,undefined ?x1 T(push NavigationHistoryEntry,?i6,k24,i25,7,true,undefined) NavigationCurrentEntryChangeEvent
+returned ["committed","finished"] T(push NavigationHistoryEntry,?i6,k24,i25,7,true,undefined)
+abort AbortError ?x1
+error AbortError Uncaught ErrorEvent ?x1 T(push NavigationHistoryEntry,?i6,k24,i25,7,true,undefined)
+navigate push NavigationDestination,?x2,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?x1 T0 true,false
+change push NavigationHistoryEntry,?x1,k26,i27,8,true,undefined NavigationHistoryEntry,?x2,k28,i29,9,true,undefined ?x2 T(push NavigationHistoryEntry,?x1,k26,i27,8,true,undefined) NavigationCurrentEntryChangeEvent
+returned ["committed","finished"] T(push NavigationHistoryEntry,?x1,k26,i27,8,true,undefined)
+end of script
+committed NavigationHistoryEntry,?x1,k26,i27,8,true,undefined T(push NavigationHistoryEntry,?x1,k26,i27,8,true,undefined)
+not finished AbortError
+committed NavigationHistoryEntry,?x2,k28,i29,9,true,undefined T(push NavigationHistoryEntry,?x1,k26,i27,8,true,undefined)
+micro
+success ?x2 T(push NavigationHistoryEntry,?x1,k26,i27,8,true,undefined) Event
+finished NavigationHistoryEntry,?x2,k28,i29,9,true,undefined T0
+-- interrupted
+navigate push NavigationDestination,?y1,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?x2 T0 true,false
+change push NavigationHistoryEntry,?x2,k28,i29,9,true,undefined NavigationHistoryEntry,?y1,k30,i31,10,true,undefined ?y1 T(push NavigationHistoryEntry,?x2,k28,i29,9,true,undefined) NavigationCurrentEntryChangeEvent
+returned ["committed","finished"] T(push NavigationHistoryEntry,?x2,k28,i29,9,true,undefined)
+end of script
+committed NavigationHistoryEntry,?y1,k30,i31,10,true,undefined T(push NavigationHistoryEntry,?x2,k28,i29,9,true,undefined)
+micro
+abort AbortError ?y1
+error AbortError Uncaught ErrorEvent ?y1 T(push NavigationHistoryEntry,?x2,k28,i29,9,true,undefined)
+navigate push NavigationDestination,?y1#z,k"",i"",-1,true,undefined can true true user false hash true info undefined form null dl null ua false src null false ?y1 T0 true,false
+change push NavigationHistoryEntry,?y1,k30,i31,10,true,undefined NavigationHistoryEntry,?y1#z,k32,i33,11,true,undefined ?y1#z T0 NavigationCurrentEntryChangeEvent
+popstate null ?y1#z
+not finished AbortError
+success ?y1#z T0 Event
+hashchange ?y1#z
+-- stop
+navigate push NavigationDestination,?st,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?y1#z T0 true,false
+change push NavigationHistoryEntry,?y1#z,k32,i33,11,true,undefined NavigationHistoryEntry,?st,k34,i35,12,true,undefined ?st T(push NavigationHistoryEntry,?y1#z,k32,i33,11,true,undefined) NavigationCurrentEntryChangeEvent
+returned ["committed","finished"] T(push NavigationHistoryEntry,?y1#z,k32,i33,11,true,undefined)
+abort AbortError ?st
+error AbortError Uncaught ErrorEvent ?st T(push NavigationHistoryEntry,?y1#z,k32,i33,11,true,undefined)
+end of script
+committed NavigationHistoryEntry,?st,k34,i35,12,true,undefined T0
+not finished AbortError
+micro
+-- traverse taken
+returned ["committed","finished"] T0
+end of script
+micro
+navigate traverse NavigationDestination,?y1#z,k32,i33,11,true,undefined can true true user false hash false info undefined form null dl null ua false src null false ?st T0 true,false
+change traverse NavigationHistoryEntry,?st,k34,i35,12,true,undefined NavigationHistoryEntry,?y1#z,k32,i33,11,true,undefined ?y1#z T(traverse NavigationHistoryEntry,?st,k34,i35,12,true,undefined) NavigationCurrentEntryChangeEvent
+committed NavigationHistoryEntry,?y1#z,k32,i33,11,true,undefined T(traverse NavigationHistoryEntry,?st,k34,i35,12,true,undefined)
+popstate null ?y1#z
+hashchange ?y1#z
+success ?y1#z T(traverse NavigationHistoryEntry,?st,k34,i35,12,true,undefined) Event
+finished NavigationHistoryEntry,?y1#z,k32,i33,11,true,undefined T0
+-- traverse stopped
+returned ["committed","finished"] T0
+end of script
+micro
+navigate traverse NavigationDestination,?y1,k30,i31,10,true,undefined can true true user false hash true info undefined form null dl null ua false src null false ?y1#z T0 true,false
+abort AbortError ?y1#z
+error AbortError Uncaught ErrorEvent ?y1#z T0
+not committed AbortError
+not finished AbortError
+-- history.back stopped
+end of script
+micro
+navigate traverse NavigationDestination,?y1,k30,i31,10,true,undefined can true true user false hash true info undefined form null dl null ua false src null false ?y1#z T0 true,false
+abort AbortError ?y1#z
+error AbortError Uncaught ErrorEvent ?y1#z T0
+-- reload taken
+navigate reload NavigationDestination,?y1#z,k"",i"",-1,false,r can true true user false hash false info 1 form null dl null ua false src null false ?y1#z T0 true,false
+change reload NavigationHistoryEntry,?y1#z,k32,i33,11,true,r NavigationHistoryEntry,?y1#z,k32,i33,11,true,r ?y1#z T(reload NavigationHistoryEntry,?y1#z,k32,i33,11,true,r) NavigationCurrentEntryChangeEvent
+returned ["committed","finished"] T(reload NavigationHistoryEntry,?y1#z,k32,i33,11,true,r)
+end of script
+committed NavigationHistoryEntry,?y1#z,k32,i33,11,true,r T(reload NavigationHistoryEntry,?y1#z,k32,i33,11,true,r)
+micro
+success ?y1#z T(reload NavigationHistoryEntry,?y1#z,k32,i33,11,true,r) Event
+finished NavigationHistoryEntry,?y1#z,k32,i33,11,true,r T0
+-- location.reload taken
+navigate reload NavigationDestination,?y1#z,k"",i"",-1,false,r can true true user false hash false info undefined form null dl null ua false src null false ?y1#z T0 true,false
+change reload NavigationHistoryEntry,?y1#z,k32,i33,11,true,r NavigationHistoryEntry,?y1#z,k32,i33,11,true,r ?y1#z T(reload NavigationHistoryEntry,?y1#z,k32,i33,11,true,r) NavigationCurrentEntryChangeEvent
+end of script
+micro
+success ?y1#z T(reload NavigationHistoryEntry,?y1#z,k32,i33,11,true,r) Event
+-- link
+navigate push NavigationDestination,?link,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src l false ?y1#z T0 true,false
+change push NavigationHistoryEntry,?y1#z,k32,i33,11,true,r NavigationHistoryEntry,?link,k36,i37,12,true,undefined ?link T(push NavigationHistoryEntry,?y1#z,k32,i33,11,true,r) NavigationCurrentEntryChangeEvent
+dispose NavigationHistoryEntry,?st,k34,i35,-1,true,undefined Event
+end of script
+micro
+success ?link T(push NavigationHistoryEntry,?y1#z,k32,i33,11,true,r) Event
+-- link hash
+navigate push NavigationDestination,?link#hash,k"",i"",-1,true,undefined can true true user false hash true info undefined form null dl null ua false src h false ?link T0 true,false
+change push NavigationHistoryEntry,?link,k36,i37,12,true,undefined NavigationHistoryEntry,?link#hash,k38,i39,13,true,undefined ?link#hash T0 NavigationCurrentEntryChangeEvent
+popstate null ?link#hash
+end of script
+micro
+success ?link#hash T0 Event
+hashchange ?link#hash
+-- download
+navigate push NavigationDestination,?dl,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl x.txt ua false src dl false ?link#hash T0 true,false
+abort AbortError ?link#hash
+error AbortError Uncaught ErrorEvent ?link#hash T0
+end of script
+micro
+-- form get
+end of script
+micro
+navigate push NavigationDestination,?a=1&b=2,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src bg false ?link#hash T0 true,false
+change push NavigationHistoryEntry,?link#hash,k38,i39,13,true,undefined NavigationHistoryEntry,?a=1&b=2,k40,i41,14,true,undefined ?a=1&b=2 T(push NavigationHistoryEntry,?link#hash,k38,i39,13,true,undefined) NavigationCurrentEntryChangeEvent
+success ?a=1&b=2 T(push NavigationHistoryEntry,?link#hash,k38,i39,13,true,undefined) Event
+-- form post
+end of script
+micro
+navigate push NavigationDestination,?post,k"",i"",-1,false,undefined can true true user false hash false info undefined form [["a","1"]] dl null ua false src bp false ?a=1&b=2 T0 true,false
+change push NavigationHistoryEntry,?a=1&b=2,k40,i41,14,true,undefined NavigationHistoryEntry,?post,k42,i43,15,true,undefined ?post T(push NavigationHistoryEntry,?a=1&b=2,k40,i41,14,true,undefined) NavigationCurrentEntryChangeEvent
+success ?post T(push NavigationHistoryEntry,?a=1&b=2,k40,i41,14,true,undefined) Event
+-- submit
+end of script
+micro
+navigate push NavigationDestination,?post,k"",i"",-1,false,undefined can true true user false hash false info undefined form [["a","1"]] dl null ua false src fp false ?post T0 true,false
+change push NavigationHistoryEntry,?post,k42,i43,15,true,undefined NavigationHistoryEntry,?post,k44,i45,16,true,undefined ?post T(push NavigationHistoryEntry,?post,k42,i43,15,true,undefined) NavigationCurrentEntryChangeEvent
+success ?post T(push NavigationHistoryEntry,?post,k42,i43,15,true,undefined) Event
+-- other site
+navigate push NavigationDestination,,k"",i"",-1,false,undefined can false true user false hash false info undefined form null dl null ua false src null false ?post T0 true,false
+SecurityError
+abort AbortError ?post
+error AbortError Uncaught ErrorEvent ?post T0
+end of script
+micro
+-- late intercept
+navigate push NavigationDestination,?post#late,k"",i"",-1,true,undefined can true true user false hash true info undefined form null dl null ua false src null false ?post T0 true,false
+change push NavigationHistoryEntry,?post,k44,i45,16,true,undefined NavigationHistoryEntry,?post#late,k46,i47,17,true,undefined ?post#late T0 NavigationCurrentEntryChangeEvent
+popstate null ?post#late
+returned ["committed","finished"] T0
+end of script
+committed NavigationHistoryEntry,?post#late,k46,i47,17,true,undefined T0
+micro
+success ?post#late T0 Event
+finished NavigationHistoryEntry,?post#late,k46,i47,17,true,undefined T0
+hashchange ?post#late
+late InvalidStateError
+scroll InvalidStateError
+-- focus and scroll
+navigate push NavigationDestination,?fs,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?post#late T0 true,false
+change push NavigationHistoryEntry,?post#late,k46,i47,17,true,undefined NavigationHistoryEntry,?fs,k48,i49,18,true,undefined ?fs T(push NavigationHistoryEntry,?post#late,k46,i47,17,true,undefined) NavigationCurrentEntryChangeEvent
+i 500
+returned ["committed","finished"] T(push NavigationHistoryEntry,?post#late,k46,i47,17,true,undefined)
+end of script
+committed NavigationHistoryEntry,?fs,k48,i49,18,true,undefined T(push NavigationHistoryEntry,?post#late,k46,i47,17,true,undefined)
+micro
+success ?fs T(push NavigationHistoryEntry,?post#late,k46,i47,17,true,undefined) Event
+finished NavigationHistoryEntry,?fs,k48,i49,18,true,undefined T0
+BODY 0
+-- manual
+navigate push NavigationDestination,?fm,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?fs T0 true,false
+change push NavigationHistoryEntry,?fs,k48,i49,18,true,undefined NavigationHistoryEntry,?fm,k50,i51,19,true,undefined ?fm T(push NavigationHistoryEntry,?fs,k48,i49,18,true,undefined) NavigationCurrentEntryChangeEvent
+returned ["committed","finished"] T(push NavigationHistoryEntry,?fs,k48,i49,18,true,undefined)
+end of script
+committed NavigationHistoryEntry,?fm,k50,i51,19,true,undefined T(push NavigationHistoryEntry,?fs,k48,i49,18,true,undefined)
+micro
+success ?fm T(push NavigationHistoryEntry,?fs,k48,i49,18,true,undefined) Event
+finished NavigationHistoryEntry,?fm,k50,i51,19,true,undefined T0
+INPUT 500
+-- scroll()
+navigate push NavigationDestination,?fc,k"",i"",-1,false,undefined can true true user false hash false info undefined form null dl null ua false src null false ?fm T0 true,false
+change push NavigationHistoryEntry,?fm,k50,i51,19,true,undefined NavigationHistoryEntry,?fc,k52,i53,20,true,undefined ?fc T(push NavigationHistoryEntry,?fm,k50,i51,19,true,undefined) NavigationCurrentEntryChangeEvent
+0
+InvalidStateError
+returned ["committed","finished"] T(push NavigationHistoryEntry,?fm,k50,i51,19,true,undefined)
+end of script
+committed NavigationHistoryEntry,?fc,k52,i53,20,true,undefined T(push NavigationHistoryEntry,?fm,k50,i51,19,true,undefined)
+micro
+success ?fc T(push NavigationHistoryEntry,?fm,k50,i51,19,true,undefined) Event
+finished NavigationHistoryEntry,?fc,k52,i53,20,true,undefined T0
+-- made
+TypeError Failed to construct 'NavigateEvent': 2 arguments required, but only 1 present.
+TypeError Failed to construct 'NavigateEvent': Failed to read the 'destination' property from 'NavigateEventInit': Required member is undefined.
+TypeError Failed to construct 'NavigationHistoryEntry': Illegal constructor
+TypeError Failed to construct 'Navigation': Illegal constructor
+TypeError Failed to construct 'NavigationDestination': Illegal constructor
+TypeError Failed to construct 'NavigationTransition': Illegal constructor
+TypeError Failed to construct 'NavigationActivation': Illegal constructor
+TypeError Failed to construct 'NavigationCurrentEntryChangeEvent': Failed to read the 'from' property from 'NavigationCurrentEntryChangeEventInit': Required member is undefined.
+q push true false
+end of script
+micro
+Navigation EventTarget 0 ["activation","back","canGoBack","canGoForward","currentEntry","entries","forward","navigate","oncurrententrychange","onnavigate","onnavigateerror","onnavigatesuccess","reload","transition","traverseTo","updateCurrentEntry"]
+NavigationHistoryEntry EventTarget 0 ["getState","id","index","key","ondispose","sameDocument","url"]
+NavigateEvent Event 2 ["canIntercept","destination","downloadRequest","formData","hasUAVisualTransition","hashChange","info","intercept","navigationType","scroll","signal","sourceElement","userInitiated"]
+NavigationDestination Object 0 ["getState","id","index","key","sameDocument","url"]
+NavigationTransition Object 0 ["committed","finished","from","navigationType","to"]
+NavigationActivation Object 0 ["entry","from","navigationType"]
+NavigationCurrentEntryChangeEvent Event 2 ["from","navigationType"]
+ids 53
+end

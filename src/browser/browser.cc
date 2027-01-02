@@ -78,10 +78,12 @@ bool is_javascript_url(std::string_view s) {
     return false;
 }
 
+} // namespace
 std::string document_origin(const Url& u) {
     if (u.scheme == "http" || u.scheme == "https") return u.origin();
     return u.scheme == "file" ? kFileOrigin : "null";
 }
+namespace {
 
 std::string_view bytes_of(const HttpResponse& res) {
     return {reinterpret_cast<const char*>(res.body.data()), res.body.size()};
@@ -1120,10 +1122,22 @@ Page::Navigable Page::choose_navigable(const Node& from, std::string_view target
     return frame_allows(own, "allow-popups") ? Navigable::NewTab : Navigable::Blocked;
 }
 
+bool Page::agreed(const PendingNavigation& nav) {
+    JsEngine::NavigationAsk ask;
+    const std::string url = nav.url.str();
+    ask.url = url;
+    ask.replace = nav.kind == PendingNavigation::Kind::Get && url == _current_url.str();
+    ask.source = nav.source;
+    ask.user = nav.by_user;
+    if (nav.kind == PendingNavigation::Kind::PostForm) ask.form = &nav.entries;
+    return _js.ask_navigation(ask);
+}
+
 void Page::start_navigation(PendingNavigation nav, const Node& from, std::string_view target) {
     const uint32_t client = node_document_id(from);
     Node* frame = nullptr;
-    Navigable to = choose_navigable(from, target, frame);
+    Navigable to = nav.new_tab ? (frame_allows(containing_frame(static_cast<const Document*>(from.owner_doc)), "allow-popups") ? Navigable::NewTab : Navigable::Blocked)
+                               : choose_navigable(from, target, frame);
     // A new tab can only be opened with GET
     if (to == Navigable::NewTab && nav.kind == PendingNavigation::Kind::PostForm)
         to = may_navigate_top(containing_frame(static_cast<const Document*>(from.owner_doc))) ? Navigable::Page : Navigable::Blocked;
@@ -1131,9 +1145,13 @@ void Page::start_navigation(PendingNavigation nav, const Node& from, std::string
     nav.referrer_policy = element_referrer_policy(from, client_referrer_policy(client));
     if (to == Navigable::Frame) return navigate_frame(*frame, nav, client);
     if (nav.url.scheme == "blob") return log_console("blob: addresses can be shown in frames only: " + nav.url.str());
-    if (to == Navigable::Page && nav.kind == PendingNavigation::Kind::Get && nav.fragment && same_document(nav.url)) return go_to_fragment(nav.url, false);
+    if (to == Navigable::Page && nav.kind == PendingNavigation::Kind::Get && nav.fragment && same_document(nav.url)) return go_to_fragment(nav.url, false, nav.source, nav.by_user);
     nav.new_tab = to == Navigable::NewTab;
     if (nav.new_tab) _js.consume_user_activation();
+    const std::string own = document_origin(_current_url);
+    const bool tells = !nav.new_tab && own != "null" && own == document_origin(client_url(client));
+    if (nav.ask) nav.ask = tells; // a form, later
+    else if (tells && nav.source && (!agreed(nav) || !_doc)) return;
     const auto policy = nav.referrer_policy;
     _pending_nav = std::move(nav);
     set_pending_nav_client(client);
@@ -1371,7 +1389,7 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
     }
 
     // HTML 7.4.2.2: to the address that is shown already, without another entry
-    if (push_history && _doc && in_history(_history_idx) && u.str() == _current_url.str()) push_history = false;
+    if (push_history && _doc && in_history(_history_idx) && u.str() == _current_url.str() && !_push_same) push_history = false;
     if (_on_progress) _on_progress(0.08f, false);
     if (_is_cancelled && _is_cancelled()) return false;
 
@@ -1415,18 +1433,25 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
         }
     }
 
+    const bool hides = policy.referrer_policy == ReferrerPolicy::NoReferrer || policy.referrer_policy == ReferrerPolicy::Origin;
+    if (_nav_kind == std::string_view("navigate")) leave_entry(push_history ? "push" : "replace");
     if (push_history) {
         if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
         if (_history_idx + 1 < static_cast<int>(_history.size()))
             _history.erase(_history.begin() + _history_idx + 1, _history.end());
         _history.push_back(final_u);
+        _history.back().hide_url = hides;
         _history_idx = static_cast<int>(_history.size()) - 1;
     } else if (_history_idx >= 0 && static_cast<size_t>(_history_idx) < _history.size()) {
         SessionEntry& entry = _history[static_cast<size_t>(_history_idx)];
         // HTML 7.4.6: an entry that is loaded again keeps what the page stored in it, but for another site
         const bool again = _nav_kind != std::string_view("navigate") && entry.url.origin() == final_u.origin();
         SessionEntry fresh = final_u;
+        fresh.hide_url = again ? entry.hide_url : hides;
+        if (entry.url.origin() == final_u.origin()) fresh.key = entry.key;
         if (again) {
+            fresh.id = entry.id;
+            fresh.navigation_state = std::move(entry.navigation_state);
             fresh.state = std::move(entry.state);
             fresh.manual_scroll = entry.manual_scroll;
             fresh.scroll_y = entry.scroll_y;
@@ -1846,7 +1871,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         }
         _pending_nav.url = _current_url;
         if (delta == 0) _pending_nav.kind = PendingNavigation::Kind::Reload;
-        else _pending_nav.steps.push_back(delta);
+        else _pending_nav.steps.push_back({delta});
     }, [this]() { return std::max(1, static_cast<int>(_history.size())); },
        [this]() { return in_history(_history_idx) ? _history[static_cast<size_t>(_history_idx)].state : std::string(); },
        [this](const bool* set) {
@@ -1855,7 +1880,8 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         if (set) manual = *set;
         return manual;
     }});
-    _js.set_navigate_handler([this](std::string_view url, bool replace, bool reload_flag) {
+    _js.set_navigation_handlers(navigation_handlers());
+    _js.set_navigate_handler([this](std::string_view url, bool replace, bool reload_flag, bool push_same) {
         if (is_leaving(_doc.get())) return;
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
         if (reload_flag) {
@@ -1870,11 +1896,15 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         _pending_nav.kind = PendingNavigation::Kind::Get;
         _pending_nav.url = std::move(target);
         _pending_nav.push_history = !replace;
+        _pending_nav.push_same = push_same;
         set_pending_nav_client(_js.active_document_id());
     });
     _js.set_fullscreen_handler([this](FullscreenAsk what, Node& n, uint32_t id, bool prefixed) { return ask_fullscreen(what, n, id, prefixed); });
     _js.set_busy_nodes_handler([this](std::vector<uint32_t>& ids) { busy_nodes(ids); });
-    _js.set_task_handler([this] { pause_removed_media(); });
+    _js.set_task_handler([this] {
+        pause_removed_media();
+        step_in_document();
+    });
     _js.set_cancel_check([this] { return (_is_cancelled && _is_cancelled()) || (_page_is_left && _page_is_left()); });
     _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) -> std::string {
         if (!n) return {};
@@ -5817,6 +5847,11 @@ void Page::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
         entry.referrer = _referrer;
         if (_nav_kind != std::string_view("navigate") && !entry.manual_scroll) restore_scroll_to(entry.scroll_y);
     }
+    _arrival = std::exchange(_next_arrival, {});
+    if (in_history(_history_idx)) {
+        name_entry(_history[static_cast<size_t>(_history_idx)]);
+        _arrival.entry = _history[static_cast<size_t>(_history_idx)];
+    }
     _doc->on_node_destroyed = [this](Node* n) {
         if (_destroying) return;
         if (_doc && _doc->focused_node == n) _doc->focused_node = nullptr;
@@ -6362,18 +6397,9 @@ bool Page::same_document(const Url& u) const {
     return _doc && _current_url.valid && u.valid && key(_current_url) == key(u);
 }
 
-void Page::go_to_fragment(const Url& u, bool replace) {
+void Page::go_to_fragment(const Url& u, bool replace, Node* source, bool by_user) {
     const Url to = u; // may be an entry of the history
-    if (_js.available()) { // sends hashchange
-        std::string quoted;
-        for (char c : to.str()) {
-            if (c == '\n' || c == '\r' || c == '\t') continue; // no part of a URL
-            if (c == '"' || c == '\\') quoted += '\\';
-            quoted += c;
-        }
-        _js.eval((replace ? "location.replace(\"" : "location.assign(\"") + quoted + "\")");
-        return;
-    }
+    if (_js.go_to_place(to.str(), replace, source, by_user)) return; // sends the events
     _doc->url_hash = to.fragment;
     _doc->mark_dirty();
     document_url_changed(to.str(), replace, true, {});
@@ -6383,23 +6409,19 @@ void Page::document_url_changed(std::string_view url, bool replace, bool fragmen
     Url u = Url::parse(url);
     if (!u.valid || u.origin() != _current_url.origin()) return;
     if (_doc) keep_frame_bases(*_doc);
-    if (_history_idx < 0) {
-        _history.assign(1, _current_url);
-        _history_idx = 0;
-        _history[0].document = ++_last_document;
-        _history[0].referrer = _referrer;
-    }
-    SessionEntry& shown = _history[static_cast<size_t>(_history_idx)];
+    SessionEntry& shown = shown_entry();
     SessionEntry entry = u;
     entry.document = shown.document;
     entry.state = std::move(state);
     entry.manual_scroll = shown.manual_scroll;
     entry.referrer = shown.referrer;
+    if (fragment) entry.navigation_state = shown.navigation_state; // HTML 7.4.2.3.3
     if (!replace) {
         shown.scroll_y = _scroll_y;
         _history.erase(_history.begin() + ++_history_idx, _history.end());
         _history.push_back(std::move(entry));
     } else {
+        entry.key = std::move(shown.key);
         shown = std::move(entry);
     }
     _current_url = std::move(u);
@@ -6466,19 +6488,28 @@ bool Page::leaves_document(int64_t index) const {
 bool Page::has_pending_navigation() const {
     if (_pending_nav.kind != PendingNavigation::Kind::Traverse) return _pending_nav.kind != PendingNavigation::Kind::None;
     int64_t at = _history_idx;
-    for (int step : _pending_nav.steps) {
-        if (!in_history(at + step)) continue;
-        at += step;
+    for (const auto& step : _pending_nav.steps) {
+        if (int64_t to = at; step_target(step, at, to)) at = to;
+        else continue;
         if (leaves_document(at)) return true;
     }
     return false;
 }
 
-void Page::traverse_history(int delta, bool from_page) {
+void Page::traverse_history(int delta, bool from_page, bool asked) {
     const int64_t to = static_cast<int64_t>(_history_idx) + delta;
     if (!in_history(_history_idx) || !in_history(to)) return;
     const bool leaves = leaves_document(to);
-    if (leaves && !may_leave()) return;
+    bool taken = asked;
+    if (!asked && _doc) {
+        name_entry(_history[static_cast<size_t>(to)]);
+        const SessionEntry aim = _history[static_cast<size_t>(to)];
+        const JsEngine::Travel answer = _js.ask_traversal(aim.key, aim.url.str(), !leaves, !from_page);
+        if (answer == JsEngine::Travel::Stop || !in_history(to) || _history[static_cast<size_t>(to)].id != aim.id) return;
+        taken = answer == JsEngine::Travel::Taken;
+        if (leaves && !may_leave()) return _js.traversal_failed(aim.key, "AbortError");
+    }
+    if (leaves) leave_entry("traverse");
     _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
     _history_idx = static_cast<int>(to);
     const SessionEntry entry = _history[static_cast<size_t>(to)];
@@ -6498,7 +6529,7 @@ void Page::traverse_history(int delta, bool from_page) {
     _scroll_to_fragment = false;
     // Its handlers may navigate or load another document
     _js.traverse_history(entry.url.str());
-    if (_history_idx == to && _history[static_cast<size_t>(to)].document == entry.document && !_history[static_cast<size_t>(to)].manual_scroll) {
+    if (!taken && _history_idx == to && _history[static_cast<size_t>(to)].document == entry.document && !_history[static_cast<size_t>(to)].manual_scroll) {
         restore_scroll_to(entry.scroll_y);
     }
 }
@@ -6519,6 +6550,7 @@ void Page::reload(bool from_page) {
         cross_nav_img_clear();
         _nav_kind = "reload";
         if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
+        leave_entry("reload");
         navigate(_current_url.str(), false, from_page ? navigation_policy(_current_url, _referrer_policy) : history_policy(), false);
         _nav_kind = "navigate";
     }
@@ -11280,6 +11312,7 @@ void Page::focus_node(NodeRef target) {
     _picker_type_buf.clear();
 
     _doc->set_focused(target);
+    if (target) ++_focus_changes;
     if (prev && prev->tag == "input") prev->scroll_left = 0.0f; // shows its beginning again
     _dragging_field = nullptr;
     for (const NodeRef& n : {prev, target}) {
@@ -12250,20 +12283,19 @@ void Page::handle_mouse_up(const InputEvent& ev) {
         if (click_target) activate_element(click_target, ev, dx, dy);
     } else if (ev.button == 1 && hit) {
         // Middle-click (button == 1): open link in a new background tab
-        for (Node* cur = hit; cur; cur = cur->parent) {
-            if (cur->is_element() && cur->tag == "a" && cur->has_attr("href")) {
-                Url next = openable(Url::resolve(document_base(*cur), cur->attr("href")), cur->attr("href"));
-                const uint32_t client_id = node_document_id(*cur);
-                const Url& client = client_url(client_id);
-                if (next.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(client, next)) {
-                    _browser.new_tab(next.str(), false, navigation_policy(client, element_referrer_policy(*cur, client_referrer_policy(client_id))));
-                }
+        if (!_js.dispatch_mouse_event(hit, "auxclick", pe) || !_doc || !hit->connected) return;
+        for (Node* cur = hit; cur; cur = cur->event_parent()) {
+            if (cur->is_element() && (cur->tag == "a" || cur->tag == "area") && cur->has_attr("href")) {
+                const Url next = openable(Url::resolve(document_base(*cur), cur->attr("href")), cur->attr("href"));
+                if (next.valid && !is_javascript_url(cur->attr("href"))) open_in_tab(*cur, next);
                 break;
             }
         }
     } else if (ev.button == 2 && static_cast<float>(ev.y) >= chrome_height()) {
         // Right-click (button == 2): fire W3C contextmenu event, then open floating menu unless prevented
         bool allow_menu = true;
+        if (hit) _js.dispatch_mouse_event(hit, "auxclick", pe);
+        if (!_doc) return;
         if (hit) {
             auto pe = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
                                          2, _pointer_buttons, 1, "mouse",
@@ -12359,7 +12391,15 @@ Node* Page::hit_test_page(float dx, float dy) {
     return hit;
 }
 
-void Page::follow_link(NodeRef link, bool by_script) {
+void Page::open_in_tab(const Node& link, const Url& url) {
+    const uint32_t client_id = node_document_id(link);
+    const Url& client = client_url(client_id);
+    if (!is_url_allowed_from(client, url)) return;
+    if (!frame_allows(containing_frame(static_cast<const Document*>(link.owner_doc)), "allow-popups")) return log_console("[security] Blocked new tab of a frame: " + url.str());
+    _browser.new_tab(url.str(), false, navigation_policy(client, element_referrer_policy(link, client_referrer_policy(client_id))));
+}
+
+void Page::follow_link(NodeRef link, bool by_script, ClickActivation::Tab tab) {
     if (!link || !_doc) return;
     const std::string_view raw_href = link->attr("href");
     if (is_javascript_url(raw_href)) {
@@ -12371,6 +12411,8 @@ void Page::follow_link(NodeRef link, bool by_script) {
     nav.kind = PendingNavigation::Kind::Get;
     nav.url = openable(Url::resolve(document_base(*link), raw_href), raw_href);
     nav.fragment = raw_href.find('#') != std::string_view::npos;
+    nav.source = link;
+    nav.by_user = _user_activation;
     if (!nav.url.valid) return;
     if (nav.url.scheme == "blob" && link->has_attr("download")) return log_console("blob: addresses cannot be downloaded yet: " + nav.url.str());
     const Node* frame = containing_frame(link->owner_doc);
@@ -12380,11 +12422,19 @@ void Page::follow_link(NodeRef link, bool by_script) {
             return log_console("[security] Blocked download of a frame: " + nav.url.str());
         const uint32_t client_id = node_document_id(*link);
         const Url& client = client_url(client_id);
-        if (is_url_allowed_from(client, nav.url)) start_download(nav.url, link->attr("download"), navigation_policy(client, element_referrer_policy(*link, client_referrer_policy(client_id))));
+        if (!is_url_allowed_from(client, nav.url)) return;
+        const std::string url = nav.url.str(), name(link->attr("download"));
+        const RequestPolicy policy = navigation_policy(client, element_referrer_policy(*link, client_referrer_policy(client_id)));
+        JsEngine::NavigationAsk ask;
+        ask.url = url, ask.source = link, ask.user = _user_activation, ask.download = &name;
+        if (frame || _js.ask_navigation(ask)) start_download(nav.url, name, policy);
         return;
     }
+    if (tab != ClickActivation::Tab::Same && !_user_activation) return log_console("[security] Blocked new tab of a script: " + nav.url.str());
+    if (tab == ClickActivation::Tab::Behind) return open_in_tab(*link, nav.url);
+    nav.new_tab = tab == ClickActivation::Tab::Front;
     Node* to = nullptr;
-    if (!_user_activation && choose_navigable(*link, navigation_target(*link), to) == Navigable::NewTab)
+    if (!nav.new_tab && !_user_activation && choose_navigable(*link, navigation_target(*link), to) == Navigable::NewTab)
         return log_console("[security] Blocked new tab of a frame: " + nav.url.str());
     start_navigation(std::move(nav), *link, navigation_target(*link));
 }
@@ -12457,7 +12507,7 @@ void Page::end_activation(ClickActivation& act, bool prevented, bool by_script) 
         _js.change_attribute(details, "open", details->has_attr("open") ? nullptr : &open);
         if (_doc) _doc->mark_dirty();
     } else if (cur->tag == "a" || cur->tag == "area") {
-        follow_link(cur, by_script);
+        follow_link(cur, by_script, act.tab);
     }
 }
 
@@ -12472,6 +12522,7 @@ void Page::activate_element(NodeRef hit, const InputEvent& ev, float dx, float d
                                  0, 0, 1, "mouse", ev.ctrl, ev.shift, ev.alt, ev.meta,
                                  std::max(1, _click_detail), nullptr);
     ClickActivation act = begin_activation(hit, true, true);
+    act.tab = ClickActivation::tab_of(ev.ctrl, ev.shift);
     const bool run = _js.dispatch_mouse_event(hit, "click", pe);
     if (!run) end_activation(act, true, false);
     if (has_pending_navigation()) return; // onclick already queued form.submit() / location navigation
@@ -12667,12 +12718,16 @@ void Page::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool de
         nav.kind = PendingNavigation::Kind::PostForm;
         nav.url = std::move(action_url);
         nav.body = encode_form(entries, form_encoding(setting("formenctype", "enctype")), encoding, nav.content_type);
+        nav.entries = std::move(entries);
     } else {
         if (!is_javascript_url(action_attr)) action_url.set_query(encode_form(entries, FormEncoding::Url, encoding, nav.content_type));
         action_url.set_fragment({});
         nav.kind = PendingNavigation::Kind::Get;
         nav.url = std::move(action_url);
     }
+    nav.ask = true;
+    nav.by_user = _user_activation;
+    nav.source = submitter ? submitter : form;
     start_navigation(std::move(nav), *form, submitter && submitter->has_attr("formtarget") ? trim_view(submitter->attr("formtarget"))
                                                                                               : navigation_target(*form));
     if (!defer) flush_pending_navigation();
@@ -12690,13 +12745,16 @@ bool Page::flush_pending_navigation() {
         return true;
     }
     if (nav.kind == PendingNavigation::Kind::Traverse) {
-        for (int step : nav.steps) {
+        for (const auto& step : nav.steps) {
             const uint64_t shown = _last_document;
-            traverse_history(step, true);
+            int64_t to = 0;
+            if (step_target(step, _history_idx, to)) traverse_history(static_cast<int>(to - _history_idx), true, step.asked);
+            else if (!step.key.empty()) _js.traversal_failed(step.key, "InvalidStateError");
             if (_last_document != shown || has_any_pending_navigation()) return _last_document != shown; // its handlers decide
         }
         return false;
     }
+    if (nav.ask && !agreed(nav)) return false;
     if (nav.kind == PendingNavigation::Kind::Get) {
         if (!is_url_allowed_from(client, nav.url)) return true;
         if (nav.new_tab) {
@@ -12705,7 +12763,9 @@ bool Page::flush_pending_navigation() {
         }
         if (!may_leave()) return false;
         if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
+        _push_same = nav.push_same;
         navigate(nav.url.str(), nav.push_history, navigation_policy(client, referrer_policy), false);
+        _push_same = false;
         return true;
     }
     if (nav.kind == PendingNavigation::Kind::PostForm) {
@@ -12737,6 +12797,7 @@ bool Page::flush_pending_navigation() {
             return true;
         }
         Url final_u = res.final_url.valid ? res.final_url : nav.url;
+        leave_entry(nav.push_history ? "push" : "replace");
         if (nav.push_history) {
             if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
             if (_history_idx + 1 < static_cast<int>(_history.size()))

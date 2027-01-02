@@ -73,7 +73,12 @@ struct SessionEntry {
     bool manual_scroll = false; // history.scrollRestoration
     float scroll_y = 0.0f;
     std::string referrer; // as its document shows it
+    std::string key, id;    // Navigation API: of the place in the history and of this entry; made when first needed
+    std::string navigation_state; // NavigationHistoryEntry.getState(), serialized; empty = undefined
+    bool hide_url = false;  // from other documents: it was asked for with a policy that hides it
 };
+
+std::string document_origin(const Url& u); // "null" for one that has none
 
 struct TabState {
     Url url;
@@ -671,11 +676,12 @@ private:
     void paint_autocomplete_popup(std::vector<DrawCmd>& dst) const;
     // Differs from the page's address in the fragment at most
     bool same_document(const Url& u) const;
-    void go_to_fragment(const Url& u, bool replace);
-    void follow_link(NodeRef link, bool by_script);
+    void go_to_fragment(const Url& u, bool replace, Node* source = nullptr, bool by_user = false);
+    void follow_link(NodeRef link, bool by_script, ClickActivation::Tab tab);
+    void open_in_tab(const Node& link, const Url& url); // behind this one
     std::vector<NodeRef> _script_links; // javascript: links that scripts clicked
     void document_url_changed(std::string_view url, bool replace, bool fragment, std::string state);
-    void traverse_history(int delta, bool from_page);
+    void traverse_history(int delta, bool from_page, bool asked = false);
     bool in_history(int64_t index) const { return index >= 0 && index < static_cast<int64_t>(_history.size()); }
     bool leaves_document(int64_t index) const; // the entry belongs to another one
     void scroll_to_fragment();
@@ -1174,6 +1180,18 @@ private:
     std::vector<SessionEntry> _history;
     int _history_idx = -1;
     uint64_t _last_document = 0;
+    struct Arrival { // how the document came, for navigation.activation
+        const char* kind = "push";
+        std::optional<SessionEntry> entry, from;
+    } _arrival, _next_arrival;
+    bool _push_same = false; // the navigation that begins makes an entry for the same address, too
+    uint64_t _focus_changes = 0;
+    void name_entry(SessionEntry& e);
+    SessionEntry& shown_entry(); // begins the history of a page that was not loaded from an address
+    void leave_entry(const char* kind);
+    void step_in_document();
+    JsEngine::NavigationHandlers navigation_handlers();
+    int navigation_entries(std::vector<JsEngine::NavigationEntry>& out);
     float _restore_scroll_y = -1.0f;  // at the next layout that is long enough
     float _restored_scroll_y = 0.0f;  // what it came to so far
     uint64_t _restore_requests = 0;   // _scroll_requests then
@@ -1412,18 +1430,30 @@ private:
     struct PendingNavigation {
         enum class Kind { None, Get, PostForm, Reload, Traverse };
         Kind kind = Kind::None;
-        std::vector<int> steps; // Traverse: one call of a script after the other
+        struct Step {
+            int delta = 0;
+            std::string key = {}; // of the entry to go to, in place of delta
+            bool asked = false;   // the page agreed already
+        };
+        std::vector<Step> steps; // Traverse: one call of a script after the other
         Url url;
         std::string body;
         std::string content_type;
         bool push_history = true;
         bool fragment = false; // the address has a "#", even with nothing after it
+        bool push_same = false; // another entry also for the address that is shown
         bool new_tab = false;
+        bool ask = false;       // the page's Navigation API, before it begins
+        bool by_user = false;
+        NodeRef source;         // the link, or the button or form
+        std::vector<FormEntry> entries; // of a form with POST
         bool in_frame = false; // `client` is the URL of the frame document that navigates, maybe invalid
         Url client;
         std::optional<ReferrerPolicy> referrer_policy; // of that document or its link
     };
     PendingNavigation _pending_nav;
+    bool step_target(const PendingNavigation::Step& step, int64_t at, int64_t& to) const;
+    bool agreed(const PendingNavigation& nav); // by the page's Navigation API
     int _pending_nav_depth = 0;
     const char* _nav_kind = "navigate"; // of the load that begins, as performance names it
 };

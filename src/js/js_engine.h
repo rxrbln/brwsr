@@ -111,6 +111,9 @@ struct DomPointerEvent {
 };
 
 struct ClickActivation {
+    enum class Tab : uint8_t { Same, Behind, Front }; // where a link opens: with Ctrl or Shift in another tab
+    static Tab tab_of(bool ctrl, bool shift) { return shift ? Tab::Front : ctrl ? Tab::Behind : Tab::Same; }
+    Tab tab = Tab::Same;
     NodeRef target; // the element that the click activates
     NodeRef other;  // the control of a label, or the radio button that was on
     bool was_on = false, was_indeterminate = false; // of a checkbox or radio button, before the click
@@ -159,7 +162,7 @@ public:
     using InvalidHandler = std::function<void(Node* control, const std::string& message)>;
     using LeaveHandler = std::function<void(Node& frame)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
-    using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
+    using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload, bool push_same)>; // push_same: another entry also for the same address
     // The page changed its address without a load; `fragment`: it went to a place in the page
     // Returns whether the browser accepts it; nothing changes otherwise
     using UrlHandler = std::function<bool(std::string_view url, bool replace, bool fragment, std::string state)>;
@@ -196,6 +199,36 @@ public:
         std::function<int()> length;
         std::function<std::string()> state;          // of the entry that is shown, serialized; empty = null
         std::function<bool(const bool* set)> manual; // the page restores the scroll position of this entry itself
+    };
+    struct NavigationEntry {
+        std::string key, id, url;
+        bool hidden = false; // its address is not for other documents
+        bool same_document = false;
+    };
+    struct Arrival { // how the page came to be shown
+        const char* kind = "push";
+        NavigationEntry entry;
+        std::optional<NavigationEntry> from; // of the same origin
+    };
+    struct NavigationHandlers {
+        std::function<int(std::vector<NavigationEntry>&)> entries; // those of the same origin around the one that is shown, whose place it returns; -1: none for this document
+        std::function<std::string*(std::string_view id)> state;    // serialized; null: no such entry
+        std::function<Arrival()> arrival;
+        std::function<void(std::string key, bool asked)> travel; // later, not in the call
+        std::function<void(bool restore)> scroll;                // to the position of the entry, or the place in the address
+        std::function<uint64_t(bool reset)> focus;               // sets it back to the start; counts the changes
+        std::function<bool(bool consume)> activation;            // history_activation() of the page
+        std::function<bool()> unloading;
+        std::function<void(Node* frame)> stop; // what was to be loaded next in the page or frame
+    };
+    enum class Travel { Stop, Go, Taken };
+    struct NavigationAsk {
+        std::string_view url;
+        bool replace = false;
+        Node* source = nullptr;
+        bool user = false;
+        const std::string* download = nullptr;
+        const std::vector<FormEntry>* form = nullptr;
     };
     using MediaOpHandler = std::function<std::string(Node* media_node, std::string_view op, std::string_view arg)>;
     using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len, std::string_view mime_type)>;
@@ -340,11 +373,17 @@ public:
     void set_dialog_handlers(DialogHandlers fns);
     bool before_unload(Node* frame); // fires beforeunload in the page or frame; true if it wants the user to be asked
     void set_history_handlers(HistoryHandlers fns);
+    void set_navigation_handlers(NavigationHandlers fns);
     void set_activation_handlers(ActivationHandlers handlers);
     void set_eval_policy(EvalPolicy fn);
     void set_frame_fragment_handler(FrameFragmentHandler fn);
     // The address became that of another entry of this document. Sends popstate and hashchange
     void traverse_history(std::string_view url);
+    bool go_to_place(std::string_view url, bool replace, Node* source, bool user); // in the page; false: no scripts
+    // The page's Navigation API, if a script uses it: false if it stops or takes over
+    bool ask_navigation(const NavigationAsk& ask);
+    Travel ask_traversal(std::string_view key, std::string_view url, bool same_document, bool user);
+    void traversal_failed(std::string_view key, const char* error);
     // Asks for the ids of nodes that the browser still works for: they stay although no script refers to them
     using BusyNodesHandler = std::function<void(std::vector<uint32_t>& ids)>;
     using TaskHandler = std::function<void()>; // before each timer of a page or frame
@@ -411,6 +450,7 @@ public:
     bool was_activated(const Document& doc) const; // ever: HTML "sticky activation"
     bool is_user_active(const Document& doc) const; // in the last seconds
     void consume_user_activation();
+    bool history_activation(const Document& doc, bool consume);
     // Document whose origin about:blank and srcdoc have in this frame
     uint32_t blank_frame_owner(const Node& iframe) const;
     // The iframe element whose document this is, nullptr if a script never saw it

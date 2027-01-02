@@ -1262,6 +1262,94 @@ end)LOG";
     if (got != want) std::printf("  %s\n", got.c_str());
 }
 
+// Entries of the Navigation API over several documents: what each of them sees when it begins, its activation and the states. The answers are those of Chromium
+void test_navigation_documents() {
+    PageServer server(R"HTML(<!doctype html><title>n</title><body><script>
+addEventListener('unload', () => {}); // never kept as it is
+var out = JSON.parse(sessionStorage.out || '[]'); const ids = JSON.parse(sessionStorage.ids || '[]'), step = +(sessionStorage.step || 0);
+const log = (...a) => out.push(step + ' ' + a.map((v) => v === undefined ? 'undefined' : typeof v === 'string' ? v : JSON.stringify(v)).join(' '));
+const no = (s) => { if (s === '') return '""'; if (!ids.includes(s)) ids.push(s); return ids.indexOf(s); };
+const E = (e) => e === null ? 'null' : e === undefined ? 'undefined' : [e.url && e.url.split('/').pop(), 'k' + no(e.key), 'i' + no(e.id), e.index, e.sameDocument, JSON.stringify(e.getState())].join(',');
+const all = () => navigation.entries().map(E).join(' | ') + ' @' + (navigation.currentEntry ? navigation.currentEntry.index : 'none');
+navigation.onnavigate = (e) => log('navigate', e.navigationType, E(e.destination), 'can', e.canIntercept, e.cancelable, 'hash', e.hashChange, 'info', e.info);
+navigation.oncurrententrychange = (e) => log('change', e.navigationType); navigation.onnavigatesuccess = () => log('success'); navigation.onnavigateerror = (e) => log('error', e.error.name);
+addEventListener('pageshow', () => log('pageshow')); addEventListener('popstate', () => log('popstate')); addEventListener('pagehide', () => { log('pagehide', all()); save(); });
+const save = () => { sessionStorage.out = JSON.stringify(out); sessionStorage.ids = JSON.stringify(ids); };
+const next = (f) => { sessionStorage.step = step + 1; f(); save(); };
+{ const a = navigation.activation; log('parsing', all(), a && a.navigationType, a && E(a.from), a && E(a.entry)); }
+onload = () => setTimeout(() => {
+  log('loaded', all(), navigation.activation.entry === navigation.currentEntry, navigation.transition);
+  if (step === 0) { navigation.updateCurrentEntry({ state: 'first' }); next(() => { navigation.navigate('nx.html?1', { state: 's1', info: 'i' }).committed.then(() => log('never'), (e) => log('no', e.name)); }); }
+  if (step === 1) { location.hash = 'h'; setTimeout(() => next(() => { location.href = 'nx.html?2'; }), 60); }
+  if (step === 2) next(() => navigation.back());
+  if (step === 3) next(() => navigation.traverseTo(navigation.entries()[0].key));
+  if (step === 4) next(() => navigation.reload({ state: 'again' }));
+  if (step === 5) next(() => location.reload());
+  if (step === 6) next(() => navigation.navigate('nx.html?6', { history: 'replace', state: { r: 1 } }));
+  if (step === 7) next(() => location.replace('nx.html?7'));
+  if (step === 8) sessionStorage.done = out.join('\n');
+}, 60);
+</script></body>)HTML");
+    Browser b(400, 300, true);
+    CHECK(b.navigate("http://127.0.0.1:" + server.port + "/nx.html"));
+    const auto eval = [&](const char* code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (eval("sessionStorage.done ? 'end' : ''") != "end" && std::chrono::steady_clock::now() < end) { b.tick_frame(true, 0.016f); b.update(); }
+    const std::string got = eval("sessionStorage.done || out.join('\\n')"), want = R"LOG(0 parsing nx.html,k0,i1,0,true, @0 push null nx.html,k0,i1,0,true,
+0 pageshow
+0 loaded nx.html,k0,i1,0,true, @0 true null
+0 change null
+0 navigate push nx.html?1,k"",i"",-1,false,"s1" can true true hash false info i
+0 pagehide nx.html,k0,i1,0,true,"first" @0
+1 parsing nx.html,k0,i1,0,false,"first" | nx.html?1,k2,i3,1,true, @1 push nx.html,k0,i1,0,false,"first" nx.html?1,k2,i3,1,true,
+1 pageshow
+1 loaded nx.html,k0,i1,0,false,"first" | nx.html?1,k2,i3,1,true, @1 true null
+1 navigate push nx.html?1#h,k"",i"",-1,true, can true true hash true info undefined
+1 change push
+1 popstate
+1 success
+1 navigate push nx.html?2,k"",i"",-1,false, can true true hash false info undefined
+1 pagehide nx.html,k0,i1,0,false,"first" | nx.html?1,k2,i3,1,true, | nx.html?1#h,k4,i5,2,true, @2
+2 parsing nx.html,k0,i1,0,false,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,true, @3 push nx.html?1#h,k4,i5,2,false, nx.html?2,k6,i7,3,true,
+2 pageshow
+2 loaded nx.html,k0,i1,0,false,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,true, @3 true null
+2 navigate traverse nx.html?1#h,k4,i5,2,false, can false false hash false info undefined
+2 pagehide nx.html,k0,i1,0,false,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,true, @3
+3 parsing nx.html,k0,i1,0,false,"first" | nx.html?1,k2,i3,1,true, | nx.html?1#h,k4,i5,2,true, | nx.html?2,k6,i7,3,false, @2 traverse nx.html?2,k6,i7,3,false, nx.html?1#h,k4,i5,2,true,
+3 pageshow
+3 loaded nx.html,k0,i1,0,false,"first" | nx.html?1,k2,i3,1,true, | nx.html?1#h,k4,i5,2,true, | nx.html?2,k6,i7,3,false, @2 true null
+3 navigate traverse nx.html,k0,i1,0,false,"first" can false false hash false info undefined
+3 pagehide nx.html,k0,i1,0,false,"first" | nx.html?1,k2,i3,1,true, | nx.html?1#h,k4,i5,2,true, | nx.html?2,k6,i7,3,false, @2
+4 parsing nx.html,k0,i1,0,true,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 traverse nx.html?1#h,k4,i5,2,false, nx.html,k0,i1,0,true,"first"
+4 pageshow
+4 loaded nx.html,k0,i1,0,true,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 true null
+4 navigate reload nx.html,k"",i"",-1,false,"again" can true true hash false info undefined
+4 pagehide nx.html,k0,i1,0,true,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0
+5 parsing nx.html,k0,i1,0,true,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 reload nx.html,k0,i1,0,true,"first" nx.html,k0,i1,0,true,"first"
+5 pageshow
+5 loaded nx.html,k0,i1,0,true,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 true null
+5 navigate reload nx.html,k"",i"",-1,false,"first" can true true hash false info undefined
+5 pagehide nx.html,k0,i1,0,true,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0
+6 parsing nx.html,k0,i1,0,true,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 reload nx.html,k0,i1,0,true,"first" nx.html,k0,i1,0,true,"first"
+6 pageshow
+6 loaded nx.html,k0,i1,0,true,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 true null
+6 navigate replace nx.html?6,k"",i"",-1,false,{"r":1} can true true hash false info undefined
+6 pagehide nx.html,k0,i1,0,true,"first" | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0
+7 parsing nx.html?6,k0,i8,0,true, | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 replace nx.html,k0,i1,-1,false,"first" nx.html?6,k0,i8,0,true,
+7 pageshow
+7 loaded nx.html?6,k0,i8,0,true, | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 true null
+7 navigate replace nx.html?7,k"",i"",-1,false, can true true hash false info undefined
+7 pagehide nx.html?6,k0,i8,0,true, | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0
+8 parsing nx.html?7,k0,i9,0,true, | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 replace nx.html?6,k0,i8,-1,false, nx.html?7,k0,i9,0,true,
+8 pageshow
+8 loaded nx.html?7,k0,i9,0,true, | nx.html?1,k2,i3,1,false, | nx.html?1#h,k4,i5,2,false, | nx.html?2,k6,i7,3,false, @0 true null)LOG";
+    CHECK(got == want);
+    if (got != want) std::printf("  %s\n", got.c_str());
+}
+
 // What an entry of the history keeps, when its document is loaded again too. The answers are those of Chromium
 void test_history_entries() {
     PageServer server(R"HTML(<!doctype html><body style="height:5000px"><script>
@@ -2666,6 +2754,7 @@ void run_life_tests() {
 #ifndef BRWSR_KRNL
     test_history_entries();
     test_place_events();
+    test_navigation_documents();
 #endif
     test_script_clicks_follow_links();
     test_refused_address_changes();

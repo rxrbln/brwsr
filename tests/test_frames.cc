@@ -626,7 +626,7 @@ void test_idb_files() {
         }
         IdbPage p;
         bool held = false, free = false;
-        p.js.set_navigate_handler([&](std::string_view, bool, bool) {
+        p.js.set_navigate_handler([&](std::string_view, bool, bool, bool) {
             held = locked();
             p.js.detach();
             free = !locked();

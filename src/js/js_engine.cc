@@ -401,6 +401,7 @@ struct DomBridge {
     JsEngine::FrameFragmentHandler* frame_fragment_handler = nullptr;
     bool placing_frame = false; // the browser sets the address of a frame
     JsEngine::HistoryHandlers* history = nullptr;
+    JsEngine::NavigationHandlers* navigation = nullptr;
     JsEngine::DialogHandlers* dialogs = nullptr;
     JsEngine::ScrollHandlers* scrolling = nullptr;
     JsEngine::AnimationHandlers* animations = nullptr;
@@ -644,6 +645,7 @@ struct EngineState {
     std::function<void(DomBridge& maker, uint32_t port)> end_worker;
     std::unordered_map<uint32_t, uint32_t> window_of;  // by the root node id of the document
     std::unordered_map<uint32_t, double> activated;    // when the user last acted in it, by running_document_id()
+    std::pair<uint32_t, double> history_action{};      // of those, the one that was used up by stopping a traversal
 
     DomBridge* bridge_of(uint32_t document) const {
         const auto r = runtimes.of(document);
@@ -5386,7 +5388,11 @@ JSVal event_target_dispatch(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
             act = br->activation->begin(n, isTruthy(r->getObjProp(ev, br->pid_ev_bubbles)), isTruthy(r->getObjProp(ev, br->pid_ev_composed)));
     }
     const JSVal unprevented = dispatch_js_event(r, *id, a, argc);
-    if (act.target && !br->detached) br->activation->end(act, !isTruthy(unprevented));
+    if (act.target && !br->detached) {
+        JSObject* ev = asPtr<JSObject>(a[0]);
+        act.tab = ClickActivation::tab_of(isTruthy(r->getObjProp(ev, br->pid_ev_ctrlKey)), isTruthy(r->getObjProp(ev, br->pid_ev_shiftKey)));
+        br->activation->end(act, !isTruthy(unprevented));
+    }
     return unprevented;
 }
 
@@ -9769,16 +9775,26 @@ R"JS(
     fire(_own('PopStateEvent', 'popstate', { state }));
     if (oldURL !== newURL) _sys.setTimeout(() => fire(_own('HashChangeEvent', 'hashchange', { oldURL, newURL })), 0);
   }
-  function _navTo(target, replace) {
-    const prev = _loc;
+  let _nav = null; // of navigation.js.h, once a script uses it: before() and moved() go around each navigation
+  _H.__brwsr_use_navigation = (nav) => { _nav = nav; };
+  function _toPlace(next, kind, how) {
+    if (_nav && !_nav.before(kind, next.href, true, how)) return;
+    const was = _loc.href;
+    if (!_changeUrl(next, null, kind === 'replace', true)) return;
+    if (_nav) _nav.moved(kind);
+    _atPlace(_fireWindow, null, was, next.href);
+  }
+  function _navTo(target, replace, how) { // how: what the caller knows of it, for _nav
+    const prev = _loc, push = !!how && how.push;
     const next = parseUrlParts(String(target), (G.document && G.document.baseURI) || prev.href);
-    const sameDoc = next.href.includes('#') && prev.href.split('#')[0] === next.href.split('#')[0]; // without a place it is loaded (HTML 7.4.2.2)
-    if (sameDoc) {
-      if (_changeUrl(next, null, !!replace || prev.href === next.href, true)) _atPlace(_fireWindow, null, prev.href, next.href);
-      return;
-    }
-    if (next.protocol === 'javascript:') return;
-    if (typeof _H.__brwsr_navigate === 'function') _H.__brwsr_navigate(next.href, !!replace, false);
+    const kind = replace || (prev.href === next.href && !push) ? 'replace' : 'push';
+    if (next.href.includes('#') && prev.href.split('#')[0] === next.href.split('#')[0]) return _toPlace(next, kind, how); // without a place it is loaded (HTML 7.4.2.2)
+    if (next.protocol === 'javascript:' || (_nav && !_nav.before(kind, next.href, false, how))) return;
+    if (typeof _H.__brwsr_navigate === 'function') _H.__brwsr_navigate(next.href, kind === 'replace', false, push);
+  }
+  function _reloadPage(how) {
+    if (_nav && !_nav.before('reload', _loc.href, false, how)) return;
+    if (typeof _H.__brwsr_navigate === 'function') _H.__brwsr_navigate(_loc.href, true, true);
   }
   const locationObj = {
     get href() { return _loc.href; },
@@ -9797,15 +9813,14 @@ R"JS(
     },
     get hash() { return _loc.hash; },
     set hash(v) {
-      const prev = _loc.href;
-      const next = parseUrlParts(_urlWith(prev, 'hash', String(v) || '#'));
-      if (next.hash !== _loc.hash && _changeUrl(next, null, false, true)) _atPlace(_fireWindow, null, prev, next.href); // the same place: no scrolling
+      const next = parseUrlParts(_urlWith(_loc.href, 'hash', String(v) || '#'));
+      if (next.hash !== _loc.hash) _toPlace(next, 'push'); // the same place: no scrolling
     },
     get origin() { return _loc.origin; },
     get ancestorOrigins() { return _ancestorOrigins(_loc); },
     assign(u) { _navTo(u, false); },
     replace(u) { _navTo(u, true); },
-    reload() { if (typeof _H.__brwsr_navigate === 'function') _H.__brwsr_navigate(_loc.href, true, true); },
+    reload() { _reloadPage(); },
     toString() { return _loc.href; }
   };
   // HTML 7.2.4: the origins of the documents around this one, from the inside; always the same object
@@ -9871,23 +9886,25 @@ R"JS(
 
   let _histState; // undefined: still in the entry of the browser
   const _shownState = () => _histState === undefined ? (_histState = _H.__brwsr_history_state()) : _histState;
-  function _histGo(delta) {
-    if (typeof _H.__brwsr_history_go === 'function') _H.__brwsr_history_go(Math.trunc(+delta) || 0);
+  function _histGo(delta, reload) {
+    delta = Math.trunc(+delta) || 0;
+    if (!delta) reload();
+    else if (typeof _H.__brwsr_history_go === 'function') _H.__brwsr_history_go(delta);
   }
   Object.defineProperties(History.prototype, Object.getOwnPropertyDescriptors({
     get length() { return this._ops.length(); },
     get scrollRestoration() { return this._ops.scroll() ? 'manual' : 'auto'; },
     set scrollRestoration(v) { v = `${v}`; if (v === 'auto' || v === 'manual') this._ops.scroll(v === 'manual'); },
     get state() { return this._ops.state(); },
-    go(delta) { void this._ops.state; _histGo(delta); },
+    go(delta) { void this._ops.state; _histGo(delta, this._ops.reload); },
     back() { void this._ops.state; _histGo(-1); },
     forward() { void this._ops.state; _histGo(1); },
     pushState(state, unused, url) { this._ops.push.call(this, state, unused, url); },
     replaceState(state, unused, url) { this._ops.replace.call(this, state, unused, url); }
   }));
-  function _makeHistory(length, state, push, replace, scroll) {
+  function _makeHistory(length, state, push, replace, scroll, reload) {
     const h = Object.create(History.prototype);
-    h._ops = { length, state, push, replace, scroll };
+    h._ops = { length, state, push, replace, scroll, reload };
     return h;
   }
   // The browser decides: without its consent nothing changes here
@@ -9897,12 +9914,19 @@ R"JS(
     _histState = state;
     return true;
   }
-  // The browser went to an entry of this document
+  // The browser went to an entry of this document, and then, when the promises of the first step have run
+  let _travelled = null;
   _H.__brwsr_traverse = function(href) {
     const prev = _loc;
     _loc = parseUrlParts(href);
     _histState = undefined;
-    _atPlace(_fireWindow, _shownState(), prev.hash === _loc.hash ? href : prev.href, href);
+    _travelled = [_shownState(), prev.hash === _loc.hash ? href : prev.href, href];
+    if (_nav) _nav.moved('traverse');
+  };
+  _H.__brwsr_traversed = function() {
+    const step = _travelled;
+    _travelled = null;
+    if (step) _atPlace(_fireWindow, ...step);
   };
   // HTML "can have its URL rewritten": the address that a history entry gives to a document at `now`
   function _rewritten(url, base, now) {
@@ -9914,16 +9938,29 @@ R"JS(
   }
   function _setState(state, url, replace) {
     state = state === undefined ? null : G.structuredClone(state);
-    const next = _rewritten(url, (G.document && G.document.baseURI) || _loc.href, _loc);
+    const next = _rewritten(url, (G.document && G.document.baseURI) || _loc.href, _loc), kind = replace ? 'replace' : 'push';
+    if (_nav && !_nav.before(kind, next.href, true, { pushed: true, classic: state })) return;
     if (!_changeUrl(next, state, replace, false))
       throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
+    if (_nav) _nav.moved(kind);
   }
+  _H.__brwsr_location = {
+    go: _navTo, reload: _reloadPage, href: () => _loc.href,
+    change: (href, state, replace) => _changeUrl(parseUrlParts(href), state, replace, false),
+    rewritable(href) { try { _rewritten(href, href, _loc); return true; } catch (_) { return false; } }
+  };
+  _H.__brwsr_go_to = (url, replace, source, user) => _navTo(url, replace, { source, user });
+  G.stop = function stop() {
+    if (_nav) _nav.stop();
+    if (typeof _H.__brwsr_stop === 'function') _H.__brwsr_stop();
+  };
   G.history = _makeHistory(
     () => _H.__brwsr_history_length(),
     _shownState,
     function pushState(state, _unused, url) { _setState(state, url, false); },
     function replaceState(state, _unused, url) { _setState(state, url, true); },
-    (manual) => _H.__brwsr_history_manual(manual)
+    (manual) => _H.__brwsr_history_manual(manual),
+    () => _reloadPage()
   );
 
   // --- navigator ---
@@ -10380,6 +10417,7 @@ R"JS(
       if (!replace && next.href !== prev.href && !_H.__brwsr_first_blank(iframe)) iHistLen++;
       if (_H.__brwsr_frame_fragment(iframe, next.hash)) _atPlace((e) => _H.__brwsr_window_send.call(iwinProxy, e), null, prev.href, next.href);
     });
+    const iReload = _forAny(() => { if (iloc.protocol !== 'about:') _windowNavigate(_windowNumber(iframe), iloc.href, true, true); });
     const makeLocation = _forAny(() => Object.create(Location.prototype, Object.getOwnPropertyDescriptors({
       get href() { return iloc.href; },
       set href(v) { iGo(v); },
@@ -10400,7 +10438,7 @@ R"JS(
       get ancestorOrigins() { return _ancestorOrigins(iloc, iframe); },
       assign(u) { iGo(u); },
       replace(u) { iGo(u, true); },
-      reload() { if (iloc.protocol !== 'about:') _windowNavigate(_windowNumber(iframe), iloc.href, true, true); },
+      reload() { iReload(); },
       toString() { return iloc.href; }
     })));
     let iHistLen = 1, iHistState = null, iManual = false;
@@ -10409,7 +10447,8 @@ R"JS(
       () => iHistState,
       _forAny((st, _u, url) => { _inWindow(own, () => iSetState(st, url)); if (!_H.__brwsr_first_blank(iframe)) iHistLen++; }),
       _forAny((st, _u, url) => _inWindow(own, () => iSetState(st, url))),
-      (manual) => manual === undefined ? iManual : (iManual = manual)
+      (manual) => manual === undefined ? iManual : (iManual = manual),
+      () => iReload()
     ));
     const iSetState = _forAny((st, url) => {
       st = st === undefined ? null : G.structuredClone(st);
@@ -10535,6 +10574,7 @@ R"JS(
         scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
         scrollTo(x, y) { _H.__brwsr_scroll_call(own.document, arguments, false); },
         scrollBy(x, y) { _H.__brwsr_scroll_call(own.document, arguments, true); },
+        stop() { if (_H.__brwsr_stop) _H.__brwsr_stop(iframe); },
         scroll(x, y) { _H.__brwsr_scroll_call(own.document, arguments, false); },
         focus() {}, blur() {}, close() {},
         addEventListener(type, fn, opts) {
@@ -14337,6 +14377,8 @@ R"JS(    // --- Picture-in-Picture API on Document ---
     regLazyOwn(10, ['URLPattern']);
     if (_secure && !_H.__brwsr_worker_port) regLazyOwn(11, ['CookieStore', 'CookieChangeEvent', 'cookieStore']);
     regLazyOwn(12, ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedTypePolicy', 'TrustedTypePolicyFactory', 'trustedTypes']);
+    if (_H.__brwsr_nav_entries) regLazy(13, ['Navigation', 'NavigationHistoryEntry', 'NavigateEvent', 'NavigationCurrentEntryChangeEvent', 'NavigationDestination', 'NavigationTransition',
+      'NavigationActivation', 'NavigationPrecommitController', 'navigation']);
     regLazy(5, ['ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamBYOBReader', 'ReadableStreamDefaultController', 'ReadableByteStreamController', 'ReadableStreamBYOBRequest',
       'WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
   }
@@ -17982,6 +18024,10 @@ constexpr const char* kLazyCookieStore =
 #include "cookie_store.js.h"
 ;
 
+constexpr const char* kLazyNavigation =
+#include "navigation.js.h"
+;
+
 constexpr const char* kLazyTrustedTypes =
 #include "trusted_types.js.h"
 ;
@@ -18888,7 +18934,7 @@ struct CachedPreludeAst {
     const Ast* prog = nullptr;
 };
 
-constexpr int kLazyParts = 13;
+constexpr int kLazyParts = 14;
 
 const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
     static constexpr const char* kSources[kLazyParts + 1] = { // the core prelude, then the lazy parts from 0 on
@@ -18906,6 +18952,7 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
         kLazyUrlPattern,
         kLazyCookieStore,
         kLazyTrustedTypes,
+        kLazyNavigation,
     };
     constexpr int kNumSlots = kLazyParts + 1;
 #ifndef BRWSR_KRNL
@@ -21210,6 +21257,7 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 #include "worker_scope.h"
 #include "navigator.h"
 #include "dialogs.h"
+#include "navigation.h"
 
 #include "modules.h"
 
@@ -22363,7 +22411,7 @@ void init_dom_bindings(DomBridge* b) {
         std::string url = (argc > 0 && a[0] != JS_UNDEF && a[0] != JS_NULL) ? r->toString(a[0]) : std::string();
         bool replace = (argc > 1) ? isTruthy(a[1]) : false;
         bool reload = (argc > 2) ? isTruthy(a[2]) : false;
-        navigate_window(br, br->window, url, replace, reload);
+        navigate_window(br, br->window, url, replace, reload, argc > 3 && isTruthy(a[3]));
         return JS_UNDEF;
     }, "__brwsr_navigate"));
 
@@ -25808,6 +25856,7 @@ void init_dom_bindings(DomBridge* b) {
     init_worker_hooks(b);
     init_navigator(b);
     init_dialogs(b);
+    init_navigation(b);
 
 #ifndef RIVR_JS_WASM
     // --- Fallback WebAssembly 1.0 interpreter hooks (superseded by rivr Wasm 2.0 JIT when RIVR_JS_WASM is enabled) ---
@@ -26482,6 +26531,7 @@ struct JsEngine::Impl {
     JsEngine::EvalPolicy eval_policy;
     JsEngine::FrameFragmentHandler frame_fragment_handler;
     JsEngine::HistoryHandlers history;
+    JsEngine::NavigationHandlers navigation;
     JsEngine::DialogHandlers dialogs;
     JsEngine::ScrollHandlers scrolling;
     JsEngine::AnimationHandlers animations;
@@ -26827,6 +26877,17 @@ bool JsEngine::is_user_active(const Document& doc) const {
     return it != e.activated.end() && vmNowMs() - it->second < kTransientActivationMs;
 }
 
+// HTML "history-action activation": the user acted since the last time that a page used it to hold the user back
+bool JsEngine::history_activation(const Document& doc, bool consume) {
+    EngineState& e = _impl->state;
+    const uint32_t id = e.page && doc.root ? shown_document_id(e, doc) : 0;
+    const auto it = e.activated.find(id);
+    if (it == e.activated.end()) return false;
+    const bool fresh = e.history_action != std::pair(id, it->second);
+    if (consume) e.history_action = {id, it->second};
+    return fresh;
+}
+
 void JsEngine::consume_user_activation() {
     for (auto& [document, when] : _impl->state.activated) when = -std::numeric_limits<double>::infinity();
 }
@@ -26929,6 +26990,7 @@ void JsEngine::set_dialog_handlers(DialogHandlers fns) { _impl->dialogs = std::m
 void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
 }
+void JsEngine::set_navigation_handlers(NavigationHandlers fns) { _impl->navigation = std::move(fns); }
 
 void JsEngine::set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url, WindowTargetHandler target) {
     _impl->frame_navigate_handler = std::move(navigate);
@@ -27238,6 +27300,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.eval_policy = &eval_policy;
     st->bridge.frame_fragment_handler = &frame_fragment_handler;
     st->bridge.history = &history;
+    st->bridge.navigation = &navigation;
     st->bridge.dialogs = &dialogs;
     st->bridge.scrolling = &scrolling;
     st->bridge.animations = &animations;
@@ -27678,7 +27741,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
             roots[3] = fromPtr(TAG_STR, rt.newString(new_url));
             if (!new_url.empty()) br.url = std::string(new_url);
             rt.call(roots[0], rt.globalThisVal, &roots[1], 3);
-            rt.drainMicrotasks();
+            if (rt.callDepth == 0) rt.drainMicrotasks();
             rt.gcTop = gf.prev;
             return true;
         });
@@ -27730,7 +27793,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
                 }
                 rt.call(disp, roots[1], &roots[2], 1);
             }
-            rt.drainMicrotasks();
+            if (rt.callDepth == 0) rt.drainMicrotasks();
         }
         rt.errTop = ef.prev;
         rt.gcTop = gf.prev;
@@ -28205,7 +28268,7 @@ void JsEngine::settle_play(Node* media, std::string_view error) {
         rt.gcTop = &gf;
         roots[2] = fromPtr(TAG_STR, rt.newString(error));
         rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
-        rt.drainMicrotasks();
+        if (rt.callDepth == 0) rt.drainMicrotasks();
         rt.gcTop = gf.prev;
         return true;
     });
@@ -28220,7 +28283,7 @@ template <typename State> static void image_call(const std::shared_ptr<State> st
         rt.gcTop = &gf;
         if (text) roots[2] = fromPtr(TAG_STR, rt.newString(*text));
         rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
-        rt.drainMicrotasks();
+        if (rt.callDepth == 0) rt.drainMicrotasks();
         rt.gcTop = gf.prev;
         return true;
     });
@@ -28325,17 +28388,73 @@ Node* JsEngine::current_script() const { return _impl->state.current_script; }
 
 void JsEngine::set_current_script(Node* script) { _impl->state.current_script = script; }
 
+// The entries come first; microtasks run before popstate
 void JsEngine::traverse_history(std::string_view url) {
     host_call(_impl->runtimes.page(), true, [&](DomBridge& br, JSRuntime& rt) {
         br.url = std::string(url);
-        JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_traverse"), JS_UNDEF};
-        if (!isTag(roots[0], TAG_FUNC)) return true;
-        GcFrame gf{rt.gcTop, roots, 2};
-        rt.gcTop = &gf;
-        roots[1] = fromPtr(TAG_STR, rt.newString(url));
-        rt.call(roots[0], rt.globalThisVal, &roots[1], 1);
-        rt.drainMicrotasks();
-        rt.gcTop = gf.prev;
+        for (const char* step : {"__brwsr_traverse", "__brwsr_traversed"}) {
+            call_page_hook(br, rt, step, [&](JSVal* args) { args[0] = fromPtr(TAG_STR, rt.newString(url)); return 1u; });
+            rt.drainMicrotasks();
+        }
+        return true;
+    });
+}
+
+bool JsEngine::go_to_place(std::string_view url, bool replace, Node* source, bool user) {
+    return host_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
+        call_page_hook(br, rt, "__brwsr_go_to", [&](JSVal* args) {
+            args[0] = fromPtr(TAG_STR, rt.newString(url));
+            args[1] = replace ? JS_TRUE : JS_FALSE;
+            args[2] = source_element(br, rt, source);
+            args[3] = user ? JS_TRUE : JS_FALSE;
+            return 4u;
+        });
+        if (rt.callDepth == 0) rt.drainMicrotasks();
+        return true;
+    });
+}
+
+bool JsEngine::ask_navigation(const NavigationAsk& ask) {
+    return host_call(_impl->runtimes.page(), true, [&](DomBridge& br, JSRuntime& rt) {
+        const JSVal goes = call_page_hook(br, rt, "__brwsr_navigation_asks", [&](JSVal* args) {
+            args[0] = fromPtr(TAG_STR, rt.newString(ask.url));
+            args[1] = ask.replace ? JS_TRUE : JS_FALSE;
+            args[2] = source_element(br, rt, ask.source);
+            args[3] = ask.user ? JS_TRUE : JS_FALSE;
+            args[4] = ask.download ? fromPtr(TAG_STR, rt.newString(*ask.download)) : JS_NULL;
+            args[5] = ask.form ? entries_of_form(rt, *ask.form) : JS_NULL;
+            return 6u;
+        });
+        if (rt.callDepth == 0) rt.drainMicrotasks(); // else the script that clicks goes on first
+        return goes != JS_FALSE;
+    });
+}
+
+JsEngine::Travel JsEngine::ask_traversal(std::string_view key, std::string_view url, bool same_document, bool user) {
+    Travel answer = Travel::Go;
+    host_call(_impl->runtimes.page(), true, [&](DomBridge& br, JSRuntime& rt) {
+        const JSVal v = call_page_hook(br, rt, "__brwsr_navigation_travels", [&](JSVal* args) {
+            args[0] = fromPtr(TAG_STR, rt.newString(key));
+            args[1] = fromPtr(TAG_STR, rt.newString(url));
+            args[2] = same_document ? JS_TRUE : JS_FALSE;
+            args[3] = user ? JS_TRUE : JS_FALSE;
+            return 4u;
+        });
+        if (v != JS_UNDEF) answer = static_cast<Travel>(static_cast<int>(toNumber(v)));
+        if (answer != Travel::Taken) rt.drainMicrotasks(); // else after the entries have changed
+        return true;
+    });
+    return answer;
+}
+
+void JsEngine::traversal_failed(std::string_view key, const char* error) {
+    host_call(_impl->runtimes.page(), true, [&](DomBridge& br, JSRuntime& rt) {
+        call_page_hook(br, rt, "__brwsr_navigation_failed", [&](JSVal* args) {
+            args[0] = fromPtr(TAG_STR, rt.newString(key));
+            args[1] = fromPtr(TAG_STR, rt.newString(error));
+            return 2u;
+        });
+        if (rt.callDepth == 0) rt.drainMicrotasks();
         return true;
     });
 }
@@ -29565,6 +29684,12 @@ void JsEngine::set_url_handler(UrlHandler) {}
 void JsEngine::set_dialog_handlers(DialogHandlers) {}
 bool JsEngine::before_unload(Node*) { return false; }
 void JsEngine::set_history_handlers(HistoryHandlers) {}
+void JsEngine::set_navigation_handlers(NavigationHandlers) {}
+bool JsEngine::history_activation(const Document&, bool) { return false; }
+bool JsEngine::go_to_place(std::string_view, bool, Node*, bool) { return false; }
+bool JsEngine::ask_navigation(const NavigationAsk&) { return true; }
+JsEngine::Travel JsEngine::ask_traversal(std::string_view, std::string_view, bool, bool) { return Travel::Go; }
+void JsEngine::traversal_failed(std::string_view, const char*) {}
 void JsEngine::set_scroll_handlers(ScrollHandlers) {}
 void JsEngine::set_animation_handlers(AnimationHandlers) {}
 void JsEngine::set_font_handler(FontHandler) {}
