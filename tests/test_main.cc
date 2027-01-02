@@ -10217,8 +10217,8 @@ void test_phase2_js_hooks_streams_webgl2_apis() {
               const enc = new TextEncoder().encode('hello statsig gzip stream payload!');
               const wp = writer.write(enc);
               const cp = writer.close();
+              const compBuf = await new Response(cs.readable).arrayBuffer(); // without a reader the writer waits
               await Promise.all([wp, cp]);
-              const compBuf = await new Response(cs.readable).arrayBuffer();
               const compU8 = new Uint8Array(compBuf);
               const gzipMagic = (compU8[0] === 0x1F && compU8[1] === 0x8B);
 
@@ -10227,8 +10227,8 @@ void test_phase2_js_hooks_streams_webgl2_apis() {
               const dw = ds.writable.getWriter();
               const dwp = dw.write(compU8);
               const dcp = dw.close();
-              await Promise.all([dwp, dcp]);
               const outText = await new Response(ds.readable).text();
+              await Promise.all([dwp, dcp]);
 
               // Pattern B: pipeThrough(new CompressionStream('gzip')) -> pipeThrough(new DecompressionStream('gzip'))
               const piped = new Blob(['pipeThrough works!']).stream()

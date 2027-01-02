@@ -202,10 +202,10 @@ R"JS(
       .then((text) => {
         if (number !== e.load) return;
         const list = parseFile(text);
-        if (!list) return ends(3, 'error');
+        if (!list) throw new TypeError('No WebVTT');
         for (const c of list) e.track.addCue(c);
         task(() => ends(2, 'load'));
-      }).catch(() => ends(3, 'error'));
+      }).catch(() => task(() => ends(3, 'error')));
   };
   // The <track> children come first in the list, in their order, then those of addTextTrack()
   const sync = (media) => {

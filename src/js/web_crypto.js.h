@@ -359,9 +359,12 @@ R"JS(
     });
   };
   // `a` as _normalize() gives it
-  const _pairKey = async (a, type, raw, point, extractable, usages) => {
+  const _checkPairUsages = (a, type, usages) => {
     const may = _pairUsages[a.name][type === 'private' ? 1 : 0];
     if (!usages.every((u) => may.includes(u))) throw _cryptoError('Cannot create a key using the specified key usages.', 'SyntaxError');
+  };
+  const _pairKey = async (a, type, raw, point, extractable, usages) => {
+    _checkPairUsages(a, type, usages);
     if (type === 'private' && !usages.length) throw _cryptoError('Usages cannot be empty when creating a key.', 'SyntaxError');
     const algorithm = { name: a.name };
     if (a.namedCurve) algorithm.namedCurve = a.namedCurve;
@@ -426,6 +429,7 @@ R"JS(
       if (rsa) throw _cryptoError('Unsupported import key format for algorithm', 'NotSupportedError');
       return _pointKey(a, data, extractable, usages);
     }
+    _checkPairUsages(a, format === 'pkcs8' ? 'private' : 'public', usages); // before the data
     const all = _derReader(data), r = _derReader(all.next(0x30)), id = _derReader(_keyId(a)).next(0x30);
     all.end();
     if (format === 'spki') {

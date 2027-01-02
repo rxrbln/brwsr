@@ -2789,8 +2789,8 @@ const steps = async () => {
   a.addCue(q); a.addCue(q2); a.addCue(new VTTCue(0, 2, 'y')); say([...a.cues].map((c) => c.text), q.track === a, err(() => a.removeCue(new VTTCue(0, 1, '')))); a.removeCue(a.cues[0]); q2.id = 'k'; say(a.cues.getCueById('k') === q2, a.cues.getCueById(''), a.cues.length); a.removeCue(q2); say(q2.track);
   q.onenter = () => say('enter', v.currentTime >= 0.05, a.activeCues.length); q.onexit = () => say('exit', a.activeCues.length); a.oncuechange = (e) => say('cuechange', a.activeCues.length, e.constructor.name);
   const el = document.createElement('track'); el.src = 'data:text/vtt,' + encodeURIComponent(file); el.label = 'file'; el.default = true; say(el.kind, el.readyState, el.track, el.track.mode, el.track.cues);
-  const loaded = new Promise((f) => el.onload = () => { say('load', el.readyState, el.track.mode); f(); }); v.append(el); say(t.length, [...t].map((x) => x.label));
-  const none = document.createElement('track'); none.src = 'data:text/vtt,none'; const failed = new Promise((f) => none.onerror = () => { say('no file', none.readyState); f(); }); v.append(none); none.track.mode = 'hidden'; await loaded; await failed;
+  const loaded = new Promise((f) => el.onload = () => f(['load', el.readyState, el.track.mode])); v.append(el); say(t.length, [...t].map((x) => x.label));
+  const none = document.createElement('track'); none.src = 'data:text/vtt,none'; const failed = new Promise((f) => none.onerror = () => f(['no file', none.readyState])); v.append(none); none.track.mode = 'hidden'; say(...await failed); say(...await loaded); // in either order
   v.src = wav(0.7); await new Promise((f) => v.oncanplay = f);
   for (const c of el.track.cues) say(JSON.stringify(['id', 'startTime', 'endTime', 'vertical', 'snapToLines', 'line', 'lineAlign', 'position', 'positionAlign', 'size', 'align'].map((k) => c[k])), (() => { const d = document.createElement('div'); d.append(c.getCueAsHTML()); return d.innerHTML; })());
   el.track.oncuechange = () => say('file', [...el.track.activeCues].map((c) => c.id + '/' + c.text.length)); el.oncuechange = () => say('element hears it');
@@ -2804,7 +2804,7 @@ steps().catch((e) => { out.push('!! ' + e); out.done = true; });
         p.b.tick_frame(true, 0.016f);
         if (const std::string& now = p.b.document()->get_element_by_id("v")->media_ui.captions; !seen.ends_with(now + "|")) seen += now + "|";
     }
-    // As Chromium 140, but settings of cues and an endless one as WebVTT and HTML have them
+    // As Chromium 140, but settings of cues, an endless one and one `change` for several (4.8.11.11.1) as WebVTT and HTML have them
     const std::string want = R"TXT([object TextTrackList] 0 null true
 [object TextTrack] captions mine en hidden [object TextTrackCueList] 0 0 1 true true TypeError TypeError TypeError TypeError Infinity
 hidden
@@ -2817,11 +2817,8 @@ subtitles 0 [object TextTrack] disabled
 2 file,mine
 add TrackEvent mine true
 change
-change
-change
 add TrackEvent file true
 add TrackEvent  true
-change
 change
 no file 3
 load 2 showing
