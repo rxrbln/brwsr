@@ -1352,10 +1352,15 @@ void test_fonts_of_pages() {
     for (int i = 0; i < 2; ++i) for (Browser* b : {one.get(), &two, &none}) turn(*b);
     const std::string plain = widths(none);
     CHECK(widths(*one) == "70,50,70" && widths(two) == "30,20,30" && plain.find("70") == plain.npos && plain.find("30") == plain.npos);
+    // A font that the engine has without a page is for all pages, after their own
+    const Bytes common = make_font({{'A', 900, 900, 800}});
+    CHECK(engine->register_web_font("F", 400, false, common.data(), common.size()));
+    for (Browser* b : {&two, &none}) { b->js_engine().eval("document.getElementById('a').textContent = 'A'", nullptr, nullptr); turn(*b); }
+    CHECK(widths(two) == "30,20,30" && widths(none).substr(0, 2) == "90");
     one.reset();
     two.js_engine().eval("document.body.append('x')", nullptr, nullptr);
     turn(two);
-    CHECK(widths(two) == "30,20,30" && widths(none) == plain);
+    CHECK(widths(two) == "30,20,30");
 }
 
 // Text has the size that the style gives, also between whole pixels and above and below the usual ones

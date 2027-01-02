@@ -939,10 +939,15 @@ struct FontEngine::Impl {
     }
 
     const WebFamily* web_family(const std::string& name, const FontFamilyList* families) const {
-        const auto of = web_families.find(families ? families->scope : 0);
-        if (of == web_families.end()) return nullptr;
-        const auto it = of->second.find(name);
-        return it == of->second.end() ? nullptr : &it->second;
+        const auto find = [&](uint64_t scope) -> const WebFamily* {
+            const auto of = web_families.find(scope);
+            if (of == web_families.end()) return nullptr;
+            const auto it = of->second.find(name);
+            return it == of->second.end() ? nullptr : &it->second;
+        };
+        // What was registered without a page is for all of them
+        if (families && page_of(families->scope)) if (const WebFamily* own = find(families->scope)) return own;
+        return find(families && !page_of(families->scope) ? families->scope : 0);
     }
 
     // Another number for each state of the web fonts, in any engine; never 0
@@ -1220,7 +1225,7 @@ struct FontEngine::Impl {
         }
         if (cp >= 0xE000u) {
             for (const auto& icon : icon_faces) {
-                if (page_of(icon->decl.scope) != page_of(families ? families->scope : 0)) continue;
+                if (const uint32_t of = page_of(icon->decl.scope); of && of != page_of(families ? families->scope : 0)) continue;
                 if (const uint32_t gid = icon->font->file->glyph_index(cp)) {
                     out.face = &icon->instance(weight, italic, px, families);
                     out.gid = gid;
