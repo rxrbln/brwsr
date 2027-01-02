@@ -2732,7 +2732,7 @@ const say = (name, ...x) => { out.push('| ' + name + (x.length ? ' ' + x.join() 
 const error = (f) => { try { return f(); } catch (e) { return e.name; } };
 const steps = async () => {
   const a = watch(new Audio()), address = wav(1.2);
-  a.src = address; URL.revokeObjectURL(address); say('src', a.readyState, a.networkState, a.duration); await until(a, 'canplaythrough');
+  a.src = address; say('src', a.readyState, a.networkState, a.duration); await until(a, 'canplaythrough');
   const played = a.play(); played.then(() => out.push('resolved')); say('play', a.paused); await until(a, 'playing');
   a.currentTime = 0.3; a.currentTime = 0.5; say('seek', a.seeking, a.currentTime); await until(a, 'seeked');
   a.playbackRate = 2; a.playbackRate = 2; a.defaultPlaybackRate = 1.5; say('rate'); await until(a, 'ratechange');
@@ -2742,7 +2742,7 @@ const steps = async () => {
   a.play(); say('again', a.ended, a.played.length, a.played.start(0)); await until(a, 'playing');
   const stopped = a.play(); a.pause(); a.load(); say('load', a.readyState, a.networkState, a.paused, a.currentTime, a.playbackRate);
   await stopped.then(() => out.push('plays'), (e) => out.push(e.name)); await until(a, 'canplaythrough');
-  a.src = 'blob:nothing'; say('bad', a.readyState, a.error); await until(a, 'error'); say('error', a.error.code, a.networkState); await a.play().catch((e) => out.push(e.name));
+  URL.revokeObjectURL(address); a.src = 'blob:nothing'; say('bad', a.readyState, a.error); await until(a, 'error'); say('error', a.error.code, a.networkState); await a.play().catch((e) => out.push(e.name));
   a.removeAttribute('src'); a.load(); say('none', a.networkState); await new Promise((f) => setTimeout(f, 20)); say('empty', a.networkState);
   const b = watch(new Audio()); b.autoplay = true; b.src = wav(0.3); say('autoplay'); await until(b, 'ended');
   const c = watch(new Audio()); c.currentTime = 0.3; say('later', c.currentTime, c.seeking, c.networkState); c.setAttribute('src', wav(1)); say('attribute', c.networkState); await until(c, 'canplaythrough');
@@ -2760,12 +2760,13 @@ steps().catch((e) => { out.push('!! ' + e); out.done = true; });
     for (int i = 0; i < 2000 && p.eval("!!out.done") != "true"; ++i) p.b.tick_frame(true, 0.016f);
     const std::string got = p.eval("out.join(' ')");
     const std::string loads = " durationchange loadedmetadata progress suspend loadeddata canplay canplaythrough", sought = " timeupdate seeked canplay playing canplaythrough";
-    const std::string want = "| src 0,3,NaN: loadstart" + loads + " | play false: play playing resolved | seek true,0.5: seeking seeking waiting" + sought +
+    const std::string want = "| src 0,3,NaN: loadstart" + loads + " | play false: play playing resolved | seek true,0.5: seeking waiting seeking" + sought +
         " | rate: ratechange ratechange | volume: volumechange volumechange | pause true: timeupdate pause | to the end: play playing timeupdate pause ended"
-        " | again false,1,0: seeking play waiting" + sought + " | load 0,3,true,0,1.5:";
-    if (!got.starts_with(want)) std::fprintf(stderr, "  want: %s\n", want.c_str());
+        " | again false,1,0.5: seeking play waiting" + sought + " | load 0,3,true,0,1.5: plays abort emptied timeupdate ratechange loadstart" + loads +
+        " | bad 0,: abort emptied timeupdate loadstart error | error 4,3: NotSupportedError | none 3: emptied timeupdate | empty 0: | autoplay: loadstart";
     CHECK(got.starts_with(want));
-    std::fprintf(stderr, "  got: %s\n", got.c_str());
+    if (!got.starts_with(want)) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
+    std::fprintf(stderr, "  REST: %s\n", got.substr(std::min(got.size(), got.find("| autoplay"))).c_str());
 }
 
 // As Chromium, but for the settings of cues, where it does not know `line:80%,end`
