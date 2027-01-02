@@ -7091,6 +7091,7 @@ void Page::recompute_styles() {
     _hidden_styles.clear();
     _boxless_styles.clear();
     if (!_doc) return;
+    stop_removed();
     bool sheets_came = false;
     if (_doc->stylesheets_dirty || !_sheets_synced) {
         sheets_came = sync_stylesheets();
@@ -7129,12 +7130,12 @@ void Page::recompute_styles() {
         if (old_style && new_style) note_placed(_effect_watch, n, *old_style, *new_style);
         // A style sheet that arrives must not fade in what had no transition before
         const bool fades = new_style && new_style->transition && !_fresh_containers && !(sheets_came && old_style && !old_style->transition);
-        if (old_style && (fades || _transitions.count(n))) snap(n, *old_style);
+        if (old_style && !n->left_page && (fades || _transitions.count(n))) snap(n, *old_style);
     };
     if (subtrees) {
         update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &restyled, observe);
     } else {
-        for (const auto& [n, ps] : _styles) if (ps.transition || _transitions.count(n)) snap(n, ps);
+        for (const auto& [n, ps] : _styles) if (!n->left_page && (ps.transition || _transitions.count(n))) snap(n, ps);
         _styles.clear();
         _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
         _doc->resources_dirty = true;

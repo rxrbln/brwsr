@@ -7610,7 +7610,7 @@ R"JS(
       if (now !== null) this.currentTime = now;
     }
     updatePlaybackRate(v) {
-      const state = this.playState;
+      const state = this._state();
       this._nextRate = _animNumber(v, 'playbackRate');
       if (this._pend) return;
       if (state === 'idle' || state === 'paused') return this._takeRate();
@@ -7621,11 +7621,15 @@ R"JS(
       this._changed(false);
     }
     _toRate() { return this._nextRate !== null ? this._nextRate : this._rate; }
-    get playState() {
+    _state() {
       const now = this.currentTime, rate = this._toRate();
       if (now === null && !this._pend) return 'idle';
       if (this._pend === PAUSE || (this._start === null && !this._pend)) return 'paused';
       return now !== null && ((rate > 0 && now >= this._end()) || (rate < 0 && now <= 0)) ? 'finished' : 'running';
+    }
+    get playState() {
+      if (this._style && this._effect) _animStyled(this._effect._target, !!this._effect._pseudo); // CSS Animations 2, 4: with the styles of now
+      return this._state();
     }
     play() { this._play(true); }
     _play(rewind) {
@@ -7643,7 +7647,7 @@ R"JS(
       this._changed(false);
     }
     pause() {
-      if (this.playState === 'paused') return;
+      if (this._state() === 'paused') return;
       if (this.currentTime === null) {
         const to = this._toRate() >= 0 ? 0 : this._end();
         if (to === Infinity) throw new G.DOMException('The animation has no end', 'InvalidStateError');
@@ -7670,7 +7674,7 @@ R"JS(
       this._changed(true);
     }
     cancel() {
-      if (this.playState !== 'idle') {
+      if (this._state() !== 'idle') {
         const why = () => new G.DOMException('The animation was canceled', 'AbortError');
         if (this._pend) {
           this._pend = 0;
@@ -7712,7 +7716,7 @@ R"JS(
           this._hold = null;
         }
       }
-      const state = !this._pend && this._start !== null && this._hold !== null && rate ? 'finished' : this.playState;
+      const state = !this._pend && this._start !== null && this._hold !== null && rate ? 'finished' : this._state();
       if (state === 'finished' && !this._finished.done) {
         this._finished.done = true;
         this._finished.resolve(this);
@@ -7725,10 +7729,10 @@ R"JS(
     // Earlier ones that this one covers completely have no effect any more
     _cover() {
       const e = this._effect, set = e && _animOf.get(e._target);
-      if (!set || !this._number || this.playState !== 'finished') return;
+      if (!set || !this._number || this._state() !== 'finished') return;
       const names = e._names();
       for (const a of [...set]) {
-        if (a._number >= this._number || a.playState !== 'finished' || a.replaceState !== 'active' || a._effect._pseudo !== e._pseudo || [...a._effect._names()].some(k => !names.has(k))) continue;
+        if (a._number >= this._number || a._state() !== 'finished' || a.replaceState !== 'active' || a._effect._pseudo !== e._pseudo || [...a._effect._names()].some(k => !names.has(k))) continue;
         a.replaceState = 'removed';
         a._leave();
         a._tell('remove', a.currentTime);

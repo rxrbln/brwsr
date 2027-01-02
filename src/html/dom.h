@@ -232,6 +232,7 @@ struct Node {
     mutable bool asked_view : 1; // see LayoutCtx::lays_out_far()
     mutable bool auto_dir : 1, auto_rtl : 1; // the last style pass took the direction from the text; which one
     mutable bool not_shown : 1; // display: none in the last style pass; of a removed text: it had no box
+    mutable bool left_page : 1; // was out of the document since the last style pass, so that nothing goes on from before
     bool script_started : 1; // HTML "already started": does not run (again)
     bool in_page_objects : 1; // see DomBridge::page_objects
     bool force_async : 1;     // of a <script>, see HTML 4.12.1; not if a parser made it
@@ -318,7 +319,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false), fullscreen(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_self(false), dirty_style_kids(false), dirty_style_listed(false), place_matters(false), place_matters_below(false), gives_all(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false), style_is_plain(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_self(false), dirty_style_kids(false), dirty_style_listed(false), place_matters(false), place_matters_below(false), gives_all(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), left_page(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false), style_is_plain(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.

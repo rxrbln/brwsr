@@ -786,7 +786,7 @@ bool Page::tick_css_animations(float dt_sec, double at_ms) {
 void Page::send_animation_events() {
     for (const uint64_t id : std::exchange(_script_ends, {}))
         if (const auto it = _script_animations.find(id); it != _script_animations.end() && it->second.told && it->second.node) _js.script_animation_ended(it->second.node.get(), id);
-    for (const StyleAnimationEnd& e : std::exchange(_style_ends, {})) if (e.node) _js.script_animation_ended(e.node.get(), e.number, e.canceled);
+    tell_animation_ends();
     if (_animation_events.empty()) return;
     std::vector<AnimationEvent> events = std::exchange(_animation_events, {});
     std::vector<std::pair<const AnimationEvent*, std::vector<size_t>>> order; // with the way from the root
@@ -805,7 +805,7 @@ void Page::send_animation_events() {
         return x != y ? x < y : ra != rb ? ra < rb : a.second < b.second;
     });
     for (const auto& [ev, path] : order)
-        if (ev->node && ev->node->connected) _js.dispatch_animation_event(ev->node.get(), ev->type, ev->name, ev->elapsed, ev->pseudo);
+        if (ev->node) _js.dispatch_animation_event(ev->node.get(), ev->type, ev->name, ev->elapsed, ev->pseudo);
 }
 
 // Loading lets time go by with the frames that scripts ask for, and one at the end
@@ -848,7 +848,7 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
         running = std::move(it->second);
         _transitions.erase(it);
     }
-    auto cancel = [&](const std::pair<const size_t, RunningTransition>& t) {
+    const auto cancel = [&](const std::pair<const size_t, RunningTransition>& t) {
         note_transition_event(n, t.first, "transitioncancel", std::clamp(passed_of(t.second), 0.0, t.second.duration), _anim_time_sec);
         note_style_animation_end(n, t.second.number, true);
     };
@@ -976,6 +976,31 @@ bool Page::tick_css_transitions() {
     return finish_ticks(ticks);
 }
 
+// For the objects that script has of them
+void Page::tell_animation_ends() {
+    for (const StyleAnimationEnd& e : std::exchange(_style_ends, {})) if (e.node) _js.script_animation_ended(e.node.get(), e.number, e.canceled);
+}
+
+void Page::stop_transitions(const Node* n) {
+    const auto it = _transitions.find(n);
+    if (it == _transitions.end()) return;
+    for (const auto& [field, t] : it->second) {
+        note_transition_event(n, field, "transitioncancel", std::clamp(passed_of(t), 0.0, t.duration), _anim_time_sec);
+        note_style_animation_end(n, t.number, true);
+    }
+    _transitions.erase(it);
+}
+
+// What leaves the document ends its transitions and animations, also when it comes back at once
+void Page::stop_removed() {
+    std::vector<const Node*> gone;
+    for (const auto& t : _transitions) if (t.first->left_page) gone.push_back(t.first);
+    for (const Node* n : gone) stop_transitions(n);
+    gone.clear();
+    for (const auto& a : _animations) if (a.first->left_page) gone.push_back(a.first);
+    for (const Node* n : gone) stop_animations(n);
+}
+
 void Page::note_style_animation_end(const Node* n, uint64_t number, bool canceled) {
     if (number) _style_ends.push_back({NodeRef(const_cast<Node*>(n)), number, canceled});
 }
@@ -984,6 +1009,8 @@ void Page::note_style_animation_end(const Node* n, uint64_t number, bool cancele
 void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out) {
     if (root.owner_doc == _doc.get()) flush_layout();
     else flush_iframe_layout_if_dirty(&root);
+    stop_removed();
+    tell_animation_ends();
     std::vector<Node*> nodes;
     // The same tree only: a shadow root has a getAnimations() of its own
     if (!subtree) nodes.push_back(&root);
@@ -1133,16 +1160,17 @@ void Page::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bo
     std::vector<Restyled> roots;
     const bool sheets_came = std::exchange(st.sheets_came, false);
     doc.dirty_style.sheets_done();
+    stop_removed();
     if (!st.styles.empty() && !doc.needs_style_recompute()) return;
     if (!st.styles.empty() && !doc.dirty_style && doc.has_subtree_dirty_style) {
         update_styles(doc, st.sheets, env, st.styles, &st.rule_cache, &roots, [&](const Node* n, const ComputedStyle* old_style, const ComputedStyle* new_style) {
             if (new_style && !doc.resources_dirty && wants_images(n, old_style, *new_style, st.images, st.attempted_images)) doc.resources_dirty = true;
             if (old_style && new_style) note_placed(st.watch, n, *old_style, *new_style);
             const bool fades = new_style && new_style->transition && !fresh && !(sheets_came && old_style && !old_style->transition); // as in the page
-            if (old_style && (fades || _transitions.count(n))) snap(n, *old_style);
+            if (old_style && !n->left_page && (fades || _transitions.count(n))) snap(n, *old_style);
         });
     } else {
-        for (const auto& [n, ps] : st.styles) if (ps.transition || _transitions.count(n)) snap(n, ps);
+        for (const auto& [n, ps] : st.styles) if (!n->left_page && (ps.transition || _transitions.count(n))) snap(n, ps);
         st.styles = compute_styles(doc, st.sheets, env, &st.rule_cache);
         doc.resources_dirty = true;
         roots.push_back({doc.root.get(), true});

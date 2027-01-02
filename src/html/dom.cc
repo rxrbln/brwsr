@@ -677,6 +677,7 @@ void Node::set_connected_recursive(bool val) {
                 policies |= is_policy(*n);
             } else {
                 n->top_layer = false;
+                n->left_page = true;
                 if (n->parent) note_hidden(n, n->parent);
                 if (n->owner_doc && n->owner_doc->focused_node == n) n->owner_doc->focused_node = nullptr; // HTML 2.1.4, without an event
             }

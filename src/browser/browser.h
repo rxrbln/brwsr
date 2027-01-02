@@ -824,6 +824,9 @@ private:
     void list_style_animations(Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out);
     void steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock);
     void note_style_animation_end(const Node* n, uint64_t number, bool canceled);
+    void tell_animation_ends();
+    void stop_transitions(const Node* n);
+    void stop_removed();
     using ElementTransitions = std::map<size_t, RunningTransition>;
     void update_transitions_of(const Node* n, const ComputedStyle& before, OldStyles& shown_before, Recolored& recolored,
                                std::vector<const Node*>& inheriting, const StyleScope& at);

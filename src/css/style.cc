@@ -7256,6 +7256,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
     const ComputedStyle* self_st = &out.set(node, std::move(st));
     node->not_shown = self_st->display == Display::None;
+    node->left_page = false;
     went_below = !alone || fresh || gives_else(*old_style, *self_st, node->gives_all);
     if (self_st->display == Display::None && !hidden_too) { // nothing below gets a style
         style_sprites(node, root_font, rules);
