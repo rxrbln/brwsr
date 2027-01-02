@@ -79,6 +79,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Workers lack `Notification`, `scheduler` and `webkitRequestFileSystem`; `location = 'javascript:…'` is ignored.
 - [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
 - [ ] [checked] `crypto.subtle` has no HKDF: outlook.com stops with "NotSupportedError: Unrecognized name: HKDF".
+- [ ] [checked] `crypto.subtle` has no AES-CBC: amazon.com and aliexpress.com report "NotSupportedError: Unrecognized name: AES-CBC".
+- [ ] [checked] The block list stops `securepubads.g.doubleclick.net`, which brings the consent dialog of gsmarena.com; cnet.com and techcrunch.com show a notice about ad blockers.
 - [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
 - [ ] Without a window a timer of the page that runs during the load still sees the old document of a frame that was navigated.
 - [ ] `Intl.Segmenter` splits Chinese, Japanese and Thai words by rules only, without a dictionary; the tailorings for Finnish, Swedish and Greek are missing (rivr).
