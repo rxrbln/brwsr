@@ -7945,7 +7945,7 @@ void test_wave2_webfonts_and_layout() {
         dl.cmds.push_back(cmd);
         brwsr::FontEngine fe;
         std::vector<uint8_t> fb(4 * 4 * 4, 0);
-        brwsr::SoftwareRenderer::render_band(dl, fe, fb.data(), 4, 4, 0.0f, 1.0f);
+        brwsr::SoftwareRenderer::render_band(dl, &fe, fb.data(), 4, 4, 0.0f, 1.0f);
         // Black inverted 50% => ~128 gray (not 0 and not 255!)
         CHECK(fb[0] >= 120 && fb[0] <= 136 && fb[1] >= 120 && fb[1] <= 136);
     }

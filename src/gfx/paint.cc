@@ -409,6 +409,7 @@ Rect fill_box_rect(const LayoutBox& box, FillBox which) {
 struct FillArea {
     Rect border, padding, content;
     float font_size = 16.0f, zoom = 1.0f;
+    float px_w = 1.0f, px_h = 1.0f; // pixels for its units, where SVG files need more of them
     CornerRadii radii; // of the border box
     const LayoutBox* sliced = nullptr; // a part of a box
     Rect scrolled; // all that scrolls in it, for background-attachment: local
@@ -529,7 +530,7 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const Fill
             cmd.op = DrawOp::Image;
         }
     } else {
-        cmd.image = svg_at_size(loaded, w, h);
+        cmd.image = svg_at_size(loaded, w * box.px_w, h * box.px_h);
     }
     const CornerRadii corners = clip_all ? CornerRadii{} : box.corners(clip_to);
     // A single one of just this size has the corners itself
@@ -1747,8 +1748,10 @@ std::shared_ptr<Image> draw_box_picture(const LayoutBox& box, const Rect& area, 
     return canvas.image();
 }
 
-void draw_svg_mask_layers(const FillStyle& m, const std::vector<MaskPicture>& pictures, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, FontEngine& fonts, uint8_t* rgba, int w, int h) {
+void draw_svg_mask_layers(const FillStyle& m, const std::vector<MaskPicture>& pictures, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, uint8_t* rgba, int w, int h) {
     FillArea area(stroke, {});
+    area.px_w = std::hypot(to_px.v[0], to_px.v[1]);
+    area.px_h = std::hypot(to_px.v[2], to_px.v[3]);
     area.padding = area.content = fill;
     area.font_size = font_size;
     DisplayList dl;
@@ -1762,7 +1765,7 @@ void draw_svg_mask_layers(const FillStyle& m, const std::vector<MaskPicture>& pi
         paint_fill_layer(dl.cmds, area, m, i, pictures[i].image, 1.0f, FillBox::Border, FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? &all : nullptr);
         DisplayList::pop_transform_into(dl.cmds);
     }, [&](size_t i) { return !m.images[i].element.empty() && !pictures[i].image; });
-    SoftwareRenderer::render_band(dl, fonts, rgba, w, h, 0.0f);
+    SoftwareRenderer::render_band(dl, nullptr, rgba, w, h, 0.0f);
 }
 
 } // namespace brwsr

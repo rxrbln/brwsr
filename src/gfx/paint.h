@@ -37,6 +37,6 @@ struct MaskPicture {
 };
 
 // The layers of a mask on w x h transparent pixels: for an element of an <svg> with these boxes; `all` is for mask-clip: no-clip
-void draw_svg_mask_layers(const FillStyle& m, const std::vector<MaskPicture>& pictures, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, FontEngine& fonts, uint8_t* rgba, int w, int h);
+void draw_svg_mask_layers(const FillStyle& m, const std::vector<MaskPicture>& pictures, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, uint8_t* rgba, int w, int h);
 
 } // namespace brwsr

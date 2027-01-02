@@ -849,10 +849,10 @@ void test_band_independence() {
 
     FontEngine fonts;
     std::vector<uint8_t> whole(static_cast<size_t>(W) * H * 4u), band(static_cast<size_t>(W) * kBand * 4u);
-    SoftwareRenderer::render_band(dl, fonts, whole.data(), W, H, 0.0f);
+    SoftwareRenderer::render_band(dl, &fonts, whole.data(), W, H, 0.0f);
     int worst[3] = {0, 0, 0}; // blur, shadow, transform
     for (int y0 = 0; y0 + kBand <= H; y0 += kBand) {
-        SoftwareRenderer::render_band(dl, fonts, band.data(), W, kBand, static_cast<float>(y0));
+        SoftwareRenderer::render_band(dl, &fonts, band.data(), W, kBand, static_cast<float>(y0));
         for (size_t i = 0; i < band.size(); ++i) {
             const size_t at = static_cast<size_t>(y0) * W * 4u + i;
             const int y = static_cast<int>(at / (W * 4u));

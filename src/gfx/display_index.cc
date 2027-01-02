@@ -89,9 +89,9 @@ void DisplayIndex::build(const std::vector<DrawCmd>& cmds) {
         g.end = end;
         clips.resize(clip_base);
         clip_base = o.clip_base;
-        if (open.empty() || (cmds[g.start].layer && cmds[g.start].layer->composite == LayerComposite::DstIn)) return;
         // A <filter> also draws where its box has no content
         if (cmds[g.start].layer && has_svg_filter(cmds[g.start].layer->filters)) g.content = rect_union(g.content, cmds[g.start].rect);
+        if (open.empty() || (cmds[g.start].layer && cmds[g.start].layer->composite == LayerComposite::DstIn)) return;
         const Planar& m = cmds[g.start].transform; // identity for layers
         Rect r = m.bounds(g.content);
         if (cmds[g.start].layer && !r.empty()) {

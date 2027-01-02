@@ -2513,7 +2513,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             return;
         }
     }
-    if (!(done & kMaskDone) && fx.mask_fill && ctx.fonts) {
+    if (!(done & kMaskDone) && fx.mask_fill) {
         const Rect fill = object_bbox(n, m, ctx, is_ref_root), stroke = stroke_bbox(n, orig_st, m.max_scale(), ctx, is_ref_root);
         const auto& clips = fx.mask_fill->clips;
         const auto& layers = fx.mask_fill->images;
@@ -2536,7 +2536,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
         const float v[6] = {to.a, to.b, to.c, to.d, to.e, to.f};
         const std::vector<MaskPicture> pictures = mask_pictures(n, *fx.mask_fill, fill, to, st.current_color, ctx, bw, bh);
         const bool masked = std::any_of(layers.begin(), layers.end(), [&](const FillImage& i) { return i.element.empty() || pictures[static_cast<size_t>(&i - layers.data())].image; });
-        if (masked) draw_svg_mask_layers(*fx.mask_fill, pictures, stroke, fill, all, st.font.size, v, *ctx.fonts, mask.data(), bw, bh);
+        if (masked) draw_svg_mask_layers(*fx.mask_fill, pictures, stroke, fill, all, st.font.size, v, mask.data(), bw, bh);
         render_svg_rec(n, shift.mul(xf), orig_st, ctx, layer.data(), bw, bh, is_ref_root, done | kClipDone | kMaskDone);
         composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, masked ? mask.data() : nullptr);
         return;

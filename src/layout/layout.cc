@@ -3119,7 +3119,7 @@ struct LayoutCtx {
                 opened.clear();
                 must = true;
             } else if (p.kind == Kind::Oof && opened.empty()) {
-                t.free = must || (at_box ? wraps(ps) : text_before && after && wraps(*text_before));
+                t.free = must || (at_box ? wraps(ps) : text_before && (after || (!toks.empty() && toks.back().space)) && wraps(*text_before)); // the end of all text is no break
             }
             toks.push_back(t);
         }

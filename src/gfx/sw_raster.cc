@@ -936,7 +936,7 @@ private:
 // Rasterises command lists. Offscreen groups live on a heap stack, so nesting depth is unlimited.
 class Interpreter {
 public:
-    Interpreter(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, FontEngine& fonts)
+    Interpreter(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, FontEngine* fonts)
         : _cmds(cmds), _index(index), _fonts(fonts) {}
 
     // Composites this layer without its opacity and blend mode, which the caller applies.
@@ -1288,11 +1288,11 @@ private:
             draw_gradient(sf, cmd, snap_rect(r), cr);
             break;
         case DrawOp::Text:
-            draw_text(sf, cmd, _fonts, r, std::max(1.0f, cmd.font_size * sf.scale));
+            if (_fonts) draw_text(sf, cmd, *_fonts, r, std::max(1.0f, cmd.font_size * sf.scale));
             break;
         case DrawOp::Image:
-            if (cmd.image && cmd.image->has_deferred_svg.load(std::memory_order_acquire))
-                materialize_deferred_svg(*cmd.image, _fonts);
+            if (_fonts && cmd.image && cmd.image->has_deferred_svg.load(std::memory_order_acquire))
+                materialize_deferred_svg(*cmd.image, *_fonts);
             draw_image(sf, cmd, r, cr);
             break;
         case DrawOp::PushClip:
@@ -1310,14 +1310,14 @@ private:
     const std::vector<DrawCmd>& _cmds;
     const LayerParams* _plain = nullptr;
     const DisplayIndex& _index;
-    FontEngine& _fonts;
+    FontEngine* _fonts;
     std::vector<Surface> _surfaces;
     std::vector<Group> _groups;
     size_t _used_px = 0;
     int _culled_clips = 0;
 };
 
-void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
+void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine* fonts,
                  uint8_t* fb, int w, int h, float shift_y, const IClip& clip,
                  float scale = 1.0f, float shift_x = 0.0f) {
     if (cmds.empty()) return;
@@ -1384,7 +1384,7 @@ void SoftwareRenderer::ensure_fb() {
     }
 }
 
-void SoftwareRenderer::render_band(const DisplayList& dl, FontEngine& fonts,
+void SoftwareRenderer::render_band(const DisplayList& dl, FontEngine* fonts,
                                    uint8_t* dst_rgba, int dst_w, int dst_h, float origin_y,
                                    float scale) {
     if (!dst_rgba || dst_w <= 0 || dst_h <= 0) return;
@@ -1398,7 +1398,7 @@ void SoftwareRenderer::render_area(const DisplayList& dl, const DisplayIndex& in
                                    float shift_x, float shift_y, float scale) {
     if (!dst_rgba || area.empty()) return;
     clear_area(dst_rgba, dst_w, area, dl.clear_color);
-    Interpreter(dl.cmds, index, fonts).run(dst_rgba, dst_w, area.y1, {area.x0, area.y0, area.x1, area.y1}, scale, shift_x, shift_y);
+    Interpreter(dl.cmds, index, &fonts).run(dst_rgba, dst_w, area.y1, {area.x0, area.y0, area.x1, area.y1}, scale, shift_x, shift_y);
 }
 
 bool SoftwareRenderer::render_layer(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
@@ -1411,7 +1411,7 @@ bool SoftwareRenderer::render_layer(const std::vector<DrawCmd>& cmds, const Disp
     out.w = px.x1 - px.x0;
     out.h = px.y1 - px.y0;
     out.rgba.assign(static_cast<size_t>(out.w) * static_cast<size_t>(out.h) * 4u, 0);
-    Interpreter in(cmds, index, fonts);
+    Interpreter in(cmds, index, &fonts);
     in.set_plain_layer(cmds[push].layer.get());
     in.run(out.rgba.data(), out.w, out.h, {0, 0, out.w, out.h}, scale,
            static_cast<float>(-px.x0), static_cast<float>(-px.y0), filters ? push : push + 1, filters ? g->end + 1 : g->end);
@@ -1443,7 +1443,7 @@ void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts, float sc
     ensure_fb();
     clear_rows(_fb.data(), _w, 0, _h, dl.clear_color);
     const IClip full{0, 0, _w, _h};
-    render_cmds(dl.cmds, fonts, _fb.data(), _w, _h, -scroll_y, full);
+    render_cmds(dl.cmds, &fonts, _fb.data(), _w, _h, -scroll_y, full);
     const auto draw_layer = [&](const MovingLayer& sl) {
         IClip sclip = full;
         if (sl.has_clip) {
@@ -1453,10 +1453,10 @@ void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts, float sc
                                     static_cast<int>(std::ceil(sl.clip_rect.y - scroll_y + sl.clip_rect.h))});
             if (sclip.empty()) return;
         }
-        render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, sl.shift(scroll_y), sclip);
+        render_cmds(sl.cmds, &fonts, _fb.data(), _w, _h, sl.shift(scroll_y), sclip);
     };
     for (const auto& sl : dl.layers) draw_layer(sl);
-    render_cmds(dl.chrome_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
+    render_cmds(dl.chrome_cmds, &fonts, _fb.data(), _w, _h, 0.0f, full);
 }
 
 void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
@@ -1580,14 +1580,14 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
                 if (sclip.empty()) return;
             }
             float sticky_shift_y = sl.shift(vt.scroll_y) * zoom + vt.chrome_y + vt.overscroll_y;
-            render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, sticky_shift_y,
+            render_cmds(sl.cmds, &fonts, _fb.data(), _w, _h, sticky_shift_y,
                         sclip, zoom, -vt.scroll_x * zoom + vt.overscroll_x);
         };
         for (const auto& sl : dl.layers) draw_layer(sl);
     }
 
     const std::vector<DrawCmd>& chrome_list = chrome_override ? *chrome_override : dl.chrome_cmds;
-    render_cmds(chrome_list, fonts, _fb.data(), _w, _h, 0.0f, {0, 0, _w, _h});
+    render_cmds(chrome_list, &fonts, _fb.data(), _w, _h, 0.0f, {0, 0, _w, _h});
 }
 
 } // namespace brwsr

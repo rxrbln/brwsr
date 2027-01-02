@@ -42,7 +42,8 @@ public:
     void render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
                       const ViewTransform& vt,
                       const std::vector<DrawCmd>* chrome_override = nullptr);
-    static void render_band(const DisplayList& dl, FontEngine& fonts,
+    // Without `fonts` it draws no text
+    static void render_band(const DisplayList& dl, FontEngine* fonts,
                             uint8_t* dst_rgba, int dst_w, int dst_h, float origin_y,
                             float scale = 1.0f);
     // Paints only the pixels in `area` of a `dst_w` wide buffer whose origin is at (-shift_x, -shift_y).
