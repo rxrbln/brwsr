@@ -162,17 +162,90 @@ struct BlockingRegions {
 void scrolled_by(const LayoutBox& root, const StyleMap& styles, const Node* node, float& sx, float& sy);
 class DocumentParser;
 
-class Browser {
+// What the pages of a browser share: the window, the network, fonts and what the user keeps
+struct BrowserShared {
+    using ProgressCallback = std::function<void(float progress, bool has_content)>;
+    using BeginNavigationCallback = std::function<void(std::string_view url)>;
+    using CancelCheck = std::function<bool()>;
+    using AsyncWakeupCallback = std::function<void()>;
+
+    int _w = 1280, _h = 800;
+    bool _headless = false;
+    DeviceProfile _profile = DeviceProfile::Desktop;
+    float _dpr = 1.0f;
+    HttpClient _http;
+    std::shared_ptr<FontEngine> _fonts_holder;
+    FontEngine& _fonts;
+    std::shared_ptr<AudioOutput> _audio; // opened by the first sound
+    int64_t _audio_retry_ms = 0;
+    SoftwareRenderer _sw;
+    TileCache _tiles;
+    bool _on_gpu = false;
+    DialogHandler _dialogs;
+    ProtocolHandlers _handlers;
+    std::vector<TabState> _tabs;
+    int _active_tab = 0;
+    std::string _config_dir;
+    bool _config_dir_explicit = false;
+    std::vector<BookmarkEntry> _bookmarks;
+    std::vector<HistoryEntry> _browsing_history;
+    std::vector<AutocompleteItem> _autocomplete_items;
+    int _autocomplete_idx = -1;
+    bool _devtools_open = false;
+    std::string _download_dir;
+    std::vector<DownloadRecord> _downloads;
+    std::string _banner_text;
+    float _banner_timer_sec = 0.0f;
+    std::vector<DrawCmd> _chrome_cmds;
+    bool _dirty_chrome = true;
+    bool _dirty_present = true;
+    bool _url_focused = false;
+    AddressBar _address;
+    ProgressCallback _on_progress;
+    BeginNavigationCallback _on_begin_navigation;
+    CancelCheck _is_cancelled, _page_is_left;
+    struct BgDownloadState {
+        std::atomic<uint64_t> cancel_gen{0};
+        std::atomic<int> active_count{0};
+#ifndef BRWSR_KRNL
+        std::mutex mu;
+        std::condition_variable cv;
+#endif
+        std::vector<DownloadRecord> completed;
+        AsyncWakeupCallback wakeup_cb;
+    };
+    std::shared_ptr<BgDownloadState> _bg_downloads = std::make_shared<BgDownloadState>();
+    struct BgHistoryWriter {
+#ifndef BRWSR_KRNL
+        std::mutex mu;
+        std::condition_variable cv;
+#endif
+        uint64_t latest_gen = 0;
+        int inflight = 0;
+    };
+    std::shared_ptr<BgHistoryWriter> _bg_history = std::make_shared<BgHistoryWriter>();
+
+    AudioOutput* audio_output();         // null without a sound device
+
+    BrowserShared(int width, int height, bool headless, DeviceProfile profile, std::shared_ptr<FontEngine> fonts)
+        : _w(std::max(1, width)), _h(std::max(1, height)), _headless(headless), _profile(profile),
+          _fonts_holder(fonts ? std::move(fonts) : std::make_shared<FontEngine>()), _fonts(*_fonts_holder) {}
+};
+
+class Browser;
+
+// One page: its document with frames, scripts, styles and layout, where it is scrolled to and how it is used
+class Page {
 public:
+    explicit Page(Browser& browser, BrowserShared& shared);
+    ~Page();
+    Page(const Page&) = delete;
+    Page& operator=(const Page&) = delete;
+
     static constexpr float kChromeHeight = 44.0f;
     static constexpr float kTouchChromeHeight = 48.0f;
     static constexpr float kTabBarHeight = 28.0f;
     static constexpr float kFindBarHeight = 36.0f;
-
-    Browser(int width = 1280, int height = 800, bool headless = false,
-            DeviceProfile profile = DeviceProfile::Desktop,
-            std::shared_ptr<FontEngine> shared_fonts = nullptr);
-    ~Browser();
 
     void set_device_profile(DeviceProfile profile);
     DeviceProfile device_profile() const { return _profile; }
@@ -237,21 +310,9 @@ public:
 
     void render_software();
     void render_gl(GlRenderer& gl);
-    void set_on_gpu(bool on) { _on_gpu = on; } // effects that change get a layer of their own, which the GPU draws
 
-    using ProgressCallback = std::function<void(float progress, bool has_content)>;
-    using BeginNavigationCallback = std::function<void(std::string_view url)>;
-    using CancelCheck = std::function<bool()>;
-    using AsyncWakeupCallback = std::function<void()>;
-    void set_progress_callback(ProgressCallback cb) { _on_progress = std::move(cb); }
-    void set_begin_navigation_callback(BeginNavigationCallback cb) { _on_begin_navigation = std::move(cb); }
-    void set_cancel_check(CancelCheck cb) { _is_cancelled = std::move(cb); }
-    // Ends a script that keeps the user from another tab; the load of the page goes on
-    void set_leave_check(CancelCheck cb) { _page_is_left = std::move(cb); }
-    void set_async_wakeup_callback(AsyncWakeupCallback cb);
-    // Without one nobody can be asked: confirm() is false, prompt() null, and a page is left without a question
-    void set_dialog_handler(DialogHandler cb) { _dialogs = std::move(cb); }
     bool may_leave(Node* frame = nullptr); // asks the documents in the page or frame; false if the user wants to stay
+    void set_hidden(bool hidden);            // HTML 6.2: nobody sees the page, as in a tab behind
     bool close_page();                       // with the window: false if the user wants to stay
     // One that leaves the document; history.back() to another entry of it does not, and scripts go on
     bool has_pending_navigation() const;
@@ -289,17 +350,6 @@ public:
     bool pan_container(float dx, float dy);
     void tap(float x, float y);
 
-    // Multi-Tab UI
-    size_t tab_count() const { return _tabs.size(); }
-    int active_tab_index() const { return _active_tab; }
-    const std::vector<TabState>& tabs() const { return _tabs; }
-    // Title of a tab, or where it is; the active tab follows its document
-    std::string tab_label(size_t index) const;
-    int new_tab(std::string_view url = kHomePage, bool switch_to = true, const RequestPolicy& policy = {});
-    void close_tab(int index = -1);
-    void switch_tab(int index);
-    void cycle_tab(bool backwards = false);
-
     // Find-in-Page (Ctrl+F)
     void open_find();
     void close_find();
@@ -310,15 +360,6 @@ public:
     size_t find_match_count() const { return _find_matches.size(); }
     int find_active_index() const { return _find_active; }
     const std::vector<FindMatch>& find_matches() const { return _find_matches; }
-
-    // Bookmarks, Persistent History & URL Autocomplete
-    void set_config_dir(std::string_view dir);
-    bool is_bookmarked(std::string_view url) const;
-    bool is_current_bookmarked() const;
-    bool toggle_bookmark();
-    const std::vector<BookmarkEntry>& bookmarks() const { return _bookmarks; }
-    const std::vector<HistoryEntry>& browsing_history() const { return _browsing_history; }
-    std::vector<AutocompleteItem> autocomplete_suggestions(std::string_view query, size_t limit = 6) const;
 
     // Context Menu
     bool context_menu_open() const { return _ctx_open; }
@@ -338,11 +379,7 @@ public:
     std::string inspector_summary() const;
 
     // Download Manager & Status Banner
-    void set_download_dir(std::string_view dir);
-    const std::string& download_dir() const { return _download_dir; }
     bool start_download(const Url& url, std::string_view suggested_name = {}, const RequestPolicy& policy = {});
-    const std::vector<DownloadRecord>& downloads() const { return _downloads; }
-    const std::string& status_banner() const { return _banner_text; }
 
     // CSS Transitions Runtime & Engine Activity Queries
     size_t active_transition_count() const { return _transitions.size(); }
@@ -387,6 +424,9 @@ public:
     std::string cursor() const; // keyword for the element under the mouse
 
 private:
+    friend class Browser;
+    using CancelCheck = BrowserShared::CancelCheck;
+    using AsyncWakeupCallback = BrowserShared::AsyncWakeupCallback;
     struct ActiveTouch {
         int64_t  id = 0;
         float    start_x = 0.0f, start_y = 0.0f;
@@ -647,15 +687,8 @@ private:
     bool _scroll_request_smooth = false;
     bool _instant_scroll = false; // the page moves by a script, not by the user
     uint64_t _scroll_requests = 0;
-    void save_active_tab_state();
-    void sync_active_tab_meta();
     void update_find_matches(bool scroll_to_first);
     void update_autocomplete();
-    void load_persistent_data();
-    void save_bookmarks() const;
-    void save_history() const;
-    void record_history(const Url& url, std::string_view title);
-    void show_banner(std::string msg, float seconds = 4.0f);
     void log_console(std::string msg);
     void sync_js_console();
     bool save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name,
@@ -781,10 +814,10 @@ private:
     void busy_nodes(std::vector<uint32_t>& ids) const;
     std::vector<uint32_t> _loading_nodes; // whose load events come from a list of a function that runs
     struct LoadingNodes {
-        Browser& browser;
+        Page& page;
         const size_t size;
-        explicit LoadingNodes(Browser& b) : browser(b), size(b._loading_nodes.size()) {}
-        ~LoadingNodes() { browser._loading_nodes.resize(size); }
+        explicit LoadingNodes(Page& b) : page(b), size(b._loading_nodes.size()) {}
+        ~LoadingNodes() { page._loading_nodes.resize(size); }
         LoadingNodes(const LoadingNodes&) = delete;
         LoadingNodes& operator=(const LoadingNodes&) = delete;
     };
@@ -932,15 +965,46 @@ private:
     bool send_touch(int64_t id, std::string_view type, std::string_view pointer_type, const InputEvent& ev, bool cancelable);
     void start_panning(int64_t id, const InputEvent& ev);
 
-    int  _w = 1280, _h = 800;
-    bool  _headless = false;
+    // What it shares with the other pages, under the same names
+    Browser& _browser;
+    BrowserShared& _shared;
+    decltype(BrowserShared::_w)& _w = _shared._w;
+    decltype(BrowserShared::_h)& _h = _shared._h;
+    decltype(BrowserShared::_headless)& _headless = _shared._headless;
+    decltype(BrowserShared::_profile)& _profile = _shared._profile;
+    decltype(BrowserShared::_dpr)& _dpr = _shared._dpr;
+    decltype(BrowserShared::_http)& _http = _shared._http;
+    decltype(BrowserShared::_fonts_holder)& _fonts_holder = _shared._fonts_holder;
+    decltype(BrowserShared::_sw)& _sw = _shared._sw;
+    decltype(BrowserShared::_tiles)& _tiles = _shared._tiles;
+    decltype(BrowserShared::_on_gpu)& _on_gpu = _shared._on_gpu;
+    decltype(BrowserShared::_dialogs)& _dialogs = _shared._dialogs;
+    decltype(BrowserShared::_handlers)& _handlers = _shared._handlers;
+    decltype(BrowserShared::_tabs)& _tabs = _shared._tabs;
+    decltype(BrowserShared::_active_tab)& _active_tab = _shared._active_tab;
+    decltype(BrowserShared::_autocomplete_items)& _autocomplete_items = _shared._autocomplete_items;
+    decltype(BrowserShared::_autocomplete_idx)& _autocomplete_idx = _shared._autocomplete_idx;
+    decltype(BrowserShared::_devtools_open)& _devtools_open = _shared._devtools_open;
+    decltype(BrowserShared::_download_dir)& _download_dir = _shared._download_dir;
+    decltype(BrowserShared::_downloads)& _downloads = _shared._downloads;
+    decltype(BrowserShared::_banner_text)& _banner_text = _shared._banner_text;
+    decltype(BrowserShared::_banner_timer_sec)& _banner_timer_sec = _shared._banner_timer_sec;
+    decltype(BrowserShared::_chrome_cmds)& _chrome_cmds = _shared._chrome_cmds;
+    decltype(BrowserShared::_dirty_chrome)& _dirty_chrome = _shared._dirty_chrome;
+    decltype(BrowserShared::_dirty_present)& _dirty_present = _shared._dirty_present;
+    decltype(BrowserShared::_url_focused)& _url_focused = _shared._url_focused;
+    decltype(BrowserShared::_address)& _address = _shared._address;
+    decltype(BrowserShared::_on_progress)& _on_progress = _shared._on_progress;
+    decltype(BrowserShared::_on_begin_navigation)& _on_begin_navigation = _shared._on_begin_navigation;
+    FontEngine& _fonts = _shared._fonts;
+    decltype(BrowserShared::_is_cancelled)& _is_cancelled = _shared._is_cancelled;
+    decltype(BrowserShared::_page_is_left)& _page_is_left = _shared._page_is_left;
+    decltype(BrowserShared::_bg_downloads)& _bg_downloads = _shared._bg_downloads;
     bool  _destroying = false;
     bool _in_layout_query = false;
     bool _truncated_layout_reported = false;
     bool _retry_truncated_layout = false;
     bool _layout_node_died = false;
-    DeviceProfile _profile = DeviceProfile::Desktop;
-    float _dpr = 1.0f;
     ViewportMeta _viewport_meta;
     float _layout_w = 1280.0f, _layout_h = 800.0f;
     float _base_zoom = 1.0f;
@@ -952,20 +1016,13 @@ private:
     float _zoom_anchor_doc_x = 0.0f, _zoom_anchor_doc_y = 0.0f;
     bool  _zoom_animating = false;
 
-    HttpClient _http;
     FetchQueue _js_fetches{[this](const HttpRequest& req, CancelToken cancel, const HttpBodySink* sink) {
         if (req.policy.destination == RequestDestination::Script) return HttpResponse(*_http.fetch_shared(req, 20, cancel)); // it may be on its way already
         return _http.fetch_for_page(req, 20, cancel, sink);
     }, 256, 6, [this](const Url& url) { return _http.has_h2_session(url); }};
-    std::shared_ptr<FontEngine> _fonts_holder;
-    FontEngine& _fonts;
+    const uint32_t _font_page = _fonts.new_page(); // other pages use the engine, too
     mutable PageGlyphs _glyphs{_fonts};
     JsEngine   _js;
-    std::shared_ptr<AudioOutput> _audio; // opened by the first sound
-    AudioOutput* audio_output();         // null without a sound device
-    int64_t _audio_retry_ms = 0;
-    SoftwareRenderer _sw;
-    TileCache  _tiles;
     std::unordered_map<uint32_t, std::unique_ptr<MediaElementPlayer>> _media_players;
     BrowserMediaSession _media_session;
     std::unordered_map<uint32_t, std::string> _attached_streams;
@@ -1056,18 +1113,16 @@ private:
     void show_in_frame(Node& frame, const std::string& fragment); // a place in its document, at the next layout
     void navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document);
     bool _user_activation = false; // while a click runs
-    DialogHandler _dialogs;
     struct PageDialogs {
         int shown = 0;
         bool blocked = false;             // by the user
         std::vector<uint32_t> print_when_loaded; // documents
     } _page_dialogs;
-    ProtocolHandlers _handlers;
     std::vector<ProtocolHandlers::Entry> _asked_handlers; // for the next tick
     void protocol_handler(std::string scheme, std::string url, bool add);
     void ask_for_handlers();
-    void save_handlers() const;
     Url openable(Url url, std::string_view written) const; // the page for an address of another kind, if the user allowed one
+    bool _hidden = false;
     int _unloading = 0; // beforeunload, pagehide or unload run: no dialogs
     JsEngine::DialogResult script_dialog(const JsEngine::DialogCall& call);
     DialogAnswer ask(Dialog d);
@@ -1125,10 +1180,8 @@ private:
     bool _first_paint = false, _first_content = false;
     std::shared_ptr<ResourceLog> _resources; // the requests of this page that ended
     uint64_t _dl_gen = 0;
-    std::vector<DrawCmd> _chrome_cmds;
     std::shared_ptr<const DisplayList> _page_dl_snap;
     EffectWatch _effect_watch;
-    bool _on_gpu = false;
     std::shared_ptr<const std::vector<ScrollableRegion>> _scrollable_regions_snap;
     std::vector<const Node*> _animated_nodes; // outer ones first
     std::unordered_map<const Node*, AnimatedElement> _animations;
@@ -1168,26 +1221,6 @@ private:
         uint32_t node_id = 0;
         std::string url;
     };
-    struct BgDownloadState {
-        std::atomic<uint64_t> cancel_gen{0};
-        std::atomic<int> active_count{0};
-#ifndef BRWSR_KRNL
-        std::mutex mu;
-        std::condition_variable cv;
-#endif
-        std::vector<DownloadRecord> completed;
-        AsyncWakeupCallback wakeup_cb;
-    };
-    std::shared_ptr<BgDownloadState> _bg_downloads = std::make_shared<BgDownloadState>();
-    struct BgHistoryWriter {
-#ifndef BRWSR_KRNL
-        std::mutex mu;
-        std::condition_variable cv;
-#endif
-        uint64_t latest_gen = 0;
-        int inflight = 0;
-    };
-    std::shared_ptr<BgHistoryWriter> _bg_history = std::make_shared<BgHistoryWriter>();
 
     std::unordered_set<std::string> _seen_module_urls;
     std::unordered_map<uint32_t, size_t> _fired_sheets; // by node id, with a hash of the source
@@ -1226,8 +1259,6 @@ private:
     size_t                          _total_ext_scripts = 0;
 
     // Multi-Tab UI state
-    std::vector<TabState>           _tabs;
-    int                             _active_tab = 0;
     std::string                     _active_html_source;
 
     // Find-in-Page state
@@ -1238,12 +1269,6 @@ private:
     int                             _find_active = -1;
 
     // Bookmarks, Persistent History & Autocomplete
-    std::string                     _config_dir;
-    bool                            _config_dir_explicit = false;
-    std::vector<BookmarkEntry>      _bookmarks;
-    std::vector<HistoryEntry>       _browsing_history;
-    std::vector<AutocompleteItem>   _autocomplete_items;
-    int                             _autocomplete_idx = -1;
 
     // Context Menu state
     bool                            _ctx_open = false;
@@ -1256,14 +1281,9 @@ private:
     std::string                     _ctx_copy_text;
 
     // DevTools Drawer & Console state
-    bool                            _devtools_open = false;
     std::vector<std::string>        _console_logs;
 
     // Download Manager & Status Banner
-    std::string                     _download_dir;
-    std::vector<DownloadRecord>     _downloads;
-    std::string                     _banner_text;
-    float                           _banner_timer_sec = 0.0f;
 
     std::vector<DrawCmd>            _overlay_cmds;
 
@@ -1274,10 +1294,6 @@ private:
     int   _scroll_dir = 1; // +1 down, -1 up (biases overscan pre-rendering)
     float _content_w = 0.0f;
     float _content_h = 0.0f;
-    bool  _dirty_chrome = true;
-    bool  _dirty_present = true;
-    bool  _url_focused = false;
-    AddressBar _address;
     Node* _hovered_node = nullptr;
     Node* _active_node = nullptr;
     std::vector<NodeRef> _hover_path, _active_path; // where the states are set, also after the leaf is gone
@@ -1363,9 +1379,187 @@ private:
     PendingNavigation _pending_nav;
     int _pending_nav_depth = 0;
     const char* _nav_kind = "navigate"; // of the load that begins, as performance names it
-    ProgressCallback _on_progress;
-    BeginNavigationCallback _on_begin_navigation;
-    CancelCheck      _is_cancelled, _page_is_left;
+};
+
+// The tabs of a window and what they share. What is not about tabs goes to the page in front
+class Browser {
+public:
+    static constexpr float kChromeHeight = Page::kChromeHeight, kTouchChromeHeight = Page::kTouchChromeHeight;
+    static constexpr float kTabBarHeight = Page::kTabBarHeight, kFindBarHeight = Page::kFindBarHeight;
+    using LayoutStats = Page::LayoutStats;
+    using CancelCheck = BrowserShared::CancelCheck;
+    using ProgressCallback = BrowserShared::ProgressCallback;
+    using BeginNavigationCallback = BrowserShared::BeginNavigationCallback;
+    using AsyncWakeupCallback = BrowserShared::AsyncWakeupCallback;
+
+    Browser(int width = 1280, int height = 800, bool headless = false,
+            DeviceProfile profile = DeviceProfile::Desktop,
+            std::shared_ptr<FontEngine> shared_fonts = nullptr);
+    ~Browser();
+    Browser(const Browser&) = delete;
+    Browser& operator=(const Browser&) = delete;
+
+    Page& page() { return *_page; }
+    const Page& page() const { return *_page; }
+
+    void set_progress_callback(ProgressCallback cb) { _shared._on_progress = std::move(cb); }
+    void set_begin_navigation_callback(BeginNavigationCallback cb) { _shared._on_begin_navigation = std::move(cb); }
+    void set_cancel_check(CancelCheck cb) { _shared._is_cancelled = std::move(cb); }
+    // Ends a script that keeps the user from another tab; the load of the page goes on
+    void set_leave_check(CancelCheck cb) { _shared._page_is_left = std::move(cb); }
+    void set_async_wakeup_callback(AsyncWakeupCallback cb);
+    // Without one nobody can be asked: confirm() is false, prompt() null, and a page is left without a question
+    void set_dialog_handler(DialogHandler cb) { _shared._dialogs = std::move(cb); }
+    void set_on_gpu(bool on) { _shared._on_gpu = on; } // effects that change get a layer of their own, which the GPU draws
+
+    // Multi-Tab UI
+    size_t tab_count() const { return _shared._tabs.size(); }
+    int active_tab_index() const { return _shared._active_tab; }
+    const std::vector<TabState>& tabs() const { return _shared._tabs; }
+    // Title of a tab, or where it is; the active tab follows its document
+    std::string tab_label(size_t index) const;
+    int new_tab(std::string_view url = kHomePage, bool switch_to = true, const RequestPolicy& policy = {});
+    void close_tab(int index = -1);
+    void switch_tab(int index);
+    void cycle_tab(bool backwards = false);
+
+    // Bookmarks, Persistent History & URL Autocomplete
+    void set_config_dir(std::string_view dir);
+    bool is_bookmarked(std::string_view url) const;
+    bool is_current_bookmarked() const;
+    bool toggle_bookmark();
+    const std::vector<BookmarkEntry>& bookmarks() const { return _shared._bookmarks; }
+    const std::vector<HistoryEntry>& browsing_history() const { return _shared._browsing_history; }
+    std::vector<AutocompleteItem> autocomplete_suggestions(std::string_view query, size_t limit = 6) const;
+
+    void set_download_dir(std::string_view dir);
+    const std::string& download_dir() const { return _shared._download_dir; }
+    const std::vector<DownloadRecord>& downloads() const { return _shared._downloads; }
+    const std::string& status_banner() const { return _shared._banner_text; }
+
+    void set_device_profile(DeviceProfile profile) { _page->set_device_profile(profile); }
+    DeviceProfile device_profile() const { return _page->device_profile(); }
+    bool is_touch_device() const { return _page->is_touch_device(); }
+    void set_dpr(float dpr) { _page->set_dpr(dpr); }
+    float dpr() const { return _page->dpr(); }
+    bool show_tab_bar() const { return _page->show_tab_bar(); }
+    float tab_bar_height() const { return _page->tab_bar_height(); }
+    float chrome_height() const { return _page->chrome_height(); }
+    bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {}, bool ask = true, std::string_view search = {}) { return _page->navigate(url_str, push_history, policy, ask, search); }
+    bool open_typed(std::string_view text) { return _page->open_typed(text); }
+    bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {}, ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin, Encoding encoding = Encoding::Utf8, std::string_view referrer = {}) { return _page->load_html(html, base_url, csp_header, referrer_policy, encoding, referrer); }
+    const DocumentCsp& csp_policy() { return _page->csp_policy(); }
+    void go_back() { _page->go_back(); }
+    void go_forward() { _page->go_forward(); }
+    void reload(bool from_page = false) { _page->reload(from_page); }
+    void resize(int width, int height) { _page->resize(width, height); }
+    bool handle_event(const InputEvent& ev) { return _page->handle_event(ev); }
+    void update() { _page->update(); }
+    bool tick_frame(bool allow_idle_prerender = true, float dt_sec = 1.0f / 60.0f) { return _page->tick_frame(allow_idle_prerender, dt_sec); }
+    bool needs_redraw() const { return _page->needs_redraw(); }
+    void set_scroll_x(float x) { _page->set_scroll_x(x); }
+    void set_scroll_y(float y) { _page->set_scroll_y(y); }
+    void scroll_by(float dy, bool smooth = true) { _page->scroll_by(dy, smooth); }
+    void set_zoom(float scale, bool smooth = false) { _page->set_zoom(scale, smooth); }
+    float scroll_x() const { return _page->scroll_x(); }
+    float scroll_y() const { return _page->scroll_y(); }
+    float target_scroll_x() const { return _page->target_scroll_x(); }
+    float target_scroll_y() const { return _page->target_scroll_y(); }
+    float zoom_scale() const { return _page->zoom_scale(); }
+    float target_zoom_scale() const { return _page->target_zoom_scale(); }
+    float layout_width() const { return _page->layout_width(); }
+    float layout_height() const { return _page->layout_height(); }
+    float overscroll_y() const { return _page->overscroll_y(); }
+    ViewTransform view_transform() const { return _page->view_transform(); }
+    void render_software() { _page->render_software(); }
+    void render_gl(GlRenderer& gl) { _page->render_gl(gl); }
+    void set_hidden(bool hidden) { _page->set_hidden(hidden); }
+    bool close_page() { return _page->close_page(); }
+    bool has_pending_navigation() const { return _page->has_pending_navigation(); }
+    bool has_any_pending_navigation() const { return _page->has_any_pending_navigation(); }
+    bool flush_pending_navigation() { return _page->flush_pending_navigation(); }
+    bool can_go_back() const { return _page->can_go_back(); }
+    bool can_go_forward() const { return _page->can_go_forward(); }
+    float content_width() const { return _page->content_width(); }
+    float content_height() const { return _page->content_height(); }
+    float base_zoom() const { return _page->base_zoom(); }
+    float zoom_min() const { return _page->zoom_min(); }
+    float zoom_max() const { return _page->zoom_max(); }
+    bool user_scalable() const { return _page->user_scalable(); }
+    void sync_scroll_from_compositor(float sx, float sy, float zoom) { _page->sync_scroll_from_compositor(sx, sy, zoom); }
+    void copy_page_display_list(DisplayList& out) const { _page->copy_page_display_list(out); }
+    void copy_overlay_cmds(std::vector<DrawCmd>& out) const { _page->copy_overlay_cmds(out); }
+    bool has_interactive_overlay() const { return _page->has_interactive_overlay(); }
+    std::shared_ptr<const DisplayList> page_display_list_snapshot() const { return _page->page_display_list_snapshot(); }
+    std::shared_ptr<const std::vector<ScrollableRegion>> scrollable_regions_snapshot() const { return _page->scrollable_regions_snapshot(); }
+    void sync_scroll_regions() { _page->sync_scroll_regions(); }
+    std::shared_ptr<const BlockingRegions> wheel_blocking_regions() const { return _page->wheel_blocking_regions(); }
+    std::shared_ptr<const BlockingRegions> touch_blocking_regions() const { return _page->touch_blocking_regions(); }
+    bool send_wheel(const InputEvent& ev, bool cancelable) { return _page->send_wheel(ev, cancelable); }
+    bool scroll_wheel_container(const InputEvent& ev) { return _page->scroll_wheel_container(ev); }
+    bool track_touch(const InputEvent& ev, bool cancelable, bool panning) { return _page->track_touch(ev, cancelable, panning); }
+    bool pan_container(float dx, float dy) { return _page->pan_container(dx, dy); }
+    void tap(float x, float y) { _page->tap(x, y); }
+    void open_find() { _page->open_find(); }
+    void close_find() { _page->close_find(); }
+    bool find_open() const { return _page->find_open(); }
+    void set_find_query(std::string_view query) { _page->set_find_query(query); }
+    const std::string& find_query() const { return _page->find_query(); }
+    void find_next(bool backwards = false) { _page->find_next(backwards); }
+    size_t find_match_count() const { return _page->find_match_count(); }
+    int find_active_index() const { return _page->find_active_index(); }
+    const std::vector<FindMatch>& find_matches() const { return _page->find_matches(); }
+    bool context_menu_open() const { return _page->context_menu_open(); }
+    const std::vector<ContextMenuItem>& context_menu_items() const { return _page->context_menu_items(); }
+    bool execute_context_action(ContextAction action) { return _page->execute_context_action(action); }
+    void toggle_devtools() { _page->toggle_devtools(); }
+    void set_devtools_open(bool open) { _page->set_devtools_open(open); }
+    bool devtools_open() const { return _page->devtools_open(); }
+    size_t dom_node_count() const { return _page->dom_node_count(); }
+    size_t layout_box_count() const { return _page->layout_box_count(); }
+    const std::vector<std::string>& console_messages() const { return _page->console_messages(); }
+    size_t active_transition_count() const { return _page->active_transition_count(); }
+    bool has_animated_images() const { return _page->has_animated_images(); }
+    bool has_active_work() const { return _page->has_active_work(); }
+    double next_js_wakeup_ms() const { return _page->next_js_wakeup_ms(); }
+    void set_cancel_token(CancelToken token) { _page->set_cancel_token(std::move(token)); }
+    const DisplayList& display_list() const { return _page->display_list(); }
+    const SoftwareRenderer& software_renderer() const { return _page->software_renderer(); }
+    const TileCache& tile_cache() const { return _page->tile_cache(); }
+    const Document* document() const { return _page->document(); }
+    const LayoutBox* layout_root() const { return _page->layout_root(); }
+    const LayoutStats& layout_stats() const { return _page->layout_stats(); }
+    static bool& compares_layouts() { return Page::compares_layouts(); }
+    const LayoutBox* frame_layout(const Node& frame) const { return _page->frame_layout(frame); }
+    Node* focused_node() const { return _page->focused_node(); }
+    Node* open_select_node() const { return _page->open_select_node(); }
+    Node* open_datalist_node() const { return _page->open_datalist_node(); }
+    Node* open_picker_node() const { return _page->open_picker_node(); }
+    std::string selected_text() const { return _page->selected_text(); }
+    const std::vector<Rect>& selection_highlight_rects() const { return _page->selection_highlight_rects(); }
+    bool contenteditable_caret_rect(Rect& out) const { return _page->contenteditable_caret_rect(out); }
+    const Url& current_url() const { return _page->current_url(); }
+    uint64_t scroll_requests() const { return _page->scroll_requests(); }
+    bool scroll_request_smooth() const { return _page->scroll_request_smooth(); }
+    const Url& base_url() const { return _page->base_url(); }
+    JsEngine& js_engine() { return _page->js_engine(); }
+    void click_at(int mx, int my) { _page->click_at(mx, my); }
+    std::string window_title() const { return _page->window_title(); }
+    std::string cursor() const { return _page->cursor(); }
+
+private:
+    friend class Page;
+    void save_active_tab_state();
+    void sync_active_tab_meta();
+    void load_persistent_data();
+    void save_bookmarks() const;
+    void save_history() const;
+    void record_history(const Url& url, std::string_view title);
+    void show_banner(std::string msg, float seconds = 4.0f);
+    void save_handlers() const;
+
+    BrowserShared _shared;
+    std::unique_ptr<Page> _page; // in front
 };
 
 } // namespace brwsr

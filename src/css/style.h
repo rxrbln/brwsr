@@ -191,6 +191,9 @@ private:
     mutable std::atomic<uint64_t> _key{0}, _check{0};
 };
 
+// A document for the font engine: the number of its page, and of its <iframe> there, 0 for the page itself
+constexpr uint64_t font_scope(uint32_t page, uint32_t frame) { return static_cast<uint64_t>(page) << 32 | frame; }
+
 struct FontFamilyList {
     std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order
     bool generic = false;           // a generic family follows them
@@ -201,12 +204,12 @@ struct FontFamilyList {
     FontFeatures features;
     uint32_t feature_hash = 0;      // 0 without features
     bool kerning = true;
-    uint32_t scope = 0;             // the <iframe> whose @font-face rules count, 0 for the page
+    uint64_t scope = 0;             // font_scope() of the document whose @font-face rules count
     std::string text;               // computed value of font-family
     FontKeyMemo engine_key;
 
     bool empty() const noexcept { return names.empty(); }
-    uint32_t key() const noexcept { return hash ^ no_synthesis ^ axes.hash ^ feature_hash ^ (kerning ? 0u : 0x9E3779B9u); }
+    uint32_t key() const noexcept { return hash ^ no_synthesis ^ axes.hash ^ feature_hash ^ (kerning ? 0u : 0x9E3779B9u) ^ static_cast<uint32_t>(scope ^ scope >> 32) * 0x9E3779B1u; }
     bool operator==(const FontFamilyList& o) const noexcept {
         return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && axes == o.axes && kerning == o.kerning && features == o.features && scope == o.scope && names == o.names;
     }

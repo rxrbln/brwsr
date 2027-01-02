@@ -628,6 +628,8 @@ struct EngineState {
     double task_limit_ms = kScriptTaskMs, patience_ms = kScriptPatienceMs;
     JsEngine::CancelCheck cancel_check;
     double fetch_patience_ms = std::numeric_limits<double>::infinity();
+    uint32_t font_page = 0; // FontEngine::new_page()
+    bool hidden = false; // HTML 6.2: nobody sees the page; its frames are not drawn then
     uint64_t layout_serial = 1; // raised by each layout and scrolling
     FrameRouter<RuntimeState> runtimes;
     std::shared_ptr<ResourceLog> resources; // finished requests, for the performance objects
@@ -10441,7 +10443,7 @@ R"JS(
   G.matchMedia = function matchMedia(query) { return new MediaQueryList(_mediaLists, String(query)); };
 
   // --- performance: User Timing 3, Performance Timeline and Navigation Timing 2 ---
-  const _clockNow = G.performance.now.bind(G.performance);
+  const _clockNow = G.performance.now.bind(G.performance), _pageHidden = _H.__brwsr_page_hidden;
   const _timeOrigin = Date.now() - _clockNow();
   const _perfError = (name, text) => new G.DOMException(text, name);
   const _pageSteps = ['domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
@@ -10452,6 +10454,7 @@ R"JS(
       this.entries = []; this.observers = new Set(); this.steps = {}; this.navType = 0; this.navEntry = null;
       this.resources = 0; this.room = 250; this.waiting = []; // Resource Timing 4.4: its buffer, and what did not fit
       for (const k of _pageSteps) this.steps[k] = 0;
+      this.seen = _pageHidden() ? 'hidden' : 'visible'; // at its start
     }
     now() { return Math.max(0, _clockNow() - this.start); }
     queue(entry) {
@@ -10467,7 +10470,8 @@ R"JS(
         const v = { name: String(this.win.location.href), entryType: 'navigation', startTime: 0, duration: 0 };
         for (const k of _fetchSteps) v[k] = 0; // all of it was over when the clock of the page started
         Object.assign(v, { initiatorType: 'navigation', nextHopProtocol: '', deliveryType: '', responseStatus: 0, serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[this.navType], redirectCount: 0 }, this.steps);
-        this.entries.unshift(this.navEntry = _newEntry(PerformanceNavigationTiming, v));
+        this.entries.unshift(this.navEntry = _newEntry(PerformanceNavigationTiming, v),
+          _newEntry(VisibilityStateEntry, { name: this.seen, entryType: 'visibility-state', startTime: 0, duration: 0 }));
       }
       return this.navEntry;
     }
@@ -10616,6 +10620,7 @@ R"JS(
   _entryProps(PerformanceMeasure, ['detail']);
   class PerformancePaintTiming extends PerformanceEntry {}
   class PerformanceResourceTiming extends PerformanceEntry {}
+  class VisibilityStateEntry extends PerformanceEntry {}
   class PerformanceNavigationTiming extends PerformanceResourceTiming {}
   const _fetchSteps = ['workerStart', 'redirectStart', 'redirectEnd', 'secureConnectionStart', ..._beforePage, 'transferSize', 'encodedBodySize', 'decodedBodySize'];
   _entryProps(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'deliveryType', 'responseStatus', 'serverTiming', ..._fetchSteps]);
@@ -10625,19 +10630,29 @@ R"JS(
   }
   _entryProps(PerformanceServerTiming, ['name', 'duration', 'description']);
   _entryProps(PerformanceNavigationTiming, ['unloadEventStart', 'unloadEventEnd', 'type', 'redirectCount', ..._pageSteps]);
+  // HTML 6.2 "update the visibility state"
+  const _visibilityChanged = (doc, line, name) => {
+    line.add(_newEntry(VisibilityStateEntry, { name, entryType: 'visibility-state', startTime: line.now(), duration: 0 }));
+    _H.__brwsr_dispatch.call(doc, _own('Event', 'visibilitychange', { bubbles: true }));
+  };
   // HTML "unload a document"
-  const _leave = (doc, tell) => {
+  const _leave = (doc, line, tell) => {
     tell(_own('PageTransitionEvent', 'pagehide', { bubbles: true, cancelable: true }));
     doc._left = true; // until its scripts are done
-    _H.__brwsr_dispatch.call(doc, _own('Event', 'visibilitychange', { bubbles: true }));
+    if (!_pageHidden()) _visibilityChanged(doc, line, 'hidden');
     tell(_own('Event', 'unload'));
     doc._left = false; // a frame that comes back within the same script keeps its document
   };
   _H.__brwsr_page_step = (name, iframe) => {
     const frame = iframe && _iframeState.get(iframe);
     if (name === 'leave') {
-      if (!iframe) _leave(G.document, (e) => _H.__brwsr_dispatch.call(G, e));
-      else if (frame) _leave(frame.doc, (e) => frame.win.dispatchEvent(e));
+      if (!iframe) _leave(G.document, _pageLine, (e) => _H.__brwsr_dispatch.call(G, e));
+      else if (frame) _leave(frame.doc, _frameLines.get(frame.own), (e) => frame.win.dispatchEvent(e));
+      return;
+    }
+    if (name === 'visible' || name === 'hidden') {
+      if (!iframe) _visibilityChanged(G.document, _pageLine, name);
+      else if (frame) _visibilityChanged(frame.doc, _frameLines.get(frame.own), name);
       return;
     }
     if (!iframe) _pageLine.step(name);
@@ -10700,7 +10715,7 @@ R"JS(
     getEntriesByType(t) { return this.#entries.filter((e) => e.entryType === String(t)); }
     getEntriesByName(n, t) { return this.#entries.filter((e) => e.name === String(n) && (t === undefined || e.entryType === String(t))); }
   }
-  const _observable = Object.freeze(['mark', 'measure', ...(_H.__brwsr_worker_port ? [] : ['navigation', 'paint', 'resource'])]);
+  const _observable = Object.freeze(['mark', 'measure', ...(_H.__brwsr_worker_port ? [] : ['navigation', 'paint', 'resource', 'visibility-state'])]);
   class PerformanceObserver {
     #cb;
     #records = [];
@@ -10745,7 +10760,7 @@ R"JS(
     }
     takeRecords() { return this.#records.splice(0); }
   }
-  Object.assign(G, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformancePaintTiming, PerformanceResourceTiming, PerformanceServerTiming, PerformanceNavigationTiming, PerformanceTiming, PerformanceNavigation,
+  Object.assign(G, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformancePaintTiming, VisibilityStateEntry, PerformanceResourceTiming, PerformanceServerTiming, PerformanceNavigationTiming, PerformanceTiming, PerformanceNavigation,
     PerformanceObserverEntryList, PerformanceObserver, Performance, performance: _perf });
 
   // Materialize & bind Web platform globals onto window/globalThis
@@ -12991,7 +13006,7 @@ R"JS(
       URL: _docConstant('URL', (d) => d === doc ? locationObj.href : d._frameLocation ? d._frameLocation.href : d._url || 'about:blank'),
       documentURI: _docConstant('URL', (d) => d === doc ? locationObj.href : d._frameLocation ? d._frameLocation.href : d._url || 'about:blank'),
       visibilityState: { get() { return this.hidden ? 'hidden' : 'visible'; }, enumerable: true, configurable: true },
-      hidden: { get() { return !this._defaultView || !!this._left; }, enumerable: true, configurable: true },
+      hidden: { get() { return !this._defaultView || !!this._left || _pageHidden(); }, enumerable: true, configurable: true },
       baseURI: {
         get() {
           try {
@@ -22343,7 +22358,7 @@ void init_dom_bindings(DomBridge* b) {
             const std::string v = r->toString(a[2]);
             Canvas2D* cur = canvas_now();
             const Node* frame = n->owner_doc && n->owner_doc->root ? frame_of_document(*br->engine, n->owner_doc->root->id) : nullptr;
-            return (cur && cur->set_font(v, frame ? frame->id : 0)) ? JS_TRUE : JS_FALSE;
+            return (cur && cur->set_font(v, font_scope(br->engine->font_page, frame ? frame->id : 0u))) ? JS_TRUE : JS_FALSE;
         }
         else if (op == "filter" && argc >= 3) {
             const std::string v = r->toString(a[2]);
@@ -24587,6 +24602,10 @@ void init_dom_bindings(DomBridge* b) {
         r->gcTop = gf.prev;
         return roots[0];
     }, "__brwsr_resources"));
+    set_hook(b, rt, "__brwsr_page_hidden", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        return br && br->engine && br->engine->hidden ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_page_hidden"));
     // Same arguments and done(value, part), called from later ticks: the response, null if it failed; an ArrayBuffer for Data
     // and End. Returns a handle, 0 if refused, false if it failed too often lately, null without a transport.
     set_hook(b, rt, "__brwsr_fetch_start", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -28561,6 +28580,7 @@ void advance_clock(JSRuntime& rt, DomBridge& br, double ms) {
 
 // CSSOM View "run the scroll steps": one event for all that an element or a document was scrolled since the last frame
 void run_scroll_steps(JSRuntime& rt, DomBridge& br) {
+    if (br.engine->hidden) return;
     if (br.viewport_resized || br.viewport_scrolled) {
         const bool resized = std::exchange(br.viewport_resized, false), scrolled = std::exchange(br.viewport_scrolled, false);
         run_guarded(rt, br, [&] {
@@ -28583,7 +28603,7 @@ void run_scroll_steps(JSRuntime& rt, DomBridge& br) {
 }
 
 bool observers_due(const DomBridge& br) {
-    return br.observing && !br.observers_running && (br.observers_fresh || br.seen_layout != br.engine->layout_serial || (!br.left_dirty && is_dirty(br)));
+    return br.observing && !br.engine->hidden && !br.observers_running && (br.observers_fresh || br.seen_layout != br.engine->layout_serial || (!br.left_dirty && is_dirty(br)));
 }
 
 // Resize Observer 3.6, Intersection Observer 3.2: the prelude makes one call at a time, and true tells that there may be more
@@ -28604,13 +28624,14 @@ void run_observers(JSRuntime& rt, DomBridge& br) {
 }
 
 bool frame_is_due(const DomBridge& br) {
+    if (br.engine->hidden) return false;
     return observers_due(br) || !br.frame_callbacks.empty() || !br.scrolled.empty() || br.viewport_resized || br.viewport_scrolled;
 }
 
 // HTML "update the rendering": the animation frame callbacks have one timestamp, and those requested meanwhile wait for the next frame.
 void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     if (br.frame_running.empty()) run_scroll_steps(rt, br);
-    if (br.detached || !br.frame_running.empty() || (br.frame_callbacks.empty() && !observers_due(br))) return;
+    if (br.detached || br.engine->hidden || !br.frame_running.empty() || (br.frame_callbacks.empty() && !observers_due(br))) return;
     const double now = vmNowMs();
     br.next_frame_ms = (now - br.next_frame_ms > kFrameMs) ? now + kFrameMs : br.next_frame_ms + kFrameMs;
     const double ts = now - rt.startTimeMs;
@@ -28794,6 +28815,8 @@ void JsEngine::set_cancel_check(CancelCheck fn, double after_ms) {
 }
 void JsEngine::set_resource_log(std::shared_ptr<ResourceLog> log) { _impl->state.resources = std::move(log); }
 void JsEngine::set_fetch_patience(double ms) { _impl->state.fetch_patience_ms = ms; }
+void JsEngine::set_font_page(uint32_t page) { _impl->state.font_page = page; }
+void JsEngine::set_hidden(bool hidden) { _impl->state.hidden = hidden; }
 
 double JsEngine::page_time_ms() const {
     const auto page = _impl->runtimes.page();
@@ -29328,6 +29351,8 @@ void JsEngine::set_task_limit(double) {}
 void JsEngine::set_cancel_check(CancelCheck, double) {}
 void JsEngine::set_resource_log(std::shared_ptr<ResourceLog>) {}
 void JsEngine::set_fetch_patience(double) {}
+void JsEngine::set_font_page(uint32_t) {}
+void JsEngine::set_hidden(bool) {}
 void JsEngine::tree_changed_by_host() {}
 void JsEngine::run_animation_frame() {}
 double JsEngine::next_wakeup_ms() const { return -1.0; }

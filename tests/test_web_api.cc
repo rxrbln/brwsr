@@ -782,8 +782,8 @@ void test_performance_of_frames() {
         return res == want;
     };
     CHECK(is("var P = performance, F = f.contentWindow.performance, names = (p) => p.getEntries().filter((e) => e.entryType !== 'paint').map((e) => e.entryType + ' ' + e.name).join(); from.join()", "true,true,true,true"));
-    CHECK(is("names(P)", "navigation https://example.com/app/,mark outer"));
-    CHECK(is("names(F)", "navigation about:srcdoc,mark inner,measure m"));
+    CHECK(is("names(P)", "navigation https://example.com/app/,visibility-state visible,mark outer"));
+    CHECK(is("names(F)", "navigation about:srcdoc,visibility-state visible,mark inner,measure m"));
     CHECK(is("seen.sort().join()", "frame about:srcdoc,frame inner,page outer"));
     CHECK(is("[F instanceof Performance, F.timeOrigin > P.timeOrigin, Math.abs(F.timeOrigin + F.now() - P.timeOrigin - P.now()) < 50, F.timing !== P.timing, F.timing.navigationStart >= P.timing.navigationStart].join()", "true,true,true,true,true"));
     CHECK(is("var n = F.getEntriesByType('navigation')[0]; [n.domInteractive > 0, n.domInteractive <= n.domContentLoadedEventStart, n.domContentLoadedEventStart <= n.domContentLoadedEventEnd, n.domContentLoadedEventEnd <= n.domComplete,"
@@ -809,7 +809,7 @@ void test_paint_entries() {
     CHECK(is("var before = list(); d.style.background = 'red'; before", ""));
     CHECK(is("before = list(); d.textContent = 'x'; before", "first-paint true true 0"));
     CHECK(is("before = list(); d.textContent = 'y'; before", "first-paint true true 0,first-contentful-paint true true 0"));
-    CHECK(is("[performance.getEntriesByType('paint').length, seen, PerformanceObserver.supportedEntryTypes].join()", "2,first-paint,first-contentful-paint,mark,measure,navigation,paint,resource"));
+    CHECK(is("[performance.getEntriesByType('paint').length, seen, PerformanceObserver.supportedEntryTypes].join()", "2,first-paint,first-contentful-paint,mark,measure,navigation,paint,resource,visibility-state"));
     b.load_html("<!doctype html><body>text</body>", brwsr::Url::parse("https://example.com/b"));
     CHECK(is("performance.getEntriesByType('paint').map((e) => e.name).join()", "first-paint,first-contentful-paint"));
 }

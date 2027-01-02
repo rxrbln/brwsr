@@ -27,10 +27,10 @@ const Node* parent_of(const Node* n) { return n->parent ? n->parent : n->shadow_
 
 } // namespace
 
-bool Browser::is_animated(const Node* n, const ComputedStyle* st) const { return (st && wants_animation(*st)) || _animations.count(n) > 0 || _script_animated.count(n) > 0; }
+bool Page::is_animated(const Node* n, const ComputedStyle* st) const { return (st && wants_animation(*st)) || _animations.count(n) > 0 || _script_animated.count(n) > 0; }
 
 // A new number starts an animation, a known one changes its times
-uint64_t Browser::set_script_animation(uint64_t id, JsEngine::ScriptAnimation&& a) {
+uint64_t Page::set_script_animation(uint64_t id, JsEngine::ScriptAnimation&& a) {
     if (!a.target || !a.timing) return 0;
     auto it = _script_animations.find(id);
     if (it == _script_animations.end()) {
@@ -48,7 +48,7 @@ uint64_t Browser::set_script_animation(uint64_t id, JsEngine::ScriptAnimation&& 
     return it->first;
 }
 
-void Browser::drop_script_animation(uint64_t id) {
+void Page::drop_script_animation(uint64_t id) {
     const auto it = _script_animations.find(id);
     if (it == _script_animations.end()) return;
     Node* n = it->second.node.get();
@@ -60,26 +60,26 @@ void Browser::drop_script_animation(uint64_t id) {
     if (n && n->connected && n->owner_doc) n->owner_doc->mark_style_dirty(n, false);
 }
 
-void Browser::forget_script_animations(const Node* n) {
+void Page::forget_script_animations(const Node* n) {
     const auto it = _script_animated.find(n);
     if (it == _script_animated.end()) return;
     for (const uint64_t id : it->second) _script_animations.erase(id);
     _script_animated.erase(it);
 }
 
-const AnimationStyle& Browser::times_of(const AnimatedPart& part, const RunningAnimation& r) const {
+const AnimationStyle& Page::times_of(const AnimatedPart& part, const RunningAnimation& r) const {
     return r.script ? *_script_animations.find(r.script)->second.timing : *part.base.animation.p;
 }
 
 // The style of the element as it would be without its animations
-ComputedStyle Browser::unanimated_style(const Node* n, const ComputedStyle& shown) const {
+ComputedStyle Page::unanimated_style(const Node* n, const ComputedStyle& shown) const {
     ComputedStyle st = shown;
     if (const auto it = _animations.find(n); it != _animations.end() && it->second.parts[kElement])
         reset_animated(st, it->second.parts[kElement]->base, it->second.parts[kElement]->fields);
     return st;
 }
 
-AnimationMoment Browser::moment_of(const AnimatedPart& part, const RunningAnimation& r) const {
+AnimationMoment Page::moment_of(const AnimatedPart& part, const RunningAnimation& r) const {
     const AnimationStyle& a = times_of(part, r);
     if (r.script) {
         const ScriptAnimation& s = _script_animations.find(r.script)->second;
@@ -141,7 +141,7 @@ LineOf line_named(const ComputedStyle& st, const std::string& name) {
 } // namespace
 
 // Where the scroller of the timeline is now, in the range of the animation (Scroll-driven Animations 1)
-void Browser::follow_scroller(const Node* n, const AnimatedPart& part, RunningAnimation& r, const StyleScope& at) {
+void Page::follow_scroller(const Node* n, const AnimatedPart& part, RunningAnimation& r, const StyleScope& at) {
     using State = RunningAnimation::Line::State;
     RunningAnimation::Line& line = r.line;
     if (!at.layout || !at.styles || (r.paused && line.state == State::Moves) || (!at.frame && _layout_node_died)) return;
@@ -259,7 +259,7 @@ void Browser::follow_scroller(const Node* n, const AnimatedPart& part, RunningAn
 }
 
 // Puts the current values of all animations of a part into its style; later ones win.
-void Browser::sample_animations(AnimatedPart& part, ComputedStyle& st, float root_font, const MediaEnv& env) const {
+void Page::sample_animations(AnimatedPart& part, ComputedStyle& st, float root_font, const MediaEnv& env) const {
     reset_animated(st, part.base, part.fields);
     part.fields = {};
     std::erase_if(part.running, [&](const RunningAnimation& r) { return r.script && !_script_animations.count(r.script); });
@@ -276,7 +276,7 @@ void Browser::sample_animations(AnimatedPart& part, ComputedStyle& st, float roo
     }
 }
 
-Browser::StyleScope Browser::style_scope(const Document* doc) {
+Page::StyleScope Page::style_scope(const Document* doc) {
     if (doc == _doc.get()) return {_doc.get(), &_styles, &_author_sheets, &_style_rule_cache, _layout.get(), media_env(), 0};
     for (auto& [id, st] : _iframes)
         if (st.doc_keepalive && st.doc_keepalive.get() == doc)
@@ -286,7 +286,7 @@ Browser::StyleScope Browser::style_scope(const Document* doc) {
 }
 
 // Hands the current values of custom properties to the next restyle; true if there are others now
-bool Browser::note_custom_values(const Node* n, size_t part_index, AnimatedPart& part, const StyleScope& at, float root_font) {
+bool Page::note_custom_values(const Node* n, size_t part_index, AnimatedPart& part, const StyleScope& at, float root_font) {
     Document::CustomValues now;
     auto& all = at.doc->animated_custom;
     const auto known = all.find(n);
@@ -310,13 +310,13 @@ bool Browser::note_custom_values(const Node* n, size_t part_index, AnimatedPart&
     return true;
 }
 
-float Browser::root_font_size(const StyleScope& at) {
+float Page::root_font_size(const StyleScope& at) {
     const Node* html = at.doc ? at.doc->document_element() : nullptr;
     const auto it = html ? at.styles->find(html) : at.styles->end();
     return it != at.styles->end() ? it->second.root_size() : 16.0f;
 }
 
-void Browser::stop_animations(const Node* n) {
+void Page::stop_animations(const Node* n) {
     const auto it = _animations.find(n);
     if (it == _animations.end()) return;
     if (n->owner_doc) n->owner_doc->animated_custom.erase(n);
@@ -329,14 +329,14 @@ void Browser::stop_animations(const Node* n) {
     _animations.erase(it);
 }
 
-void Browser::note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due) {
+void Page::note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due) {
     if (r.script || (type == std::string_view("animationcancel") && r.told != AnimationMoment::Phase::Active)) return;
     _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, r.name, elapsed, due, part == kElement ? "" : part == kBefore ? "::before" : "::after"});
 }
 
 // CSS Scoping 3.3: a name is looked up in the tree of the rule that has it and then in those around it. Blink
 // also finds those of the shadow tree of the element.
-const KeyframesRule* Browser::find_keyframes(const Node* n, const std::string& name, uint32_t tree, KeyframesOfTrees& trees, const StyleScope& at) const {
+const KeyframesRule* Page::find_keyframes(const Node* n, const std::string& name, uint32_t tree, KeyframesOfTrees& trees, const StyleScope& at) const {
     const auto in_tree = [&](const Node* host) -> const KeyframesRule* { // null for the document
         const auto [it, fresh] = trees.try_emplace(host);
         const auto note = [&](const Stylesheet& sheet) { for (const KeyframesRule& rule : sheet.keyframes) it->second[rule.name] = &rule; }; // the last one counts
@@ -357,7 +357,7 @@ const KeyframesRule* Browser::find_keyframes(const Node* n, const std::string& n
 }
 
 // Inside of the outermost <svg>, and not in a <foreignObject>
-bool Browser::is_svg_part(const Node* n, const StyleMap& styles) {
+bool Page::is_svg_part(const Node* n, const StyleMap& styles) {
     const auto inside = [&](const Node* e) {
         const auto it = e ? styles.find(e) : styles.end();
         return it != styles.end() && it->second.in_svg;
@@ -366,7 +366,7 @@ bool Browser::is_svg_part(const Node* n, const StyleMap& styles) {
 }
 
 // Hands the values that animations and transitions give an element to the painting of the picture
-void Browser::note_svg_values(const Node* n, const StyleMap& styles) {
+void Page::note_svg_values(const Node* n, const StyleMap& styles) {
     FieldSet fields;
     if (const auto it = _animations.find(n); it != _animations.end() && it->second.parts[kElement]) fields = it->second.parts[kElement]->fields;
     if (const auto it = _transitions.find(n); it != _transitions.end()) for (const auto& t : it->second) fields |= FieldSet::of(t.first);
@@ -385,7 +385,7 @@ void Browser::note_svg_values(const Node* n, const StyleMap& styles) {
 }
 
 // The picture around a changed element is to be drawn again, and those that refer to it. False if that takes a layout.
-bool Browser::mark_svg(const Node* n) {
+bool Page::mark_svg(const Node* n) {
     const Node* svg = outer_svg(n);
     if (!_layout || !svg) return false;
     if (!_svg_users) _svg_users = std::make_unique<SvgUsers>(svg_users(*_layout, _fonts));
@@ -396,7 +396,7 @@ bool Browser::mark_svg(const Node* n) {
 }
 
 // On the screen or less than one further
-bool Browser::is_near_view(const Node* n) const {
+bool Page::is_near_view(const Node* n) const {
     Rect r;
     if (!_layout || !_layout->screen_rect(n, r)) return false;
     const float w = static_cast<float>(_layout_w), h = static_cast<float>(_layout_h);
@@ -406,7 +406,7 @@ bool Browser::is_near_view(const Node* n) const {
 }
 
 // Draws those near the view. The others wait for it, and for the end of the animations.
-bool Browser::draw_marked_svgs() {
+bool Page::draw_marked_svgs() {
     if (_marked_svgs.empty() || !_layout || _layout_node_died || _doc->dirty_layout) return false;
     const bool running = _has_active_animations || !_transitions.empty();
     bool drawn = false;
@@ -426,7 +426,7 @@ bool Browser::draw_marked_svgs() {
 
 // Starts, keeps or stops the animations of an element after a restyle and shows their values.
 // Returns whether something changed that its children inherit.
-bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored, const StyleScope& at) {
+bool Page::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored, const StyleScope& at) {
     const auto scripted = _script_animated.find(n);
     if (!wants_animation(st) && scripted == _script_animated.end()) {
         stop_animations(n);
@@ -519,7 +519,7 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOf
 }
 
 // Brings the animations in line with the new styles of the given subtrees. Lists the elements whose children have to be styled again.
-std::vector<Node*> Browser::update_animations(const std::vector<Node*>& roots, Recolored& recolored, const StyleScope& at, std::vector<Node*>& own) {
+std::vector<Node*> Page::update_animations(const std::vector<Node*>& roots, Recolored& recolored, const StyleScope& at, std::vector<Node*>& own) {
     KeyframesOfTrees keyframes;
     std::vector<Node*> again;
     for (Node* root : roots) {
@@ -549,7 +549,7 @@ std::vector<Node*> Browser::update_animations(const std::vector<Node*>& roots, R
 }
 
 // Notes the events for what happened since the last ones (CSS Animations 1, 4.2)
-void Browser::note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r) {
+void Page::note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r) {
     if (r.script) return;
     using Phase = AnimationMoment::Phase;
     const AnimationStyle& a = *part.base.animation.p;
@@ -570,7 +570,7 @@ void Browser::note_animation_progress(const Node* n, size_t part_index, const An
 }
 
 // Shows new opacity and transforms without layout. Boxes that are only translated are moved by move_animated_boxes().
-bool Browser::show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st, const LayoutBox& layout, std::vector<BoxMove>& moves) {
+bool Page::show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st, const LayoutBox& layout, std::vector<BoxMove>& moves) {
     LayoutBox* box = const_cast<LayoutBox*>(layout.find_box(n));
     if (!box || box->inline_fragment || box->next_part || !same_transform(box->style, old)) return false;
     if (!same_transform(old, st)) {
@@ -591,14 +591,14 @@ bool Browser::show_effects(const Node* n, const ComputedStyle& old, const Comput
 }
 
 // Takes a box with new insets to its place without a layout, if that is all that they change
-bool Browser::show_insets(const Node* n, const ComputedStyle& st, std::vector<BoxMove>& moves) const {
+bool Page::show_insets(const Node* n, const ComputedStyle& st, std::vector<BoxMove>& moves) const {
     LayoutBox* box = _layout ? const_cast<LayoutBox*>(_layout->find_box(n)) : nullptr;
     if (!box || box->node != n || !moves_by_insets(*box, st)) return false;
     moves.push_back({box, 0.0f, 0.0f, true});
     return true;
 }
 
-void Browser::move_animated_boxes(const std::vector<BoxMove>& moves) {
+void Page::move_animated_boxes(const std::vector<BoxMove>& moves) {
     if (moves.empty()) return;
     for (const BoxMove& m : moves) {
         if (!m.placed) continue;
@@ -619,12 +619,12 @@ void Browser::move_animated_boxes(const std::vector<BoxMove>& moves) {
 }
 
 // Stands still within a frame, but does not stay behind when there was none for long
-double Browser::timeline_ms() {
+double Page::timeline_ms() {
     if (const double now = _js.page_time_ms(); now > _timeline_ms + 1000.0 / 60.0) _timeline_ms = now;
     return _timeline_ms;
 }
 
-Browser::AnimationTick& Browser::tick_of(std::vector<AnimationTick>& ticks, const Document* doc) {
+Page::AnimationTick& Page::tick_of(std::vector<AnimationTick>& ticks, const Document* doc) {
     for (AnimationTick& t : ticks) if (t.at.doc == doc) return t;
     AnimationTick t;
     t.at = style_scope(doc);
@@ -634,7 +634,7 @@ Browser::AnimationTick& Browser::tick_of(std::vector<AnimationTick>& ticks, cons
     return ticks.emplace_back(std::move(t));
 }
 
-void Browser::show_animated_svg(AnimationTick& t, const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
+void Page::show_animated_svg(AnimationTick& t, const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
     if (st == old) return;
     note_svg_values(n, *t.at.styles);
     t.svg_changed = true;
@@ -643,13 +643,13 @@ void Browser::show_animated_svg(AnimationTick& t, const Node* n, const ComputedS
 }
 
 // The previous ones are in _old_effects
-void Browser::show_animated_effects(AnimationTick& t, const Node* n, const ComputedStyle& st) {
+void Page::show_animated_effects(AnimationTick& t, const Node* n, const ComputedStyle& st) {
     if (st.opacity == _old_effects.opacity && same_transform(st, _old_effects)) return;
     t.changed = true;
     t.keep_layout = t.keep_layout && show_effects(n, _old_effects, st, *t.at.layout, t.moves);
 }
 
-void Browser::note_placed(EffectWatch& watch, const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
+void Page::note_placed(EffectWatch& watch, const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
     if (!_on_gpu) return;
     if (!same_place(old, st)) watch.placed(n->id, LayoutBox::NotGenerated);
     const auto part = [&](const auto& before, const auto& now, LayoutBox::Generated which) {
@@ -659,7 +659,7 @@ void Browser::note_placed(EffectWatch& watch, const Node* n, const ComputedStyle
     part(old.after_style, st.after_style, LayoutBox::After);
 }
 
-void Browser::show_animated(AnimationTick& t, const Node* n, const ComputedStyle& old, ComputedStyle& st) {
+void Page::show_animated(AnimationTick& t, const Node* n, const ComputedStyle& old, ComputedStyle& st) {
     if (st == old) return;
     note_placed(t.at.frame ? _iframes.find(t.at.frame)->second.watch : _effect_watch, n, old, st);
     t.changed = true;
@@ -670,7 +670,7 @@ void Browser::show_animated(AnimationTick& t, const Node* n, const ComputedStyle
     if (inherited_values_differ(old, st)) restyle_children(n);
 }
 
-bool Browser::finish_ticks(std::vector<AnimationTick>& ticks) {
+bool Page::finish_ticks(std::vector<AnimationTick>& ticks) {
     bool any = false;
     for (AnimationTick& t : ticks) {
         any |= t.restyled;
@@ -692,7 +692,7 @@ bool Browser::finish_ticks(std::vector<AnimationTick>& ticks) {
     return any;
 }
 
-bool Browser::tick_css_animations(float dt_sec) {
+bool Page::tick_css_animations(float dt_sec) {
     _anim_time_sec += dt_sec;
     _timeline_ms = _js.page_time_ms() + (_headless ? dt_sec * 1000.0 : 0.0); // virtual time goes on behind this
     if (!_doc || (!_has_active_animations && !_scroll_driven)) return false;
@@ -771,7 +771,7 @@ bool Browser::tick_css_animations(float dt_sec) {
 }
 
 // By the time when they were due, then in tree order; a transition runs a frame before it starts
-void Browser::send_animation_events() {
+void Page::send_animation_events() {
     for (const uint64_t id : std::exchange(_script_ends, {}))
         if (const auto it = _script_animations.find(id); it != _script_animations.end() && it->second.told && it->second.node) _js.script_animation_ended(it->second.node.get(), id);
     for (const StyleAnimationEnd& e : std::exchange(_style_ends, {})) if (e.node) _js.script_animation_ended(e.node.get(), e.number, e.canceled);
@@ -797,7 +797,7 @@ void Browser::send_animation_events() {
 }
 
 // Loading lets time go by without frames
-void Browser::pass_load_time(double ms, int64_t budget_ms) {
+void Page::pass_load_time(double ms, int64_t budget_ms) {
     const float dt = static_cast<float>(ms * 0.001);
     tick_css_animations(dt);
     tick_css_transitions();
@@ -805,11 +805,11 @@ void Browser::pass_load_time(double ms, int64_t budget_ms) {
     _js.tick_timers(ms, budget_ms);
 }
 
-void Browser::note_transition_event(const Node* n, size_t field, const char* type, double elapsed, double due) {
+void Page::note_transition_event(const Node* n, size_t field, const char* type, double elapsed, double due) {
     _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, std::string(field_name(field)), elapsed, due, ""});
 }
 
-bool Browser::is_in_transition(const Node* n, std::string_view property) const {
+bool Page::is_in_transition(const Node* n, std::string_view property) const {
     const auto it = _transitions.find(n);
     if (it == _transitions.end()) return false;
     const FieldSet fields = transition_fields(property);
@@ -817,7 +817,7 @@ bool Browser::is_in_transition(const Node* n, std::string_view property) const {
 }
 
 // Starts, keeps, turns or ends the transitions of an element after a restyle (CSS Transitions 1, 3)
-void Browser::update_transitions_of(const Node* n, const ComputedStyle& before, OldStyles& shown_before, Recolored& recolored,
+void Page::update_transitions_of(const Node* n, const ComputedStyle& before, OldStyles& shown_before, Recolored& recolored,
                                     std::vector<const Node*>& inheriting, const StyleScope& at) {
     const auto sit = at.styles->find(n);
     ElementTransitions running;
@@ -895,7 +895,7 @@ void Browser::update_transitions_of(const Node* n, const ComputedStyle& before, 
     if (inherited_values_differ(*after, st)) inheriting.push_back(n);
 }
 
-void Browser::show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font, const MediaEnv& env) const {
+void Page::show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font, const MediaEnv& env) const {
     for (const auto& [field, t] : running) {
         const double passed = passed_of(t);
         const float way = passed < 0.0 ? 0.0f : passed >= t.duration ? 1.0f : t.timing.at(static_cast<float>(passed / t.duration));
@@ -903,7 +903,7 @@ void Browser::show_transitions(ComputedStyle& st, const ElementTransitions& runn
     }
 }
 
-bool Browser::tick_css_transitions() {
+bool Page::tick_css_transitions() {
     if (!_doc || _transitions.empty()) return false;
     std::vector<AnimationTick> ticks;
     for (auto it = _transitions.begin(); it != _transitions.end();) {
@@ -949,12 +949,12 @@ bool Browser::tick_css_transitions() {
     return finish_ticks(ticks);
 }
 
-void Browser::note_style_animation_end(const Node* n, uint64_t number, bool canceled) {
+void Page::note_style_animation_end(const Node* n, uint64_t number, bool canceled) {
     if (number) _style_ends.push_back({NodeRef(const_cast<Node*>(n)), number, canceled});
 }
 
 // The transitions and animations that styles started, for getAnimations()
-void Browser::list_style_animations(Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out) {
+void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out) {
     if (root.owner_doc == _doc.get()) flush_layout();
     else flush_iframe_layout_if_dirty(&root);
     std::vector<Node*> nodes;
@@ -1029,7 +1029,7 @@ void Browser::list_style_animations(Node& root, bool subtree, std::vector<JsEngi
     }
 }
 
-void Browser::steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock) {
+void Page::steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock) {
     _has_active_animations = true;
     for (auto& [n, e] : _animations) {
         for (const auto& part : e.parts) {
@@ -1066,7 +1066,7 @@ void Browser::steer_style_animation(uint64_t number, const JsEngine::AnimationCl
 }
 
 // Starts and ends transitions and animations after a restyle, and styles again what inherits their values
-bool Browser::settle_animations(const StyleScope& at, const OldStyles& before, OldStyles& shown_before, std::vector<Node*>& roots, bool all, Recolored& recolored) {
+bool Page::settle_animations(const StyleScope& at, const OldStyles& before, OldStyles& shown_before, std::vector<Node*>& roots, bool all, Recolored& recolored) {
     bool again = false;
     const auto restyle = [&](const auto& parents, std::vector<Node*>& restyled) {
         at.doc->dirty_style = false;
@@ -1099,7 +1099,7 @@ bool Browser::settle_animations(const StyleScope& at, const OldStyles& before, O
 }
 
 // The styles of a frame, in whole or where something changed
-void Browser::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bool fresh) {
+void Page::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bool fresh) {
     OldStyles before, shown_before;
     const auto snap = [&](const Node* n, const ComputedStyle& shown) { before.emplace(n, unanimated_style(n, shown)); };
     std::vector<Node*> roots;
@@ -1124,7 +1124,7 @@ void Browser::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env,
     doc.dirty_style = doc.has_subtree_dirty_style = false;
 }
 
-void Browser::restyle_children(const Node* n) {
+void Page::restyle_children(const Node* n) {
     auto mark = [&](const Node* parent) {
         for (const auto& ch : parent->children) {
             if (!ch->is_element()) continue;

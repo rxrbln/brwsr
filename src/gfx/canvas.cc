@@ -178,7 +178,7 @@ bool Canvas2D::set_composite(std::string_view name) {
     return false;
 }
 
-bool Canvas2D::set_font(std::string_view css_font, uint32_t scope) {
+bool Canvas2D::set_font(std::string_view css_font, uint64_t scope) {
     int weight = 400;
     bool italic = false;
     FontAxes axes;

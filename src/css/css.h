@@ -745,6 +745,7 @@ struct MediaEnv {
     float em = 16.0f, rem = 16.0f; // of a container query
     GlyphSizes* glyphs = nullptr; // of the fonts of the page; null: those of an ordinary font
     bool  virtual_screen = false; // headless or emulated device: device-width/height use viewport
+    uint32_t page = 0;            // its number in the font engine
 };
 
 // CSS Conditional 3: the condition of @supports, and one declaration in it, in lower case
