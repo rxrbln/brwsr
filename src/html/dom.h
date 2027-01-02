@@ -223,7 +223,9 @@ struct Node {
     bool custom_defined : 1;
     bool dirty_style_subtree : 1;
     bool dirty_style_self : 1;   // what is below it only if it inherits something else now
+    bool dirty_style_kids : 1;   // children came or went
     bool dirty_style_listed : 1; // in the list of its document
+    mutable bool place_matters : 1, place_matters_below : 1; // rules asked where it is among its siblings, for itself or for something in it
     mutable bool gives_all : 1;  // something below has `inherit` for a property that is not inherited by itself
     bool connected : 1;
     mutable bool near_view : 1; // content-visibility: auto was near the window once, so its contents are laid out
@@ -315,7 +317,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false), fullscreen(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_self(false), dirty_style_listed(false), gives_all(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false), style_is_plain(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_self(false), dirty_style_kids(false), dirty_style_listed(false), place_matters(false), place_matters_below(false), gives_all(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false), style_is_plain(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -496,6 +498,7 @@ struct Document {
     struct ContainerSize { float w = 0.0f, h = 0.0f; };
     std::unordered_map<const Node*, ContainerSize> containers;
     bool has_containers = false; // some element was one
+    bool orders_content = false; // counters or quotes were in use: what follows an element depends on it
     float page_x = 0.0f, page_y = 0.0f; // scroll position of the page for the layout
     mutable bool anchored_to_page = false; // a fixed box is beside something that scrolls with the page
     bool has_snap = false; // some element has scroll-snap-type
@@ -665,7 +668,9 @@ struct Document {
     void mark_own_style_dirty(Node* n);
     void note_dirty_subtree(Node* n); // only its style; mark_style_dirty() also has it painted
     void note_dirty_self(Node* n);
-    bool awaits_style(const Node* n) const { return n->dirty_style_subtree || n->dirty_style_self; }
+    void note_dirty_kids(Node* n);
+    void note_connected(Node* n);
+    bool awaits_style(const Node* n) const { return n->dirty_style_subtree || n->dirty_style_self || n->dirty_style_kids; }
     // The nodes of mark_style_dirty() in the order of the calls, without those below another one
     std::vector<Node*> dirty_subtrees() const;
     void forget_dirty_subtrees();
@@ -768,6 +773,8 @@ Sandbox sandbox_of(const Node& frame);
 bool sandbox_allows(const Node& frame, std::string_view token);
 
 void mark_dom_mutated(Document* doc, Node* target, bool affects_style = true, bool affects_layout = true);
+// Nodes in the target came or went, or its text is another one
+void mark_children_mutated(Document* doc, Node* target, bool affects_style = true);
 // After set_attr() or remove_attr(), which already marked what selectors make of the change.
 void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool affects_layout = true);
 

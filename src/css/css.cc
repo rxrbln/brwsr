@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <unordered_map>
+#include <utility>
 #ifndef BRWSR_KRNL
 #include <mutex>
 #endif
@@ -37,9 +38,13 @@ using NamespaceMap = std::unordered_map<std::string, std::string>;
 
 #ifndef BRWSR_KRNL
 thread_local MatchMemo* g_match_memo = nullptr;
+thread_local const Node* g_match_subject = nullptr;
+thread_local bool g_match_shared = false; // the result is kept for other elements, too
 thread_local NamespaceMap* g_namespaces = nullptr;
 #else
 MatchMemo* g_match_memo = nullptr;
+const Node* g_match_subject = nullptr;
+bool g_match_shared = false;
 NamespaceMap* g_namespaces = nullptr;
 #endif
 
@@ -2069,6 +2074,13 @@ bool matches_any(const Node* node, const std::vector<ComplexSelector>& sels, con
     return false;
 }
 
+// A rule depends on where the element is among its siblings
+void note_place(const Node* node) {
+    if (!g_match_subject) return;
+    if (node == g_match_subject || g_match_shared) node->place_matters = true;
+    if (node != g_match_subject || g_match_shared) node->place_matters_below = true;
+}
+
 // Numbers all element siblings of `node`.
 template <class F>
 void number_siblings(const Node* node, F&& put) {
@@ -2360,7 +2372,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!pp.memoize || !g_match_memo) return matches_any(node, *inner, ctx, sib);
             const MatchKey key{node, inner, ctx};
             if (auto it = g_match_memo->results.find(key); it != g_match_memo->results.end()) return it->second != 0;
+            const bool outer = std::exchange(g_match_shared, true);
             const bool hit = matches_any(node, *inner, ctx, sib);
+            g_match_shared = outer;
             g_match_memo->results.emplace(key, hit);
             return hit;
         };
@@ -2397,14 +2411,17 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!node->is_document_element()) return false;
             break;
         case ParsedPseudo::Kind::FirstChild:
+            note_place(node);
             if (has_sib_idx) { if (sib->elem_index != 1) return false; }
             else if (node->prev_element_sibling() != nullptr) return false;
             break;
         case ParsedPseudo::Kind::LastChild:
+            note_place(node);
             if (has_sib_idx) { if (sib->elem_index != sib->total_elems) return false; }
             else if (node->next_element_sibling() != nullptr) return false;
             break;
         case ParsedPseudo::Kind::OnlyChild:
+            note_place(node);
             if (has_sib_idx) { if (sib->total_elems != 1) return false; }
             else if (node->prev_element_sibling() || node->next_element_sibling()) return false;
             break;
@@ -2416,14 +2433,17 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         }
         case ParsedPseudo::Kind::FirstOfType:
+            note_place(node);
             if (sibling_info(node, sib, true).of_type_index != 1) return false;
             break;
         case ParsedPseudo::Kind::LastOfType: {
+            note_place(node);
             const SiblingInfo si = sibling_info(node, sib, true);
             if (si.of_type_index != si.total_of_type) return false;
             break;
         }
         case ParsedPseudo::Kind::OnlyOfType:
+            note_place(node);
             if (sibling_info(node, sib, true).total_of_type != 1) return false;
             break;
         case ParsedPseudo::Kind::PlaceholderShown:
@@ -2534,6 +2554,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::Has: {
             if (pi >= ss.pseudo_has_branches.size()) return false;
             const auto& branches = ss.pseudo_has_branches[pi];
+            if (std::any_of(branches.begin(), branches.end(), [](const HasBranch& b) { return b.lead == Combinator::Adjacent || b.lead == Combinator::Sibling; })) note_place(node);
             const MatchKey key{node, branches.data(), ctx};
             if (g_match_memo) {
                 if (auto it = g_match_memo->results.find(key); it != g_match_memo->results.end()) {
@@ -2557,6 +2578,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::NthChild:
         case ParsedPseudo::Kind::NthLastChild: {
             if (!pp.nth_valid) return false;
+            note_place(node);
             const bool from_end = pp.kind == ParsedPseudo::Kind::NthLastChild;
             int idx = 0;
             if (!pp.arg.empty()) {
@@ -2571,6 +2593,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::NthOfType:
         case ParsedPseudo::Kind::NthLastOfType: {
             if (!pp.nth_valid) return false;
+            note_place(node);
             const SiblingInfo si = sibling_info(node, sib, true);
             const int idx = pp.kind == ParsedPseudo::Kind::NthLastOfType ? si.total_of_type - si.of_type_index + 1
                                                                         : si.of_type_index;
@@ -2614,10 +2637,12 @@ Match match_from(const Node* node, const ComplexSelector& sel, size_t idx, Pseud
         }
         return Match::FailsCompletely;
     case Combinator::Adjacent: {
+        note_place(node);
         const Node* s = node->prev_element_sibling();
         return s ? match_left(s) : Match::FailsAllSiblings;
     }
     case Combinator::Sibling:
+        note_place(node);
         return scan_siblings(node->prev_element_sibling(), false, &sel.parts[idx], ctx, match_left);
     case Combinator::Part:
         return ctx.part_host ? match_left(ctx.part_host) : Match::FailsCompletely;
@@ -3274,6 +3299,9 @@ bool matches_selector_scoped(const Node* node, const ComplexSelector& sel, const
     if (sel.parts.empty()) return false;
     return match_from(node, sel, sel.parts.size() - 1, pe, {shadow_host, doc_hash, scope_root}) == Match::Yes;
 }
+
+MatchSubject::MatchSubject(const Node* n) : _before(std::exchange(g_match_subject, n)) {}
+MatchSubject::~MatchSubject() { g_match_subject = _before; }
 
 bool matches_rightmost_simple(const Node* node, const ComplexSelector& sel,
                               PseudoElement pe, const Node* shadow_host,

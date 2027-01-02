@@ -5940,7 +5940,7 @@ void Page::note_markup(Document& doc, DocumentParser& parser) {
     for (const auto* ids : {&parsed.top, &parsed.longer}) {
         for (const uint32_t id : *ids) {
             const Node* n = doc.find_by_node_id(id);
-            if (n && n->parent != last) mark_dom_mutated(&doc, n->parent, true, true), last = n->parent;
+            if (n && n->parent != last) mark_children_mutated(&doc, n->parent), last = n->parent;
         }
     }
     if (parsed.moved) doc.mark_dirty();

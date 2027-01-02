@@ -664,6 +664,7 @@ void Node::set_connected_recursive(bool val) {
         meet_policies(*parent);
         note_script(parent);
     }
+    if (val && parent && !connected && is_element() && owner_doc) owner_doc->note_connected(this);
     for (Node* n = this;;) {
         if (n->connected != val) {
             n->connected = val;
@@ -1756,7 +1757,7 @@ void Document::adopt_one(Node* n) {
     if (old && old->_table == _table) old->forget(n);
     else if (old) old->release(n);
     n->owner_doc._doc = this;
-    n->dirty_style_subtree = n->dirty_style_self = n->dirty_style_listed = false; // the list was that of the other document
+    n->dirty_style_subtree = n->dirty_style_self = n->dirty_style_kids = n->dirty_style_listed = false; // the list was that of the other document
     ++_owned;
     if (n->id == 0) {
         n->id._v = _table->next_id++;
@@ -1838,6 +1839,18 @@ void Document::note_dirty_self(Node* n) {
     list_dirty(n);
 }
 
+void Document::note_dirty_kids(Node* n) {
+    if (!has_subtree_dirty_style) forget_dirty_subtrees();
+    n->dirty_style_kids = true;
+    list_dirty(n);
+}
+
+// Below another one that came it needs no place in the list
+void Document::note_connected(Node* n) {
+    if (n->parent && n->parent->is_element() && n->parent->dirty_style_subtree) n->dirty_style_subtree = true;
+    else note_dirty_subtree(n);
+}
+
 void Document::list_dirty(Node* n) {
     has_subtree_dirty_style = true;
     if (n->dirty_style_listed) return;
@@ -1876,7 +1889,7 @@ std::vector<Node*> Document::dirty_subtrees() const {
 
 void Document::forget_dirty_subtrees() {
     for (const NodeRef& ref : _dirty_subtrees)
-        if (Node* n = ref.get(); n && n->owner_doc == this) n->dirty_style_subtree = n->dirty_style_self = n->dirty_style_listed = false;
+        if (Node* n = ref.get(); n && n->owner_doc == this) n->dirty_style_subtree = n->dirty_style_self = n->dirty_style_kids = n->dirty_style_listed = false;
     _dirty_subtrees.clear();
 }
 
@@ -1964,11 +1977,12 @@ void need_layout(Document* doc, const Node* target) {
     else doc->mark_layout_dirty(e);
 }
 
-// `children`: child nodes or text of the target changed, not just its attributes. `own`: what is below it reads nothing of that.
-void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout, bool children, bool own = false) {
+enum class Changed { All, Children, Attribute, OwnAttribute }; // Children: nodes or text in it came or went. OwnAttribute: nothing below it reads that
+
+void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout, Changed what) {
     if (!target->connected) return; // No-op for detached subtrees & <template> content
     if (target->owner_doc && target->owner_doc != doc) {
-        mark_mutated(target->owner_doc, target, affects_style, affects_layout, children, own);
+        mark_mutated(target->owner_doc, target, affects_style, affects_layout, what);
         doc->dirty_paint = true;
         return;
     }
@@ -1987,10 +2001,15 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
     if (affects_style) {
         Node* scope = target;
         if (!scope->is_element() && !scope->is_document()) scope = scope->parent;
-        if (scope && children)
+        if (scope && (what == Changed::All || what == Changed::Children))
             if (auto* deps = style_deps(scope)) deps->structure_changed(*scope);
+        // Slots, pictures of SVG and counters pass on more than styles do
+        const bool kids = what == Changed::Children && scope && scope->is_element() && !scope->shadow_root && scope->tag != "slot" && !doc->orders_content && namespace_of(scope) != Node::Ns::Svg;
         if (scope && scope->shadow_host) scope = scope->shadow_host;
-        if (own && scope == target) doc->mark_own_style_dirty(scope);
+        if (kids) {
+            doc->note_dirty_kids(scope);
+            doc->dirty_paint = true;
+        } else if (what == Changed::OwnAttribute && scope == target) doc->mark_own_style_dirty(scope);
         else doc->mark_style_dirty(scope, false);
         if (affects_layout) need_layout(doc, target);
     } else {
@@ -2028,7 +2047,7 @@ bool only_selectors_read(const Node* n, std::string_view name) {
 
 void mark_dom_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout) {
     if (!doc) return;
-    if (target) return mark_mutated(doc, target, affects_style, affects_layout, true);
+    if (target) return mark_mutated(doc, target, affects_style, affects_layout, Changed::All);
     ++doc->_svg_gen;
     if (affects_style) {
         doc->dirty_style = true;
@@ -2036,6 +2055,10 @@ void mark_dom_mutated(Document* doc, Node* target, bool affects_style, bool affe
     }
     if (affects_layout) doc->dirty_layout = true;
     doc->dirty_paint = true;
+}
+
+void mark_children_mutated(Document* doc, Node* target, bool affects_style) {
+    if (doc && target) mark_mutated(doc, target, affects_style, true, Changed::Children);
 }
 
 void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool affects_layout) {
@@ -2047,7 +2070,7 @@ void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool 
     }
     // Restyling finds out whether these need a layout
     if (ascii_ieq(name, "style") || ascii_ieq(name, "lang") || ascii_ieq(name, "dir")) affects_layout = in_svg(target);
-    mark_mutated(doc, target, true, affects_layout, false, !in_svg(target) && only_own_style_reads(name));
+    mark_mutated(doc, target, true, affects_layout, !in_svg(target) && only_own_style_reads(name) ? Changed::OwnAttribute : Changed::Attribute);
     // Assignment to another slot changes what nodes elsewhere inherit
     if (ascii_ieq(name, "slot") && target->parent && target->parent->shadow_root) own->mark_style_dirty(target->parent);
     if (target->tag == "slot" && ascii_ieq(name, "name")) {

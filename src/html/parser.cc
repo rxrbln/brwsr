@@ -833,7 +833,7 @@ void parse_html_fragment(Document& doc, Node* container, std::string_view html, 
     parser.read_text(parser.tree.start_fragment(container, context ? context : container), {});
     parser.run();
     parser.tree.end();
-    mark_dom_mutated(&doc, container, true, true);
+    mark_children_mutated(&doc, container);
 }
 
 // Namespaces in XML 1.0: the declarations in the markup tell the namespaces of its names

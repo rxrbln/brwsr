@@ -1660,7 +1660,7 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
         std::vector<Node*> nodes;
         for (const auto& m : moved) nodes.push_back(m.get());
         parent->insert_children_before(pos, std::move(moved));
-        mark_dom_mutated(b->doc, parent, true, true);
+        mark_children_mutated(b->doc, parent);
         live_lists_removed(b, child, nodes);
         live_lists_inserted(b, parent, nodes);
         return true;
@@ -1677,7 +1677,7 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
 
     if (!ref) {
         parent->append_child(std::move(owned));
-        mark_dom_mutated(b->doc, parent, true, true);
+        mark_children_mutated(b->doc, parent);
         live_lists_removed(b, old_parent, {child});
         live_lists_inserted(b, parent, {child});
         return true;
@@ -1685,7 +1685,7 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
 
     if (const size_t pos = parent->children.index_of(ref); pos < parent->children.size()) {
         parent->insert_child_before(std::move(owned), pos);
-        mark_dom_mutated(b->doc, parent, true, true);
+        mark_children_mutated(b->doc, parent);
         live_lists_removed(b, old_parent, {child});
         live_lists_inserted(b, parent, {child});
         return true;
@@ -2231,7 +2231,7 @@ void remove_attribute(DomBridge* br, Node* n, std::string_view name) {
 
 void change_character_data(DomBridge* br, Node* n, std::string text, const TextChange& change = {}) {
     const std::string old = n->set_data(std::move(text), change);
-    if (n->text != old) mark_dom_mutated(br->doc, n, old.empty() != n->text.empty(), true);
+    if (n->text != old) mark_children_mutated(br->doc, n, old.empty() != n->text.empty());
     ++br->tree_changes;
     if (mo_matches_mutation(br, n, 4)) queue_mutation_record(br, "characterData", n, {}, &old);
 }
@@ -2323,7 +2323,7 @@ bool detach_to_bridge(DomBridge* br, Node* n) {
     auto owned = parent ? parent->remove_child(n) : nullptr;
     if (!owned) return false;
     br->detached_nodes[owned->id] = std::move(owned);
-    mark_dom_mutated(br->doc, parent, true, true);
+    mark_children_mutated(br->doc, parent);
     live_lists_removed(br, parent, {n});
     return true;
 }
@@ -19385,7 +19385,7 @@ void show_choice(DomBridge* br, Node* select) {
         replace_all(br, n, [&] {
             if (option) for (const auto& ch : option->children) n->append_child(clone_node(*br, *n->owner_doc, *ch, true));
             live_lists_inserted(br, n, child_ptrs(n));
-            mark_dom_mutated(br->doc, n, true, true);
+            mark_children_mutated(br->doc, n);
         });
     }
 }
@@ -19415,7 +19415,7 @@ void replace_children_with_text(DomBridge* br, Node* n, std::string_view text, b
     }
     if (n->tag == "textarea" && !n->has_changed_value()) n->select_text(0, 0);
     live_lists_inserted(br, n, child_ptrs(n));
-    mark_dom_mutated(br->doc, n, !only_text, true); // selectors see no other text
+    mark_children_mutated(br->doc, n, !only_text); // selectors see no other text
     rec.added(child_ptrs(n));
     rec.queue();
     notify_ce_disconnect_list(br, r, old_ce);
@@ -22360,7 +22360,7 @@ void init_dom_bindings(DomBridge* b) {
         if (!n || !n->owner_doc) return JS_UNDEF;
         replace_all(br, n, [&] {
             if (Node* node = unwrap_node(r, a[1])) insert_node_before(br, n, node, nullptr);
-            else mark_dom_mutated(br->doc, n, true, true);
+            else mark_children_mutated(br->doc, n);
         });
         run_inserted_scripts(br, id);
         return JS_UNDEF;

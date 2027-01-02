@@ -1113,7 +1113,7 @@ void test_invalidation_against_full_restyle() {
     const char* fixed[] = {
         "p:empty + p", "div:has(p:empty)", ".a:empty ~ .b", "[data-x] ~ p", "div:has(> [data-x='2'])", ":checked ~ .c", ".b:has(:checked)",
         ".a:not(:has(.b)) > p", "p:nth-last-child(2)", "div:has(p + div)", "#k ~ .d", "p:only-child", ".c:has(~ .d .a) p", ":is(.a > .b) + *",
-        "p:has(~ :not(.a))", "div:not(:is(.a .b)) + p", "input:placeholder-shown + p", ":nth-child(2 of [data-x]) p",
+        "p:has(~ :not(.a))", ":is(.a + .b) p", ":not(.a ~ .b) p", "div:has(+ .a) p", ":fullscreen ~ .b", "div:has(:fullscreen) p", "div:not(:is(.a .b)) + p", "input:placeholder-shown + p", ":nth-child(2 of [data-x]) p",
         "p:hover > *", ":is(p:hover, .a) + p", "div:has(:hover) ~ p", ":not(:hover) > .b", ":active .c", "p:has(+ :focus)", ".a:focus-within p",
         ":focus ~ .b", ":not(:defined) + *", "div:has(> :defined.a)", ":nth-child(odd of :hover) p"};
     const int n_fixed = static_cast<int>(std::size(fixed));
@@ -1145,7 +1145,7 @@ void test_invalidation_against_full_restyle() {
             std::string what;
             for (int k = 1 + gen.pick(2); k > 0; --k) {
                 Node* n = nodes[static_cast<size_t>(gen.pick(static_cast<int>(nodes.size())))];
-                const int kind = gen.pick(12);
+                const int kind = gen.pick(13);
                 what += " " + std::to_string(kind);
                 if (kind <= 2) {
                     std::string cls;
@@ -1168,12 +1168,14 @@ void test_invalidation_against_full_restyle() {
                 } else if (kind == 6) {
                     if (n->first_element_child()) continue;
                     n->set_text_content(n->children.empty() ? "t" : "");
-                    mark_dom_mutated(p.doc.get(), n);
+                    mark_children_mutated(p.doc.get(), n);
                 } else if (kind == 8 || kind == 9) {
                     Node* to = gen.pick(4) && n->connected ? n : nullptr;
                     move_path_state(kind == 8 ? hovered : active, node_path(to), kind == 8 ? StyleState::Hover : StyleState::Active);
                 } else if (kind == 10) {
                     p.doc->set_focused(gen.pick(4) && n->connected ? n : nullptr);
+                } else if (kind == 12) {
+                    if (n->connected) p.doc->set_fullscreen(n, !n->fullscreen);
                 } else if (kind == 11) {
                     p.doc->define_custom_element("x-" + std::to_string(gen.pick(4)));
                 } else {
@@ -1184,9 +1186,9 @@ void test_invalidation_against_full_restyle() {
                     if (inside || !n->parent || !to->connected) continue;
                     Node* from = n->parent;
                     auto owned = from->remove_child(n);
-                    mark_dom_mutated(p.doc.get(), from);
+                    mark_children_mutated(p.doc.get(), from);
                     to->insert_child_before(std::move(owned), static_cast<size_t>(gen.pick(3)));
-                    mark_dom_mutated(p.doc.get(), to);
+                    mark_children_mutated(p.doc.get(), to);
                 }
             }
             if (const int bad = stale_after_update(p, sels.size())) {
@@ -1218,11 +1220,19 @@ void test_restyle_reach() {
     const auto set = [&](const char* id, const char* name, const char* value) {
         return [&d, n = node(id), name, value] { n->set_attr(name, value); mark_attr_mutated(&d, n, name); };
     };
+    const auto add = [&](const char* id, const char* cls) {
+        return [&d, n = node(id), cls] { n->append_child(d.create_element("li"))->set_attr("class", cls); mark_children_mutated(&d, n); };
+    };
     CHECK(restyled(set("app", "class", "wide")) == 1 && p["app"].width.value == 9.0f);
     CHECK(restyled(set("app", "style", "position: relative")) == 1);
     CHECK(restyled(set("app", "class", "red")) > 1000);   // the color goes on to all
     CHECK(restyled(set("v", "class", "wide")) == 3 && p["d"].width.value == 9.0f); // width: inherit
     CHECK(restyled(set("l2", "class", "open")) <= 2);     // with <html>
+    CHECK(restyled(add("app", "")) == 1);                 // the new one
+    CHECK(restyled(add("app", "open")) <= 4);             // html:has(.open)
+    CHECK(restyled(add("l", "")) == 3 && p["l2"].width.is_auto()); // no longer the last one; the first had been asked, too
+    CHECK(restyled(add("t", "")) == 3);
+    CHECK(restyled([&] { node("t")->remove_child(node("t")->first_element_child()); mark_children_mutated(&d, node("t")); }) == 2);
 }
 
 // Changes that only one kind of dependency covers; #x is red after some of them only
@@ -1234,8 +1244,8 @@ void test_invalidation_cases() {
         std::function<void(Node&)> change;
     };
     auto set_class = [](const char* c) { return [c](Node& n) { n.set_attr("class", c); mark_attr_mutated(n.owner_doc, &n, "class"); }; };
-    auto set_text = [](const char* t) { return [t](Node& n) { n.set_text_content(t); mark_dom_mutated(n.owner_doc, &n); }; };
-    auto add = [](const char* tag) { return [tag](Node& n) { n.append_child(n.owner_doc->create_element(tag)); mark_dom_mutated(n.owner_doc, &n); }; };
+    auto set_text = [](const char* t) { return [t](Node& n) { n.set_text_content(t); mark_children_mutated(n.owner_doc, &n); }; };
+    auto add = [](const char* tag) { return [tag](Node& n) { n.append_child(n.owner_doc->create_element(tag)); mark_children_mutated(n.owner_doc, &n); }; };
     const Case cases[] = {
         {"#x:has(p:not(:empty))", "<div id=x><i><p id=c></p></i></div>", "c", set_text("t")},
         {"#x:has(u:not(:last-child))", "<div id=x><i><b id=c><u></u></b></i></div>", "c", add("s")},
@@ -1308,7 +1318,7 @@ void test_state_invalidation() {
     CHECK(hover("k") && !p.red("u") && p.red("l2"));
     Node* l1 = d.get_element_by_id("l1");
     l1->remove_child(d.get_element_by_id("k")); // destroys the hovered node
-    mark_dom_mutated(&d, l1);
+    mark_children_mutated(&d, l1);
     CHECK(stale_after_update(p, 0) == 0);
     CHECK(hover(nullptr) && !p.red("l2") && !l1->hovered);
 

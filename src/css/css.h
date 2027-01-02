@@ -458,6 +458,17 @@ struct SiblingInfo {
     int total_of_type = 0; // total same-tag element children of parent (0 if not computed)
 };
 
+// The element whose rules are looked for; the elements whose place decides are told that while one is set
+struct MatchSubject {
+    explicit MatchSubject(const Node* n);
+    ~MatchSubject();
+    MatchSubject(const MatchSubject&) = delete;
+    MatchSubject& operator=(const MatchSubject&) = delete;
+
+private:
+    const Node* _before;
+};
+
 enum class PseudoElement : uint8_t {
     None,
     Before,
