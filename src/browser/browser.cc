@@ -7216,7 +7216,7 @@ void Browser::update_page(bool load_page_iframes) {
         load_iframes();
     }
     render_dirty_iframes();
-    if (_headless && !_pending_async_images.empty()) {
+    if (_headless && !_load_event_pending && !_pending_async_images.empty()) { // the load waits by itself, and runs events
         await_fetches(kArrivalPatienceMs, false);
         render_dirty_iframes();
     }
