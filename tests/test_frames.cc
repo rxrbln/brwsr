@@ -5,6 +5,7 @@
 #include "browser/browser.h"
 #include "html/parser.h"
 #include "js/frame_runtime.h"
+#include "js/indexed_db.h"
 #include "js/js_engine.h"
 #include "js/realm_hub.h"
 #include "js/web_storage.h"
@@ -455,7 +456,7 @@ void test_idb_transactions() {
     p.run("let t = rw('s'), s = t.objectStore('s'); s.put('lost', 20); let r = s.add('dup', 7); r.onerror = e => log.push(r.error.name); t.onerror = e => log.push('bubbles ' + (e.target === r)); s.put('never', 21).onerror = e => log.push(e.target.error.name);"
           "log.push(await ended(t), await wait(db.transaction('s').objectStore('s').count()));"
           "t = rw('s'); s = t.objectStore('s'); s.put('kept', 20); r = s.add('dup', 7); r.onerror = e => e.preventDefault(); log.push(await ended(t), await wait(db.transaction('s').objectStore('s').count()));");
-    CHECK(same_text(p.take(), "ConstraintError|bubbles true|AbortError|abort ConstraintError|4|complete|5|end"));
+    CHECK(same_text(p.take(), "ConstraintError|bubbles true|AbortError|bubbles false|abort ConstraintError|4|complete|5|end"));
     // Requests in turn, transactions in turn where their stores overlap
     p.run("const order = []; const a = rw(['s', 't']), b = db.transaction('t'), c = rw('t'); c.objectStore('t').put('late', 1).onsuccess = () => order.push('c'); b.objectStore('t').get(1).onsuccess = e => order.push('b ' + e.target.result);"
           "a.objectStore('t').put('early', 1).onsuccess = () => { order.push('a1'); a.objectStore('t').get(1).onsuccess = e => order.push('a2 ' + e.target.result); }; await ended(c); log.push(order.join());");
@@ -464,9 +465,9 @@ void test_idb_transactions() {
           "await ended(t); try { s.get(1); } catch (e) { log.push(e.name); }");
     CHECK(same_text(p.take(), "ReadOnlyError|InvalidStateError|NotFoundError|NotFoundError|TransactionInactiveError|end"));
     // Cursors, and an upgrade that fails leaves the old version
-    p.run("let n = 0; await new Promise(done => { const r = rw('s').objectStore('s').openCursor(); r.onsuccess = () => { const c = r.result; if (!c) return done(); if (c.key === 7) c.delete(); else if (c.key === 8) c.update('C'); n++; c.continue(); }; }); log.push(n, await all('s'));"
+    p.run("let n = 0; await new Promise(done => { const r = rw('s').objectStore('s').openCursor(); r.onsuccess = () => { const c = r.result; if (!c) return done(); if (c.key === 7) c.delete(); else if (c.key === 8) c.update('C'); n++; c.continue(); }; }); log.push(n, await all('s')); db.close();"
           "await open(2, (d, t) => { d.createObjectStore('new'); t.objectStore('k').createIndex('i', 'v'); d.deleteObjectStore('t'); t.abort(); }).catch(e => log.push(e.name));"
-          "const d = await wait(indexedDB.open('d')); log.push(d.version, [...d.objectStoreNames].join(), d.transaction('k').objectStore('k').indexNames.length, await all('s'));"
+          "const d = await wait(indexedDB.open('d')); log.push(d.version, [...d.objectStoreNames].join(), d.transaction('k').objectStore('k').indexNames.length); db = d; log.push(await all('s')); db.close();"
           "await wait(indexedDB.deleteDatabase('d')); log.push((await indexedDB.databases()).length);");
     CHECK(same_text(p.take(), "5|a,C,d,kept|up 1-2|AbortError|1|k,s,t|0|a,C,d,kept|0|end"));
     for (const char* opaque : {"data:text/html,x", "about:blank"}) {
@@ -485,6 +486,13 @@ void test_idb_versions() {
     CHECK(same_text(p.take(), "up 0-3|3|VersionError The requested version (2) is less than the existing version (3).|3|up 3-1750000000000|1750000000000|"
                               "VersionError The requested version (3) is less than the existing version (1750000000000).|end"));
     CHECK(same_text(p.eval("[0, null, -1, 'x', 0.5, 2 ** 53].map(v => { try { indexedDB.open('d', v); return 'ok'; } catch (e) { return e.name; } }).join()"), "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"));
+    // The next request for a database comes after the answer of the one before
+    for (const auto& [up, want] : {std::pair{"t.oncomplete = () => log.push('complete')", "up|complete|first 1|second 1|deleted 1"}, std::pair{"t.onabort = () => log.push('abort'); t.abort()", "up|abort|error AbortError|up 0|second 1|deleted 1"}}) {
+        p.eval(std::string("{ const r = indexedDB.open('o', 1); r.onupgradeneeded = () => { const t = r.transaction; log.push('up'); ") + up + "; }; r.onsuccess = () => { log.push('first ' + r.result.version); r.result.close(); }; r.onerror = () => log.push('error ' + r.error.name);"
+               "const q = indexedDB.open('o'); q.onupgradeneeded = e => log.push('up ' + e.oldVersion); q.onsuccess = () => { log.push('second ' + q.result.version); q.result.close(); }; indexedDB.deleteDatabase('o').onsuccess = e => log.push('deleted ' + e.oldVersion); } 0");
+        p.settle();
+        CHECK(same_text(p.take(), want));
+    }
 }
 
 void test_idb_long_transaction() {
@@ -539,10 +547,9 @@ void test_idb_files() {
         IdbPage p;
         p.run("await open(undefined, () => {}); log.push(db.version, await all('s'), await wait(rw('s').objectStore('s').add('three')), (await indexedDB.databases()).map(d => d.name + d.version).join());");
         CHECK(same_text(p.take(), "3|one,two|3|d3,else1|end"));
-        const std::string now = content(path);
-        CHECK(now == wrap(now.substr(12)) && now.find(R"("2":{"key":2,"value":"two"},"3":{"key":3,"value":"three"})") != std::string::npos && now.find(R"("else":{"version":1,"stores":{}})") != std::string::npos);
+        CHECK(content(path).starts_with("IDB2"));
     }
-    // Two processes that have the database open
+    // Two pages that have the database open
     {
         IdbPage a, b;
         a.run("await open(3, () => {});");
@@ -578,25 +585,11 @@ void test_idb_files() {
         CHECK(same_text(cut("const t = rw('s'), s = t.objectStore('s'); ended(t).then(r => log.push(r)); s.put('lost', 'l'); s.count().onsuccess = () => { log.push('endless'); for (;;); };"
                             "s.count().onerror = e => log.push('error ' + e.target.error.name); ended(rw('s')).then(r => log.push('next ' + r));"), "endless|error AbortError|abort AbortError|next complete"));
         CHECK(same_text(cut("const t = rw('s'); t.objectStore('s').put('kept', 'k'); t.addEventListener('complete', () => { log.push('endless'); for (;;); }); ended(rw('s')).then(r => log.push('next ' + r));"), "endless|next complete"));
+        for (IdbPage* p : {&a, &b}) p->eval("db.close(); 0"); // the next one would wait for that
         CHECK(same_text(cut("const r = indexedDB.open('d', 9); r.onupgradeneeded = () => { r.result.createObjectStore('new'); log.push('endless'); for (;;); }; r.onerror = () => log.push('error ' + r.error.name);"
                             "wait(indexedDB.open('d')).then(d => log.push('next ' + d.version + [...d.objectStoreNames]));"), "endless|error AbortError|next 3s"));
-        b.run("await wait(rw('s').objectStore('s').delete('k')); log.push(await all('s'));");
+        b.run("await open(3, () => {}); await wait(rw('s').objectStore('s').delete('k')); log.push(await all('s'));");
         CHECK(same_text(b.take(), "two,three,from a,from b,first,second|end"));
-        // A writer that did not wait: different records both stay, of the same one the later
-        a.eval("var t = rw('s'); t.objectStore('s').put('mine', 2); t.objectStore('s').put('new', 'x').onsuccess = () => log.push('put'); 0");
-        const std::string before = content(path), change = R"("3":{"key":3,"value":"three"})";
-        std::string other = before.substr(12);
-        const size_t at = other.find(change);
-        CHECK(at != std::string::npos);
-        if (at != std::string::npos) other.replace(at, change.size(), R"("3":{"key":3,"value":"theirs"},"\"y\"":{"key":"y","value":"added"})");
-        a.eval("t.objectStore('s').count().onsuccess = () => log.push('waiting'); 0");
-        put(path + ".tmp", wrap(other));
-        a.eval("t.oncomplete = () => log.push('saved'); 0");
-        std::filesystem::rename(path + ".tmp", path);
-        a.settle();
-        a.run("log.push(await all('s'));");
-        CHECK(same_text(a.take(), "put|waiting|saved|mine,theirs,from a,from b,first,second,new,added|end"));
-        CHECK(content(path).find("theirs") != std::string::npos && content(path).find("\"mine\"") != std::string::npos);
     }
     // The frame or the page goes away in the middle of a transaction
     {
@@ -622,7 +615,7 @@ void test_idb_files() {
                 frame->iframe_doc = std::move(next);
             }
             p.run("await open(undefined, () => {}); log.push(await all('s'), await wait(rw('s').objectStore('s').count()));");
-            CHECK(same_text(p.take(), "mine,theirs,from a,from b,first,second,new,added|8|end") && !locked());
+            CHECK(same_text(p.take(), "two,three,from a,from b,first,second|6|end") && !locked());
         }
         IdbPage p;
         bool held = false, free = false;
@@ -663,8 +656,10 @@ void test_idb_files() {
     {
         const std::string before = content(path);
         IdbPage p;
-        p.run("await open(3, () => {}); const t = rw('s'); t.objectStore('s').put('x'.repeat(51 << 20), 'big'); log.push(await ended(t), (await all('s')).length < 200);");
+        const uint64_t usual = std::exchange(brwsr::idb::Area::quota_bytes, 1u << 20);
+        p.run("await open(3, () => {}); const t = rw('s'); t.objectStore('s').put('x'.repeat(1 << 20), 'big'); log.push(await ended(t), (await all('s')).length < 200);");
         CHECK(same_text(p.take(), "abort QuotaExceededError|true|end") && content(path) == before);
+        brwsr::idb::Area::quota_bytes = usual;
     }
     for (const std::string& bad : {std::string("IDB1\1\0\0\0\xff\xff\xff\xff{}", 14), wrap("{\"d\":"), std::string("nonsense")}) {
         put(path, bad);

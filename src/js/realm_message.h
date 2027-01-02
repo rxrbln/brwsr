@@ -6,6 +6,7 @@
 
 #pragma once
 
+// IndexedDB keeps these bytes in files: the numbers stay, new tags go to the end
 enum class CloneTag : uint8_t {
     Undefined, Null, True, False, Number, String, BigInt,
     Ref,                                                            // an object written before, by its number

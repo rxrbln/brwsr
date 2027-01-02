@@ -10084,6 +10084,7 @@ void run_sound_tests();
 void run_net_tests();
 void set_up_net_tests();
 void run_frame_tests();
+void run_indexed_db_tests();
 void run_window_tests();
 void run_origin_clean_tests();
 void run_fullscreen_tests();
@@ -11340,6 +11341,7 @@ int main(int argc, char** argv) {
     part(run_segment_tests);
     part(run_net_tests);
     part(run_frame_tests);
+    part(run_indexed_db_tests);
     part(run_editing_forms_tests);
     g_pass += g_net_pass;
     g_fail += g_net_fail;

@@ -58,6 +58,7 @@
 
 #include "common/image_png.h"
 #include "js/frame_runtime.h"
+#include "js/indexed_db.h"
 #include "js/realm_hub.h"
 #include "js/web_storage.h"
 #include "net/http.h"
@@ -444,14 +445,8 @@ struct DomBridge {
     JsEngine::CookieGetterHandler*     cookie_getter = nullptr;
     WebStorage* storage = nullptr;           // of the tab
     std::vector<StorageArea*> storage_areas; // by the number that the prelude has
-    struct IdbArea {
-        StorageKey key;
-        OriginFile file;
-        OriginLock lock;
-        bool loaded = false;
-        IdbArea(StorageKey k, OriginPlace place) : key(std::move(k)), file(place), lock(place) {}
-    };
-    std::vector<std::unique_ptr<IdbArea>> idb_areas; // by the number that the prelude has
+    std::unique_ptr<idb::Client> idb;        // once a script has asked for indexedDB
+    bool idb_ready = false;                  // the prelude has a task of it
     JsEngine::CookieSetterHandler*     cookie_setter = nullptr;
     JsEngine::CookieListHandler*       cookie_lister = nullptr;
     std::string                        clipboard_fallback;
@@ -619,6 +614,7 @@ struct FrameWindow {
 // What the runtimes of an engine have in common
 struct EngineState {
     std::deque<std::string> console;
+    std::vector<std::shared_ptr<idb::Area>> idb_areas;
     uint32_t console_groups = 0; // the open console.group()s
     std::function<bool(Node*)> inline_script_runner;
     JsEngine::MarkupHandlers markup;
@@ -4478,7 +4474,7 @@ void publish_unhandled_rejection(JSRuntime* rt, DomBridge* br, JSObject* pObj, J
         rt->errTop = ef.prev;
     } else {
         rt->errTop = ef.prev;
-        if (isTag(ev_arg, TAG_OBJ)) rt->setObjProp(asPtr<JSObject>(ev_arg), event_key(get_bridge(rt), "threw"), JS_TRUE); // IndexedDB asks
+        if (isTag(ev_arg, TAG_OBJ)) rt->setObjProp(asPtr<JSObject>(ev_arg), event_key(get_bridge(rt), "threw"), JS_TRUE); // indexed_db_hooks.h asks
         report_uncaught_error(*rt, rt->thrownVal);
     }
 }
@@ -4795,22 +4791,12 @@ double storage_area_number(DomBridge* b, StorageArea& area) {
     return static_cast<double>(n);
 }
 
-constexpr size_t kIdbHeader = 12, kIdbQuotaBytes = 50u << 20;
-
 // False once the frame is gone or has another document
 bool document_shown(const DomBridge* b, uint32_t root_id) {
     if (root_id == b->root_document) return true;
     const auto it = b->iframe_root_to_el.find(root_id);
     const Node* frame = it == b->iframe_root_to_el.end() ? nullptr : it->second;
     return frame && frame->connected && frame->iframe_doc && frame->iframe_doc->root && frame->iframe_doc->root->id == root_id;
-}
-
-DomBridge::IdbArea* idb_area(JSRuntime* rt, const JSVal* a, u32 argc) {
-    DomBridge* b = get_bridge(rt);
-    if (!b || !argc || !isNum(a[0])) return nullptr;
-    const double idx = asNum(a[0]);
-    if (!(idx >= 0.0 && idx < static_cast<double>(b->idb_areas.size()))) return nullptr;
-    return b->idb_areas[static_cast<size_t>(idx)].get();
 }
 
 // Scripts choose the URL they pass to the cookie functions: only the origin of the document that runs counts
@@ -5274,10 +5260,19 @@ JSVal listener_function(JSVal stored) {
     return cl ? cl->upvals[0]->val : stored;
 }
 
+// The lists of rivr's targets go by type; those for the capture phase are lists of their own
+std::string capture_list(std::string_view type) { return std::string(1, '\x01').append(type); }
+
+std::string listener_list(JSRuntime* r, const JSVal* a, u32 argc) {
+    const bool object = argc > 2 && (isTag(a[2], TAG_OBJ) || isTag(a[2], TAG_FUNC));
+    const bool capture = object ? isTruthy(r->getProp(a[2], r->internProp("capture"))) : argc > 2 && isTruthy(a[2]);
+    return capture ? capture_list(r->toString(a[0])) : r->toString(a[0]);
+}
+
 JSVal remove_target_listener(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
     JSEventTarget* et = argc < 2 ? nullptr : getEventTarget(r, th, false);
     if (!et) return JS_UNDEF;
-    auto it = et->listeners.find(r->toString(a[0]));
+    auto it = et->listeners.find(listener_list(r, a, argc));
     if (it == et->listeners.end()) return JS_UNDEF;
     auto& vec = it->second;
     auto lit = std::find_if(vec.begin(), vec.end(), [&](const auto& l) { return listener_function(l.fn) == a[1]; });
@@ -5294,7 +5289,7 @@ JSVal add_target_listener(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
         if (isTruthy(r->getProp(signal, r->internProp("aborted")))) return JS_UNDEF;
     }
     if (!isTag(a[1], TAG_FUNC) && !isTag(a[1], TAG_OBJ)) return JS_UNDEF;
-    const std::string type = r->toString(a[0]);
+    const std::string type = listener_list(r, a, argc);
     const bool once = argc >= 3 && isTag(a[2], TAG_OBJ) && isTruthy(r->getProp(a[2], r->internProp("once")));
     JSEventTarget* et = getEventTarget(r, th, true);
     if (!et) return JS_UNDEF;
@@ -5309,56 +5304,74 @@ JSVal add_target_listener(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
     if (!has_signal) return JS_UNDEF;
     JSClosure* cb = r->newClosure(nullptr, [](JSRuntime* rr, JSVal, const JSVal*, u32) -> JSVal {
         JSClosure* self = rr->curNativeCl;
-        JSVal rm[2] = { self->upvals[1]->val, self->upvals[2]->val };
-        return remove_target_listener(rr, self->upvals[0]->val, rm, 2);
-    }, 3);
+        JSVal rm[3] = { self->upvals[1]->val, self->upvals[2]->val, self->upvals[3]->val };
+        return remove_target_listener(rr, self->upvals[0]->val, rm, 3);
+    }, 4);
     JSVal cb_root = fromPtr(TAG_FUNC, cb);
     GcFrame gf{r->gcTop, &cb_root, 1};
     r->gcTop = &gf;
     cb->upvals[0] = r->newUpval(th);
     cb->upvals[1] = r->newUpval(a[0]);
     cb->upvals[2] = r->newUpval(a[1]);
+    cb->upvals[3] = r->newUpval(type[0] == '\x01' ? JS_TRUE : JS_FALSE);
     bind_listener_signal(r, a[2], cb);
     r->gcTop = gf.prev;
     return JS_UNDEF;
 }
 
+// path: the target, and the targets that are its parents. The caller keeps them and the event.
+JSVal dispatch_on_path(JSRuntime* r, DomBridge* br, const std::vector<JSVal>& path, JSVal event) {
+    JSObject* ev = asPtr<JSObject>(event);
+    const std::string type = r->toString(r->getObjProp(ev, br->pid_ev_type)), capturing = capture_list(type);
+    const bool bubbles = isTruthy(r->getObjProp(ev, br->pid_ev_bubbles));
+    JSVal list = fromPtr(TAG_ARR, r->newArray(0));
+    GcFrame gf{r->gcTop, &list, 1};
+    r->gcTop = &gf;
+    for (const JSVal target : path) r->arrAppend(asPtr<JSArray>(list), target);
+    r->setObjProp(ev, br->pid_ev_composedPath, list);
+    r->setObjProp(ev, br->pid_ev_target, path[0]);
+    const auto invoke = [&](size_t step, const std::string& name) {
+        if (isTruthy(r->getObjProp(ev, br->pid_ev_stopProp)) || isTruthy(r->getObjProp(ev, br->pid_ev_stopImm))) return;
+        const JSVal target = path[step];
+        JSEventTarget* et = getEventTarget(r, target, false);
+        if (!et || !et->listeners.contains(name)) return;
+        r->setObjProp(ev, br->pid_ev_currentTarget, target);
+        r->setObjProp(ev, br->pid_ev_eventPhase, fromNum(step == 0 ? 2 : &name == &capturing ? 1 : 3));
+        std::vector<JSVal> fns;
+        for (const auto& l : et->listeners.find(name)->second) fns.push_back(l.fn);
+        GcFrame frame{r->gcTop, fns.data(), fns.size()};
+        r->gcTop = &frame;
+        bool handled = false;
+        for (const JSVal fn : fns) {
+            if (isTruthy(r->getObjProp(ev, br->pid_ev_stopImm))) break;
+            auto it = et->listeners.find(name);
+            if (it == et->listeners.end()) break;
+            auto& vec = it->second;
+            const auto l = std::find_if(vec.begin(), vec.end(), [&](const auto& x) { return x.fn == fn; });
+            if (l == vec.end()) continue; // removed by an earlier listener
+            if (l->once) vec.erase(l);
+            const JSClosure* bound = as_context_bound(fn);
+            ContextScope context(*r, bound ? bound->upvals[1]->val : JS_UNDEF);
+            invoke_listener_safe(r, listener_function(fn), target, event, handled);
+        }
+        r->gcTop = frame.prev;
+    };
+    for (size_t i = path.size(); i--;) invoke(i, capturing);
+    for (size_t i = 0; i < (bubbles ? path.size() : 1); ++i) invoke(i, type);
+    r->setObjProp(ev, br->pid_ev_currentTarget, JS_NULL);
+    r->setObjProp(ev, br->pid_ev_eventPhase, fromNum(0));
+    r->setObjProp(ev, br->pid_ev_composedPath, JS_UNDEF);
+    for (const u32 key : {br->pid_ev_stopProp, br->pid_ev_stopImm}) r->setObjProp(ev, key, JS_FALSE);
+    r->gcTop = gf.prev;
+    return isTruthy(r->getObjProp(ev, br->pid_ev_defaultPrevented)) ? JS_FALSE : JS_TRUE;
+}
+
 JSVal dispatch_target_event(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
     auto* br = get_bridge(r);
     if (!br) return JS_TRUE;
-    JSObject* ev = sent_event(*br, a, argc);
-    JSEventTarget* et = getEventTarget(r, th, true);
-    const std::string type = r->toString(r->getObjProp(ev, br->pid_ev_type));
-    const JSVal source = r->getObjProp(ev, event_key(br, "source")); // the request of IndexedDB, also for its transaction
-    r->setObjProp(ev, br->pid_ev_target, source == JS_UNDEF ? th : source);
-    r->setObjProp(ev, br->pid_ev_currentTarget, th);
-    r->setObjProp(ev, br->pid_ev_eventPhase, fromNum(2)); // AT_TARGET
-    std::vector<JSVal> roots = { th, a[0] };
-    if (et) {
-        if (auto it = et->listeners.find(type); it != et->listeners.end())
-            for (const auto& l : it->second) roots.push_back(l.fn);
-    }
-    GcFrame gf{r->gcTop, roots.data(), roots.size()};
-    r->gcTop = &gf;
-    bool handled = false;
-    for (size_t i = 2; i < roots.size(); ++i) {
-        if (isTruthy(r->getObjProp(ev, br->pid_ev_stopImm))) break;
-        auto it = et->listeners.find(type);
-        if (it == et->listeners.end()) break;
-        auto& vec = it->second;
-        auto lit = std::find_if(vec.begin(), vec.end(), [&](const auto& l) { return l.fn == roots[i]; });
-        if (lit == vec.end()) continue; // removed by an earlier listener
-        if (lit->once) vec.erase(lit);
-        const JSClosure* bound = as_context_bound(roots[i]);
-        ContextScope context(*r, bound ? bound->upvals[1]->val : JS_UNDEF);
-        invoke_listener_safe(r, listener_function(roots[i]), th, a[0], handled);
-    }
-    r->setObjProp(ev, br->pid_ev_currentTarget, JS_NULL);
-    r->setObjProp(ev, br->pid_ev_eventPhase, fromNum(0));
-    for (const u32 key : {br->pid_ev_stopProp, br->pid_ev_stopImm}) r->setObjProp(ev, key, JS_FALSE);
-    const bool prevented = isTruthy(r->getObjProp(ev, br->pid_ev_defaultPrevented));
-    r->gcTop = gf.prev;
-    return prevented ? JS_FALSE : JS_TRUE;
+    (void)sent_event(*br, a, argc);
+    (void)getEventTarget(r, th, true); // throws if it is none
+    return dispatch_on_path(r, br, {th}, a[0]);
 }
 
 JSVal dispatch_js_event(JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
@@ -11180,7 +11193,7 @@ R"JS(
   const _protoOf = Object.getPrototypeOf, _setProto = Object.setPrototypeOf, _heir = Object.create;
   // state: the fields that make up an instance, or a function that returns its state; null refuses the class.
   // read makes an instance of a copied state, it is not needed for fields. Classes with a release can be
-  // transferred as well.
+  // transferred as well. IndexedDB keeps the fields in files by their position: new ones go to the end.
   _H.__brwsr_cloneable = function(cls, state, read, release) {
     if (typeof cls !== 'function') return;
     const proto = cls.prototype, origin = _H.__brwsr_origin;
@@ -14446,7 +14459,7 @@ R"JS(    // --- Picture-in-Picture API on Document ---
     regLazy(0, ['TextMetrics', 'CanvasGradient', 'CanvasPattern', 'CanvasRenderingContext2D', 'Path2D', 'ImageBitmap', 'createImageBitmap', 'ImageData', 'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D']);
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
-    regLazy(3, ['DOMStringList', 'IDBKeyRange', 'IDBRequest', 'IDBOpenDBRequest', 'IDBObjectStore', 'IDBIndex', 'IDBCursor', 'IDBCursorWithValue', 'IDBTransaction', 'IDBDatabase', 'IDBFactory', 'indexedDB']);
+    regLazy(3, ['DOMStringList', 'IDBKeyRange', 'IDBRequest', 'IDBOpenDBRequest', 'IDBObjectStore', 'IDBIndex', 'IDBCursor', 'IDBCursorWithValue', 'IDBTransaction', 'IDBDatabase', 'IDBFactory', 'IDBVersionChangeEvent', 'indexedDB']);
     const mediaAPIs = ['MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioParam', 'AudioNode', 'AudioDestinationNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'BiquadFilterNode', 'StereoPannerNode', 'DelayNode', 'AnalyserNode', 'DynamicsCompressorNode', 'ChannelSplitterNode', 'ChannelMergerNode', 'BaseAudioContext', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext'];
     if (!_H.__brwsr_no_mse) mediaAPIs.push('MediaSource', 'SourceBuffer');
     regLazy(4, mediaAPIs);
@@ -16375,732 +16388,9 @@ constexpr const char* kLazyServiceWorker = R"JS(
 })(globalThis, this);
 )JS";
 
-constexpr const char* kLazyIndexedDB = R"JS(
-(function(G, _H) {
-  const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
-  class IDBKeyRange {
-    constructor(l, u, lo, uo) { this._lower = l; this._upper = u; this._lowerOpen = !!lo; this._upperOpen = !!uo; }
-    static only(v) { return new IDBKeyRange(v, v, false, false); }
-    static lowerBound(l, o) { return new IDBKeyRange(l, undefined, !!o, true); }
-    static upperBound(u, o) { return new IDBKeyRange(undefined, u, true, !!o); }
-    static bound(l, u, lo, uo) { return new IDBKeyRange(l, u, !!lo, !!uo); }
-    includes(v) {
-      if (this._lower !== undefined && (this._lowerOpen ? v <= this._lower : v < this._lower)) return false;
-      if (this._upper !== undefined && (this._upperOpen ? v >= this._upper : v > this._upper)) return false;
-      return true;
-    }
-  }
-  _members(IDBKeyRange, 'lower upper lowerOpen upperOpen');
-  G.IDBKeyRange = IDBKeyRange;
-  // --- IndexedDB (W3C IndexedDB 2.0) ---
-  // An area has the databases of an origin: { version, stores: { name: { keyPath, autoIncrement, nextKey, items, indexes } } }.
-  // Its file holds the same as JSON. One transaction at a time writes; it holds a lock against other processes from the
-  // moment it has read the file to the moment it has replaced it, so that both cannot generate the same key.
-  const _idbAreas = new Map();
-  const _bind = _H.__brwsr_bind_context, _sys = _H.__brwsr_sys, _later = _sys.setTimeout;
-  const _idbError = (name, text) => new G.DOMException(text, name);
-  function _idbArea(what) {
-    const id = _H.__brwsr_idb_area(); // of the document that runs
-    if (id === undefined) throw _idbError('SecurityError', "Failed to execute '" + what + "' on 'IDBFactory': access to the Indexed Database API is denied in this context.");
-    let area = _idbAreas.get(id);
-    if (!area) {
-      _idbAreas.set(id, area = { id, dbs: new Map(), txs: [], waiting: [], todo: [], turn: 0, armed: false, writer: null, retry: false, persistent: true });
-      _idbSync(area);
-    }
-    return area;
-  }
-  _H.__brwsr_idb_bytes = () => { // about what a file of the databases would need
-    const area = _idbAreas.get(_H.__brwsr_idb_area());
-    return area && area.dbs.size ? JSON.stringify(Object.fromEntries(area.dbs), (_, v) => typeof v === 'bigint' ? String(v) : v).length : 0;
-  };
-  // Runs fn as a microtask, or as a timer if the time limit ends a script before that
-  function _idbSoon(area, fn) {
-    area.todo.push(_bind(fn));
-    _idbArm(area);
-    if (area.turn < _idbTurn) _sys.queueMicrotask(() => _idbDrain(area));
-  }
-  const _idbTurn = 100; // then the timers and events of the page have their turn, long transactions go on after them
-  function _idbDrain(area) { while (area.turn < _idbTurn && area.todo.length) { area.turn++; area.todo.shift()(); } }
-  function _idbArm(area) {
-    if (area.armed) return;
-    area.armed = true;
-    _later(() => { area.armed = false; area.turn = 0; if (area.todo.length) { _idbArm(area); _idbDrain(area); } }, 0);
-  }
-  // Takes over what is in the file if that is not what was read or written last
-  function _idbSync(area) {
-    const raw = area.persistent ? _H.__brwsr_idb_load(area.id) : undefined;
-    if (raw === undefined) return;
-    if (raw === false) { area.persistent = false; return; } // none, or one that must not be replaced
-    let disk = {};
-    if (raw !== null) {
-      try { disk = JSON.parse(raw); } catch (_) { _H.__brwsr_idb_damaged(area.id); }
-    }
-    // Open databases keep their objects
-    for (const name of Array.from(area.dbs.keys())) if (!Object.hasOwn(disk, name)) area.dbs.delete(name);
-    for (const [name, db] of Object.entries(disk)) {
-      const meta = area.dbs.get(name);
-      if (!meta) { area.dbs.set(name, db); continue; }
-      meta.version = db.version;
-      for (const s of Object.keys(meta.stores)) if (!Object.hasOwn(db.stores, s)) delete meta.stores[s];
-      for (const [s, rec] of Object.entries(db.stores)) {
-        if (meta.stores[s]) Object.assign(meta.stores[s], rec);
-        else meta.stores[s] = rec;
-      }
-    }
-    if (area.writer) for (const c of area.writer._changes) c.undo = _idbApply(area, c);
-  }
-  // Makes a change and returns the function that takes it back
-  function _idbApply(area, c) {
-    const meta = area.dbs.get(c.db);
-    if (c.op === 'open') {
-      if (!meta) {
-        c.meta.version = c.version; c.meta.stores = {};
-        area.dbs.set(c.db, c.meta);
-        return () => { area.dbs.delete(c.db); };
-      }
-      const old = meta.version;
-      meta.version = Math.max(old, c.version);
-      return () => { meta.version = old; };
-    }
-    if (!meta) return () => {};
-    if (c.op === 'drop') {
-      area.dbs.delete(c.db);
-      return () => { area.dbs.set(c.db, meta); };
-    }
-    const old = meta.stores[c.store];
-    if (c.op === 'store') {
-      if (c.rec && old) return () => {};
-      if (c.rec) { c.rec.items = {}; c.rec.indexes = {}; c.rec.nextKey = 1; meta.stores[c.store] = c.rec; }
-      else delete meta.stores[c.store];
-      return () => { if (old) meta.stores[c.store] = old; else delete meta.stores[c.store]; };
-    }
-    if (!old) return () => {};
-    if (c.op === 'clear') {
-      const items = old.items;
-      old.items = {};
-      return () => { old.items = items; };
-    }
-    const map = c.op === 'index' ? old.indexes || (old.indexes = {}) : old.items;
-    const had = Object.hasOwn(map, c.key), before = map[c.key], next = old.nextKey;
-    if (c.value === undefined) delete map[c.key];
-    else map[c.key] = c.value;
-    if (c.nextKey > next) old.nextKey = c.nextKey;
-    return () => {
-      if (had) map[c.key] = before; else delete map[c.key];
-      old.nextKey = next;
-    };
-  }
-  function _idbBlocked(area, tx) {
-    if (tx._writes && area.writer) return true;
-    for (const other of area.txs) {
-      if (other === tx) return false;
-      if (other.db.name !== tx.db.name || !(other._writes || tx._writes)) continue;
-      if (other.mode === 'versionchange' || tx.mode === 'versionchange' || other._scope.some(n => tx._scope.includes(n))) return true;
-    }
-    return false;
-  }
-  // Starts what can start, in the order in which the transactions were made
-  function _idbPump(area) {
-    for (const tx of area.txs.slice()) {
-      if (tx._state !== 'waiting') continue;
-      if (tx._gone()) { tx._abort(null); continue; }
-      if (_idbBlocked(area, tx)) continue;
-      if (tx._writes) {
-        const lock = area.persistent ? _H.__brwsr_idb_lock(area.id) : 'held';
-        if (lock === 'busy') {
-          if (!area.retry) { area.retry = true; _later(() => { area.retry = false; _idbPump(area); }, 10); }
-          continue;
-        }
-        if (lock === 'failed') { tx._abort(_idbError('UnknownError', 'The database is in use by another process or cannot be written.')); continue; }
-        area.writer = tx;
-      }
-      if (tx._writes || !area.writer) _idbSync(area);
-      tx._start();
-    }
-  }
-  const _idbThrew = (ev) => _H.__brwsr_event_get(ev, 'threw') === true;
-  _H.__brwsr_event_class('IDBVersionChangeEvent', { oldVersion: [0, Number], newVersion: [null, (v) => v === null ? null : Number(v)] });
-  function _idbFire(target, type, init, source) {
-    const ev = type === 'upgradeneeded' ? _own('IDBVersionChangeEvent', type, init) : _own('Event', type, init);
-    if (source) _H.__brwsr_event_set(ev, 'source', source); // the request, also for its transaction
-    target.dispatchEvent(ev);
-    return ev;
-  }
-  function _idbClone(v) {
-    return G.structuredClone(v); // a DataCloneError reaches the caller
-  }
-  function _idbTypeRank(k) {
-    if (typeof k === 'number') return 1;
-    if (_H.__brwsr_is_date(k)) return 2;
-    if (typeof k === 'string') return 3;
-    if (ArrayBuffer.isView(k) || _H.__brwsr_is_buffer(k)) return 4;
-    if (Array.isArray(k)) return 5;
-    return 6;
-  }
-  function _idbCmp(a, b) {
-    const ra = _idbTypeRank(a), rb = _idbTypeRank(b);
-    if (ra !== rb) return ra < rb ? -1 : 1;
-    if (ra === 1) return a < b ? -1 : (a > b ? 1 : 0);
-    if (ra === 2) { const ta = a.getTime(), tb = b.getTime(); return ta < tb ? -1 : (ta > tb ? 1 : 0); }
-    if (ra === 3) return a < b ? -1 : (a > b ? 1 : 0);
-    if (ra === 5) {
-      const n = Math.min(a.length, b.length);
-      for (let i = 0; i < n; i++) { const c = _idbCmp(a[i], b[i]); if (c !== 0) return c; }
-      return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0);
-    }
-    const sa = String(a), sb = String(b);
-    return sa < sb ? -1 : (sa > sb ? 1 : 0);
-  }
-  function _idbKeyMatch(query, key) {
-    if (query === undefined || query === null) return true;
-    if (query instanceof IDBKeyRange) {
-      if (query.lower !== undefined) {
-        const c = _idbCmp(key, query.lower);
-        if (query.lowerOpen ? c <= 0 : c < 0) return false;
-      }
-      if (query.upper !== undefined) {
-        const c = _idbCmp(key, query.upper);
-        if (query.upperOpen ? c >= 0 : c > 0) return false;
-      }
-      return true;
-    }
-    return _idbCmp(key, query) === 0;
-  }
-  function _idbEvalKeyPath(val, keyPath) {
-    if (!keyPath || val === null || val === undefined || typeof val !== 'object') return undefined;
-    if (Array.isArray(keyPath)) return keyPath.map(kp => _idbEvalKeyPath(val, kp));
-    const parts = String(keyPath).split('.');
-    let cur = val;
-    for (const p of parts) {
-      if (cur === null || cur === undefined || typeof cur !== 'object' || !(p in cur)) return undefined;
-      cur = cur[p];
-    }
-    return cur;
-  }
-  function _idbSetKeyPath(val, keyPath, key) {
-    if (!keyPath || typeof keyPath !== 'string' || !val || typeof val !== 'object') return;
-    const parts = keyPath.split('.');
-    let cur = val;
-    for (let i = 0; i < parts.length - 1; i++) {
-      if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
-      cur = cur[parts[i]];
-    }
-    cur[parts[parts.length - 1]] = key;
-  }
-  class IDBRequest extends G.EventTarget {
-    constructor(source, tx) {
-      super();
-      this._result = undefined; this._error = null;
-      this._source = source || null;
-      this._transaction = tx || null;
-      this._readyState = 'pending';
-    }
-    _resolve(val) {
-      this._result = val; this._error = null; this._readyState = 'done';
-      const tx = this._transaction;
-      if (_idbThrew(_idbFire(this, 'success')) && tx) tx._abort(_idbError('AbortError', 'A handler has thrown an exception.'));
-    }
-    // An error that no handler prevents aborts the transaction
-    _reject(err) {
-      this._result = undefined; this._error = err; this._readyState = 'done';
-      const tx = this._transaction;
-      let ev = _idbFire(this, 'error', { bubbles: true, cancelable: true });
-      if (!tx || tx._state === 'done') return;
-      let prevented = ev.defaultPrevented && !_idbThrew(ev);
-      for (const up of [tx, tx.db]) {
-        if (!(up instanceof G.EventTarget)) continue;
-        ev = _idbFire(up, 'error', { bubbles: true, cancelable: true }, this);
-        prevented = (prevented || ev.defaultPrevented) && !_idbThrew(ev);
-      }
-      if (!prevented) tx._abort(err);
-    }
-  }
-  _members(IDBRequest, 'result error source transaction readyState');
-  _handlers(IDBRequest, 'success error');
-  class IDBOpenDBRequest extends IDBRequest {
-    constructor() { super(null, null); }
-  }
-  _handlers(IDBOpenDBRequest, 'upgradeneeded blocked');
-  class IDBCursor {
-    constructor(source, direction, entries, withValue, store, req) {
-      this._source = source;
-      this._direction = direction || 'next';
-      this._entries = entries;
-      this._idx = 0;
-      this._withValue = !!withValue;
-      this._store = store;
-      this._req = req;
-      this._key = undefined;
-      this._primaryKey = undefined;
-      this._value = undefined;
-    }
-    _sync() {
-      const cur = this._entries[this._idx];
-      this._key = cur.indexKey !== undefined ? cur.indexKey : cur.key;
-      this._primaryKey = cur.key;
-      if (this._withValue) this._value = _idbClone(cur.value);
-    }
-    _next() {
-      this._req._readyState = 'pending';
-      this._req.transaction._request(this._source, () => {
-        if (this._idx >= this._entries.length) return null;
-        this._sync();
-        return this;
-      }, this._req);
-    }
-    continue(key) {
-      if (key !== undefined) {
-        const rev = this._direction === 'prev' || this._direction === 'prevunique';
-        this._idx++;
-        while (this._idx < this._entries.length) {
-          const k = this._entries[this._idx].indexKey !== undefined ? this._entries[this._idx].indexKey : this._entries[this._idx].key;
-          if (rev ? _idbCmp(k, key) <= 0 : _idbCmp(k, key) >= 0) break;
-          this._idx++;
-        }
-      } else {
-        this._idx++;
-      }
-      this._next();
-    }
-    advance(count) {
-      const n = Math.max(1, count | 0);
-      this._idx += n;
-      this._next();
-    }
-    update(value) { return this._store.put(value, this._store.keyPath ? undefined : this._primaryKey); }
-    delete() { return this._store.delete(this._primaryKey); }
-  }
-  _members(IDBCursor, 'source direction key primaryKey');
-  class IDBCursorWithValue extends IDBCursor {
-    constructor(source, direction, entries, store, req) {
-      super(source, direction, entries, true, store, req);
-    }
-  }
-  _members(IDBCursorWithValue, 'value');
-  const _idbFirst = (es, count) => count !== undefined && count >= 0 ? es.slice(0, count | 0) : es;
-  function _idbCursor(cls, source, direction, es, store, req) {
-    if (!es.length) return null;
-    const cur = cls === IDBCursorWithValue ? new cls(source, direction || 'next', es, store, req) : new cls(source, direction || 'next', es, false, store, req);
-    cur._sync();
-    return cur;
-  }
-  class IDBIndex {
-    constructor(store, def) {
-      this._objectStore = store;
-      this._name = def.name;
-      this._keyPath = def.keyPath;
-      this._unique = !!def.unique;
-      this._multiEntry = !!def.multiEntry;
-    }
-    _entries(query, direction) {
-      const out = [];
-      for (const e of Object.values(this._objectStore._rec.items)) {
-        const ik = _idbEvalKeyPath(e.value, this._keyPath);
-        if (ik === undefined) continue;
-        const keys = (this._multiEntry && Array.isArray(ik)) ? ik : [ik];
-        for (const k of keys) {
-          if (_idbKeyMatch(query, k)) out.push({ indexKey: k, key: e.key, value: e.value });
-        }
-      }
-      out.sort((a, b) => _idbCmp(a.indexKey, b.indexKey) || _idbCmp(a.key, b.key));
-      if (direction === 'prev' || direction === 'prevunique') out.reverse();
-      if (direction === 'nextunique' || direction === 'prevunique') {
-        const uniq = [];
-        for (const e of out) {
-          if (uniq.length === 0 || _idbCmp(uniq[uniq.length - 1].indexKey, e.indexKey) !== 0) uniq.push(e);
-        }
-        return uniq;
-      }
-      return out;
-    }
-    _request(run) { return this._objectStore.transaction._request(this, run); }
-    get(query) {
-      return this._request(() => { const es = this._entries(query, 'next'); return es.length ? _idbClone(es[0].value) : undefined; });
-    }
-    getKey(query) {
-      return this._request(() => { const es = this._entries(query, 'next'); return es.length ? es[0].key : undefined; });
-    }
-    getAll(query, count) {
-      return this._request(() => _idbFirst(this._entries(query, 'next'), count).map(e => _idbClone(e.value)));
-    }
-    getAllKeys(query, count) {
-      return this._request(() => _idbFirst(this._entries(query, 'next'), count).map(e => e.key));
-    }
-    count(query) { return this._request(() => this._entries(query, 'next').length); }
-    openCursor(query, direction) {
-      const req = this._request(() => _idbCursor(IDBCursorWithValue, this, direction, this._entries(query, direction || 'next'), this._objectStore, req));
-      return req;
-    }
-    openKeyCursor(query, direction) {
-      const req = this._request(() => _idbCursor(IDBCursor, this, direction, this._entries(query, direction || 'next'), this._objectStore, req));
-      return req;
-    }
-  }
-  _members(IDBIndex, 'objectStore name keyPath unique multiEntry');
-  class DOMStringList {
-    constructor() { throw new TypeError('Illegal constructor'); }
-    item(index) { const i = index >>> 0; return i < this.length ? this[i] : null; }
-    contains(name) { return Array.prototype.includes.call(this, String(name)); }
-  }
-  DOMStringList.prototype[Symbol.iterator] = Array.prototype[Symbol.iterator];
-  Object.defineProperty(DOMStringList.prototype, Symbol.toStringTag, { value: 'DOMStringList', configurable: true });
-  G.DOMStringList = DOMStringList;
-  function _idbNames(map) {
-    const names = Object.keys(map).sort();
-    return Object.defineProperty(Object.assign(Object.create(DOMStringList.prototype), names), 'length', { value: names.length });
-  }
-  class IDBObjectStore {
-    constructor(name, rec, tx) {
-      this._name = name;
-      this._rec = rec;
-      this._transaction = tx;
-      this._keyPath = rec.keyPath || null;
-      this._autoIncrement = !!rec.autoIncrement;
-    }
-    get indexNames() { return _idbNames(this._rec.indexes || {}); }
-    createIndex(name, keyPath, opts) {
-      const s = String(name);
-      this._transaction._needUpgrade('createIndex');
-      if (Object.hasOwn(this._rec.indexes || {}, s)) throw _idbError('ConstraintError', 'An index with the specified name already exists: ' + s);
-      const def = { name: s, keyPath: keyPath, unique: !!(opts && opts.unique), multiEntry: !!(opts && opts.multiEntry) };
-      this._transaction._change({ op: 'index', store: this._name, key: s, value: def });
-      return new IDBIndex(this, def);
-    }
-    deleteIndex(name) {
-      this._transaction._needUpgrade('deleteIndex');
-      this._transaction._change({ op: 'index', store: this._name, key: String(name) });
-    }
-    index(name) {
-      const def = (this._rec.indexes || {})[String(name)];
-      if (!def) throw _idbError('NotFoundError', 'Index not found: ' + name);
-      return new IDBIndex(this, def);
-    }
-    // [key, next key to generate]
-    _keyFor(val, explicitKey) {
-      let k = explicitKey;
-      if (k === undefined && this._keyPath) k = _idbEvalKeyPath(val, this._keyPath);
-      const next = this._rec.nextKey;
-      if (k === undefined) {
-        if (this._autoIncrement && this._keyPath) _idbSetKeyPath(val, this._keyPath, next);
-        return [next, next + 1];
-      }
-      return [k, this._autoIncrement && typeof k === 'number' && k >= next ? Math.floor(k) + 1 : next];
-    }
-    _sortedEntries(query, direction) {
-      const out = [];
-      for (const e of Object.values(this._rec.items)) {
-        if (_idbKeyMatch(query, e.key)) out.push(e);
-      }
-      out.sort((a, b) => _idbCmp(a.key, b.key));
-      if (direction === 'prev' || direction === 'prevunique') out.reverse();
-      return out;
-    }
-    _request(run) { return this._transaction._request(this, run); }
-    _write(what, run) {
-      if (!this._transaction._writes) throw _idbError('ReadOnlyError', "Failed to execute '" + what + "' on 'IDBObjectStore': The transaction is read-only.");
-      return this._request(run);
-    }
-    _store(what, val, key, replace) {
-      const stored = _idbClone(val);
-      return this._write(what, () => {
-        const [k, nextKey] = this._keyFor(stored, key), ks = JSON.stringify(k);
-        if (!replace && Object.hasOwn(this._rec.items, ks)) throw _idbError('ConstraintError', 'Key already exists in the object store.');
-        this._transaction._change({ op: 'item', store: this._name, key: ks, value: { key: k, value: stored }, nextKey });
-        return k;
-      });
-    }
-    put(val, key) { return this._store('put', val, key, true); }
-    add(val, key) { return this._store('add', val, key, false); }
-    get(query) {
-      return this._request(() => {
-        if (query instanceof IDBKeyRange) {
-          const es = this._sortedEntries(query, 'next');
-          return es.length ? _idbClone(es[0].value) : undefined;
-        }
-        const ks = JSON.stringify(query);
-        return Object.hasOwn(this._rec.items, ks) ? _idbClone(this._rec.items[ks].value) : undefined;
-      });
-    }
-    getKey(query) {
-      return this._request(() => { const es = this._sortedEntries(query, 'next'); return es.length ? es[0].key : undefined; });
-    }
-    getAll(query, count) {
-      return this._request(() => _idbFirst(this._sortedEntries(query, 'next'), count).map(e => _idbClone(e.value)));
-    }
-    getAllKeys(query, count) {
-      return this._request(() => _idbFirst(this._sortedEntries(query, 'next'), count).map(e => e.key));
-    }
-    delete(query) {
-      return this._write('delete', () => {
-        const all = query instanceof IDBKeyRange ? Object.keys(this._rec.items).filter(ks => _idbKeyMatch(query, this._rec.items[ks].key)) : [JSON.stringify(query)];
-        for (const ks of all) this._transaction._change({ op: 'item', store: this._name, key: ks });
-      });
-    }
-    clear() { return this._write('clear', () => { this._transaction._change({ op: 'clear', store: this._name }); }); }
-    count(query) {
-      return this._request(() => query === undefined || query === null ? Object.keys(this._rec.items).length : this._sortedEntries(query, 'next').length);
-    }
-    openCursor(query, direction) {
-      const req = this._request(() => _idbCursor(IDBCursorWithValue, this, direction, this._sortedEntries(query, direction || 'next'), this, req));
-      return req;
-    }
-    openKeyCursor(query, direction) {
-      const req = this._request(() => _idbCursor(IDBCursor, this, direction, this._sortedEntries(query, direction || 'next'), this, req));
-      return req;
-    }
-  }
-  _members(IDBObjectStore, 'name transaction keyPath autoIncrement');
-  class IDBTransaction extends G.EventTarget {
-    constructor(db, scope, mode) {
-      super();
-      this._db = db;
-      this._mode = mode;
-      this._error = null;
-      this._area = db._area;
-      this._scope = scope;
-      this._writes = mode !== 'readonly';
-      this._state = 'waiting'; // active, committing, done
-      this._ops = []; this._changes = [];
-      this._running = this._checking = false;
-      this._busy = this._paused = false; // busy: in a step, which can run handlers
-      this._tries = 0; this._steps = 0; this._seen = -1;
-      this._client = _H.__brwsr_idb_client();
-      // All that belongs to it runs as the document that made it
-      this._step = _bind(this._step.bind(this)); this._check = _bind(this._check.bind(this));
-      this._start = _bind(this._start.bind(this)); this._finish = _bind(this._finish.bind(this));
-      this._area.txs.push(this);
-      _idbSoon(this._area, () => _idbPump(this._area));
-    }
-    get objectStoreNames() {
-      const all = this._db.objectStoreNames;
-      return this._scope ? _idbNames(Object.fromEntries(this._scope.map(n => [n, 1]))) : all;
-    }
-    objectStore(name) {
-      const s = String(name);
-      if (this._state === 'done') throw _idbError('InvalidStateError', 'The transaction has finished.');
-      const rec = !this._scope || this._scope.includes(s) ? this._db._meta.stores[s] : undefined;
-      if (!rec) throw _idbError('NotFoundError', 'Object store not found: ' + s);
-      return new IDBObjectStore(s, rec, this);
-    }
-    _needUpgrade(what) {
-      if (this._mode !== 'versionchange' || this._state !== 'active')
-        throw _idbError('InvalidStateError', "Failed to execute '" + what + "': the database is not running a version change transaction.");
-    }
-    _change(c) {
-      c.db = this._db.name;
-      c.undo = _idbApply(this._area, c);
-      this._changes.push(c);
-    }
-    _request(source, run, again) {
-      if (this._state === 'committing' || this._state === 'done') throw _idbError('TransactionInactiveError', 'The transaction has finished.');
-      const req = again || new IDBRequest(source, this);
-      this._ops.push([req, run]);
-      this._run();
-      return req;
-    }
-    _start() {
-      this._state = 'active';
-      this._look();
-      this._busy = true;
-      if (this._onstart) this._onstart();
-      this._busy = false;
-      this._run();
-    }
-    _gone() { return !_H.__brwsr_document_shown(this._client); }
-    _run() {
-      if (this._running || this._state !== 'active') return;
-      this._running = true;
-      _sys.queueMicrotask(this._step);
-      this._look();
-    }
-    _look() {
-      if (!this._checking) { this._checking = true; _later(this._check, 0); }
-    }
-    _step() {
-      if (this._state !== 'active') return;
-      const op = this._ops.shift();
-      if (!op) { this._running = false; this._look(); return; }
-      this._paused = ++this._steps % 64 === 0; // _check goes on, timers get their turn
-      this._busy = true;
-      let result, error;
-      try { result = op[1](); } catch (e) { error = e; }
-      if (error) op[0]._reject(error);
-      else op[0]._resolve(result);
-      this._busy = false;
-      if (!this._paused) _sys.queueMicrotask(this._step);
-    }
-    // Ends the transaction when the scripts that ran have made no more requests
-    _check() {
-      this._checking = false;
-      if (this._state !== 'active') return;
-      if (this._gone()) { this._abort(null); return; }
-      // No step is in progress here, unless the time limit has ended it or the one that should have followed
-      if (this._busy || (this._running && !this._paused && this._steps === this._seen)) {
-        this._abort(_idbError('AbortError', 'A handler has exceeded the time limit.'));
-        return;
-      }
-      if (!this._running) { this._commit(); return; }
-      if (this._paused) { this._paused = false; _sys.queueMicrotask(this._step); }
-      this._seen = this._steps;
-      this._look();
-    }
-    _commit() {
-      this._state = 'committing';
-      const area = this._area;
-      while (this._changes.length && area.persistent) {
-        let text;
-        try { text = JSON.stringify(Object.fromEntries(area.dbs)); } catch (_) { break; } // JSON has no BigInt: stays in memory
-        const res = _H.__brwsr_idb_save(area.id, text);
-        if (res === 'ok') break;
-        if (res === 'changed') { _idbSync(area); continue; } // somebody who does not know the lock
-        if (res === 'busy' && ++this._tries < 500) { _later(() => { if (this._gone()) this._abort(null); else if (this._state === 'committing') this._commit(); }, 10); return; }
-        this._abort(res === 'full' ? _idbError('QuotaExceededError', 'The quota has been exceeded.') : _idbError('UnknownError', 'The database could not be written.'));
-        return;
-      }
-      this._finish(null);
-    }
-    commit() {
-      if (this._state === 'committing' || this._state === 'done') throw _idbError('InvalidStateError', 'The transaction has finished.');
-    }
-    abort() {
-      if (this._state === 'committing' || this._state === 'done') throw _idbError('InvalidStateError', 'The transaction has finished.');
-      this._abort(null);
-    }
-    _abort(error) {
-      if (this._state === 'done') return;
-      for (let i = this._changes.length - 1; i >= 0; i--) this._changes[i].undo();
-      this._finish(error || _idbError('AbortError', 'The transaction was aborted.'), error);
-    }
-    _finish(failed, error) {
-      const area = this._area, open = this._ops, gone = this._gone(); // nobody is told then
-      this._state = 'done';
-      this._ops = [];
-      this._error = error || null;
-      area.txs.splice(area.txs.indexOf(this), 1);
-      if (area.writer === this) {
-        area.writer = null;
-        _H.__brwsr_idb_unlock(area.id);
-      }
-      if (!gone) {
-        for (const [req] of open) _idbSoon(area, () => req._reject(_idbError('AbortError', 'The transaction was aborted.')));
-        _idbSoon(area, () => { _idbFire(this, failed ? 'abort' : 'complete', { bubbles: !!failed }); });
-        if (this._ondone) _idbSoon(area, () => this._ondone(failed));
-      }
-      for (const run of area.waiting.splice(0)) _idbSoon(area, run);
-      _idbSoon(area, () => _idbPump(area));
-    }
-  }
-  _members(IDBTransaction, 'db mode error');
-  _handlers(IDBTransaction, 'complete error abort');
-  class IDBDatabase extends G.EventTarget {
-    constructor(area, name, meta) {
-      super();
-      this._name = name;
-      this._area = area;
-      this._meta = meta;
-      this._version = meta.version;
-      this._upgradeTx = null;
-    }
-    get objectStoreNames() { return _idbNames(this._meta.stores); }
-    _upgrade(what) {
-      if (!this._upgradeTx) throw _idbError('InvalidStateError', "Failed to execute '" + what + "' on 'IDBDatabase': The database is not running a version change transaction.");
-      this._upgradeTx._needUpgrade(what);
-      return this._upgradeTx;
-    }
-    createObjectStore(name, opts) {
-      const s = String(name), tx = this._upgrade('createObjectStore');
-      if (Object.hasOwn(this._meta.stores, s)) throw _idbError('ConstraintError', 'An object store with the specified name already exists: ' + s);
-      const rec = { keyPath: (opts && opts.keyPath) || null, autoIncrement: !!(opts && opts.autoIncrement), nextKey: 1, items: {}, indexes: {} };
-      tx._change({ op: 'store', store: s, rec });
-      return new IDBObjectStore(s, this._meta.stores[s], tx);
-    }
-    deleteObjectStore(name) {
-      const s = String(name), tx = this._upgrade('deleteObjectStore');
-      if (!Object.hasOwn(this._meta.stores, s)) throw _idbError('NotFoundError', 'Object store not found: ' + s);
-      tx._change({ op: 'store', store: s });
-    }
-    transaction(stores, mode) {
-      const scope = typeof stores === 'string' ? [stores] : Array.from(stores, String);
-      for (const s of scope) if (!Object.hasOwn(this._meta.stores, s)) throw _idbError('NotFoundError', 'Object store not found: ' + s);
-      return new IDBTransaction(this, scope, mode === 'readwrite' ? 'readwrite' : 'readonly');
-    }
-    close() {}
-  }
-  _members(IDBDatabase, 'name version');
-  _handlers(IDBDatabase, 'abort close error versionchange');
-  G.IDBRequest = IDBRequest;
-  G.IDBOpenDBRequest = IDBOpenDBRequest;
-  G.IDBObjectStore = IDBObjectStore;
-  G.IDBIndex = IDBIndex;
-  G.IDBCursor = IDBCursor;
-  G.IDBCursorWithValue = IDBCursorWithValue;
-  G.IDBTransaction = IDBTransaction;
-  G.IDBDatabase = IDBDatabase;
-  class IDBFactory {
-    open(name, version) {
-      const fail = (why) => { throw new TypeError("Failed to execute 'open' on 'IDBFactory': " + why); };
-      if (!arguments.length) fail('1 argument required, but only 0 present.');
-      const dbName = String(name);
-      if (version !== undefined) {
-        version = Math.trunc(Number(version));
-        if (!Number.isFinite(version)) fail("Value is not of type 'unsigned long long'.");
-        if (version < 0 || version > Number.MAX_SAFE_INTEGER) fail("Value is outside the 'unsigned long long' value range.");
-        if (!version) fail('The version provided must not be 0.');
-      }
-      const area = _idbArea('open'), req = new IDBOpenDBRequest();
-      const older = (than) => _idbError('VersionError', `The requested version (${version}) is less than the existing version (${than}).`);
-      const run = _bind(() => {
-        if (area.txs.some(t => t.mode === 'versionchange' && t.db.name === dbName)) { area.waiting.push(run); return; }
-        if (!area.writer) _idbSync(area);
-        const meta = area.dbs.get(dbName);
-        const wanted = version !== undefined ? version : meta ? meta.version : 1;
-        if (meta && meta.version > wanted) { req._reject(older(meta.version)); return; }
-        if (meta && meta.version === wanted) { req._resolve(new IDBDatabase(area, dbName, meta)); return; }
-        const db = new IDBDatabase(area, dbName, meta || { version: 0, stores: {} });
-        const tx = new IDBTransaction(db, null, 'versionchange');
-        tx._onstart = () => {
-          const now = area.dbs.get(dbName), oldVersion = now ? now.version : 0;
-          if (now) db._meta = now;
-          if (oldVersion > wanted && version !== undefined) { tx._abort(older(oldVersion)); return; }
-          if (oldVersion >= wanted) return; // another process was faster
-          tx._change({ op: 'open', version: wanted, meta: db._meta });
-          db._version = wanted;
-          db._upgradeTx = tx;
-          req._transaction = tx; req._result = db; req._readyState = 'done';
-          if (_idbThrew(_idbFire(req, 'upgradeneeded', { oldVersion, newVersion: wanted }))) tx._abort(_idbError('AbortError', 'A handler has thrown an exception.'));
-        };
-        tx._ondone = failed => {
-          db._upgradeTx = null; req._transaction = null;
-          if (failed) { req._reject(failed); return; }
-          db._version = db._meta.version;
-          req._resolve(db);
-        };
-      });
-      _idbSoon(area, run);
-      return req;
-    }
-    deleteDatabase(name) {
-      if (!arguments.length) throw new TypeError("Failed to execute 'deleteDatabase' on 'IDBFactory': 1 argument required, but only 0 present.");
-      const area = _idbArea('deleteDatabase'), req = new IDBOpenDBRequest();
-      const tx = new IDBTransaction({ name: String(name), _area: area, objectStoreNames: [] }, null, 'versionchange');
-      tx._onstart = () => { if (area.dbs.has(tx.db.name)) tx._change({ op: 'drop' }); };
-      tx._ondone = failed => { if (failed) req._reject(failed); else req._resolve(undefined); };
-      return req;
-    }
-    databases() {
-      try {
-        const area = _idbArea('databases');
-        if (!area.writer) _idbSync(area);
-        return Promise.resolve(Array.from(area.dbs, ([name, meta]) => ({ name, version: meta.version })));
-      } catch (e) { return Promise.reject(e); }
-    }
-    cmp(a, b) { return _idbCmp(a, b); }
-  }
-  G.IDBFactory = IDBFactory;
-  G.indexedDB = new IDBFactory();
-
-})(globalThis, this);
-)JS";
+constexpr const char* kLazyIndexedDB =
+#include "indexed_db.js.h"
+    ;
 
 constexpr const char* kLazyMedia = R"JS(
 (function(G, _H) {
@@ -21379,7 +20669,18 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 
 #include "frame_windows.h"
 #include "worker_scope.h"
+
+// Areas without a file last as long as the engine, those of pages that are gone as well
+idb::Area& idb_area(DomBridge& b, const StorageKey& key) {
+    if (!b.idb) b.idb = std::make_unique<idb::Client>();
+    idb::Area& area = b.idb->area(key, origin_place(key, "idb"));
+    auto& kept = b.engine->idb_areas;
+    if (std::none_of(kept.begin(), kept.end(), [&](const auto& a) { return a.get() == &area; })) kept.push_back(b.idb->areas.back());
+    return area;
+}
+
 #include "navigator.h"
+#include "indexed_db_hooks.h"
 #include "dialogs.h"
 #include "navigation.h"
 
@@ -25849,90 +25150,10 @@ void init_dom_bindings(DomBridge* b) {
         }
     }, "__brwsr_storage_op"));
 
-    set_hook(b, rt, "__brwsr_idb_area", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
-        auto* br = get_bridge(r);
-        const StorageKey key = br && !br->detached ? storage_key(br, context_document_id(r, br)) : StorageKey();
-        if (key.empty()) return JS_UNDEF;
-        size_t n = 0;
-        while (n < br->idb_areas.size() && br->idb_areas[n]->key != key) ++n;
-        if (n == br->idb_areas.size()) br->idb_areas.push_back(std::make_unique<DomBridge::IdbArea>(key, origin_place(key, "idb")));
-        return fromNum(static_cast<double>(n));
-    }, "__brwsr_idb_area"));
-
-    // Text of the file, null if there is none, undefined if it has not changed, false if nothing can be kept
-    set_hook(b, rt, "__brwsr_idb_load", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        DomBridge::IdbArea* area = idb_area(r, a, argc);
-        if (!area || !area->file) return JS_FALSE;
-        if (area->loaded && !area->file.changed()) return JS_UNDEF;
-        area->loaded = true;
-        std::string raw;
-        switch (area->file.read(raw)) {
-        case OriginFile::Read::None: return JS_NULL;
-        case OriginFile::Read::Unreadable: return JS_FALSE;
-        case OriginFile::Read::Ok: break;
-        }
-        // "IDB1", le32 version, le32 size, JSON. The first files had the JSON alone.
-        std::string_view text = raw;
-        if (text.starts_with("IDB1")) {
-            const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
-            const bool ok = raw.size() >= kIdbHeader && abi::rd_le32(p + 4) == 1 && abi::rd_le32(p + 8) <= raw.size() - kIdbHeader;
-            text = ok ? text.substr(kIdbHeader, abi::rd_le32(p + 8)) : std::string_view();
-        }
-        if (text.empty() || text[0] != '{' || text.find('\0') != std::string_view::npos) {
-            area->file.damaged();
-            return JS_NULL;
-        }
-        return fromPtr(TAG_STR, r->newString(text));
-    }, "__brwsr_idb_load"));
-
-    set_hook(b, rt, "__brwsr_idb_client", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
-        const auto* br = get_bridge(r);
-        return br ? fromNum(running_document_id(r, br)) : JS_UNDEF;
-    }, "__brwsr_idb_client"));
-
     set_hook(b, rt, "__brwsr_document_shown", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const auto* br = get_bridge(r);
         return br && !br->detached && document_shown(br, document_argument(r, br, a, argc)) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_document_shown"));
-
-    set_hook(b, rt, "__brwsr_idb_damaged", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (DomBridge::IdbArea* area = idb_area(r, a, argc)) area->file.damaged();
-        return JS_UNDEF;
-    }, "__brwsr_idb_damaged"));
-
-    set_hook(b, rt, "__brwsr_idb_save", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        DomBridge::IdbArea* area = idb_area(r, a, argc);
-        const char* res = "failed";
-        if (area && argc > 1 && isTag(a[1], TAG_STR)) {
-            const std::string_view text = strView(asPtr<JSString>(a[1]));
-            std::string bytes = "IDB1";
-            bytes.reserve(kIdbHeader + text.size());
-            uint8_t le[8];
-            abi::wr_le32(le, 1);
-            abi::wr_le32(le + 4, static_cast<uint32_t>(text.size()));
-            bytes.append(reinterpret_cast<const char*>(le), sizeof le).append(text);
-            switch (text.size() > kIdbQuotaBytes ? OriginFile::Write::Full : area->file.replace(bytes)) {
-            case OriginFile::Write::Ok: res = "ok"; break;
-            case OriginFile::Write::Changed: res = "changed"; break;
-            case OriginFile::Write::Busy: res = "busy"; break;
-            case OriginFile::Write::Full: res = "full"; break;
-            case OriginFile::Write::Failed: break;
-            }
-        }
-        return fromPtr(TAG_STR, r->newString(res));
-    }, "__brwsr_idb_save"));
-
-    // Against writing transactions of other processes: "held", "busy" (try again soon) or "failed"
-    set_hook(b, rt, "__brwsr_idb_lock", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        DomBridge::IdbArea* area = idb_area(r, a, argc);
-        const OriginLock::State state = area ? area->lock.acquire() : OriginLock::State::Failed;
-        return fromPtr(TAG_STR, r->newString(state == OriginLock::State::Held ? "held" : state == OriginLock::State::Busy ? "busy" : "failed"));
-    }, "__brwsr_idb_lock"));
-
-    set_hook(b, rt, "__brwsr_idb_unlock", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (DomBridge::IdbArea* area = idb_area(r, a, argc)) area->lock.release();
-        return JS_UNDEF;
-    }, "__brwsr_idb_unlock"));
 
     // --- W3C Web Cryptography native hooks ---
     set_hook(b, rt, "__brwsr_crypto_random", make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -26013,6 +25234,7 @@ void init_dom_bindings(DomBridge* b) {
 
     init_worker_hooks(b);
     init_navigator(b);
+    init_indexed_db(b);
     init_dialogs(b);
     init_navigation(b);
 
@@ -26749,6 +25971,10 @@ struct JsEngine::Impl {
         if (ended) {
             end(*ended);
             state.hub.drop(realm);
+        } else {
+            runtimes.each([&](const RuntimeState& st) {
+                if (st.bridge.idb) st.bridge.idb->leave(document);
+            });
         }
         std::vector<uint32_t> workers; // that it made
         runtimes.each([&](const RuntimeState& st) {
@@ -26771,7 +25997,7 @@ struct JsEngine::Impl {
         if (b.http_transport)
             for (const auto& kv : b.fetch_waiters) b.http_transport->cancel(kv.first, kv.second.keepalive);
         b.fetch_waiters.clear();
-        b.idb_areas.clear(); // and the locks of transactions in progress
+        b.idb.reset(); // and the transactions in progress
         b.doc = nullptr;
         b.node_ptrs.clear();
         b.iframe_root_to_el.clear();
@@ -27254,7 +26480,7 @@ JsEngine::Census JsEngine::census() const {
     _impl->runtimes.each([&](const RuntimeState& state) {
         ++c.runtimes;
         c.storage_areas += state.bridge.storage_areas.size();
-        c.idb_areas += state.bridge.idb_areas.size();
+        c.idb_areas += state.bridge.idb ? state.bridge.idb->areas.size() : 0;
     });
     return c;
 }
@@ -29414,6 +28640,7 @@ static bool runtime_has_work(const JSRuntime& rt, const DomBridge& br) {
     if (rt.hasActiveTimers() || frame_is_due(br)) return true;
     if (!br.websockets.empty() || !br.dirty_webgl_nodes.empty()) return true;
     if (has_thread_jobs(rt, br)) return true;
+    if (idb_has_work(br)) return true;
     // In real time the transport wakes the host up
     return br.virtual_time && fetch_wait_ms(br, vmNowMs()) > 0.0;
 }
@@ -29498,6 +28725,10 @@ double JsEngine::next_wakeup_ms() const {
     double due = std::numeric_limits<double>::infinity();
     for (const auto& state : all) {
         if (state->bridge.detached) continue;
+        if (state->bridge.idb) {
+            if (idb_has_work(state->bridge)) return 0.0;
+            if (const double retry = state->bridge.idb->retry_ms(); retry > 0.0) due = std::min(due, vmNowMs() + retry);
+        }
         if (state->bridge.resized || !state->bridge.resized_windows.empty() || (state->bridge.worker && !state->bridge.worker->started)) return 0.0;
         if (!state->rt->timers.empty()) due = std::min(due, state->rt->timers.front().fireAtMs);
         if (frame_is_due(state->bridge)) due = std::min(due, state->bridge.next_frame_ms);
@@ -29797,7 +29028,9 @@ void JsEngine::Impl::tick(double advance_ms, int64_t budget_ms, bool run_frames)
         const auto closing = [&]() { const auto& w = all[i]->bridge.worker; return w && w->closing; }; // no more tasks for it
         if (!closing()) {
             const RunningScope running(all[i]->bridge);
-            deliver_messages(all[i]->bridge, mine > 0 ? vmNowMs() + static_cast<double>(mine) : std::numeric_limits<double>::infinity());
+            const double until = mine > 0 ? vmNowMs() + static_cast<double>(mine) : std::numeric_limits<double>::infinity();
+            deliver_messages(all[i]->bridge, until);
+            run_idb_tasks(all[i]->bridge, until);
         }
         if (!closing()) tick_runtime(all[i]->bridge, advance_ms, mine, run_frames);
         workers = workers || all[i]->bridge.worker;

@@ -4,8 +4,6 @@
 
 #pragma once
 
-#include <sys/stat.h>
-
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -17,6 +15,20 @@ namespace brwsr {
 struct OriginPlace {
     std::string path, group;
 };
+
+// Which file a name or a descriptor stands for, and whether it has been written since
+struct FileStamp {
+    uint64_t volume = 0, index = 0, size = 0, written = 0;
+    bool present = false;
+    bool operator==(const FileStamp&) const = default;
+
+    static FileStamp of(int fd);
+    static FileStamp at(const std::string& path);
+};
+
+// Others can replace a file that is open: -1 if it cannot be opened, else close it with close()
+int open_shared(const std::string& path, bool create, bool empty = false);
+bool put_in_place(const std::string& from, const std::string& to); // instead of the one that has the name
 
 class OriginFile {
 public:
@@ -45,25 +57,14 @@ public:
     // system that has none; another process can then write between the check and the write.
     Write replace(std::string_view bytes, bool last = false);
     uint64_t group_bytes() const; // of the other files of the group
+    bool has_group() const { return !_place.group.empty(); }
+    bool set_aside() const;       // keeps the file under another name; it can still be there under its own one
 
 private:
     OriginPlace _place;
-#ifdef _WIN32
-    struct Stamp {
-        uint64_t index, written, st_size;
-        uint32_t volume;
-        bool present;
-        bool operator==(const Stamp&) const = default;
-    };
-#else
-    using Stamp = struct stat;
-#endif
-    static bool file_stamp(int fd, Stamp& stamp);
-    Stamp _stamp {};
+    FileStamp _stamp;
     bool _damaged = false, _reported = false;
     std::chrono::steady_clock::time_point _busy_since{};
-
-    bool set_aside() const;
 };
 
 // Held for as long as a writing transaction lasts, in a file next to the data

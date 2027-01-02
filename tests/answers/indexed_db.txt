@@ -1,0 +1,267 @@
+cmp nan: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp inf: 0
+cmp ninf: 0
+cmp zero: 0
+cmp str: 0
+cmp date: 0
+cmp baddate: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp bin: 0
+cmp dv: 0
+cmp ab: 0
+cmp arr: 0
+cmp nested: 0
+cmp cyc: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp holes: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp det: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The viewed ArrayBuffer is detached.
+cmp t: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp nul: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp undef: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp obj: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp big: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp re: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp strobj: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp numobj: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp arrbad: throws DataError: Failed to execute 'cmp' on 'IDBFactory': The parameter is not a valid key.
+cmp sub: 0
+cmp f64: 0
+only nan: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only inf: Infinity
+only ninf: -Infinity
+only zero: -0
+only str: ""
+only date: Date(5)
+only baddate: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only bin: AB[1,2,3]
+only dv: AB[0,0]
+only ab: AB[0]
+only arr: []
+only nested: [1,["a"]]
+only cyc: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only holes: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only det: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The viewed ArrayBuffer is detached.
+only t: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only nul: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only undef: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only obj: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only big: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only re: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only strobj: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only numobj: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only arrbad: throws DataError: Failed to execute 'only' on 'IDBKeyRange': The parameter is not a valid key.
+only sub: AB[1,2]
+only f64: AB[0,0,0,0,0,0,240,63]
+order: 0
+bound: [1,5,true,false,false,true,false]
+lowerBound: [1,undefined,false,true,true]
+upperBound: [undefined,"a",true,true,true,false]
+bound reversed: throws DataError: Failed to execute 'bound' on 'IDBKeyRange': The lower key is greater than the upper key.
+bound one: 1
+bound one open: throws DataError: Failed to execute 'bound' on 'IDBKeyRange': The lower key and upper key are equal and one of the bounds is open.
+includes bad: throws DataError: Failed to execute 'includes' on 'IDBKeyRange': The parameter is not a valid key.
+new range: throws TypeError: Failed to construct 'IDBKeyRange': Illegal constructor
+cmp one: throws TypeError: Failed to execute 'cmp' on 'IDBFactory': 2 arguments required, but only 1 present.
+delete none: undefined 0 null IDBVersionChangeEvent
+upgrade 0 3 versionchange IDBVersionChangeEvent 3
+stores: [0,0]
+bad keyPath: throws SyntaxError: Failed to execute 'createObjectStore' on 'IDBDatabase': The keyPath option is not a valid key path.
+bad keyPath 2: throws SyntaxError: Failed to execute 'createObjectStore' on 'IDBDatabase': The keyPath option is not a valid key path.
+array auto: throws InvalidAccessError: Failed to execute 'createObjectStore' on 'IDBDatabase': The autoIncrement option was set but the keyPath option was empty or an array.
+empty auto: throws InvalidAccessError: Failed to execute 'createObjectStore' on 'IDBDatabase': The autoIncrement option was set but the keyPath option was empty or an array.
+exists: throws ConstraintError: Failed to execute 'createObjectStore' on 'IDBDatabase': An object store with the specified name already exists.
+null path: null
+undef path: null
+delete none: throws NotFoundError: Failed to execute 'deleteObjectStore' on 'IDBDatabase': The specified object store was not found.
+index exists: throws ConstraintError: Failed to execute 'createIndex' on 'IDBObjectStore': An index with the specified name already exists.
+index bad: throws SyntaxError: Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument contains an invalid key path.
+index multi array: throws InvalidAccessError: Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument was an array and the multiEntry option is true.
+index none: throws NotFoundError: Failed to execute 'index' on 'IDBObjectStore': The specified index was not found.
+deleteIndex none: throws NotFoundError: Failed to execute 'deleteIndex' on 'IDBObjectStore': The specified index was not found.
+names: [["a","ak","empty","g","k","kg"],["m","mu","n","s.length","two","u"],["n","u"],true,"DOMStringList"]
+transaction in upgrade: throws InvalidStateError: Failed to execute 'transaction' on 'IDBDatabase': A version change transaction is running.
+same store: true
+same index: true
+renamed: ["a2","a2","ak","empty","g","k","kg"]
+rename to used: throws ConstraintError: Failed to set the 'name' property on 'IDBObjectStore': An object store with the specified name already exists.
+index renamed: ["m","mu","n2","s.length","two","u"]
+version: [3,"t",["a","ak","empty","g","k","kg"]]
+no store: throws NotFoundError: Failed to execute 'transaction' on 'IDBDatabase': One of the specified object stores was not found.
+empty scope: throws InvalidAccessError: Failed to execute 'transaction' on 'IDBDatabase': The storeNames parameter was empty.
+bad mode: throws TypeError: Failed to execute 'transaction' on 'IDBDatabase': The mode provided ('versionchange') is not one of 'readonly' or 'readwrite'.
+bad mode 2: throws TypeError: Failed to execute 'transaction' on 'IDBDatabase': The provided value 'x' is not a valid enum value of type IDBTransactionMode.
+create outside: throws InvalidStateError: Failed to execute 'createObjectStore' on 'IDBDatabase': The database is not running a version change transaction.
+tx: ["readwrite","relaxed",["a","k"],null,true]
+not in scope: throws NotFoundError: Failed to execute 'objectStore' on 'IDBTransaction': The specified object store was not found.
+put key nan: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key inf: "ok"
+put key ninf: "ok"
+put key zero: "ok"
+put key str: "ok"
+put key date: "ok"
+put key baddate: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key bin: "ok"
+put key dv: "ok"
+put key ab: "ok"
+put key arr: "ok"
+put key nested: "ok"
+put key cyc: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key holes: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key det: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The viewed ArrayBuffer is detached.
+put key t: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key nul: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key undef: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The object store uses out-of-line keys and has no key generator and the key parameter was not provided.
+put key obj: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key big: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key re: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key strobj: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key numobj: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key arrbad: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The parameter is not a valid key.
+put key sub: "ok"
+put key f64: "ok"
+put no key: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The object store uses out-of-line keys and has no key generator and the key parameter was not provided.
+put function: "DataCloneError"
+get bad: throws DataError: Failed to execute 'get' on 'IDBObjectStore': The parameter is not a valid key.
+get none: throws TypeError: Failed to execute 'get' on 'IDBObjectStore': 1 argument required, but only 0 present.
+delete none: throws TypeError: Failed to execute 'delete' on 'IDBObjectStore': 1 argument required, but only 0 present.
+delete undefined: throws DataError: Failed to execute 'delete' on 'IDBObjectStore': No key or key range specified.
+count null: "ok"
+getAll bad: throws DataError: Failed to execute 'getAll' on 'IDBObjectStore': The parameter is not a valid key.
+getAll -1: throws TypeError: Failed to execute 'getAll' on 'IDBObjectStore': Value is outside the 'unsigned long' value range.
+cursor bad: throws TypeError: Failed to execute 'openCursor' on 'IDBObjectStore': The provided value 'x' is not a valid enum value of type IDBCursorDirection.
+tx 1: complete
+after: throws TransactionInactiveError: Failed to execute 'get' on 'IDBObjectStore': The transaction has finished.
+abort after: throws InvalidStateError: Failed to execute 'abort' on 'IDBTransaction': The transaction has finished.
+store after: throws InvalidStateError: Failed to execute 'objectStore' on 'IDBTransaction': The transaction has finished.
+readonly put: throws ReadOnlyError: Failed to execute 'put' on 'IDBObjectStore': The transaction is read-only.
+readonly delete: throws ReadOnlyError: Failed to execute 'delete' on 'IDBObjectStore': The transaction is read-only.
+readonly clear: throws ReadOnlyError: Failed to execute 'clear' on 'IDBObjectStore': The transaction is read-only.
+value date: Date(7)
+value map: Map{[1,"a"]}
+value set: Set{1}
+value re: /x/gi
+value bin: Uint8Array[1,2]
+value ab: AB[3]
+value big: 123n
+value und: undefined
+value nul: null
+value neg: -0
+value nan: NaN
+value blob: Blob(3,text/plain)
+value file: File(4,a/b,f.txt)
+value arr: [1,undefined,3]
+value nest: {a:{b:[Date(1)]}}
+value err: RangeError: r
+value str: "ä😀\ud800"
+value bool: true
+hole: undefined
+all keys: [-Infinity,-0,Infinity,Date(5),"","ab","arr","big","bin","blob","bool","date","err","file","map","nan","neg","nest","nul","re","renamed","set","str","und",AB[0],AB[0,0],AB[0,0,0,0,0,0,240,63],AB[1,2],AB[1,2,3],[],[1,["a"]]]
+count: 31
+range: [-0,Infinity,Date(5)]
+first: "big"
+limit: [-Infinity,-0]
+limit 0: [-Infinity,-0,Infinity,Date(5),"","ab","arr","big","bin","blob","bool","date","err","file","map","nan","neg","nest","nul","re","renamed","set","str","und",AB[0],AB[0,0],AB[0,0,0,0,0,0,240,63],AB[1,2],AB[1,2,3],[],[1,["a"]]]
+bin: "bin"
+zero: -0
+key given: throws DataError: Failed to execute 'put' on 'IDBObjectStore': The object store uses in-line keys and the key parameter was provided.
+no id: throws DataError: Failed to execute 'put' on 'IDBObjectStore': Evaluating the object store's key path did not yield a value.
+bad id: throws DataError: Failed to execute 'put' on 'IDBObjectStore': Evaluating the object store's key path yielded a value that is not a valid key.
+primitive: throws DataError: Failed to execute 'put' on 'IDBObjectStore': Evaluating the object store's key path did not yield a value.
+add: 1
+add again: ConstraintError: Key already exists in the object store.
+unique: ConstraintError: Unable to add key to index 'u': at least one key does not satisfy the uniqueness requirements.
+same again: 1
+unique multi: ConstraintError: Unable to add key to index 'mu': at least one key does not satisfy the uniqueness requirements.
+put 4: 4
+put 5: 5
+put 6: 6
+index get: {id:1,n:5,u:1,m:[2,3],mu:[1,1],s:"abcd"}
+index getKey: 1
+index keys: [1,4]
+index count: 2
+index get: {id:1,n:5,u:1,m:[2,3],mu:[1,1],s:"abcd"}
+index getKey: 1
+index keys: [1,4]
+index count: 2
+multi: [1,1,4]
+multi all: 3
+two: [{id:1,n:5,u:1,m:[2,3],mu:[1,1],s:"abcd"},{id:4,n:5,u:4,m:9}]
+length: 1
+index bad get: throws DataError: Failed to execute 'get' on 'IDBIndex': The parameter is not a valid key.
+cursor next: [[3,5,"next",true],[5,1,"next",true],[5,4,"next",true]]
+cursor nextunique: [[3,5,"nextunique",true],[5,1,"nextunique",true]]
+cursor prev: [[5,4,"prev",true],[5,1,"prev",true],[3,5,"prev",true]]
+cursor prevunique: [[5,1,"prevunique",true],[3,5,"prevunique",true]]
+auto: 1
+auto 2: 2
+auto 5.5: 5.5
+auto next: 6
+auto str: "zz"
+auto next 2: 7
+auto neg: -7
+auto big: 9007199254740992
+auto over: ConstraintError: Maximum key generator value reached.
+kg: 1
+kg got: {a:1,x:{id:1}}
+kg primitive: throws DataError: Failed to execute 'add' on 'IDBObjectStore': A generated key could not be inserted into the value.
+kg x prim: throws DataError: Failed to execute 'add' on 'IDBObjectStore': A generated key could not be inserted into the value.
+kg given: 20
+kg next: 21
+kg next got: {x:{y:1,id:21}}
+ak: [1,"s"]
+ak bad: throws DataError: Failed to execute 'put' on 'IDBObjectStore': Evaluating the object store's key path did not yield a value.
+empty: "val"
+cursor update other: throws DataError: Failed to execute 'update' on 'IDBCursor': The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor's effective key.
+cursor back: throws DataError: Failed to execute 'continue' on 'IDBCursor': The parameter is less than or equal to this cursor's position.
+cursor advance 0: throws TypeError: Failed to execute 'advance' on 'IDBCursor': A count argument with value 0 (zero) was supplied, must be greater than 0.
+cursor primary: throws InvalidAccessError: Failed to execute 'continuePrimaryKey' on 'IDBCursor': The cursor's source is not an index.
+cursor twice: throws InvalidStateError: Failed to execute 'continue' on 'IDBCursor': The cursor is being iterated or has iterated past its end.
+cursor walk: [1,5,6]
+left: [1,4,6]
+updated: {id:1,n:1}
+delete range: undefined
+left 2: [1,4]
+keycursor delete: throws InvalidStateError: Failed to execute 'delete' on 'IDBCursor': The cursor is a key cursor.
+back: throws DataError: Failed to execute 'continuePrimaryKey' on 'IDBCursor': The parameter is less than or equal to this cursor's position.
+keycursor delete: throws InvalidStateError: Failed to execute 'delete' on 'IDBCursor': The cursor is a key cursor.
+back: throws DataError: Failed to execute 'continuePrimaryKey' on 'IDBCursor': The parameter is less than or equal to this cursor's position.
+keycursor: [[1,1,false,true,true],[5,4,false,true,true]]
+get aborted AbortError: The transaction was aborted, so the request cannot be fulfilled. true
+aborted: abort null
+not there: undefined
+add error ConstraintError: Key already exists in the object store.
+unhandled: abort ConstraintError: Key already exists in the object store.
+77 not there: undefined
+after commit: throws TransactionInactiveError: Failed to execute 'put' on 'IDBObjectStore': The transaction has finished.
+commit twice: throws InvalidStateError: Failed to execute 'commit' on 'IDBTransaction': The transaction has finished.
+commit: complete
+after a microtask: "ok"
+in a timer: throws TransactionInactiveError: Failed to execute 'get' on 'IDBObjectStore': The transaction has finished.
+getter: 3
+copied: {a:1}
+same twice: {a:1}
+databases: "function"
+databases: [{name:"t",version:3}]
+older: VersionError: The requested version (2) is less than the existing version (3).
+versionchange 3 4
+blocked 3 4
+upgrade 4 from 3
+late unique: "ok"
+version 4: [4,["a","empty","g","k","kg"]]
+closed: throws InvalidStateError: Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.
+late index: 2
+unique fails: AbortError: Version change transaction was aborted in upgradeneeded event handler.
+still: [4,["late","m","mu","n","s.length","two","u"]]
+deleted: undefined 4 null IDBVersionChangeEvent
+databases: []
+IDBFactory: ["cmp constructor databases deleteDatabase open","Object",0]
+IDBRequest: ["constructor error onerror onsuccess readyState result source transaction","EventTarget",0]
+IDBOpenDBRequest: ["constructor onblocked onupgradeneeded","IDBRequest",0]
+IDBDatabase: ["close constructor createObjectStore deleteObjectStore name objectStoreNames onabort onclose onerror onversionchange transaction version","EventTarget",0]
+IDBTransaction: ["abort commit constructor db durability error mode objectStore objectStoreNames onabort oncomplete onerror","EventTarget",0]
+IDBObjectStore: ["add autoIncrement clear constructor count createIndex delete deleteIndex get getAll getAllKeys getKey index indexNames keyPath name openCursor openKeyCursor put transaction","Object",0]
+IDBIndex: ["constructor count get getAll getAllKeys getKey keyPath multiEntry name objectStore openCursor openKeyCursor unique","Object",0]
+IDBKeyRange: ["constructor includes lower lowerOpen upper upperOpen","Object",0]
+IDBCursor: ["advance constructor continue continuePrimaryKey delete direction key primaryKey request source update","Object",0]
+IDBCursorWithValue: ["constructor value","IDBCursor",0]
+IDBVersionChangeEvent: ["constructor newVersion oldVersion","Event",1]
+IDBRecord: "none"
+end

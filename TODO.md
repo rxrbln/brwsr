@@ -251,4 +251,3 @@ From 31 December and the night after it. Some of them are probably solved.
 - [ ] When the page is painted anew, the commands of all its frames are copied into its list, also of those out of sight; one command that refers to the list of the frame would save that.
 - [ ] No focus ring in frames. OpenGL: clips with round corners or other shapes have rough edges in and around content that is rotated or skewed, rotated fixed content differs from the software drawing.
 - [ ] rivr speed: `a[i] < b[i]` in a loop 15 % slower since `0ed740df`, richards 11 % slower than `6bc50d53`.
-- [ ] `IDBTransaction.commit()` only checks the state.

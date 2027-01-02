@@ -6,6 +6,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #if !defined(BRWSR_KRNL) && !defined(_WIN32)
 #include <sys/file.h>
 #endif
@@ -65,13 +66,24 @@ private:
 #endif
 };
 
-#ifndef _WIN32
-const timespec& modified(const struct stat& st) {
-#ifdef __APPLE__
-    return st.st_mtimespec;
+#ifdef _WIN32
+// The CRT reports different device numbers for stat and fstat and no useful inode.
+FileStamp stamp_of(HANDLE h) {
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(h, &info)) return {};
+    return {info.dwVolumeSerialNumber, (uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow, (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+            (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime, true};
+}
+constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 #else
-    return st.st_mtim;
+FileStamp stamp_of(const struct stat& st) {
+#ifdef __APPLE__
+    const timespec& t = st.st_mtimespec;
+#else
+    const timespec& t = st.st_mtim;
 #endif
+    return {static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino), static_cast<uint64_t>(st.st_size),
+            static_cast<uint64_t>(t.tv_sec) * 1000000000u + static_cast<uint64_t>(t.tv_nsec), true};
 }
 #endif
 
@@ -82,45 +94,58 @@ int64_t OriginFile::size() const {
     return *this && ::stat(_place.path.c_str(), &now) == 0 ? static_cast<int64_t>(now.st_size) : -1;
 }
 
-bool OriginFile::file_stamp(int fd, Stamp& stamp) {
+FileStamp FileStamp::of(int fd) {
 #ifdef _WIN32
-    // The CRT reports different device numbers for stat and fstat and no useful inode.
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!::GetFileInformationByHandle(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)), &info)) return false;
-    stamp = {(uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
-             (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime,
-             (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, info.dwVolumeSerialNumber, true};
-    return true;
+    return stamp_of(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)));
 #else
-    return ::fstat(fd, &stamp) == 0;
+    struct stat st {};
+    return ::fstat(fd, &st) == 0 ? stamp_of(st) : FileStamp();
 #endif
 }
 
-bool OriginFile::changed() const {
-    Stamp now {};
+FileStamp FileStamp::at(const std::string& path) {
 #ifdef _WIN32
-    // Metadata-only open with full sharing avoids interfering with concurrent MoveFileExA replacements.
-    const HANDLE h = ::CreateFileA(_place.path.c_str(), 0,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Metadata-only open with full sharing avoids interfering with concurrent replacements.
+    const HANDLE h = ::CreateFileA(path.c_str(), 0, kShareAll, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD err = ::GetLastError();
-        return (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) || _stamp.present;
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return {};
+        return {0, 0, 0, 0, true}; // like no file that was read
     }
-    BY_HANDLE_FILE_INFORMATION info{};
-    const bool ok = ::GetFileInformationByHandle(h, &info) != 0;
+    const FileStamp stamp = stamp_of(h);
     ::CloseHandle(h);
-    if (!ok) return true;
-    now = {(uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
-           (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime,
-           (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, info.dwVolumeSerialNumber, true};
-    return now != _stamp;
+    return stamp;
 #else
-    if (::stat(_place.path.c_str(), &now) != 0) return _stamp.st_ino != 0;
-    return now.st_ino != _stamp.st_ino || now.st_dev != _stamp.st_dev || now.st_size != _stamp.st_size ||
-           modified(now).tv_sec != modified(_stamp).tv_sec || modified(now).tv_nsec != modified(_stamp).tv_nsec;
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0 ? stamp_of(st) : FileStamp();
 #endif
 }
+
+int open_shared(const std::string& path, bool create, bool empty) {
+#ifdef _WIN32
+    const HANDLE h = ::CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, kShareAll, nullptr, empty ? CREATE_ALWAYS : create ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = ::GetLastError();
+        errno = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+        return -1;
+    }
+    const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDWR | _O_BINARY);
+    if (fd < 0) ::CloseHandle(h);
+    return fd;
+#else
+    return ::open(path.c_str(), O_RDWR | O_CLOEXEC | (create ? O_CREAT : 0) | (empty ? O_TRUNC : 0), 0644);
+#endif
+}
+
+bool put_in_place(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+    return ::MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return std::rename(from.c_str(), to.c_str()) == 0;
+#endif
+}
+
+bool OriginFile::changed() const { return FileStamp::at(_place.path) != _stamp; }
 
 OriginFile::Read OriginFile::read(std::string& out) {
     out.clear();
@@ -128,9 +153,9 @@ OriginFile::Read OriginFile::read(std::string& out) {
     _damaged = false;
     FILE* fp = std::fopen(_place.path.c_str(), "rb");
     if (!fp) return errno == ENOENT ? Read::None : Read::Unreadable;
-    Stamp stamp {};
-    bool ok = file_stamp(::fileno(fp), stamp);
-    if (ok && stamp.st_size > 0) out.reserve(static_cast<size_t>(stamp.st_size));
+    const FileStamp stamp = FileStamp::of(::fileno(fp));
+    bool ok = stamp.present;
+    if (ok) out.reserve(static_cast<size_t>(stamp.size));
     char part[65536];
     for (size_t n; ok && (n = std::fread(part, 1, sizeof part, fp)) > 0;) out.append(part, n);
     ok = ok && !std::ferror(fp);
@@ -202,20 +227,16 @@ OriginFile::Write OriginFile::replace(std::string_view bytes, bool last) {
     _busy_since = {};
     _reported = false;
     if (changed()) return Write::Changed;
-    if (!_place.group.empty() && bytes.size() > static_cast<uint64_t>(_stamp.st_size) && group_bytes() + bytes.size() > kGroupBytes) return Write::Full;
+    if (!_place.group.empty() && bytes.size() > _stamp.size && group_bytes() + bytes.size() > kGroupBytes) return Write::Full;
     if (_damaged && !set_aside()) return Write::Failed;
     _damaged = false;
     // The old file stays until the new one is complete. Without the lock another process may be using the usual name.
     const std::string next = _place.path + ".new" + (lock.held() ? "" : "-" + std::to_string(::getpid()));
     FILE* fp = std::fopen(next.c_str(), "wb");
     if (!fp) return Write::Failed;
-    Stamp stamp {};
-    bool ok = std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size() && std::fflush(fp) == 0 && file_stamp(::fileno(fp), stamp);
-#ifdef _WIN32
-    ok = std::fclose(fp) == 0 && ok && ::MoveFileExA(next.c_str(), _place.path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-#else
-    ok = std::fclose(fp) == 0 && ok && std::rename(next.c_str(), _place.path.c_str()) == 0;
-#endif
+    bool ok = std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size() && std::fflush(fp) == 0;
+    const FileStamp stamp = FileStamp::of(::fileno(fp));
+    ok = std::fclose(fp) == 0 && ok && stamp.present && put_in_place(next, _place.path);
     if (ok) _stamp = stamp;
     else std::remove(next.c_str());
     return ok ? Write::Ok : Write::Failed;

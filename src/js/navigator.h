@@ -50,19 +50,20 @@ void init_navigator(DomBridge* b) {
         return fromNum(it == br->engine->activated.end() ? 0 : vmNowMs() - it->second < kTransientActivationMs ? 2 : 1);
     });
 
-    // For a document: [bytes in localStorage, most bytes of all, bytes of the IndexedDB file or -1], undefined without storage
+    // For a document: [bytes in localStorage, most bytes of all, bytes of IndexedDB], undefined without storage
     hook("__brwsr_storage_sizes", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         const StorageKey key = br && !br->detached && br->storage ? storage_key(br, argc && isNum(a[0]) ? responsible_document_id(br, document_argument(r, br, a, argc)) : context_document_id(r, br)) : StorageKey();
         if (key.empty()) return JS_UNDEF;
+        idb::Area& area = idb_area(*br, key);
         const OriginFile file(origin_place(key, "idb"));
         const uint64_t local = br->storage->local(key, origin_place(key, "ls")).bytes_used(), others = file.group_bytes();
         const uint64_t room = OriginFile::kGroupBytes - std::min<uint64_t>(OriginFile::kGroupBytes, others) + local;
         JSVal list = fromPtr(TAG_ARR, r->newArray(0));
         GcFrame gf{r->gcTop, &list, 1};
         r->gcTop = &gf;
-        for (const double n : {static_cast<double>(local), static_cast<double>(std::min<uint64_t>(StorageArea::kQuotaBytes + kIdbQuotaBytes, room)),
-                               static_cast<double>(file.size())})
+        for (const double n : {static_cast<double>(local), static_cast<double>(std::min<uint64_t>(StorageArea::kQuotaBytes + idb::Area::quota_bytes, file.has_group() ? room : UINT64_MAX)),
+                               static_cast<double>(area.bytes_used())})
             r->arrAppend(asPtr<JSArray>(list), fromNum(n));
         r->gcTop = gf.prev;
         return list;

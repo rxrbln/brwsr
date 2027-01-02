@@ -46,7 +46,7 @@ R"JS(
     async estimate() {
       _mustBe(this, 'StorageManager');
       const [local, most, file] = _storageSizes(this, 'estimate'), cached = _H.__brwsr_cache_bytes ? _H.__brwsr_cache_bytes() : 0; // that is in memory and has no limit
-      return { quota: most + cached, usage: local + cached + (file >= 0 ? file : _H.__brwsr_idb_bytes ? _H.__brwsr_idb_bytes() : 0) };
+      return { quota: most + cached, usage: local + cached + file };
     }
     async persisted() { _mustBe(this, 'StorageManager'); _storageSizes(this, 'persisted'); return false; }
     async persist() { _mustBe(this, 'StorageManager'); _storageSizes(this, 'persist'); return _permissionStates['persistent-storage'] === 'granted'; }

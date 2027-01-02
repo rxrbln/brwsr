@@ -73,7 +73,7 @@ void test_storage_manager() {
                  "say(() => StorageManager.prototype.estimate.call({}).catch((e) => 'later ' + e.name))",
                  "StorageManager constructor:0c estimate:0ec persist:0ec persisted:0ec|[object StorageManager]|TypeError|DataCloneError|later TypeError"));
     CHECK(p.says("say(() => navigator.storage.persisted()); say(() => navigator.storage.persist()); say(() => navigator.storage.estimate().then((e) => Object.keys(e) + ' ' + e.usage + ' ' + e.quota))",
-                 "false|false|quota,usage 0 " + std::to_string(55u << 20)));
+                 "false|false|quota,usage 0 " + std::to_string((1024u + 5u) << 20)));
     CHECK(p.says("localStorage.ab = 'x'.repeat(1000); say(() => navigator.storage.estimate().then((e) => e.usage)); localStorage.clear(); say(() => navigator.storage.estimate().then((e) => e.usage))", "1002|0"));
     // IndexedDB and caches count by what they hold
     CHECK(p.says("{ const r = indexedDB.open('d', 1); r.onupgradeneeded = () => r.result.createObjectStore('s').put('y'.repeat(5000), 1);"
