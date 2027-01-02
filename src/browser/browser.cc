@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "browser/page_loads.h"
 #include "browser/rendered_text.h"
 #include "browser/typed_address.h"
 #include "layout/media_bar.h"
@@ -50,8 +51,6 @@
 
 namespace brwsr {
 
-namespace {
-
 // Skip known third-party ad/analytics scripts that stall page loads without contributing UI
 bool is_tracker_host(std::string_view host) {
     for (auto s : kBlockedHosts)
@@ -59,12 +58,15 @@ bool is_tracker_host(std::string_view host) {
     return false;
 }
 
+
 // Security: prevent remote http(s):// documents from loading local file:// resources (LFI/SSRF)
 bool is_url_allowed_from(const Url& initiator, const Url& target) {
     if (!target.valid) return false;
     if (target.scheme == "file" && initiator.scheme != "file") return false;
     return true;
 }
+
+namespace {
 
 // As the URL standard reads it: leading blanks and controls, tabs and line breaks do not count
 bool is_javascript_url(std::string_view s) {
@@ -245,12 +247,16 @@ RedirectCsp redirect_csp(const DocumentCsp& csp, RequestDestination dest, std::s
     return {csp.policies, csp_directive(dest), csp.self, std::string(nonce), parser_inserted};
 }
 
+} // namespace
+
 // HTML "crossorigin" attribute: the element's request becomes a CORS request
 void apply_crossorigin(RequestPolicy& policy, bool present, std::string_view value) {
     if (!present) return;
     policy.mode = RequestMode::Cors;
     policy.credentials = ascii_ieq(trim_view(value), "use-credentials") ? CredentialsMode::Include : CredentialsMode::SameOrigin;
 }
+
+namespace {
 
 // The referrerpolicy attribute goes before the policy of the document
 ReferrerPolicy referrer_policy_or(std::string_view attribute, ReferrerPolicy of_document) {
@@ -278,13 +284,16 @@ bool is_supported_image_type(std::string_view type) {
            ascii_ieq(essence, "image/svg+xml");
 }
 
+} // namespace
+
 int64_t mono_ms() {
     struct timespec ts{};
     ::clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000) - paused_ms();
 }
 
-constexpr int64_t kInitialLoadTotalBudgetMs  = 60000;
+namespace {
+
 constexpr int64_t kInitialLoadScriptBudgetMs = 45000;
 constexpr int64_t kInitialLoadIframeBudgetMs = 6000;
 constexpr int64_t kLoadTickMs = 16;
@@ -1593,6 +1602,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     if (html.size() <= 512u * 1024u) _active_html_source.assign(html.data(), html.size());
     else _active_html_source.clear();
     _media_players.clear();
+    _media_tasks.clear();
     _attached_streams.clear();
     _media_session.close_all();
     close_document();
@@ -1976,128 +1986,19 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _js.set_busy_nodes_handler([this](std::vector<uint32_t>& ids) { busy_nodes(ids); });
     _js.set_task_handler([this] {
         pause_removed_media();
+        run_media_tasks();
         step_in_document();
     });
     _js.set_cancel_check([this] { const auto& ends = in_front() ? _page_is_left : _shared._user_waits;
         return is_cancelled() || (ends && ends());
     });
-    _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) -> std::string {
-        if (!n) return {};
-        MediaElementPlayer* mp = ensure_media_player(n);
-        if (!mp) return {};
-        if (op == "load") {
-            mp->failed_sources.clear(), mp->sources_told = 0;
-            mp->play_waiting = false;
-            if (mp->network_state == 3) mp->clear(); // tries the same address again
-            if (arg.empty()) load_media_element(n);
-            else start_media_element(n, false); // a new src; only load() itself does not care for preload=none
-            return "1";
-        }
-        if (op == "play") {
-            const NodeRef ref(n);
-            load_media_element(n, {}, !_headless); // its events may drop the player
-            if (!ref || !(mp = ensure_media_player(n))) return {};
-            const bool ok = mp->play() && !mp->play_waiting;
-            const bool failed = !ok && mp->network_state == 3 && n->has_attr("src"); // with a list it waits for the next <source>
-            if (failed) mp->play_waiting = false;
-            mp->sync_node_ui(n);
-            if (_doc) _doc->dirty_paint = true;
-            return ok ? "1" : failed ? "failed" : "waiting";
-        }
-        if (op == "pause") {
-            mp->pause();
-            mp->sync_node_ui(n);
-            if (_doc) _doc->dirty_paint = true;
-            return "1";
-        }
-        if (op == "setCurrentTime") {
-            float t = 0.0f;
-            if (parse_float(arg, t)) {
-                const NodeRef ref(n);
-                _js.dispatch_event(ref, "seeking");
-                if (!ref) return "1";
-                mp->seek(static_cast<double>(t), ref);
-                if (_doc) _doc->dirty_paint = true;
-                _js.dispatch_event(ref, "seeked");
-            }
-            return "1";
-        }
-        if (op == "setMuted") { mp->muted = (arg == "1"); mp->sync_node_ui(n); if (_doc) _doc->dirty_paint = true; return "1"; }
-        if (op == "setVolume") { float v = 1.0f; if (parse_float(arg, v)) mp->volume = std::clamp(v, 0.0f, 1.0f); return "1"; }
-        if (op == "setPlaybackRate") { float v = 1.0f; if (parse_float(arg, v)) mp->playback_rate = std::clamp(v, 0.25f, 4.0f); return "1"; }
-        if (op == "setLoop") { mp->loop = (arg == "1"); return "1"; }
-        if (op == "currentSrc") return mp->current_src;
-        if (op == "getCurrentTime") return std::to_string(mp->current_time);
-        if (op == "getDuration") {
-            if (std::isinf(mp->duration)) return "Infinity";
-            return std::to_string(mp->duration);
-        }
-        if (op == "getPaused") return mp->paused && !mp->play_waiting ? "1" : "0";
-        if (op == "getEnded") return mp->ended ? "1" : "0";
-        if (op == "getMuted") return mp->muted ? "1" : "0";
-        if (op == "getVolume") return std::to_string(mp->volume);
-        if (op == "getPlaybackRate") return std::to_string(mp->playback_rate);
-        if (op == "getReadyState") return std::to_string(mp->ready_state);
-        if (op == "getNetworkState") return std::to_string(mp->network_state);
-        if (op == "getVideoWidth") return std::to_string(mp->video_width);
-        if (op == "getVideoHeight") return std::to_string(mp->video_height);
-        if (op == "getVideoFrames") return std::to_string(mp->video_frames_shown) + "," + std::to_string(mp->video_frames_dropped);
-        if (op == "mseAttach") {
-            if (arg != "reopen") {
-                mp->pause();
-                mp->clear();
-                mp->current_src = arg.empty() ? std::string(n->attr("src")) : std::string(arg);
-                mp->sync_node_ui(n);
-                if (_doc) _doc->dirty_paint = true;
-            }
-            mp->set_mse_mode(true);
-            return "1";
-        }
-        if (op == "mseEndOfStream") { mp->mse_end_of_stream(); return "1"; }
-        if (op == "mseSetDuration") {
-            float d = 0.0f;
-            if (parse_float(arg, d)) mp->set_mse_duration(static_cast<double>(d));
-            return "1";
-        }
-        if (op == "mseRemove") {
-            size_t c1 = arg.find(',');
-            if (c1 != std::string_view::npos) {
-                size_t c2 = arg.find(',', c1 + 1);
-                float s = 0.0f, e = 0.0f;
-                std::string_view s_sv = arg.substr(0, c1);
-                std::string_view e_sv = (c2 == std::string_view::npos) ? arg.substr(c1 + 1) : arg.substr(c1 + 1, c2 - c1 - 1);
-                std::string_view m_sv = (c2 == std::string_view::npos) ? std::string_view{} : arg.substr(c2 + 1);
-                if (parse_float(s_sv, s) && parse_float(e_sv, e)) {
-                    return mp->remove_buffered_range(static_cast<double>(s), static_cast<double>(e), m_sv) ? "1" : "0";
-                }
-            }
-            return "0";
-        }
-        if (op == "getBuffered") {
-            const auto ranges = mp->buffered_ranges(arg);
-            std::string out;
-            for (size_t i = 0; i < ranges.size(); ++i) {
-                if (i > 0) out.push_back(';');
-                out += std::to_string(ranges[i].start);
-                out.push_back(',');
-                out += std::to_string(ranges[i].end);
-            }
-            return out;
-        }
-        return {};
-    });
+    _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) { return n ? media_operation(n, op, arg) : std::string(); });
     _js.set_media_append_handler([this](Node* n, const uint8_t* data, size_t len, std::string_view mime_type) -> bool {
         MediaElementPlayer* mp = ensure_media_player(n);
         if (!mp) return false;
-        const int prev_ready = mp->ready_state;
-        bool ok = mp->append_bytes(data, len, n, mime_type);
-        if (ok && _doc) {
-            _doc->dirty_layout = true;
-            _doc->dirty_paint = true;
-            const NodeRef ref(n);
-            if (prev_ready < 1 && mp->ready_state >= 1) _js.dispatch_event(ref, "loadedmetadata");
-            if (prev_ready < 3 && mp->ready_state >= 3) _js.dispatch_event(ref, "canplay");
-        }
+        const bool ok = mp->append_bytes(data, len, n, mime_type);
+        if (ok && _doc) _doc->dirty_layout = _doc->dirty_paint = true;
+        note_media(n);
         return ok;
     });
     _js.set_audio_decode_handler([](const uint8_t* data, size_t len, uint32_t& rate, uint32_t& ch, std::vector<float>& pcm) -> bool {
@@ -2785,33 +2686,9 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     });
     _js.set_attach_stream_handler([this](Node* n, std::string_view stream_id) {
         if (!n) return;
-        if (stream_id.empty()) {
-            _attached_streams.erase(n->id);
-            return;
-        }
-        _attached_streams[n->id] = std::string(stream_id);
-        MediaElementPlayer* mp = ensure_media_player(n);
-        if (mp) {
-            mp->ready_state = 4;
-            mp->network_state = 2;
-            mp->paused = false;
-            media::VideoFrame vf;
-            if (_media_session.capture_stream_video_frame(std::string(stream_id), vf) && vf.valid()) {
-                mp->video_width = vf.width;
-                mp->video_height = vf.height;
-                auto img = std::make_shared<Image>();
-                img->width = static_cast<int>(vf.width);
-                img->height = static_cast<int>(vf.height);
-                img->rgba = std::move(vf.rgba);
-                n->media_image = std::move(img);
-            }
-            mp->sync_node_ui(n);
-            if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
-            const NodeRef ref(n);
-            _js.dispatch_event(ref, "loadedmetadata");
-            _js.dispatch_event(ref, "canplay");
-            _js.dispatch_event(ref, "playing");
-        }
+        if (stream_id.empty()) _attached_streams.erase(n->id);
+        else _attached_streams[n->id] = std::string(stream_id);
+        reset_media(n);
     });
     _js.set_recorder_chunk_handler([this](std::string_view stream_id, std::string_view mime, std::vector<uint8_t>& out) -> bool {
         return _media_session.record_chunk(std::string(stream_id), std::string(mime), out);
@@ -5691,30 +5568,8 @@ bool Page::take_arrived_fetches() {
     // Complete non-blocking interactive media fetches
     if (!ready_media.empty() && _doc) {
         for (auto& rm : ready_media) {
-            NodeRef mn = _doc->find_by_node_id(rm.meta.node_id);
-            if (!mn) continue;
-            MediaElementPlayer* mp = ensure_media_player(mn);
-            if (!mp || mp->current_src != rm.meta.url) continue;
             const uint8_t* ptr = rm.resp ? rm.resp->body.data() : rm.bytes.data();
-            const size_t sz = rm.resp ? rm.resp->body.size() : rm.bytes.size();
-            mp->origin_clean = rm.origin_clean;
-            if (!rm.ok || !mp->load_bytes(ptr, sz, mn)) {
-                mp->network_state = 3;
-                mp->failed_sources.push_back(rm.meta.url);
-                load_media_element(mn, {}, !_headless);
-            } else {
-                if (mn->has_attr("autoplay") && !mp->play_waiting) {
-                    mp->play();
-                }
-                mp->sync_node_ui(mn);
-                any_media_loaded = true;
-                _js.dispatch_event(mn, "loadedmetadata");
-                _js.dispatch_event(mn, "canplay");
-                if (!mp->paused) {
-                    _js.dispatch_event(mn, "play");
-                    _js.dispatch_event(mn, "playing");
-                }
-            }
+            if (take_media_answer(rm.meta, ptr, !rm.ok ? 0 : rm.resp ? rm.resp->body.size() : rm.bytes.size(), rm.origin_clean)) any_media_loaded = true;
         }
     }
 
@@ -5992,6 +5847,7 @@ void Page::show_preview(std::string_view html, Encoding encoding) {
     _csp = policies;
     _base_url = _current_url;
     _media_players.clear();
+    _media_tasks.clear();
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
     _sheets_synced = _fonts_synced = _layout_notified = false;
@@ -6839,6 +6695,7 @@ bool Page::step_page(float dt, bool& left) {
     }
     _js.set_audible(is_audible());
     run_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16, false);
+    send_video_frames();
     _js.run_animation_frame();
     for (const NodeRef& link : std::exchange(_script_links, {}))
         if (link && _doc) execute_javascript_url(link->attr("href"), link);
@@ -8911,12 +8768,12 @@ void Page::busy_nodes(std::vector<uint32_t>& ids) const {
     const auto add = [&](const NodeRef& n) { if (n) ids.push_back(n->id); };
     const auto add_waiting = [&](const Document& d) {
         for (const auto& s : d.inserted_scripts) add(s.node);
-        for (const auto* list : {&d.inserted_media, &d.removed_media, &d.image_changes}) for (const NodeRef& n : *list) add(n);
+        for (const auto* list : {&d.inserted_media, &d.media_sources, &d.removed_media, &d.image_changes}) for (const NodeRef& n : *list) add(n);
     };
     if (_doc) add_waiting(*_doc);
     for (const auto& kv : _iframes)
         if (kv.second.doc_keepalive) add_waiting(*kv.second.doc_keepalive);
-    for (const NodeRef& n : _media_to_load) add(n);
+    for (const MediaTask& t : _media_tasks) add(t.node);
     add(_js.current_script());
     for (const PendingScript& s : _pending_scripts) add(s.node);
     for (const auto& kv : _pending_async_media) ids.push_back(kv.second.node_id);
@@ -8925,386 +8782,19 @@ void Page::busy_nodes(std::vector<uint32_t>& ids) const {
     // One whose sources all failed waits for the page to add another
     const auto no_source = [](const MediaElementPlayer& p) { return p.network_state == 3 && !p.failed_sources.empty() && p.sources_told == p.failed_sources.size(); };
     for (const auto& kv : _media_players)
-        if (kv.second && (!kv.second->paused || (kv.second->play_waiting && !no_source(*kv.second)) || (kv.second->is_live_stream() && kv.second->ready_state == 0 && kv.second->network_state == 2))) ids.push_back(kv.first);
+        if (kv.second && (!kv.second->paused || kv.second->selecting || kv.second->seeking || (kv.second->play_waiting && !no_source(*kv.second)) || (kv.second->is_live_stream() && kv.second->ready_state == 0 && kv.second->network_state == 2))) ids.push_back(kv.first);
     for (const NodeRef& n : {_dnd.candidate, _dnd.source, _dnd.current_target}) add(n);
     for (const auto& t : _touches) add(t.target);
     for (const NodeRef& n : _script_links) add(n);
     if (_scrubbing_media) ids.push_back(_scrubbing_media->id);
 }
 
-MediaElementPlayer* Page::ensure_media_player(Node* node) {
-    if (!node || !node->is_element() || (node->tag != "audio" && node->tag != "video")) return nullptr;
-    auto& slot = _media_players[node->id];
-    if (!slot) {
-        slot = std::make_unique<MediaElementPlayer>();
-        slot->muted = node->has_attr("muted");
-        slot->loop = node->has_attr("loop");
-    }
-    return slot.get();
-}
-
-// What the element plays: its src or the first <source> that may work
-std::string Page::media_source(const Node& node, const MediaElementPlayer& player, const Url& base, std::string& mime_hint) const {
-    if (!node.attr("src").empty()) return std::string(node.attr("src"));
-    const auto& failed = player.failed_sources;
-    for (const auto& ch : node.children) {
-        if (!ch->is_element() || ch->tag != "source" || !ch->has_attr("src")) continue;
-        const std::string_view type = trim_view(ch->attr("type"));
-        if (!type.empty() && play_support(type) == MediaSupport::No) continue;
-        if (std::find(failed.begin(), failed.end(), Url::resolve(base, ch->attr("src")).str()) != failed.end()) continue;
-        if (mime_hint.empty()) mime_hint = std::string(type);
-        return std::string(ch->attr("src"));
-    }
-    return {};
-}
-
-void Page::start_media_element(NodeRef node, bool allow_async, bool allow_remote) {
-    if (ascii_ieq(trim_view(node->attr("preload")), "none")) {
-        const auto it = _media_players.find(node->id);
-        const MediaElementPlayer* mp = it == _media_players.end() ? nullptr : it->second.get();
-        const bool held = mp && mp->network_state == 1 && mp->ready_state == 0; // then autoplay comes too late
-        if (!(mp && (mp->play_waiting || !mp->paused)) && (held || !node->has_attr("autoplay"))) return hold_media_element(node);
-    }
-    load_media_element(node, {}, allow_async, allow_remote);
-}
-
-// HTML 4.8.11.5, "waiting state": the element has chosen what it will play and asks for nothing
-void Page::hold_media_element(NodeRef node) {
-    MediaElementPlayer* mp = ensure_media_player(node);
-    if (!mp) return;
-    std::string mime_hint;
-    const Url base = document_base(*node);
-    const std::string raw = media_source(*node, *mp, base, mime_hint);
-    if (raw.empty() || ascii_istarts_with(raw, "blob:")) return;
-    const std::string address = Url::resolve(base, raw).str();
-    if (mp->network_state != 0 && mp->current_src == address) return;
-    mp->pause();
-    mp->clear();
-    mp->current_src = address;
-    mp->network_state = 1;
-    _held_media.push_back(node);
-}
-
-void Page::load_media_element(NodeRef node, std::string_view override_src, bool allow_async,
-                                 bool allow_remote) {
-    MediaElementPlayer* mp = ensure_media_player(node);
-    if (!mp) return;
-    std::string mime_hint(node->attr("type"));
-    const bool from_list = override_src.empty() && node->attr("src").empty();
-    const Url base = !node->owner_doc || node->owner_doc == _doc.get() ? base_url() : document_base(*node);
-    const std::string raw = override_src.empty() ? media_source(*node, *mp, base, mime_hint) : std::string(override_src);
-    if (raw.empty() || ascii_istarts_with(raw, "blob:")) return;
-    const uint32_t client_id = node_document_id(*node);
-    const Url& client = client_url(client_id);
-    HttpRequest req = page_request(Url::resolve(base, raw), node->tag == "audio" ? RequestDestination::Audio : RequestDestination::Video, RequestMode::NoCors,
-                                   client, client_referrer_policy(client_id), node->owner_doc && node->owner_doc != _doc.get() ? static_cast<uint32_t>(node->owner_doc->root->id) : 0u);
-    const Url& u = req.url;
-    const std::string ustr = u.str();
-    // HTML 4.8.11.5: a <source> that fails hands over to the next one
-    const auto failed = [&] {
-        mp->network_state = 3;
-        if (!from_list) return;
-        mp->failed_sources.push_back(ustr);
-        load_media_element(node, {}, allow_async, allow_remote);
-    };
-    if (!is_url_allowed_from(client, u) || is_tracker_host(u.host) || !csp_admits(req, *node)) {
-        if (mp->network_state == 3 && mp->current_src == ustr && override_src.empty()) return;
-        const bool waits = from_list && mp->play_waiting; // for the next one
-        mp->pause();
-        mp->clear();
-        mp->play_waiting = waits;
-        mp->current_src = ustr;
-        return failed();
-    }
-    const bool is_remote = (u.scheme == "http" || u.scheme == "https");
-    if (!allow_remote && is_remote) return;
-    if ((mp->ready_state > 0 || mp->is_live_stream() || (mp->network_state == 3 && override_src.empty())) && mp->current_src == ustr) return;
-    if (!_initial_load_done && is_remote &&
-        initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return;
-    if (!mp->current_src.empty() && mp->current_src != ustr) {
-        mp->stop_live_stream();
-        mp->ready_state = 0;
-        mp->current_time = 0.0;
-    }
-    mp->current_src = ustr;
-    mp->error_sent = false;
-    apply_crossorigin(req.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
-#ifndef BRWSR_KRNL
-    if (is_remote && node->tag == "audio") {
-        // Use bounded incremental live HTTP streaming for remote <audio> streams
-        // (Icecast/Shoutcast MP3/AAC/Ogg/FLAC/WAV and extensionless live endpoints)
-        // so infinite radio streams start playing immediately without buffering to EOF.
-        std::string p_low = ascii_lower(u.path);
-        std::string m_low = ascii_lower(mime_hint);
-        auto ends_with_ci = [](const std::string& s, std::string_view suf) {
-            return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
-        };
-        const bool needs_container_demux =
-            ends_with_ci(p_low, ".mp4") || ends_with_ci(p_low, ".m4a") || ends_with_ci(p_low, ".m4v") ||
-            ends_with_ci(p_low, ".webm") || ends_with_ci(p_low, ".mkv") ||
-            ends_with_ci(p_low, ".m3u8") || ends_with_ci(p_low, ".mpd") ||
-            m_low.find("mp4") != std::string::npos || m_low.find("webm") != std::string::npos ||
-            m_low.find("mpegurl") != std::string::npos;
-        if (!needs_container_demux) {
-            if (mp->start_live_stream(_http.all(), u, node, mime_hint, &req.policy)) {
-                if (node->has_attr("autoplay")) {
-                    if (!mp->play_waiting) mp->play();
-                    _js.dispatch_event(node, "play");
-                }
-                mp->sync_node_ui(node);
-                if (_doc) { _doc->dirty_paint = true; _dirty_present = true; }
-                return;
-            }
-        }
-    }
-#endif
-    if (allow_async && !_headless && is_remote) {
-        for (const auto& kv : _pending_async_media) {
-            if (kv.second.node_id == node->id && kv.second.url == ustr) return;
-        }
-        mp->network_state = 2;
-        uint64_t fid = _http.fetch_async_shared(req, 6);
-        _pending_async_media[fid] = PendingMediaFetch{node->id, ustr};
-        return;
-    }
-    std::shared_ptr<const HttpResponse> res;
-    std::vector<uint8_t> streamed_bytes;
-    const uint8_t* media_data = nullptr;
-    size_t media_size = 0;
-    ResponseType type = ResponseType::Basic;
-    if (is_remote && _headless) {
-        // Bound remote <video>/<audio> fetches in headless mode (max 8 MiB / 4 s)
-        // so 100+ MB hero background videos never stall page load while still decoding MP4 keyframes.
-        constexpr size_t kMaxHeadlessMediaBytes = 8u * 1024u * 1024u;
-        const int64_t media_deadline = mono_ms() + 4000;
-        bool head_ok = false;
-        HttpStreamResult sr = _http.fetch_stream(
-            req,
-            [&](const HttpStreamHead& head) -> bool {
-                head_ok = (head.status >= 200 && head.status < 300);
-                if (!head_ok) return false;
-                if (head.content_length > 0 && static_cast<size_t>(head.content_length) <= kMaxHeadlessMediaBytes) {
-                    streamed_bytes.reserve(static_cast<size_t>(head.content_length));
-                }
-                return true;
-            },
-            [&](const uint8_t* data, size_t len) -> bool {
-                if (!head_ok) return false;
-                const size_t avail = (streamed_bytes.size() < kMaxHeadlessMediaBytes)
-                    ? (kMaxHeadlessMediaBytes - streamed_bytes.size()) : 0u;
-                const size_t take = std::min(len, avail);
-                append_bytes(streamed_bytes, data, take);
-                return streamed_bytes.size() < kMaxHeadlessMediaBytes && mono_ms() < media_deadline;
-            },
-            6, {}, 3500);
-        if (!head_ok || streamed_bytes.empty()) {
-            return failed();
-        }
-        type = sr.type;
-        media_data = streamed_bytes.data();
-        media_size = streamed_bytes.size();
-    } else {
-        res = _http.fetch_shared(req, 8, {}, &type);
-        if (!res || !res->ok() || res->body.empty()) return failed();
-        media_data = res->body.data();
-        media_size = res->body.size();
-    }
-    mp->origin_clean = type != ResponseType::Opaque;
-    if (!mp->load_bytes(media_data, media_size, node)) return failed();
-    if (node->has_attr("autoplay") && !mp->play_waiting) {
-        mp->play();
-    }
-    mp->sync_node_ui(node);
-    if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
-    _js.dispatch_event(node, "loadedmetadata");
-    _js.dispatch_event(node, "canplay");
-    if (!mp->paused) {
-        _js.dispatch_event(node, "play");
-        _js.dispatch_event(node, "playing");
-    }
-}
-
-// The user starts or pauses it
-void Page::toggle_playback(NodeRef media) {
-    MediaElementPlayer* mp = ensure_media_player(media);
-    if (!mp) return;
-    const bool start = mp->paused && !mp->play_waiting;
-    if (start) {
-        if (mp->ready_state == 0) load_media_element(media, {}, !_headless); // its events may drop the player
-        if (!media || !(mp = ensure_media_player(media))) return;
-        if (!mp->play() && mp->network_state == 3) return mp->pause();
-    } else {
-        mp->pause();
-    }
-    const bool playing = start && !mp->play_waiting;
-    mp->sync_node_ui(media);
-    _doc->dirty_paint = true;
-    _js.dispatch_event(media, start ? "play" : "pause");
-    if (playing) _js.dispatch_event(media, "playing");
-    if (!start) _js.settle_play(media, "AbortError");
-}
-
-static void take_media(std::vector<NodeRef>& from, std::vector<NodeRef>& to) {
-    to.insert(to.end(), from.begin(), from.end());
-    from.clear();
-}
-
 void Page::run_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
     pause_removed_media(); // a timer may look whether it has
     if (const uint64_t n = _http.all().cookie_changes(); n != _cookies_seen) _cookies_seen = n, _js.cookies_changed();
     tick_fullscreen();
+    run_media_tasks();
     _js.tick_timers(advance_ms, budget_ms, run_frames);
-}
-
-void Page::pause_removed_media() {
-    if (!_doc) return;
-    std::vector<NodeRef> removed;
-    take_media(_doc->removed_media, removed);
-    for (const auto& kv : _iframes)
-        if (kv.second.doc_keepalive) take_media(kv.second.doc_keepalive->removed_media, removed);
-    for (const NodeRef& n : removed) {
-        const auto it = n && !n->connected ? _media_players.find(n->id) : _media_players.end();
-        if (it == _media_players.end() || !it->second || (it->second->paused && !it->second->play_waiting)) continue;
-        it->second->pause();
-        it->second->sync_node_ui(n);
-        _js.dispatch_event(n, "pause");
-        _js.settle_play(n, "AbortError");
-    }
-}
-
-// What scripts put into a document since the last step
-void Page::load_inserted_media() {
-    if (!_doc) return;
-    for (const ResourceScope& scope : resource_scopes()) take_media(scope.doc->inserted_media, _media_to_load);
-    const int64_t deadline = _headless ? mono_ms() + 4000 : 0; // there each load waits for its data
-    size_t done = 0;
-    while (done < _media_to_load.size() && (!deadline || mono_ms() < deadline)) {
-        const NodeRef n = _media_to_load[done++];
-        if (!n) continue;
-        if (n->has_attr("controls")) n->media_ui.has_controls = true;
-        if (n->has_attr("src") || !n->children.empty()) start_media_element(n, !_headless);
-    }
-    tell_held_media();
-    _media_to_load.erase(_media_to_load.begin(), _media_to_load.begin() + static_cast<std::ptrdiff_t>(std::min(done, _media_to_load.size())));
-}
-
-void Page::tell_held_media() {
-    for (const NodeRef& n : std::exchange(_held_media, {}))
-        for (const char* type : {"loadstart", "suspend"}) if (n) _js.dispatch_event(n, type);
-}
-
-void Page::collect_media_elements(bool allow_remote) {
-    if (!_doc || !_doc->root) return;
-    const int64_t media_pass_deadline = (_headless && allow_remote) ? (mono_ms() + 6000) : 0;
-    // Loading runs event handlers: collect first
-    std::vector<NodeRef> media;
-    walk_nodes(_doc->root.get(), false, [&](Node* n) {
-        if (n->is_element() && (n->tag == "audio" || n->tag == "video")) media.emplace_back(n);
-        return true;
-    });
-    for (const NodeRef& n : media) {
-        if (media_pass_deadline > 0 && mono_ms() >= media_pass_deadline) return;
-        if (!n) continue;
-        if (n->has_attr("controls")) n->media_ui.has_controls = true;
-        if (n->has_attr("src") || !n->children.empty()) start_media_element(n, !_headless, allow_remote);
-    }
-    if (allow_remote) tell_held_media();
-}
-
-AudioOutput* BrowserShared::audio_output() {
-    if (!_audio && !_headless && mono_ms() >= _audio_retry_ms) {
-        _audio = AudioOutput::open();
-        _audio_retry_ms = mono_ms() + 5000; // a device may be plugged in
-    }
-    return _audio.get();
-}
-
-bool Page::tick_media_players(float dt_sec) {
-    if (!_doc || (_media_players.empty() && _attached_streams.empty())) return false;
-    bool any_dirty = false;
-    // Handlers may destroy nodes and create or drop players: look the player up again after every event
-    auto player_of = [this](const NodeRef& n) -> MediaElementPlayer* {
-        const auto it = n ? _media_players.find(n->id) : _media_players.end();
-        return it != _media_players.end() ? it->second.get() : nullptr;
-    };
-    std::vector<NodeRef> nodes;
-    nodes.reserve(_media_players.size());
-    for (auto it = _media_players.begin(); it != _media_players.end();) {
-        nodes.emplace_back(_doc->find_by_node_id(it->first));
-        it = nodes.back() ? std::next(it) : _media_players.erase(it);
-    }
-    for (const NodeRef& n : nodes) {
-        MediaElementPlayer* player = player_of(n);
-        if (!player) continue;
-        // HTML 4.8.11.8: an element that leaves the page pauses; one that never was in it plays
-        const bool left = std::exchange(player->in_page, in_page(*n)) && !player->in_page;
-        if (left && (!player->paused || player->play_waiting)) {
-            player->pause();
-            player->sync_node_ui(n);
-            _js.dispatch_event(n, "timeupdate");
-            _js.dispatch_event(n, "pause");
-            _js.settle_play(n, "AbortError");
-            any_dirty = true;
-            if (!(player = player_of(n))) continue;
-        }
-        // HTML 4.8.11.5: the element gets the error of its own address, each <source> that of its one
-        const bool from_list = !n->has_attr("src"), refused = from_list && player->network_state == 3 && player->note_failed_source();
-        if (!from_list && player->network_state == 3 && !std::exchange(player->error_sent, true)) {
-            const bool waited = std::exchange(player->play_waiting, false);
-            _js.dispatch_event(n, "error");
-            if (waited) _js.settle_play(n, "NotSupportedError");
-        }
-        while ((player = player_of(n)) && player->sources_told < player->failed_sources.size()) {
-            const std::string url = player->failed_sources[player->sources_told++];
-            const Url base = document_base(*n);
-            const auto source = std::find_if(n->children.begin(), n->children.end(), [&](const auto& c) { return c->tag == "source" && c->has_attr("src") && Url::resolve(base, c->attr("src")).str() == url; });
-            if (source != n->children.end()) _js.dispatch_event(source->get(), "error");
-        }
-        if (player && refused) load_media_element(n, {}, !_headless); // a stream: what it has is known late
-        if (!(player = player_of(n))) continue;
-        const int prev_ready = player->ready_state;
-        bool timeupdate = false, ended = false;
-        if (player->tick(static_cast<double>(dt_sec), player->paused ? nullptr : _shared.audio_output(), n, timeupdate, ended)) {
-            any_dirty = true;
-        }
-        const bool starts = player->play_waiting && player->ready_state > 0;
-        if (starts) {
-            player->play();
-            player->sync_node_ui(n);
-            any_dirty = true;
-        }
-        if (prev_ready == 0 && player->ready_state >= 3) {
-            _js.dispatch_event(n, "loadedmetadata");
-            _js.dispatch_event(n, "canplay");
-            _js.dispatch_event(n, "canplaythrough");
-            player = player_of(n);
-            if (player && !player->paused && !starts) _js.dispatch_event(n, "playing");
-        }
-        if (starts) {
-            _js.dispatch_event(n, "playing");
-            _js.settle_play(n, {});
-        }
-        if (timeupdate) _js.dispatch_event(n, "timeupdate");
-        if (ended) _js.dispatch_event(n, "ended");
-    }
-    for (const auto& kv : _attached_streams) {
-        Node* n = _doc->find_by_node_id(kv.first);
-        if (!n) continue;
-        media::VideoFrame vf;
-        if (_media_session.capture_stream_video_frame(kv.second, vf) && vf.valid()) {
-            auto img = std::make_shared<Image>();
-            img->width = static_cast<int>(vf.width);
-            img->height = static_cast<int>(vf.height);
-            img->rgba = std::move(vf.rgba);
-            n->media_image = std::move(img);
-            any_dirty = true;
-        }
-    }
-    if (any_dirty) {
-        _doc->dirty_paint = true;
-        _dirty_present = true;
-    }
-    return any_dirty;
 }
 
 bool Page::tick_animated_images(float dt_sec) {
@@ -11922,10 +11412,8 @@ void Page::update_hover(int mx, int my, const InputEvent* src_ev) {
         if (const LayoutBox* mb = box_of(_scrubbing_media, dx, dy)) {
             if (MediaElementPlayer* mp = ensure_media_player(_scrubbing_media)) {
                 if (mp->duration > 0.0) {
-                    mp->seek(static_cast<double>(MediaBar(mb->border_box, _scrubbing_media->tag == "video").moment(dx)) * mp->duration, _scrubbing_media);
-                    _doc->dirty_paint = true;
+                    seek_media(_scrubbing_media, static_cast<double>(MediaBar(mb->border_box, _scrubbing_media->tag == "video").moment(dx)) * mp->duration);
                     _dirty_present = true;
-                    _js.dispatch_event(_scrubbing_media, "timeupdate");
                 }
             }
         }
@@ -12291,9 +11779,7 @@ void Page::handle_mouse_down(const InputEvent& ev) {
                     if (bar.on(bar.track, dx, dy)) {
                         if (MediaElementPlayer* mp = ensure_media_player(cur); mp && mp->duration > 0.0) {
                             _scrubbing_media = cur;
-                            _js.dispatch_event(cur, "seeking");
-                            if (cur) mp->seek(static_cast<double>(bar.moment(dx)) * mp->duration, cur);
-                            _doc->dirty_paint = true;
+                            seek_media(cur, static_cast<double>(bar.moment(dx)) * mp->duration);
                             _dirty_present = true;
                         }
                     }
@@ -12330,11 +11816,8 @@ void Page::handle_mouse_up(const InputEvent& ev) {
     }
 
     if (_scrubbing_media && ev.button == 0) {
-        const NodeRef sm = _scrubbing_media;
         _scrubbing_media = nullptr;
         _mousedown_node = nullptr;
-        _js.dispatch_event(sm, "seeked");
-        _js.dispatch_event(sm, "timeupdate");
         return;
     }
 
@@ -12687,17 +12170,9 @@ void Page::open_control(NodeRef cur, float dx, float dy) {
             MediaElementPlayer* mp = ensure_media_player(cur);
             if (mp) {
                 if (bar.on(bar.mute, dx, dy)) {
-                    mp->muted = !mp->muted;
-                    mp->sync_node_ui(cur);
-                    _doc->dirty_paint = true;
-                    _js.dispatch_event(cur, "volumechange");
+                    media_operation(cur, "setMuted", mp->muted ? "0" : "1");
                 } else if (bar.on(bar.track, dx, dy) && mp->duration > 0.0) {
-                    _js.dispatch_event(cur, "seeking");
-                    if (!cur) return;
-                    mp->seek(static_cast<double>(bar.moment(dx)) * mp->duration, cur);
-                    _doc->dirty_paint = true;
-                    _js.dispatch_event(cur, "seeked");
-                    _js.dispatch_event(cur, "timeupdate");
+                    seek_media(cur, static_cast<double>(bar.moment(dx)) * mp->duration);
                 } else {
                     toggle_playback(cur);
                 }
@@ -13194,21 +12669,11 @@ void Page::handle_key_event(const InputEvent& ev, bool is_down) {
                     return toggle_playback(foc);
                 }
                 if ((ev.key == KeyCode::Left || ev.key == KeyCode::Right) && mp->duration > 0.0) {
-                    double delta = (ev.key == KeyCode::Right) ? 5.0 : -5.0;
-                    double target_t = std::clamp(mp->current_time + delta, 0.0, mp->duration);
-                    _js.dispatch_event(foc, "seeking");
-                    if (!foc) return;
-                    mp->seek(target_t, foc);
-                    _doc->dirty_paint = true;
-                    _js.dispatch_event(foc, "seeked");
-                    _js.dispatch_event(foc, "timeupdate");
+                    seek_media(foc, (mp->seeking ? mp->seek_to : mp->current_time) + (ev.key == KeyCode::Right ? 5.0 : -5.0));
                     return;
                 }
                 if (ev.key_name == "m" || ev.key_name == "M") {
-                    mp->muted = !mp->muted;
-                    mp->sync_node_ui(foc);
-                    _doc->dirty_paint = true;
-                    _js.dispatch_event(foc, "volumechange");
+                    media_operation(foc, "setMuted", mp->muted ? "0" : "1");
                     return;
                 }
             }
@@ -14480,6 +13945,7 @@ bool Page::save_downloaded_bytes(std::string_view url_str, std::string_view sugg
 }
 
 bool Page::has_active_work() const {
+    if (!_media_tasks.empty() || (_doc && (!_doc->media_sources.empty() || !_doc->inserted_media.empty()))) return true;
     if (_hidden) { // nothing of it is drawn
         return has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed()) ||
                _http.has_completed() || _js.has_pending_work() || _js_fetches.has_ready() || !_fullscreen_asks.empty() ||

@@ -465,7 +465,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             owner_doc->resources_dirty = true;
         }
     }
-    if (owner_doc && key == "preload" && is_media(this)) owner_doc->inserted_media.emplace_back(this); // it may load now
+    if (owner_doc && (key == "preload" || key == "src") && is_media(this)) (key == "src" ? owner_doc->media_sources : owner_doc->inserted_media).emplace_back(this); // it may load now
     style_bits = 0;
     if (key == "style") style_is_plain = false;
     if (key.starts_with("on") && owner_doc && tag != "script") owner_doc->script_places.erase(id); // that was of another text

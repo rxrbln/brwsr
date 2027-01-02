@@ -892,19 +892,48 @@ private:
         LoadingNodes& operator=(const LoadingNodes&) = delete;
     };
     MediaElementPlayer* ensure_media_player(Node* node);
-    void toggle_playback(NodeRef media);
-    void load_media_element(NodeRef node, std::string_view override_src = {}, bool allow_async = false,
-                            bool allow_remote = true);
     void run_timers(double advance_ms, int64_t budget_ms, bool run_frames = true);
+    // Media elements, see media_elements.cc
+    struct PendingMediaFetch {
+        uint32_t node_id = 0;
+        std::string url;
+    };
+    struct MediaTask {
+        NodeRef node;
+        enum class Kind : uint8_t { Tell, Settle, Select, Load, Seek } kind = Kind::Tell;
+        const char* type = nullptr;  // of the event
+        const char* error = "";      // what the promises of play() get, up to the one with the number `plays`
+        uint64_t plays = 0;
+    };
+    std::deque<MediaTask> _media_tasks;
+    bool _in_media_task = false;
+    uint64_t _plays = 0; // calls of play()
+    MediaElementPlayer* player_of(const Node* n) const;
+    void tell_media(const NodeRef& n, const char* type);
+    void settle_plays(const NodeRef& n, const char* type, const char* error = "");
+    void drop_media_tasks(const Node& n, MediaTask::Kind kind);
+    void run_media_tasks();
+    void take_media_sources();
+    void reset_media(const NodeRef& n);
+    void choose_source(const NodeRef& n, MediaElementPlayer& mp);
+    void select_source(const NodeRef& n, MediaElementPlayer& mp);
+    void consider_media(const NodeRef& n);
+    void note_media(const NodeRef& n);
+    bool play_media(const NodeRef& n);
+    void pause_media(const NodeRef& n);
+    void toggle_playback(const NodeRef& n);
+    static int told_ready(const MediaElementPlayer& mp);
+    void seek_media(const NodeRef& n, double seconds);
+    std::string media_source(const Node& node, const MediaElementPlayer& player, const Url& base, std::string& mime_hint) const;
+    void load_media_element(const NodeRef& node, bool allow_async);
+    bool take_media_answer(const PendingMediaFetch& asked, const uint8_t* data, size_t size, bool origin_clean);
     void pause_removed_media();
     void load_inserted_media();
-    std::vector<NodeRef> _media_to_load; // of all documents, in the order they came
-    std::vector<NodeRef> _held_media; // with preload=none, whose events are due
-    void collect_media_elements(bool allow_remote = true);
-    std::string media_source(const Node& node, const MediaElementPlayer& player, const Url& base, std::string& mime_hint) const;
-    void start_media_element(NodeRef node, bool allow_async, bool allow_remote = true); // loads it, unless it has preload=none
-    void hold_media_element(NodeRef node);
-    void tell_held_media();
+    void collect_media_elements(bool load = true);
+    void start_stream(const NodeRef& n, MediaElementPlayer& mp, const std::string& stream);
+    bool draw_stream(const NodeRef& n, const std::string& stream, MediaElementPlayer* mp);
+    void send_video_frames();
+    std::string media_operation(Node* node, std::string_view op, std::string_view arg);
     void clamp_scroll(bool allow_overscroll = false);
     void focus_node(NodeRef target);
     Node* focus_delegate(Node& root, bool dialog);
@@ -1344,10 +1373,6 @@ private:
         int64_t since = 0;
         uint64_t fetch = 0; // 0 when that has ended
         std::shared_ptr<const HttpResponse> response = {}; // null if it failed
-    };
-    struct PendingMediaFetch {
-        uint32_t node_id = 0;
-        std::string url;
     };
 
     std::unordered_set<std::string> _seen_module_urls;

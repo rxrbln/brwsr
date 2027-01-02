@@ -3013,6 +3013,32 @@ bool MediaElementPlayer::decode_loaded(Node* target_node) {
     return true;
 }
 
+int MediaElementPlayer::ready_now() const {
+    if (!_mse_mode || _mse_eos || ready_state < 2) return ready_state;
+    // MSE 2.4.4: by what the source buffers have from here on
+    constexpr double kFrame = 0.04, kEnough = 0.5;
+    const double end = data_end(), ahead = end - current_time;
+    return ahead < 0.0 ? 1 : end >= duration - kFrame || ahead >= kEnough ? 4 : ahead > kFrame ? 3 : 2;
+}
+
+double MediaElementPlayer::data_end() const {
+    if (!_mse_mode || _mse_eos) return std::numeric_limits<double>::infinity();
+    constexpr double kGap = 0.1;
+    for (const TimeRange& r : buffered_ranges())
+        if (current_time >= r.start - kGap && current_time <= r.end) return r.end;
+    return -1.0;
+}
+
+void MediaElementPlayer::add_played(double from, double to) {
+    const auto first = std::find_if(played.begin(), played.end(), [&](const TimeRange& r) { return r.end >= from; });
+    auto last = first;
+    for (; last != played.end() && last->start <= to; ++last) {
+        from = std::min(from, last->start);
+        to = std::max(to, last->end);
+    }
+    played.insert(played.erase(first, last), TimeRange{from, to});
+}
+
 bool MediaElementPlayer::play() {
     if (_live_mode) {
         harvest_live_stream();
@@ -3049,7 +3075,7 @@ void MediaElementPlayer::pause() {
 
 void MediaElementPlayer::seek(double seconds, Node* target_node) {
     if (!std::isfinite(seconds)) return;
-    if (_live_mode || !std::isfinite(duration)) {
+    if (_live_mode || (!_mse_mode && !std::isfinite(duration))) {
         sync_node_ui(target_node);
         return;
     }
@@ -3496,6 +3522,10 @@ bool MediaElementPlayer::tick(double dt_sec, AudioOutput* audio_out, Node* targe
     }
 
     if (paused || ready_state == 0) return false;
+    if (playback_rate <= 0.0f) {
+        stop_voice();
+        return false;
+    }
 
     harvest_audio_worker();
     harvest_video_worker();
@@ -3518,7 +3548,7 @@ bool MediaElementPlayer::tick(double dt_sec, AudioOutput* audio_out, Node* targe
         // Sound that is late stops the picture as well
         const bool comes = _audio_decoded_total_frames > 0 && (!_audio_eof || (_mse_mode && !_mse_eos));
         if (!audio_out || !comes || current_time * _audio_rate < static_cast<double>(_audio_base_frame))
-            current_time += std::max(0.0, dt_sec) * std::clamp(static_cast<double>(playback_rate), 0.25, 4.0);
+            current_time = std::min(current_time + std::max(0.0, dt_sec) * std::clamp(static_cast<double>(playback_rate), 0.25, 4.0), std::max(current_time, data_end()));
         _audio_cursor_frame = std::max(_audio_cursor_frame, std::min(_audio_base_frame + buffered_audio_frames(),
                                                                      static_cast<size_t>(current_time * static_cast<double>(_audio_rate))));
     }

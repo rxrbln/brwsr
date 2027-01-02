@@ -6032,128 +6032,116 @@ R"JS(
   }
   class HTMLTextAreaElement extends HTMLElement {}
   const _mediaErrors = new WeakMap();
-  const _plays = new WeakMap(); // the promises of play() that wait for data
-  const _playError = (name) => new G.DOMException(name === 'AbortError' ? 'The play() request was interrupted' : 'The media could not be loaded', name);
-  const _settlePlay = _H.__brwsr_media_settle = (el, error) => {
-    const list = _plays.get(el) || [];
-    _plays.delete(el);
-    for (const [resolve, reject] of list) error ? reject(_playError(error)) : resolve();
+  const _plays = new WeakMap(); // the promises of play() that wait, each with its number
+  const _settlePlay = _H.__brwsr_media_settle = (el, error, upTo) => {
+    const list = _plays.get(el);
+    if (!list) return;
+    const why = error === 'AbortError' ? 'The play() request was interrupted.' : 'Failed to load because no supported source was found.';
+    _plays.set(el, list.filter(([number]) => number > upTo));
+    for (const [number, resolve, reject] of list) if (number <= upTo) error ? reject(new G.DOMException(why, error)) : resolve();
+  };
+  class TimeRanges {
+    #ranges;
+    constructor(key, text) {
+      if (key !== _hidden) throw new TypeError("Failed to construct 'TimeRanges': Illegal constructor");
+      this.#ranges = text ? text.split(';').map((r) => r.split(',').map(Number)) : [];
+    }
+    #at(i, side, name) {
+      i >>>= 0;
+      if (i >= this.#ranges.length) throw new G.DOMException(`Failed to execute '${name}' on 'TimeRanges': The index provided (${i}) is greater than the maximum bound (${this.#ranges.length}).`, 'IndexSizeError');
+      return this.#ranges[i][side];
+    }
+    get length() { return this.#ranges.length; }
+    start(i) { return this.#at(i, 0, 'start'); }
+    end(i) { return this.#at(i, 1, 'end'); }
+  }
+  G.TimeRanges = TimeRanges;
+  // (element, kind of ranges, type of a source buffer)
+  const _timeRanges = _H.__brwsr_time_ranges = (el, of, type) => new TimeRanges(_hidden, _H.__brwsr_media_op(el, of, type || ''));
+  const _mediaNumber = (v, name) => {
+    v = +v;
+    if (!isFinite(v)) throw new TypeError(`Failed to set the '${name}' property on 'HTMLMediaElement': The provided double value is non-finite.`);
+    return v;
+  };
+  const _mediaRate = (v, name) => {
+    v = _mediaNumber(v, name);
+    if (v !== 0 && !(v >= 0.0625 && v <= 16)) throw new G.DOMException(`Failed to set the '${name}' property on 'HTMLMediaElement': The provided playback rate (${v}) is not in the supported playback range.`, 'NotSupportedError');
+    return v;
+  };
+  // MediaSource objects by the element that plays them, and by the one whose src was set to them: that address may end at once
+  const _sourceOf = new WeakMap(), _sourceAsked = new WeakMap();
+  const _sourceAt = (url) => _H.__brwsr_media_sources.get(url) || _H.__brwsr_mse_objs.get(_H.__brwsr_mse_lookup_url(url)) || null;
+  _H.__brwsr_attach_source = (el, url) => {
+    const asked = _sourceAsked.get(el), source = asked && asked[0] === url ? asked[1] : _sourceAt(url);
+    _sourceAsked.delete(el);
+    if (!source || source.readyState !== 'closed') return false;
+    _sourceOf.set(el, source);
+    source._attach(el);
+    return true;
+  };
+  _H.__brwsr_detach_source = (el) => {
+    const source = _sourceOf.get(el);
+    _sourceOf.delete(el);
+    if (source) source._detach();
   };
   class HTMLMediaElement extends HTMLElement {
-    _mop(op, arg) {
-      return typeof _H.__brwsr_media_op === 'function' ? _H.__brwsr_media_op(this, op, arg === undefined ? '' : String(arg)) : '';
-    }
-    load() { this._mop('load'); _settlePlay(this, 'AbortError'); }
+    _mop(op, arg) { return _H.__brwsr_media_op(this, op, arg === undefined ? '' : String(arg)); }
+    load() { this._mop('load'); }
     play() {
-      const paused = this.paused, res = this._mop('play'), starts = res === '1';
-      if (res === 'failed') return Promise.reject(_playError('NotSupportedError'));
-      if (starts && !paused) return Promise.resolve();
+      const number = this._mop('play');
+      if (number === 'failed') return Promise.reject(new G.DOMException('The element has no supported sources.', 'NotSupportedError'));
       if (!_plays.has(this)) _plays.set(this, []);
-      const played = new Promise((resolve, reject) => _plays.get(this).push([resolve, reject]));
-      if (paused) _sys.setTimeout(() => {
-        this.dispatchEvent(_own('Event', 'play'));
-        if (this.paused) return;
-        this.dispatchEvent(_own('Event', starts ? 'playing' : 'waiting'));
-        if (starts) _settlePlay(this);
-      }, 0);
-      return played;
+      return new Promise((resolve, reject) => _plays.get(this).push([+number, resolve, reject]));
     }
-    pause() {
-      if (this.paused) return;
-      this._mop('pause');
-      _settlePlay(this, 'AbortError');
-      _sys.setTimeout(() => this.dispatchEvent(_own('Event', 'pause')), 0);
-    }
-    canPlayType(mime) {
-      return typeof _H.__brwsr_can_play_type === 'function' ? _H.__brwsr_can_play_type(String(mime ?? '')) : '';
-    }
+    pause() { this._mop('pause'); }
+    canPlayType(mime) { return _H.__brwsr_can_play_type(String(mime)); }
     get src() { return _urlOf(this, 'src'); }
     set src(v) {
-      const s = String(v || '');
-      _settlePlay(this, 'AbortError');
-      _setAttribute(this, 'src', s);
-      let ms = null;
-      if (_H.__brwsr_media_sources && _H.__brwsr_media_sources.has(s)) {
-        ms = _H.__brwsr_media_sources.get(s);
-      } else if (typeof _H.__brwsr_mse_lookup_url === 'function' && _H.__brwsr_mse_objs) {
-        const msId = _H.__brwsr_mse_lookup_url(s);
-        if (msId > 0) ms = _H.__brwsr_mse_objs.get(msId) || null;
-      }
-      if (ms) {
-        ms._attach(this);
-      } else {
-        this._mop('load', s);
-      }
+      const url = `${v}`, source = url.startsWith('blob:') && _sourceAt(url);
+      if (source) _sourceAsked.set(this, [url, source]);
+      _setAttribute(this, 'src', url);
+      this._mop('take');
     }
     get srcObject() { return this._srcObject || null; }
     set srcObject(v) {
+      if (v != null && !(v instanceof G.MediaStream)) throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': Failed to convert value to 'MediaStream'.");
       this._srcObject = v || null;
-      if (v && typeof _H.__brwsr_attach_stream === 'function') {
-        _H.__brwsr_attach_stream(this, v.id || '');
-      }
+      _H.__brwsr_attach_stream(this, v ? v.id : '');
     }
-    get currentSrc() { return this._mop('currentSrc') || _urlOf(this, 'src'); }
-    get currentTime() { return parseFloat(this._mop('getCurrentTime')) || 0; }
-    set currentTime(v) { this._mop('setCurrentTime', +v || 0); }
-    get duration() { const d = parseFloat(this._mop('getDuration')); return (d === Infinity || (isFinite(d) && d > 0)) ? d : NaN; }
-    get paused() { return this._mop('getPaused') !== '0'; }
+    get currentSrc() { return this._mop('currentSrc'); }
+    get currentTime() { return +this._mop('getCurrentTime'); }
+    set currentTime(v) { this._mop('setCurrentTime', _mediaNumber(v, 'currentTime')); }
+    fastSeek(v) { this.currentTime = v; }
+    get duration() { return +this._mop('getDuration'); }
+    get paused() { return this._mop('getPaused') === '1'; }
     get ended() { return this._mop('getEnded') === '1'; }
-    get seeking() { return false; }
+    get seeking() { return this._mop('getSeeking') === '1'; }
     get muted() { return this._mop('getMuted') === '1'; }
-    set muted(v) { this._mop('setMuted', v ? '1' : '0'); this.dispatchEvent(_own('Event', 'volumechange')); }
+    set muted(v) { this._mop('setMuted', v ? '1' : '0'); }
     get defaultMuted() { return _hasAttribute(this, 'muted'); }
     set defaultMuted(v) { if (v) _setAttribute(this, 'muted', ''); else _removeAttribute(this, 'muted'); }
-    get volume() { const v = parseFloat(this._mop('getVolume')); return isFinite(v) ? v : 1; }
-    set volume(v) { this._mop('setVolume', Math.max(0, Math.min(1, +v))); this.dispatchEvent(_own('Event', 'volumechange')); }
-    get playbackRate() { const v = parseFloat(this._mop('getPlaybackRate')); return isFinite(v) ? v : 1; }
-    set playbackRate(v) { this._mop('setPlaybackRate', +v || 1); }
-    get defaultPlaybackRate() { return this._defPlaybackRate !== undefined ? this._defPlaybackRate : 1; }
-    set defaultPlaybackRate(v) { this._defPlaybackRate = +v || 1; }
+    get volume() { return +this._mop('getVolume'); }
+    set volume(v) {
+      v = _mediaNumber(v, 'volume');
+      if (v < 0 || v > 1) throw new G.DOMException(`Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (${v}) is outside the range [0, 1].`, 'IndexSizeError');
+      this._mop('setVolume', v);
+    }
+    get playbackRate() { return +this._mop('getPlaybackRate'); }
+    set playbackRate(v) { this._mop('setPlaybackRate', _mediaRate(v, 'playbackRate')); }
+    get defaultPlaybackRate() { return +this._mop('getDefaultRate'); }
+    set defaultPlaybackRate(v) { this._mop('setDefaultRate', _mediaRate(v, 'defaultPlaybackRate')); }
     get loop() { return _hasAttribute(this, 'loop'); }
     set loop(v) { if (v) _setAttribute(this, 'loop', ''); else _removeAttribute(this, 'loop'); this._mop('setLoop', v ? '1' : '0'); }
-    get readyState() { return parseInt(this._mop('getReadyState'), 10) || 0; }
-    get networkState() { return parseInt(this._mop('getNetworkState'), 10) || 0; }
+    get readyState() { return +this._mop('getReadyState'); }
+    get networkState() { return +this._mop('getNetworkState'); }
     get error() {
-      if (this.networkState !== 3 || !_hasAttribute(this, 'src')) { _mediaErrors.delete(this); return null; }
+      if (this.networkState !== 3 || !_hasAttribute(this, 'src') || this._mop('getSelecting') === '1') { _mediaErrors.delete(this); return null; }
       if (!_mediaErrors.has(this)) _mediaErrors.set(this, new MediaError(4, 'The media could not be loaded'));
       return _mediaErrors.get(this);
     }
-    get buffered() {
-      const raw = this._mop('getBuffered', '');
-      const ranges = [];
-      if (raw) {
-        const parts = raw.split(';');
-        for (let i = 0; i < parts.length; i++) {
-          const kv = parts[i].split(',');
-          if (kv.length === 2) {
-            const s = parseFloat(kv[0]), e = parseFloat(kv[1]);
-            if (isFinite(s) && isFinite(e) && e >= s) ranges.push([s, e]);
-          }
-        }
-      } else {
-        const d = this.duration;
-        if (isFinite(d) && d > 0 && this.readyState > 0) ranges.push([0, d]);
-      }
-      return {
-        get length() { return ranges.length; },
-        start(i) {
-          const idx = i | 0;
-          if (idx < 0 || idx >= ranges.length) throw new G.DOMException('Index out of bounds', 'IndexSizeError');
-          return ranges[idx][0];
-        },
-        end(i) {
-          const idx = i | 0;
-          if (idx < 0 || idx >= ranges.length) throw new G.DOMException('Index out of bounds', 'IndexSizeError');
-          return ranges[idx][1];
-        }
-      };
-    }
-    get seekable() { return this.buffered; }
-    get played() {
-      const t = this.currentTime;
-      const has = isFinite(t) && t > 0;
-      return { length: has ? 1 : 0, start: () => 0, end: () => (has ? t : 0) };
-    }
+    get buffered() { return _timeRanges(this, 'getBuffered'); }
+    get seekable() { return _timeRanges(this, 'getSeekable'); }
+    get played() { return _timeRanges(this, 'getPlayed'); }
     get textTracks() {
       if (!this._textTracks) {
         const list = new G.EventTarget();
@@ -6230,7 +6218,24 @@ R"JS(
     _videoFrames() { return (this._mop('getVideoFrames') || '0,0').split(',').map(Number); }
     get webkitDecodedFrameCount() { const [shown, dropped] = this._videoFrames(); return shown + dropped; }
     get webkitDroppedFrameCount() { return this._videoFrames()[1]; }
+    requestVideoFrameCallback(callback) {
+      if (typeof callback !== 'function') throw new TypeError("Failed to execute 'requestVideoFrameCallback' on 'HTMLVideoElement': parameter 1 is not of type 'Function'.");
+      if (!_frameCallbacks.has(this)) _frameCallbacks.set(this, new Map());
+      _frameCallbacks.get(this).set(++_lastFrameCallback, callback);
+      this._mop('wantFrames');
+      return _lastFrameCallback;
+    }
+    cancelVideoFrameCallback(number) { const all = _frameCallbacks.get(this); if (all) all.delete(number >>> 0); }
   }
+  const _frameCallbacks = new WeakMap();
+  let _lastFrameCallback = 0;
+  _H.__brwsr_video_frame = (el, mediaTime, presentedFrames, width, height) => {
+    const all = _frameCallbacks.get(el), now = G.performance.now();
+    _frameCallbacks.delete(el);
+    for (const [number, callback] of all || []) if (all.has(number)) {
+      try { callback.call(el, now, { presentationTime: now, expectedDisplayTime: now, width, height, mediaTime, presentedFrames }); } catch (e) { _H.__brwsr_report(e); }
+    }
+  };
   class HTMLAudioElement extends HTMLMediaElement {}
   class MathMLElement extends Element {}
   class SVGElement extends Element {
@@ -14352,7 +14357,7 @@ R"JS(    // --- Picture-in-Picture API on Document ---
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
     regLazy(3, ['DOMStringList', 'IDBKeyRange', 'IDBRequest', 'IDBOpenDBRequest', 'IDBObjectStore', 'IDBIndex', 'IDBCursor', 'IDBCursorWithValue', 'IDBTransaction', 'IDBDatabase', 'IDBFactory', 'indexedDB']);
-    const mediaAPIs = ['TimeRanges', 'MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioParam', 'AudioNode', 'AudioDestinationNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'BiquadFilterNode', 'StereoPannerNode', 'DelayNode', 'AnalyserNode', 'DynamicsCompressorNode', 'ChannelSplitterNode', 'ChannelMergerNode', 'BaseAudioContext', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext'];
+    const mediaAPIs = ['MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioParam', 'AudioNode', 'AudioDestinationNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'BiquadFilterNode', 'StereoPannerNode', 'DelayNode', 'AnalyserNode', 'DynamicsCompressorNode', 'ChannelSplitterNode', 'ChannelMergerNode', 'BaseAudioContext', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext'];
     if (!_H.__brwsr_no_mse) mediaAPIs.push('MediaSource', 'SourceBuffer');
     regLazy(4, mediaAPIs);
     regLazy(6, ['SVGLength', 'SVGAngle', 'SVGNumber', 'SVGTransform', 'SVGPreserveAspectRatio', 'SVGNumberList', 'SVGLengthList', 'SVGPointList', 'SVGTransformList', 'SVGStringList', 'SVGUnitTypes', 'SVGAnimatedLength', 'SVGAnimatedAngle',
@@ -16980,34 +16985,6 @@ constexpr const char* kLazyMedia = R"JS(
   const _sys = _H.__brwsr_sys, _bufferArgument = _H.__brwsr_buffer_argument;
   // --- MediaSource Extensions (MSE) backed by native C++ MseRegistry & MediaElementPlayer ---
   _H.__brwsr_event_class('OfflineAudioCompletionEvent', { renderedBuffer: [null, (v) => v] });
-  class TimeRanges {
-    constructor(ranges) { this._r = ranges || []; }
-    get length() { return this._r.length; }
-    start(i) {
-      const idx = i | 0;
-      if (idx < 0 || idx >= this._r.length) throw new G.DOMException('Index out of bounds', 'IndexSizeError');
-      return this._r[idx][0];
-    }
-    end(i) {
-      const idx = i | 0;
-      if (idx < 0 || idx >= this._r.length) throw new G.DOMException('Index out of bounds', 'IndexSizeError');
-      return this._r[idx][1];
-    }
-  }
-  function _parseTimeRanges(raw) {
-    const out = [];
-    if (raw) {
-      const parts = String(raw).split(';');
-      for (let i = 0; i < parts.length; i++) {
-        const kv = parts[i].split(',');
-        if (kv.length === 2) {
-          const s = parseFloat(kv[0]), e = parseFloat(kv[1]);
-          if (isFinite(s) && isFinite(e) && e >= s) out.push([s, e]);
-        }
-      }
-    }
-    return new TimeRanges(out);
-  }
   class SourceBuffer extends G.EventTarget {
     constructor(ms, mime, sbId) {
       super();
@@ -17021,15 +16998,13 @@ constexpr const char* kLazyMedia = R"JS(
       this._appendWindowEnd = Infinity;
     }
     get buffered() {
-      const el = this._ms && this._ms._mediaEl;
-      if (el && typeof el._mop === 'function') {
-        return _parseTimeRanges(el._mop('getBuffered', this._mimeType));
-      }
-      return new TimeRanges([]);
+      if (!this._ms) throw new G.DOMException("Failed to read the 'buffered' property from 'SourceBuffer': This SourceBuffer has been removed from the parent media source.", 'InvalidStateError');
+      return _H.__brwsr_time_ranges(this._ms._mediaEl, 'getBuffered', this._mimeType);
     }
     appendBuffer(data) {
       data = _bufferArgument(data, "Failed to execute 'appendBuffer' on 'SourceBuffer': ", 1);
-      if (this._updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
+      if (!this._ms) throw new G.DOMException("Failed to execute 'appendBuffer' on 'SourceBuffer': This SourceBuffer has been removed from the parent media source.", 'InvalidStateError');
+      if (this._updating) throw new G.DOMException("Failed to execute 'appendBuffer' on 'SourceBuffer': This SourceBuffer is still processing an 'appendBuffer' or 'remove' operation.", 'InvalidStateError');
       const bytes = new Uint8Array(_H.__brwsr_crypto_copy_ab(data));
       if (this._ms && this._ms.readyState === 'ended') {
         this._ms._readyState = 'open';
@@ -17133,19 +17108,25 @@ constexpr const char* kLazyMedia = R"JS(
     _attach(el) {
       this._mediaEl = el;
       this._readyState = 'open';
-      if (typeof _H.__brwsr_mse_attach === 'function') {
-        _H.__brwsr_mse_attach(this._id, el);
-      }
+      _H.__brwsr_mse_attach(this._id, el);
       if (isFinite(this._duration) && this._duration >= 0 && typeof _H.__brwsr_mse_set_duration === 'function') {
         _H.__brwsr_mse_set_duration(this._id, this._duration);
       }
-      Promise.resolve().then(() => this.dispatchEvent(_own('Event', 'sourceopen')));
+      _sys.setTimeout(() => { if (this._mediaEl === el) this.dispatchEvent(_own('Event', 'sourceopen')); }, 0);
+    }
+    _detach() {
+      for (const sb of [...this._sourceBuffers]) this.removeSourceBuffer(sb);
+      this._mediaEl = null;
+      this._readyState = 'closed';
+      this._duration = NaN;
+      _sys.setTimeout(() => this.dispatchEvent(_own('Event', 'sourceclose')), 0);
     }
     addSourceBuffer(mime) {
       const m = String(mime || '');
       if (!MediaSource.isTypeSupported(m)) {
-        throw new G.DOMException('Unsupported MIME type: ' + m, 'NotSupportedError');
+        throw new G.DOMException(`Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('${m}') is unsupported.`, 'NotSupportedError');
       }
+      if (this._readyState !== 'open') throw new G.DOMException("Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
       const sbId = typeof _H.__brwsr_mse_add_sb === 'function' ? (_H.__brwsr_mse_add_sb(this._id, m) | 0) : 0;
       const sb = new SourceBuffer(this, m, sbId);
       this._sourceBuffers.push(sb);
@@ -17160,8 +17141,13 @@ constexpr const char* kLazyMedia = R"JS(
       if (sb && sb._id > 0 && typeof _H.__brwsr_mse_remove_sb === 'function') {
         _H.__brwsr_mse_remove_sb(this._id, sb._id);
       }
+      if (i >= 0) {
+        if (sb._updating) sb.abort();
+        sb._ms = null;
+      }
     }
     endOfStream() {
+      if (this._readyState !== 'open') throw new G.DOMException("Failed to execute 'endOfStream' on 'MediaSource': The MediaSource's readyState is not 'open'.", 'InvalidStateError');
       this._readyState = 'ended';
       if (typeof _H.__brwsr_mse_eos === 'function') {
         _H.__brwsr_mse_eos(this._id);
@@ -17177,7 +17163,6 @@ constexpr const char* kLazyMedia = R"JS(
     }
     return false;
   };
-  G.TimeRanges = TimeRanges;
   if (!_H.__brwsr_no_mse) {
     G.MediaSource = MediaSource;
     G.SourceBuffer = SourceBuffer;
@@ -28292,19 +28277,35 @@ std::string JsEngine::element_nonce(const Node& element) const {
     return r ? nonce_of(r->bridge, element) : std::string(element.attr("nonce"));
 }
 
-void JsEngine::settle_play(Node* media, std::string_view error) {
-    if (!media) return;
-    host_call(_impl->of(media), false, [&](DomBridge& br, JSRuntime& rt) {
-        JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_media_settle"), wrap_node(&br, media), JS_UNDEF};
+// A hook for a media element, with what comes behind the element
+static JSVal media_call(const std::shared_ptr<RuntimeState>& state, Node* media, const char* hook, std::initializer_list<double> numbers, const std::string_view* text = nullptr) {
+    JSVal got = JS_UNDEF;
+    host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
+        std::vector<JSVal> roots{get_hook(&br, &rt, hook), wrap_node(&br, media)};
         if (!isTag(roots[0], TAG_FUNC)) return false;
-        GcFrame gf{rt.gcTop, roots, 3};
+        if (text) roots.push_back(JS_UNDEF);
+        for (const double v : numbers) roots.push_back(fromNum(v));
+        GcFrame gf{rt.gcTop, roots.data(), static_cast<u32>(roots.size())};
         rt.gcTop = &gf;
-        roots[2] = fromPtr(TAG_STR, rt.newString(error));
-        rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
+        if (text) roots[2] = fromPtr(TAG_STR, rt.newString(*text));
+        got = rt.call(roots[0], rt.globalThisVal, &roots[1], static_cast<u32>(roots.size() - 1));
         if (rt.callDepth == 0) rt.drainMicrotasks();
         rt.gcTop = gf.prev;
         return true;
     });
+    return got;
+}
+
+void JsEngine::settle_play(Node* media, std::string_view error, uint64_t up_to) {
+    if (media) media_call(_impl->of(media), media, "__brwsr_media_settle", {static_cast<double>(up_to)}, &error);
+}
+
+bool JsEngine::attach_media_source(Node& media, std::string_view url) { return media_call(_impl->of(&media), &media, "__brwsr_attach_source", {}, &url) == JS_TRUE; }
+
+void JsEngine::detach_media_source(Node& media) { media_call(_impl->of(&media), &media, "__brwsr_detach_source", {}); }
+
+void JsEngine::send_video_frame(Node& media, double shown, uint64_t frames, uint32_t width, uint32_t height) {
+    media_call(_impl->of(&media), &media, "__brwsr_video_frame", {shown, static_cast<double>(frames), static_cast<double>(width), static_cast<double>(height)});
 }
 
 // `value`, or the text if there is one, goes to a hook for an image
@@ -29798,7 +29799,10 @@ void JsEngine::note_start(const Node*) {}
 void JsEngine::empty_document(Document& doc) { doc.root->clear_children(); }
 void JsEngine::markup_added(Document&, const ParsedNodes&) {}
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)>) {}
-void JsEngine::settle_play(Node*, std::string_view) {}
+void JsEngine::settle_play(Node*, std::string_view, uint64_t) {}
+bool JsEngine::attach_media_source(Node&, std::string_view) { return false; }
+void JsEngine::detach_media_source(Node&) {}
+void JsEngine::send_video_frame(Node&, double, uint64_t, uint32_t, uint32_t) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }

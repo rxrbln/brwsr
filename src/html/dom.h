@@ -620,6 +620,7 @@ struct Document {
     };
     std::vector<BlobFrame> blob_frames;  // <iframe> that asked for a blob: address and did not load it yet
     void note_blob_frame(Node& frame, std::string_view src);
+    std::vector<NodeRef> media_sources;  // <audio> and <video> whose src was set
     std::vector<NodeRef> inserted_media; // <audio> and <video> that came in, or got a <source>, and have to load
     std::vector<NodeRef> removed_media;  // that have to pause
     std::vector<NodeRef> image_changes;  // <img> with a new source, and those that came into a tree outside of the document

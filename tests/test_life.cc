@@ -2718,6 +2718,56 @@ void test_media_leaves_the_page() {
     CHECK(run("log.includes('play') && log.includes('time') && !log.includes('unheld')") == "true");
 }
 
+// HTML 4.8.11, in the order of Chromium, but for `canplaythrough`, which the standard has before the events of `autoplay`
+void test_media_events() {
+    InputPage p(R"HTML(<div id=box></div><script>
+var out = [];
+const types = 'loadstart progress suspend abort error emptied loadedmetadata loadeddata canplay canplaythrough playing waiting seeking seeked ended durationchange timeupdate play pause ratechange volumechange'.split(' ');
+const wav = (sec, type) => { const n = 8000 * sec | 0, w = new Uint8Array(44 + n).fill(128), d = new DataView(w.buffer), s = (at, t) => [...t].forEach((c, i) => w[at + i] = c.charCodeAt(0));
+  s(0, 'RIFF'); d.setUint32(4, 36 + n, true); s(8, 'WAVEfmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, 8000, true); d.setUint32(28, 8000, true); d.setUint16(32, 1, true); d.setUint16(34, 8, true); s(36, 'data'); d.setUint32(40, n, true);
+  return type ? w : URL.createObjectURL(new Blob([w], { type: 'audio/wav' })); };
+const watch = (a) => { for (const t of types) a.addEventListener(t, (e) => { if (t === 'timeupdate' && out[out.length - 1] === t) return; out.push(e.bubbles ? t + '!' : t); }); return a; };
+const until = (a, t) => new Promise((f) => a.addEventListener(t, () => setTimeout(f, 1), { once: true }));
+const say = (name, ...x) => { out.push('| ' + name + (x.length ? ' ' + x.join() : '') + ':'); };
+const error = (f) => { try { return f(); } catch (e) { return e.name; } };
+const steps = async () => {
+  const a = watch(new Audio()), address = wav(1.2);
+  a.src = address; URL.revokeObjectURL(address); say('src', a.readyState, a.networkState, a.duration); await until(a, 'canplaythrough');
+  const played = a.play(); played.then(() => out.push('resolved')); say('play', a.paused); await until(a, 'playing');
+  a.currentTime = 0.3; a.currentTime = 0.5; say('seek', a.seeking, a.currentTime); await until(a, 'seeked');
+  a.playbackRate = 2; a.playbackRate = 2; a.defaultPlaybackRate = 1.5; say('rate'); await until(a, 'ratechange');
+  a.volume = 0.5; a.volume = 0.5; a.muted = true; say('volume'); await until(a, 'volumechange');
+  a.pause(); a.pause(); say('pause', a.paused); await until(a, 'pause');
+  a.play(); say('to the end'); await until(a, 'ended');
+  a.play(); say('again', a.ended, a.played.length, a.played.start(0)); await until(a, 'playing');
+  const stopped = a.play(); a.pause(); a.load(); say('load', a.readyState, a.networkState, a.paused, a.currentTime, a.playbackRate);
+  await stopped.then(() => out.push('plays'), (e) => out.push(e.name)); await until(a, 'canplaythrough');
+  a.src = 'blob:nothing'; say('bad', a.readyState, a.error); await until(a, 'error'); say('error', a.error.code, a.networkState); await a.play().catch((e) => out.push(e.name));
+  a.removeAttribute('src'); a.load(); say('none', a.networkState); await new Promise((f) => setTimeout(f, 20)); say('empty', a.networkState);
+  const b = watch(new Audio()); b.autoplay = true; b.src = wav(0.3); say('autoplay'); await until(b, 'ended');
+  const c = watch(new Audio()); c.currentTime = 0.3; say('later', c.currentTime, c.seeking, c.networkState); c.setAttribute('src', wav(1)); say('attribute', c.networkState); await until(c, 'canplaythrough');
+  say('has', c.currentTime, c.played.length, c.seekable.end(0), c.buffered.end(0), error(() => c.buffered.start(7)), c.buffered);
+  say('wrong', error(() => c.volume = 2), error(() => c.volume = 'x'), error(() => c.currentTime = 'x'), error(() => c.playbackRate = 99), c.volume, c.playbackRate);
+  const m = new MediaSource(), v = document.createElement('video'); say('closed', m.readyState, error(() => m.addSourceBuffer('audio/wav')));
+  m.onsourceopen = () => { out.push('open'); m.addSourceBuffer('audio/wav').appendBuffer(wav(1, true)); }; m.onsourceclose = () => out.push('close');
+  v.src = URL.createObjectURL(m); await until(watch(v), 'canplaythrough'); say('buffered', v.buffered.end(0), m.sourceBuffers.length);
+  v.currentTime = 3; v.load(); await until(m, 'sourceclose'); say('closed', m.readyState, m.sourceBuffers.length);
+  out.done = true;
+};
+steps().catch((e) => { out.push('!! ' + e); out.done = true; });
+</script>)HTML");
+    if (!p.b.js_engine().available()) return;
+    for (int i = 0; i < 2000 && p.eval("!!out.done") != "true"; ++i) p.b.tick_frame(true, 0.016f);
+    const std::string got = p.eval("out.join(' ')");
+    const std::string loads = " durationchange loadedmetadata progress suspend loadeddata canplay canplaythrough", sought = " timeupdate seeked canplay playing canplaythrough";
+    const std::string want = "| src 0,3,NaN: loadstart" + loads + " | play false: play playing resolved | seek true,0.5: seeking seeking waiting" + sought +
+        " | rate: ratechange ratechange | volume: volumechange volumechange | pause true: timeupdate pause | to the end: play playing timeupdate pause ended"
+        " | again false,1,0: seeking play waiting" + sought + " | load 0,3,true,0,1.5:";
+    if (!got.starts_with(want)) std::fprintf(stderr, "  want: %s\n", want.c_str());
+    CHECK(got.starts_with(want));
+    std::fprintf(stderr, "  got: %s\n", got.c_str());
+}
+
 // Pointer Events 4.1: an element that captured the pointer gets its events until the button is released
 void test_pointer_capture() {
     InputPage p("<body style='margin:0'><div id=a style='height:50px'>a</div><div id=b style='height:50px'>b</div><script>var log = [], a = document.getElementById('a'), b = document.getElementById('b');"
@@ -2776,6 +2826,7 @@ void test_image_size() {
 
 void run_life_tests() {
     test_media_leaves_the_page();
+    test_media_events();
     test_adopt_invariant();
     test_frame_documents();
     test_node_ref_follows_join();

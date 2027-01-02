@@ -10,7 +10,9 @@
 #include "media/audio_output.h"
 
 #include <cstdint>
+#include <algorithm>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -134,6 +136,27 @@ public:
     bool   paused = true;
     bool   in_page = false; // when last looked at
     bool   error_sent = false; // for this source
+    // What its page knows, see Page::note_media()
+    struct Told {
+        int      ready = 0;
+        bool     metadata = false, data = false, idle = false;
+        double   duration = std::numeric_limits<double>::quiet_NaN();
+        uint32_t width = 0, height = 0;
+        uint64_t frames = 0;
+    } told;
+    bool   selecting = false;  // the next task chooses what it plays
+    bool   autoplays = true;   // until somebody calls play() or pause()
+    bool   seeking = false, seek_waits = false; // it waits for data of that place
+    double seek_to = 0.0;      // where it goes, or starts once there is data
+    bool   wants_frames = false; // requestVideoFrameCallback()
+    float  default_rate = 1.0f;
+    std::vector<TimeRange> played;
+    std::shared_ptr<const BlobFile> blob; // what its address stood for when it was set
+    void   add_played(double from, double to);
+    int    ready_now() const;  // at the present place
+    double data_end() const;   // how far it can play without more data; negative: not at all
+    bool   mse_mode() const { return _mse_mode; }
+    double shown_time() const { return std::max(0.0, _last_presented_pts); }
     bool   play_waiting = false; // play() was called before there was data
     bool   ended = false;
     bool   muted = false;

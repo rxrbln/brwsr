@@ -1550,7 +1550,7 @@ void test_media_playback_controls_webaudio_mse() {
         "a.addEventListener('ended', () => window.__ev.push('ended'));"
         "a.addEventListener('volumechange', () => window.__ev.push('vol:' + a.muted));"
         "window.__canPlay = [a.canPlayType('audio/wav'), a.canPlayType('audio/flac'), MediaSource.isTypeSupported('video/mp4')].join(',');"
-        "window.__meta = [a.readyState, Math.round(a.duration * 1000), a.paused].join(',');"
+        "a.addEventListener('canplay', () => window.__meta = [a.readyState, Math.round(a.duration * 1000), a.paused].join(','));"
         // Web Audio API decodeAudioData + OscillatorNode
         "const ctx = new AudioContext();"
         "const osc = ctx.createOscillator(); osc.frequency.value = 440; osc.connect(ctx.destination); osc.start(); osc.stop();"
@@ -1563,7 +1563,7 @@ void test_media_playback_controls_webaudio_mse() {
         "const ms = new MediaSource();"
         "const v = document.getElementById('vid');"
         "v.src = URL.createObjectURL(ms);"
-        "const sb = ms.addSourceBuffer('audio/wav');"
+        "ms.onsourceopen = () => { const sb = ms.addSourceBuffer('audio/wav');"
         "window.__mseEvents = '';"
         "sb.addEventListener('updatestart', () => window.__mseEvents += 'start,');"
         "sb.addEventListener('update', () => window.__mseEvents += 'update,');"
@@ -1576,7 +1576,7 @@ void test_media_playback_controls_webaudio_mse() {
         "  v.play(); v.play(); window.__playOrder += 'return,';"
         "});"
         "sb.appendBuffer(raw);"
-        "window.__mseEvents += 'return,' + sb.updating + ',';"
+        "window.__mseEvents += 'return,' + sb.updating + ','; };"
         "</script></body></html>";
 
     brwsr::Browser b(400, 300, true);
