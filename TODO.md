@@ -117,7 +117,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Collapsed borders of a table: neighbours overlap by the narrower border, Chromium gives each cell half of the wider one. Backgrounds of `<col>` are not painted.
 - [ ] `background-attachment: fixed` is painted like `scroll`. A moving layer can already be fixed and have a clip that scrolls, the painter has to make such layers.
 - [ ] Scroll bars take no width, so `scrollbar-gutter` has no effect: `100vw` and the width of the page are both 1280 px in a window where Chromium's page is 1265 px wide. Frames do not scroll sideways.
-- [ ] Anchor positioning: no `flip-start`, `position-try` is not split into its longhands in `style`, no `position-visibility`, no implicit anchor of popovers, no `anchor-size()` in minimum and maximum sizes.
+- [ ] Anchor positioning: no `flip-start`, no `position-visibility`, no implicit anchor of popovers, no `anchor-size()` in minimum and maximum sizes.
 - [ ] Counters have no styles `armenian`, `hebrew` and `cjk-decimal`; `counter-reset` and `counter-increment` of `list-item` by a page are ignored.
 - [ ] `rch`, `rex`, `rcap` and `ric` are those of an ordinary font, as are `ch` and `ex` in SVG.
 - [ ] `attr()` in a custom property is read at the element that uses the variable; Chromium reads it where the variable is set.

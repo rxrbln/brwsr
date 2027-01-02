@@ -2983,7 +2983,7 @@ static constexpr std::pair<std::string_view, PropId> kPropNames[] = {
     {"text-decoration-skip-ink", PropId::TextDecorationSkipInk}, {"text-decoration-style", PropId::TextDecorationStyle},
     {"text-decoration-thickness", PropId::TextDecorationThickness}, {"text-indent", PropId::TextIndent}, {"text-overflow", PropId::TextOverflow},
     {"text-shadow", PropId::TextShadow}, {"text-transform", PropId::TextTransform}, {"text-underline-offset", PropId::TextUnderlineOffset},
-    {"text-wrap", PropId::TextWrap}, {"text-wrap-mode", PropId::TextWrap}, {"text-wrap-style", PropId::TextWrapStyle}, {"timeline-scope", PropId::TimelineScope},
+    {"text-wrap", PropId::TextWrap}, {"text-wrap-mode", PropId::TextWrapMode}, {"text-wrap-style", PropId::TextWrapStyle}, {"timeline-scope", PropId::TimelineScope},
     {"top", PropId::Top}, {"transform", PropId::Transform}, {"transform-origin", PropId::TransformOrigin}, {"transform-style", PropId::TransformStyle},
     {"transition", PropId::Transition}, {"transition-delay", PropId::TransitionDelay}, {"transition-duration", PropId::TransitionDuration},
     {"transition-property", PropId::TransitionProperty}, {"transition-timing-function", PropId::TransitionTimingFunction}, {"translate", PropId::Translate},

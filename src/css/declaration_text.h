@@ -14,15 +14,18 @@ namespace brwsr {
 std::string css_value_text(std::string_view prop, std::string_view val);
 // Whether a known property takes this value
 bool is_valid_declaration(std::string_view prop, std::string_view val, bool quirks);
-// The valid declarations of a style attribute, each property once
-std::vector<Declaration> style_declarations(std::string_view style, bool quirks);
-std::string declarations_text(const std::vector<Declaration>& decls);
-// One property, also from the shorthand for its side; empty without a declaration
-std::string declared_value(std::string_view style, std::string_view prop, bool quirks, bool* important = nullptr);
-bool is_css_shorthand(std::string_view prop);
-// Whether setting `prop` alone could change other declarations of the style, or splits one
-bool shares_declarations(std::string_view style, std::string_view prop);
-// The style with another value of a property, without it when `val` is empty
-std::string change_declaration(std::string_view style, std::string_view prop, std::string_view val, bool important, bool quirks);
+// Where the text of a block is from: plain text is what style_text() gives, nothing of it has to be checked again
+enum class StyleText : uint8_t { Plain, Author, Quirks };
+
+// The valid declarations of a style attribute, each longhand once; the value is empty if var() decides it
+std::vector<Declaration> style_declarations(std::string_view style, StyleText kind);
+// The same as text, with shorthands where they say it (cssText)
+std::string style_text(std::string_view style, StyleText kind);
+// The value of a longhand or shorthand; empty without one
+std::string declared_value(std::string_view style, std::string_view prop, StyleText kind, bool* important = nullptr);
+// Whether setting `prop` can change more than its own declaration in a text of style_text()
+bool changes_others(std::string_view style, std::string_view prop);
+// Sets a property to a value of css_value_text(), or removes it if `val` is empty. False if it makes no difference, else `out` is the new text
+bool change_declaration(std::string_view style, std::string_view prop, std::string_view val, bool important, StyleText kind, std::string& out);
 
 } // namespace brwsr

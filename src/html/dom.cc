@@ -452,6 +452,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     }
     if (owner_doc && key == "preload" && is_media(this)) owner_doc->inserted_media.emplace_back(this); // it may load now
     style_bits = 0;
+    if (key == "style") style_is_plain = false;
     if (key.starts_with("on") && owner_doc && tag != "script") owner_doc->script_places.erase(id); // that was of another text
     const bool is_picture = tag == "img" && is_picture_attr(key), lacked = is_picture && lacks_picture();
     const bool is_source = tag == "source" && (key == "srcset" || key == "media" || key == "type");

@@ -236,6 +236,7 @@ struct Node {
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
     bool other_document : 1;  // stands for a document of a script, which has no window
     bool live_points : 1; // its document has some for this node
+    bool style_is_plain : 1; // the attribute `style` is as style_text() gives it
     enum class Ns : uint8_t { Unknown, Html, Svg, MathMl, Other };
     mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
@@ -314,7 +315,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false), fullscreen(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_self(false), dirty_style_listed(false), gives_all(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_self(false), dirty_style_listed(false), gives_all(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false), style_is_plain(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.

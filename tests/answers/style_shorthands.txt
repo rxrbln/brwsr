@@ -1,0 +1,234 @@
+margin: auto | margin: auto; | margin-bottom=auto; margin-left=auto; margin-right=auto; margin-top=auto
+margin: 1px auto | margin: 1px auto; | margin-bottom=1px; margin-left=auto; margin-right=auto; margin-top=1px
+margin: 1px 1px 1px 1px | margin: 1px; | margin-bottom=1px; margin-left=1px; margin-right=1px; margin-top=1px
+margin: 1px 2px 1px | margin: 1px 2px; | margin-bottom=1px; margin-left=2px; margin-right=2px; margin-top=1px
+margin: inherit | margin: inherit; | margin-bottom=inherit; margin-left=inherit; margin-right=inherit; margin-top=inherit
+margin: 1PX 2Em | margin: 1px 2em; | margin-bottom=1px; margin-left=2em; margin-right=2em; margin-top=1px
+padding: 1px 2px 3px | padding: 1px 2px 3px; | padding-bottom=3px; padding-left=2px; padding-right=2px; padding-top=1px
+inset: 0 auto | inset: 0px auto; | bottom=0px; left=auto; right=auto; top=0px
+scroll-margin: 1px | scroll-margin: 1px; | scroll-margin-bottom=1px; scroll-margin-left=1px; scroll-margin-right=1px; scroll-margin-top=1px
+margin-block: 1px 2px | margin-block: 1px 2px; | margin-block-end=2px; margin-block-start=1px
+margin-block: auto | margin-block: auto; | margin-block-end=auto; margin-block-start=auto
+padding-inline: 1px | padding-inline: 1px; | padding-inline-end=1px; padding-inline-start=1px
+border: 0 | border: 0px; | border-bottom-color=initial; border-bottom-style=initial; border-bottom-width=0px; border-image-outset=initial; border-image-repeat=initial; border-image-slice=initial; border-image-source=initial; border-image-width=initial; border-left-color=initial; border-left-style=initial; border-left-width=0px; border-right-color=initial; border-right-style=initial; border-right-width=0px; border-top-color=initial; border-top-style=initial; border-top-width=0px
+border: solid | border: solid; | border-bottom-color=initial; border-bottom-style=solid; border-bottom-width=initial; border-image-outset=initial; border-image-repeat=initial; border-image-slice=initial; border-image-source=initial; border-image-width=initial; border-left-color=initial; border-left-style=solid; border-left-width=initial; border-right-color=initial; border-right-style=solid; border-right-width=initial; border-top-color=initial; border-top-style=solid; border-top-width=initial
+border: red | border: red; | border-bottom-color=red; border-bottom-style=initial; border-bottom-width=initial; border-image-outset=initial; border-image-repeat=initial; border-image-slice=initial; border-image-source=initial; border-image-width=initial; border-left-color=red; border-left-style=initial; border-left-width=initial; border-right-color=red; border-right-style=initial; border-right-width=initial; border-top-color=red; border-top-style=initial; border-top-width=initial
+border: 1px solid | border: 1px solid; | border-bottom-color=initial; border-bottom-style=solid; border-bottom-width=1px; border-image-outset=initial; border-image-repeat=initial; border-image-slice=initial; border-image-source=initial; border-image-width=initial; border-left-color=initial; border-left-style=solid; border-left-width=1px; border-right-color=initial; border-right-style=solid; border-right-width=1px; border-top-color=initial; border-top-style=solid; border-top-width=1px
+border: medium none | border: medium none; | border-bottom-color=initial; border-bottom-style=none; border-bottom-width=medium; border-image-outset=initial; border-image-repeat=initial; border-image-slice=initial; border-image-source=initial; border-image-width=initial; border-left-color=initial; border-left-style=none; border-left-width=medium; border-right-color=initial; border-right-style=none; border-right-width=medium; border-top-color=initial; border-top-style=none; border-top-width=medium
+border: 2px dashed rgb(1,2,3) | border: 2px dashed rgb(1, 2, 3); | border-bottom-color=rgb(1, 2, 3); border-bottom-style=dashed; border-bottom-width=2px; border-image-outset=initial; border-image-repeat=initial; border-image-slice=initial; border-image-source=initial; border-image-width=initial; border-left-color=rgb(1, 2, 3); border-left-style=dashed; border-left-width=2px; border-right-color=rgb(1, 2, 3); border-right-style=dashed; border-right-width=2px; border-top-color=rgb(1, 2, 3); border-top-style=dashed; border-top-width=2px
+border: initial | border: initial; | border-bottom-color=initial; border-bottom-style=initial; border-bottom-width=initial; border-image-outset=initial; border-image-repeat=initial; border-image-slice=initial; border-image-source=initial; border-image-width=initial; border-left-color=initial; border-left-style=initial; border-left-width=initial; border-right-color=initial; border-right-style=initial; border-right-width=initial; border-top-color=initial; border-top-style=initial; border-top-width=initial
+border-top: 0 | border-top: 0px; | border-top-color=initial; border-top-style=initial; border-top-width=0px
+border-top: medium | border-top: medium; | border-top-color=initial; border-top-style=initial; border-top-width=medium
+border-top: 2px dotted blue | border-top: 2px dotted blue; | border-top-color=blue; border-top-style=dotted; border-top-width=2px
+border-width: 1px 2px | border-width: 1px 2px; | border-bottom-width=1px; border-left-width=2px; border-right-width=2px; border-top-width=1px
+border-style: solid dotted | border-style: solid dotted; | border-bottom-style=solid; border-left-style=dotted; border-right-style=dotted; border-top-style=solid
+border-color: red red | border-color: red; | border-bottom-color=red; border-left-color=red; border-right-color=red; border-top-color=red
+border-color: red blue | border-color: red blue; | border-bottom-color=red; border-left-color=blue; border-right-color=blue; border-top-color=red
+border-block: none | border-block: none; | border-block-end-color=initial; border-block-end-style=none; border-block-end-width=initial; border-block-start-color=initial; border-block-start-style=none; border-block-start-width=initial
+border-block: 1px solid red | border-block: 1px solid red; | border-block-end-color=red; border-block-end-style=solid; border-block-end-width=1px; border-block-start-color=red; border-block-start-style=solid; border-block-start-width=1px
+border-inline-start: 1px solid red | border-inline-start: 1px solid red; | border-inline-start-color=red; border-inline-start-style=solid; border-inline-start-width=1px
+border-radius: 1px | border-radius: 1px; | border-bottom-left-radius=1px; border-bottom-right-radius=1px; border-top-left-radius=1px; border-top-right-radius=1px
+border-radius: 1px 2px 3px | border-radius: 1px 2px 3px; | border-bottom-left-radius=2px; border-bottom-right-radius=3px; border-top-left-radius=1px; border-top-right-radius=2px
+border-radius: 1px / 1px | border-radius: 1px; | border-bottom-left-radius=1px; border-bottom-right-radius=1px; border-top-left-radius=1px; border-top-right-radius=1px
+border-radius: 50% / 10% | border-radius: 50% / 10%; | border-bottom-left-radius=50% 10%; border-bottom-right-radius=50% 10%; border-top-left-radius=50% 10%; border-top-right-radius=50% 10%
+border-radius: 1px 2px / 3px | border-radius: 1px 2px / 3px; | border-bottom-left-radius=2px 3px; border-bottom-right-radius=1px 3px; border-top-left-radius=1px 3px; border-top-right-radius=2px 3px
+border-image: none | border-image: none 100% / 1 / 0 stretch; | border-image-outset=0; border-image-repeat=stretch; border-image-slice=100%; border-image-source=none; border-image-width=1
+border-image: url(a) 1 | border-image: url("a") 1 / 1 / 0 stretch; | border-image-outset=0; border-image-repeat=stretch; border-image-slice=1; border-image-source=url("a"); border-image-width=1
+border-image: url(a) 1 2 fill round stretch | border-image: url("a") 1 2 fill / 1 / 0 round stretch; | border-image-outset=0; border-image-repeat=round stretch; border-image-slice=1 2 fill; border-image-source=url("a"); border-image-width=1
+border-image: url(a) 100% / 1 / 0 stretch | border-image: url("a") 100% / 1 / 0 stretch; | border-image-outset=0; border-image-repeat=stretch; border-image-slice=100%; border-image-source=url("a"); border-image-width=1
+background: none | background: none; | background-attachment=initial; background-clip=initial; background-color=initial; background-image=none; background-origin=initial; background-position-x=initial; background-position-y=initial; background-repeat=initial; background-size=initial
+background: red | background: red; | background-attachment=initial; background-clip=initial; background-color=red; background-image=initial; background-origin=initial; background-position-x=initial; background-position-y=initial; background-repeat=initial; background-size=initial
+background: transparent | background: transparent; | background-attachment=initial; background-clip=initial; background-color=transparent; background-image=initial; background-origin=initial; background-position-x=initial; background-position-y=initial; background-repeat=initial; background-size=initial
+background: url(a) center | background: url("a") center center; | background-attachment=initial; background-clip=initial; background-color=initial; background-image=url("a"); background-origin=initial; background-position-x=center; background-position-y=center; background-repeat=initial; background-size=initial
+background: url(a) no-repeat center / cover | background: url("a") center center / cover no-repeat; | background-attachment=initial; background-clip=initial; background-color=initial; background-image=url("a"); background-origin=initial; background-position-x=center; background-position-y=center; background-repeat=no-repeat; background-size=cover
+background: linear-gradient(red, blue) 0 0 | background: linear-gradient(red, blue) 0px 0px; | background-attachment=initial; background-clip=initial; background-color=initial; background-image=linear-gradient(red, blue); background-origin=initial; background-position-x=0px; background-position-y=0px; background-repeat=initial; background-size=initial
+background: repeat-x | background: repeat-x; | background-attachment=initial; background-clip=initial; background-color=initial; background-image=initial; background-origin=initial; background-position-x=initial; background-position-y=initial; background-repeat=repeat-x; background-size=initial
+background: border-box | background: border-box border-box; | background-attachment=initial; background-clip=border-box; background-color=initial; background-image=initial; background-origin=border-box; background-position-x=initial; background-position-y=initial; background-repeat=initial; background-size=initial
+background: padding-box border-box | background: padding-box border-box; | background-attachment=initial; background-clip=border-box; background-color=initial; background-image=initial; background-origin=padding-box; background-position-x=initial; background-position-y=initial; background-repeat=initial; background-size=initial
+background: fixed | background: fixed; | background-attachment=fixed; background-clip=initial; background-color=initial; background-image=initial; background-origin=initial; background-position-x=initial; background-position-y=initial; background-repeat=initial; background-size=initial
+background: left top | background: left top; | background-attachment=initial; background-clip=initial; background-color=initial; background-image=initial; background-origin=initial; background-position-x=left; background-position-y=top; background-repeat=initial; background-size=initial
+background: right 10px bottom 5px | background: right 10px bottom 5px; | background-attachment=initial; background-clip=initial; background-color=initial; background-image=initial; background-origin=initial; background-position-x=right 10px; background-position-y=bottom 5px; background-repeat=initial; background-size=initial
+background: RGB(1,2,3) url(x) 50% | background: url("x") 50% center rgb(1, 2, 3); | background-attachment=initial; background-clip=initial; background-color=rgb(1, 2, 3); background-image=url("x"); background-origin=initial; background-position-x=50%; background-position-y=center; background-repeat=initial; background-size=initial
+background: 0 0 / auto | background: 0px 0px / auto; | background-attachment=initial; background-clip=initial; background-color=initial; background-image=initial; background-origin=initial; background-position-x=0px; background-position-y=0px; background-repeat=initial; background-size=auto
+background: inherit | background: inherit; | background-attachment=inherit; background-clip=inherit; background-color=inherit; background-image=inherit; background-origin=inherit; background-position-x=inherit; background-position-y=inherit; background-repeat=inherit; background-size=inherit
+background-position: center | background-position: center center; | background-position-x=center; background-position-y=center
+background-position: 0 0 | background-position: 0px 0px; | background-position-x=0px; background-position-y=0px
+background-position: right 1px top 2px | background-position: right 1px top 2px; | background-position-x=right 1px; background-position-y=top 2px
+background-position: 1px, 2px 3px | background-position: 1px center, 2px 3px; | background-position-x=1px, 2px; background-position-y=center, 3px
+mask: none | mask: none; | mask-clip=border-box; mask-composite=add; mask-image=none; mask-mode=match-source; mask-origin=border-box; mask-repeat=repeat; mask-size=auto
+mask: url(a) center / contain no-repeat | mask: url("a") center center / contain no-repeat; | mask-clip=border-box; mask-composite=add; mask-image=url("a"); mask-mode=match-source; mask-origin=border-box; mask-repeat=no-repeat; mask-size=contain
+mask: url(a) content-box | mask: url("a") content-box; | mask-clip=content-box; mask-composite=add; mask-image=url("a"); mask-mode=match-source; mask-origin=content-box; mask-repeat=repeat; mask-size=auto
+mask: url(a) exclude luminance | mask: url("a") exclude luminance; | mask-clip=border-box; mask-composite=exclude; mask-image=url("a"); mask-mode=luminance; mask-origin=border-box; mask-repeat=repeat; mask-size=auto
+font: 12px a | font: 12px a; | font-family=a; font-feature-settings=normal; font-kerning=auto; font-optical-sizing=auto; font-size=12px; font-stretch=normal; font-style=normal; font-variation-settings=normal; font-weight=normal; line-height=normal
+font: italic 12px/1.5 a, b | font: italic 12px / 1.5 a, b; | font-family=a, b; font-feature-settings=normal; font-kerning=auto; font-optical-sizing=auto; font-size=12px; font-stretch=normal; font-style=italic; font-variation-settings=normal; font-weight=normal; line-height=1.5
+font: bold 1em serif | font: bold 1em serif; | font-family=serif; font-feature-settings=normal; font-kerning=auto; font-optical-sizing=auto; font-size=1em; font-stretch=normal; font-style=normal; font-variation-settings=normal; font-weight=bold; line-height=normal
+font: condensed 12px a | font: condensed 12px a; | font-family=a; font-feature-settings=normal; font-kerning=auto; font-optical-sizing=auto; font-size=12px; font-stretch=condensed; font-style=normal; font-variation-settings=normal; font-weight=normal; line-height=normal
+font: menu | font: menu; | font-family=; font-feature-settings=; font-kerning=; font-optical-sizing=; font-size=; font-stretch=; font-style=; font-variation-settings=; font-weight=; line-height=
+font-synthesis: none | font-synthesis: none; | font-synthesis-small-caps=none; font-synthesis-style=none; font-synthesis-weight=none
+font-synthesis: weight style | font-synthesis: weight style; | font-synthesis-small-caps=none; font-synthesis-style=auto; font-synthesis-weight=auto
+list-style: none | list-style: none; | list-style-image=initial; list-style-position=initial; list-style-type=none
+list-style: square | list-style: square; | list-style-image=initial; list-style-position=initial; list-style-type=square
+list-style: inside | list-style: inside; | list-style-image=initial; list-style-position=inside; list-style-type=initial
+list-style: none inside | list-style: inside none; | list-style-image=initial; list-style-position=inside; list-style-type=none
+list-style: url(a) square outside | list-style: outside url("a") square; | list-style-image=url("a"); list-style-position=outside; list-style-type=square
+list-style: none none | list-style: none none; | list-style-image=none; list-style-position=initial; list-style-type=none
+list-style: "x" | list-style: "x"; | list-style-image=initial; list-style-position=initial; list-style-type="x"
+outline: 0 | outline: 0px; | outline-color=initial; outline-style=initial; outline-width=0px
+outline: solid | outline: solid; | outline-color=initial; outline-style=solid; outline-width=initial
+outline: red | outline: red; | outline-color=red; outline-style=initial; outline-width=initial
+outline: 1px solid red | outline: red solid 1px; | outline-color=red; outline-style=solid; outline-width=1px
+columns: auto | columns: auto; | column-count=auto; column-width=auto
+columns: 2 | columns: 2; | column-count=2; column-width=auto
+columns: 10px | columns: 10px; | column-count=auto; column-width=10px
+columns: auto 2 | columns: 2; | column-count=2; column-width=auto
+columns: 2 auto | columns: 2; | column-count=2; column-width=auto
+column-rule: 1px solid red | column-rule: 1px solid red; | column-rule-color=red; column-rule-style=solid; column-rule-width=1px
+text-decoration: none | text-decoration: none; | text-decoration-color=initial; text-decoration-line=none; text-decoration-style=initial; text-decoration-thickness=initial
+text-decoration: underline overline | text-decoration: underline overline; | text-decoration-color=initial; text-decoration-line=underline overline; text-decoration-style=initial; text-decoration-thickness=initial
+text-decoration: underline 2px | text-decoration: underline 2px; | text-decoration-color=initial; text-decoration-line=underline; text-decoration-style=initial; text-decoration-thickness=2px
+text-decoration: line-through dotted from-font | text-decoration: line-through from-font dotted; | text-decoration-color=initial; text-decoration-line=line-through; text-decoration-style=dotted; text-decoration-thickness=from-font
+text-decoration: underline red wavy | text-decoration: underline wavy red; | text-decoration-color=red; text-decoration-line=underline; text-decoration-style=wavy; text-decoration-thickness=initial
+text-wrap: nowrap | text-wrap: nowrap; | text-wrap-mode=nowrap; text-wrap-style=initial
+text-wrap: balance | text-wrap: balance; | text-wrap-mode=initial; text-wrap-style=balance
+text-wrap: nowrap pretty | text-wrap: nowrap pretty; | text-wrap-mode=nowrap; text-wrap-style=pretty
+white-space: normal | white-space: normal; | text-wrap-mode=wrap; white-space-collapse=collapse
+white-space: pre | white-space: pre; | text-wrap-mode=nowrap; white-space-collapse=preserve
+white-space: pre-wrap | white-space: pre-wrap; | text-wrap-mode=wrap; white-space-collapse=preserve
+white-space: nowrap | white-space: nowrap; | text-wrap-mode=nowrap; white-space-collapse=collapse
+white-space: preserve nowrap | white-space: pre; | text-wrap-mode=nowrap; white-space-collapse=preserve
+flex: none | flex: 0 0 auto; | flex-basis=auto; flex-grow=0; flex-shrink=0
+flex: auto | flex: 1 1 auto; | flex-basis=auto; flex-grow=1; flex-shrink=1
+flex: 1 | flex: 1 1 0%; | flex-basis=0%; flex-grow=1; flex-shrink=1
+flex: 1 1 | flex: 1 1 0%; | flex-basis=0%; flex-grow=1; flex-shrink=1
+flex: 1 2 3px | flex: 1 2 3px; | flex-basis=3px; flex-grow=1; flex-shrink=2
+flex: 3px | flex: 1 1 3px; | flex-basis=3px; flex-grow=1; flex-shrink=1
+flex: 2 content | flex: 2 1 content; | flex-basis=content; flex-grow=2; flex-shrink=1
+flex: initial | flex: initial; | flex-basis=initial; flex-grow=initial; flex-shrink=initial
+flex-flow: row | flex-flow: row; | flex-direction=row; flex-wrap=nowrap
+flex-flow: wrap | flex-flow: wrap; | flex-direction=row; flex-wrap=wrap
+flex-flow: column wrap | flex-flow: column wrap; | flex-direction=column; flex-wrap=wrap
+flex-flow: row nowrap | flex-flow: row; | flex-direction=row; flex-wrap=nowrap
+gap: 1px 1px | gap: 1px; | column-gap=1px; row-gap=1px
+gap: normal 1px | gap: normal 1px; | column-gap=1px; row-gap=normal
+overflow: auto | overflow: auto; | overflow-x=auto; overflow-y=auto
+overflow: hidden auto | overflow: hidden auto; | overflow-x=hidden; overflow-y=auto
+overscroll-behavior: contain auto | overscroll-behavior: contain auto; | overscroll-behavior-x=contain; overscroll-behavior-y=auto
+place-content: normal | place-content: normal; | align-content=normal; justify-content=normal
+place-content: center start | place-content: center start; | align-content=center; justify-content=start
+place-items: center legacy | place-items: center legacy; | align-items=center; justify-items=legacy
+place-items: start end | place-items: start end; | align-items=start; justify-items=end
+place-self: center end | place-self: center end; | align-self=center; justify-self=end
+grid-row: 1 | grid-row: 1; | grid-row-end=auto; grid-row-start=1
+grid-row: span 2 | grid-row: span 2; | grid-row-end=auto; grid-row-start=span 2
+grid-row: a | grid-row: a; | grid-row-end=a; grid-row-start=a
+grid-row: 1 / auto | grid-row: 1; | grid-row-end=auto; grid-row-start=1
+grid-row: a / a | grid-row: a; | grid-row-end=a; grid-row-start=a
+grid-row: a / b | grid-row: a / b; | grid-row-end=b; grid-row-start=a
+grid-area: a | grid-area: a; | grid-column-end=a; grid-column-start=a; grid-row-end=a; grid-row-start=a
+grid-area: 1 / 2 | grid-area: 1 / 2; | grid-column-end=auto; grid-column-start=2; grid-row-end=auto; grid-row-start=1
+grid-area: 1 / 2 / 3 | grid-area: 1 / 2 / 3; | grid-column-end=auto; grid-column-start=2; grid-row-end=3; grid-row-start=1
+grid-area: a / b / a / b | grid-area: a / b; | grid-column-end=b; grid-column-start=b; grid-row-end=a; grid-row-start=a
+grid-area: 1 / auto / auto / auto | grid-area: 1; | grid-column-end=auto; grid-column-start=auto; grid-row-end=auto; grid-row-start=1
+grid-template: none | grid-template: none; | grid-template-areas=none; grid-template-columns=none; grid-template-rows=none
+grid-template: "a b" "c d" | grid-template: "a b" "c d"; | grid-template-areas="a b" "c d"; grid-template-columns=none; grid-template-rows=auto auto
+grid-template: "a b" 10px "c d" 20px / 1fr 2fr | grid-template: "a b" 10px "c d" 20px / 1fr 2fr; | grid-template-areas="a b" "c d"; grid-template-columns=1fr 2fr; grid-template-rows=10px 20px
+grid-template: [x] "a" 10px [y] | grid-template: [x] "a" 10px [y]; | grid-template-areas="a"; grid-template-columns=none; grid-template-rows=[x] 10px [y]
+grid-template: 1fr / repeat(2, 1fr) | grid-template: 1fr / repeat(2, 1fr); | grid-template-areas=none; grid-template-columns=repeat(2, 1fr); grid-template-rows=1fr
+grid: none | grid: none; | grid-auto-columns=auto; grid-auto-flow=row; grid-auto-rows=auto; grid-template-areas=none; grid-template-columns=none; grid-template-rows=none
+grid: auto-flow dense 10px / 1fr | grid: auto-flow dense 10px / 1fr; | grid-auto-columns=auto; grid-auto-flow=dense; grid-auto-rows=10px; grid-template-areas=none; grid-template-columns=1fr; grid-template-rows=none
+grid: 1fr / auto-flow | grid: 1fr / auto-flow; | grid-auto-columns=auto; grid-auto-flow=column; grid-auto-rows=auto; grid-template-areas=none; grid-template-columns=none; grid-template-rows=1fr
+grid: "a" 1fr / 1fr | grid: "a" 1fr / 1fr; | grid-auto-columns=auto; grid-auto-flow=row; grid-auto-rows=auto; grid-template-areas="a"; grid-template-columns=1fr; grid-template-rows=1fr
+grid: 10px / 20px | grid: 10px / 20px; | grid-auto-columns=auto; grid-auto-flow=row; grid-auto-rows=auto; grid-template-areas=none; grid-template-columns=20px; grid-template-rows=10px
+animation: a 1s | animation: 1s ease 0s 1 normal none running a; | animation-delay=0s; animation-direction=normal; animation-duration=1s; animation-fill-mode=none; animation-iteration-count=1; animation-name=a; animation-play-state=running; animation-range-end=normal; animation-range-start=normal; animation-timeline=auto; animation-timing-function=ease
+animation: none | animation: auto ease 0s 1 normal none running none; | animation-delay=0s; animation-direction=normal; animation-duration=auto; animation-fill-mode=none; animation-iteration-count=1; animation-name=none; animation-play-state=running; animation-range-end=normal; animation-range-start=normal; animation-timeline=auto; animation-timing-function=ease
+animation: ease | animation: auto ease 0s 1 normal none running none; | animation-delay=0s; animation-direction=normal; animation-duration=auto; animation-fill-mode=none; animation-iteration-count=1; animation-name=none; animation-play-state=running; animation-range-end=normal; animation-range-start=normal; animation-timeline=auto; animation-timing-function=ease
+animation: a 1s, b 2s ease-in | animation: 1s ease 0s 1 normal none running a, 2s ease-in 0s 1 normal none running b; | animation-delay=0s, 0s; animation-direction=normal, normal; animation-duration=1s, 2s; animation-fill-mode=none, none; animation-iteration-count=1, 1; animation-name=a, b; animation-play-state=running, running; animation-range-end=normal; animation-range-start=normal; animation-timeline=auto; animation-timing-function=ease, ease-in
+animation: x infinite | animation: auto ease 0s infinite normal none running x; | animation-delay=0s; animation-direction=normal; animation-duration=auto; animation-fill-mode=none; animation-iteration-count=infinite; animation-name=x; animation-play-state=running; animation-range-end=normal; animation-range-start=normal; animation-timeline=auto; animation-timing-function=ease
+animation: paused 1s linear a | animation: 1s linear 0s 1 normal none paused a; | animation-delay=0s; animation-direction=normal; animation-duration=1s; animation-fill-mode=none; animation-iteration-count=1; animation-name=a; animation-play-state=paused; animation-range-end=normal; animation-range-start=normal; animation-timeline=auto; animation-timing-function=linear
+animation: a 1s steps(2, end) 0s | animation: 1s steps(2) 0s 1 normal none running a; | animation-delay=0s; animation-direction=normal; animation-duration=1s; animation-fill-mode=none; animation-iteration-count=1; animation-name=a; animation-play-state=running; animation-range-end=normal; animation-range-start=normal; animation-timeline=auto; animation-timing-function=steps(2)
+animation-range: cover | animation-range: cover; | animation-range-end=cover; animation-range-start=cover
+animation-range: entry 10% exit 20% | animation-range: entry 10% exit 20%; | animation-range-end=exit 20%; animation-range-start=entry 10%
+animation-range: cover 0% cover 100% | animation-range: cover; | animation-range-end=cover; animation-range-start=cover
+transition: none | transition: none; | transition-delay=0s; transition-duration=0s; transition-property=none; transition-timing-function=ease
+transition: all | transition: all; | transition-delay=0s; transition-duration=0s; transition-property=all; transition-timing-function=ease
+transition: 1s | transition: 1s; | transition-delay=0s; transition-duration=1s; transition-property=all; transition-timing-function=ease
+transition: width 1s, height 2s linear | transition: width 1s, height 2s linear; | transition-delay=0s, 0s; transition-duration=1s, 2s; transition-property=width, height; transition-timing-function=ease, linear
+transition: all 1s ease-in 0s | transition: 1s ease-in; | transition-delay=0s; transition-duration=1s; transition-property=all; transition-timing-function=ease-in
+transition: opacity .2s | transition: opacity 0.2s; | transition-delay=0s; transition-duration=0.2s; transition-property=opacity; transition-timing-function=ease
+transition: --x 1s | transition: --x 1s; | transition-delay=0s; transition-duration=1s; transition-property=--x; transition-timing-function=ease
+container: a | container: a; | container-name=a; container-type=normal
+container: a / normal | container: a; | container-name=a; container-type=normal
+container: a / inline-size | container: a / inline-size; | container-name=a; container-type=inline-size
+contain-intrinsic-size: auto 1px | contain-intrinsic-size: auto 1px; | contain-intrinsic-height=auto 1px; contain-intrinsic-width=auto 1px
+contain-intrinsic-size: auto 1px auto 2px | contain-intrinsic-size: auto 1px auto 2px; | contain-intrinsic-height=auto 2px; contain-intrinsic-width=auto 1px
+text-box: normal | text-box: normal; | text-box-edge=auto; text-box-trim=none
+text-box: trim-both cap alphabetic | text-box: cap alphabetic; | text-box-edge=cap alphabetic; text-box-trim=trim-both
+-webkit-text-stroke: 1px red | -webkit-text-stroke: 1px red; | -webkit-text-stroke-color=red; -webkit-text-stroke-width=1px
+-webkit-text-stroke: 0 | -webkit-text-stroke: 0px; | -webkit-text-stroke-color=initial; -webkit-text-stroke-width=0px
+marker: none | marker: none; | marker-end=none; marker-mid=none; marker-start=none
+scroll-timeline: --a | scroll-timeline: --a; | scroll-timeline-axis=block; scroll-timeline-name=--a
+scroll-timeline: --a block, --b x | scroll-timeline: --a, --b x; | scroll-timeline-axis=block, x; scroll-timeline-name=--a, --b
+view-timeline: --a 1px | view-timeline: --a 1px; | view-timeline-axis=block; view-timeline-inset=1px; view-timeline-name=--a
+position-try: most-width flip-block | position-try: most-width flip-block; | position-try-fallbacks=flip-block; position-try-order=most-width
+page-break-after: always | break-after: page; | break-after=page
+margin:1px > margin-top:2px | margin: 2px 1px 1px;
+margin:1px > -margin-top | margin-right: 1px; margin-bottom: 1px; margin-left: 1px;
+margin:1px > -margin | 
+margin-top:1px;color:red > margin:2px | margin: 2px; color: red;
+color:red;margin:1px;width:2px > margin:3px, margin-left:4px | color: red; margin: 3px; width: 2px; | color: red; margin: 3px 3px 3px 4px; width: 2px;
+margin-top:1px > margin-right:1px, margin-bottom:1px, margin-left:1px, margin-left:2px | margin-top: 1px; margin-right: 1px; | margin-top: 1px; margin-right: 1px; margin-bottom: 1px; | margin: 1px; | margin: 1px 1px 1px 2px;
+left:1px;top:2px > right:3px, bottom:4px, left:5px | left: 1px; top: 2px; right: 3px; | inset: 2px 3px 4px 1px; | inset: 2px 3px 4px 5px;
+top:1px;left:1px;right:1px;bottom:1px > width:1px | inset: 1px; width: 1px;
+border:1px solid red > border-top:0 | border-width: 0px 1px 1px; border-top-style: initial; border-right-style: solid; border-bottom-style: solid; border-left-style: solid; border-top-color: initial; border-right-color: red; border-bottom-color: red; border-left-color: red; border-image: initial;
+border:1px solid red > border-color:blue, border-width:2px, -border-top-width | border: 1px solid blue; | border: 2px solid blue; | border-right: 2px solid blue; border-bottom: 2px solid blue; border-left: 2px solid blue; border-top-style: solid; border-top-color: blue; border-image: initial;
+border-top:1px solid red > border-width:2px | border-width: 2px; border-top-style: solid; border-top-color: red;
+border:1px solid red > -border | 
+border:1px solid red > border-image-source:none | border: 1px solid red;
+border:1px solid red > border-radius:2px | border: 1px solid red; border-radius: 2px;
+background:red > background-image:url(a), background-position:1px 2px, -background-color | background: url("a") red; | background: url("a") 1px 2px red; | background-image: url("a"); background-position: 1px 2px; background-size: initial; background-repeat: initial; background-attachment: initial; background-origin: initial; background-clip: initial;
+background:url(a) > background-color:blue | background: url("a") blue;
+background-color:red > background-image:none | background-color: red; background-image: none;
+background:red > background:none | background: none;
+margin:var(--a) > margin:1px | margin: 1px;
+margin:var(--a) 1px > padding:var(--b) | margin: var(--a) 1px; padding: var(--b);
+margin:1px !important > margin-top:2px | margin-top: 2px; margin-right: 1px !important; margin-bottom: 1px !important; margin-left: 1px !important;
+margin:1px > margin-top:2px:important | margin-top: 2px !important; margin-right: 1px; margin-bottom: 1px; margin-left: 1px;
+margin:1px > margin:2px:important | margin: 2px !important;
+margin-top:1px;margin-block-start:2px > margin-top:3px | margin-block-start: 2px; margin-top: 3px;
+margin-block-start:2px;margin-top:1px > margin-block-start:3px | margin-top: 1px; margin-block-start: 3px;
+margin-block-start:2px;margin:1px > margin-block-start:3px | margin: 1px; margin-block-start: 3px;
+margin:1px;margin-inline:2px > margin:3px | margin-inline: 2px; margin: 3px;
+font-size:12px;font-family:a > line-height:1 | font-size: 12px; font-family: a; line-height: 1;
+overflow:hidden > overflow-x:auto | overflow: auto hidden;
+flex:1 > flex-grow:2, flex-basis:auto, -flex-shrink | flex: 2 1 0%; | flex: 2 1 auto; | flex-grow: 2; flex-basis: auto;
+flex-grow:1;flex-shrink:1 > flex-basis:0% | flex: 1 1 0%;
+transition:width 1s > transition-duration:2s | transition: width 2s;
+transition-property:a,b > transition-duration:1s | transition-property: a, b; transition-duration: 1s;
+animation:a 1s > animation-name:b, animation-play-state:paused | animation: 1s ease 0s 1 normal none running b; | animation: 1s ease 0s 1 normal none paused b;
+color:red;;foo:bar;width:1px > height:2px | color: red; width: 1px; height: 2px;
+COLOR:Red;WIDTH:1PX > height:1px | color: red; width: 1px; height: 1px;
+/*x*/color:red > width:1px | color: red; width: 1px;
+color:red;color:blue > width:1px | color: blue; width: 1px;
+foo:bar > -foo | foo:bar
+color:red > color:zzz | color:red
+color:#f00 > color:#f00 | color:#f00
+margin: 1px > margin:1px | margin: 1px
+inset:1px > top:2px, -left | inset: 2px 1px 1px; | top: 2px; right: 1px; bottom: 1px;
+gap:1px 2px > row-gap:2px | gap: 2px;
+grid-area:1 / 2 / 3 / 4 > grid-row-start:5 | grid-area: 5 / 2 / 3 / 4;
+grid-row:1 / 2 > grid-column:3 / 4 | grid-area: 1 / 3 / 2 / 4;
+grid-template-rows:1px;grid-template-columns:2px > grid-template-areas:none | grid-template: 1px / 2px;
+list-style:none > list-style-type:disc | list-style: disc;
+text-decoration:underline > text-decoration-color:red | text-decoration: underline red;
+outline:1px solid > outline-width:2px | outline: solid 2px;
+white-space:nowrap > text-wrap-mode:wrap | white-space: normal;
+text-wrap:balance > white-space:pre | text-wrap: nowrap balance; white-space-collapse: preserve;
+padding-block:1px;padding-inline:1px > padding-left:2px | padding-block: 1px; padding-inline: 1px; padding-left: 2px;
+--a:1;color:red > --b: 2  | --a: 1; color: red; --b: 2;
+margin:inherit > margin-top:1px | margin-top: 1px; margin-right: inherit; margin-bottom: inherit; margin-left: inherit;
+margin-top:inherit;margin-right:inherit;margin-bottom:inherit > margin-left:initial | margin-top: inherit; margin-right: inherit; margin-bottom: inherit; margin-left: initial;
+word-wrap:normal > overflow-wrap:anywhere | overflow-wrap: anywhere;
+1px 2px | 1px | bold | bold 12px a | red | initial | red | true | true
+ | true | 1px | 4
+4px 3px 3px | 4 |  | padding: 4px 3px 3px;
+1px | important | important

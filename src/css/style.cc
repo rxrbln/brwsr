@@ -127,6 +127,7 @@ LengthUse length_use(PropId id) {
     case P::BorderRadius: case P::BorderTopLeftRadius: case P::BorderTopRightRadius: case P::BorderBottomLeftRadius: case P::BorderBottomRightRadius:
     case P::Outline: case P::OutlineWidth: case P::OutlineOffset: case P::TransformOrigin: case P::ObjectPosition:
     case P::BackgroundSize: case P::BackgroundPositionX: case P::BackgroundPositionY: case P::TextDecorationThickness: case P::TextUnderlineOffset:
+    case P::WebkitTextStroke: case P::WebkitTextStrokeWidth:
     case P::Gap: case P::RowGap: case P::ColumnGap: case P::ColumnWidth: case P::ColumnRule: case P::ColumnRuleWidth:
     case P::ScrollPadding: case P::ScrollPaddingTop: case P::ScrollPaddingRight: case P::ScrollPaddingBottom: case P::ScrollPaddingLeft: case P::ScrollPaddingBlock: case P::ScrollPaddingInline:
     case P::ScrollMargin: case P::ScrollMarginTop: case P::ScrollMarginRight: case P::ScrollMarginBottom: case P::ScrollMarginLeft: case P::ScrollMarginBlock: case P::ScrollMarginInline:

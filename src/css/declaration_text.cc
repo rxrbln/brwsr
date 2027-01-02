@@ -5,6 +5,7 @@
 #include "core/str.h"
 #include "css/css.h"
 #include "css/declaration_text.h"
+#include "css/shorthands.h"
 #include "css/style.h"
 
 #include <algorithm>
@@ -75,73 +76,183 @@ void append_string(std::string& out, std::string_view s, bool escapes) {
     out += '"';
 }
 
-constexpr std::string_view kSides[] = {"-top", "-right", "-bottom", "-left"};
+// A longhand in a block. With var() its value is not known yet, `value` is that of the whole shorthand `from` then
+struct Item {
+    std::string property, value;
+    bool important = false;
+    const Shorthand* from = nullptr;
+    bool operator==(const Item&) const = default;
+};
 
-// The shorthand with one value for each side that a property belongs to, and the number of the side
-bool side_of(std::string_view prop, std::string& shorthand, size_t& side) {
-    for (size_t i = 0; i < 4; ++i) {
-        if (prop == kSides[i].substr(1)) {
-            shorthand = "inset";
-        } else if (prop.starts_with("border") && prop.substr(6).starts_with(kSides[i])) {
-            const std::string_view what = prop.substr(6 + kSides[i].size());
-            if (what != "-width" && what != "-style" && what != "-color") return false;
-            shorthand = "border" + std::string(what);
-        } else if (prop.ends_with(kSides[i])) {
-            shorthand = prop.substr(0, prop.size() - kSides[i].size());
-            if (shorthand != "margin" && shorthand != "padding" && shorthand != "scroll-margin" && shorthand != "scroll-padding") return false;
-        } else {
-            continue;
+bool has(const Shorthand& s, std::string_view longhand) { return std::find(s.longhands.begin(), s.longhands.end(), longhand) != s.longhands.end(); }
+
+// What the properties of one side have in common, as margin of margin-top and margin-block-start, whose order counts
+std::string side_group(std::string_view prop, bool& logical) {
+    if (prop.starts_with("--")) return {};
+    logical = false;
+    bool physical = false;
+    std::string out;
+    for (size_t i = 0; i < prop.size();) {
+        const size_t end = std::min(prop.find('-', i), prop.size());
+        const std::string_view part = prop.substr(i, end - i);
+        i = end + 1;
+        if (part == "top" || part == "right" || part == "bottom" || part == "left") physical = true;
+        else if (part == "block" || part == "inline" || part == "start" || part == "end") logical = true;
+        else (out += part) += '-';
+    }
+    if (physical || logical) return out.empty() ? "inset-" : out;
+    for (std::string_view size : {"width-", "height-"})
+        if (out == size || out == "min-" + std::string(size) || out == "max-" + std::string(size)) return out.substr(0, out.size() - size.size()) + "size-";
+    return {};
+}
+
+// Declarations that a shorthand resets without being able to name them
+bool resets_too(std::string_view prop, std::string_view other) {
+    if (prop == "all") return !other.starts_with("--") && other != "direction" && other != "unicode-bidi" && other != "all";
+    return (prop == "font" || prop == "font-variant") && (other == "font-variant-ligatures" || other == "font-variant-numeric");
+}
+
+std::vector<Item> expand(std::string_view prop, std::string_view value, bool important, StyleText kind) {
+    const Shorthand* s = find_shorthand(prop);
+    if (!s) return {{std::string(prop), kind == StyleText::Plain ? std::string(value) : css_value_text(prop, value), important}};
+    std::vector<Item> out;
+    std::string text = kind == StyleText::Plain ? std::string(value) : css_value_text(prop, value);
+    std::vector<std::string> values;
+    if (contains_var(value) || !expand_shorthand(*s, text, values)) { // as a font of the system
+        for (std::string_view one : s->longhands) out.push_back({std::string(one), text, important, s});
+        return out;
+    }
+    for (size_t i = 0; i < values.size(); ++i) out.push_back({std::string(s->longhands[i]), std::move(values[i]), important});
+    return out;
+}
+
+void drop_reset(std::vector<Item>& items, std::string_view prop, bool important) {
+    if (prop != "all" && prop != "font" && prop != "font-variant") return;
+    std::erase_if(items, [&](const Item& item) { return (!item.important || important) && resets_too(prop, item.property); });
+}
+
+bool is_valid(const Declaration& d, StyleText kind) { return kind == StyleText::Plain || is_valid_declaration(d.property, d.value, kind == StyleText::Quirks); }
+
+// The valid declarations whose property `counts`, each longhand once
+template <class F> std::vector<Item> read_block(std::string_view style, StyleText kind, F&& counts) {
+    std::vector<Item> items;
+    for (const Declaration& d : parse_inline_style(style)) {
+        if (!counts(d.property) || !is_valid(d, kind)) continue;
+        std::vector<Item> added = expand(d.property, d.value, d.important, kind);
+        drop_reset(items, d.property, d.important);
+        for (Item& item : added) {
+            const auto old = std::find_if(items.begin(), items.end(), [&](const Item& o) { return o.property == item.property; });
+            if (old != items.end()) {
+                if (old->important && !item.important) continue;
+                items.erase(old);
+            }
+            items.push_back(std::move(item));
         }
-        side = i;
-        return true;
+    }
+    return items;
+}
+std::vector<Item> read_block(std::string_view style, StyleText kind) { return read_block(style, kind, [](std::string_view) { return true; }); }
+
+// The value that these longhands give a shorthand, empty if they do not
+std::string value_of(const Shorthand& s, const std::vector<const Item*>& items) {
+    const Item& first = *items.front();
+    std::vector<std::string_view> values;
+    for (const Item* item : items) {
+        if (item->important != first.important || item->from != first.from || (first.from && item->value != first.value)) return {};
+        values.push_back(item->value);
+    }
+    if (first.from) return first.from == &s ? first.value : std::string();
+    std::string text = shorthand_text(s, values);
+    return is_valid_declaration(s.name, text, false) ? text : std::string();
+}
+
+// Those of the longhands of `s`, empty if one is missing
+std::vector<const Item*> longhands_in(const std::vector<Item>& items, const Shorthand& s) {
+    std::vector<const Item*> out;
+    for (std::string_view longhand : s.longhands) {
+        const auto it = std::find_if(items.begin(), items.end(), [&](const Item& item) { return item.property == longhand; });
+        if (it == items.end()) return {};
+        out.push_back(&*it);
+    }
+    return out;
+}
+
+// Whether declarations between the longhands set the same sides in the other way, so that their order has to stay
+bool is_mixed(const Shorthand& s, const std::vector<const Item*>& of) {
+    const auto [first, last] = std::minmax_element(of.begin(), of.end());
+    for (const Item* item = *first; item < *last; ++item) {
+        bool logical = false, other = false;
+        if (has(s, item->property)) continue;
+        const std::string group = side_group(item->property, logical);
+        if (!group.empty() && std::any_of(of.begin(), of.end(), [&](const Item* one) { return side_group(one->property, other) == group && other != logical; })) return true;
     }
     return false;
 }
 
-std::string side_name(std::string_view shorthand, size_t side) {
-    const std::string s(kSides[side]);
-    if (shorthand == "inset") return s.substr(1);
-    return shorthand.starts_with("border-") ? "border" + s + std::string(shorthand.substr(6)) : std::string(shorthand) + s;
-}
-
-// The value for one side of a shorthand, empty with var()
-std::string side_value(std::string_view value, size_t side) {
-    if (contains_var(value)) return {};
-    std::vector<std::string_view> parts;
-    for (size_t i = 0; i < value.size();) {
-        size_t end = i;
-        while (end < value.size() && value[end] != ' ') end = value[end] == '(' ? skip_block(value, end) : end + 1;
-        if (end > i) parts.push_back(value.substr(i, end - i));
-        i = end + 1;
+// CSSOM 6.7.2: serialize a CSS declaration block
+std::string block_text(const std::vector<Item>& items) {
+    std::string out;
+    std::vector<bool> done(items.size());
+    const auto add = [&](std::string_view prop, std::string_view value, bool important) {
+        if (!out.empty()) out += ' ';
+        ((out += prop) += ": ") += value;
+        out += important ? " !important;" : ";";
+    };
+    const auto add_unknown = [&](const Shorthand& from, size_t i) {
+        add(from.name, items[i].value, items[i].important);
+        for (size_t k = i; k < items.size(); ++k) if (items[k].from == &from && items[k].value == items[i].value) done[k] = true;
+    };
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (done[i]) continue;
+        if (items[i].from) { add_unknown(*items[i].from, i); continue; }
+        // A shorthand with var() comes before what replaces a part of it
+        for (size_t k = i + 1; k < items.size(); ++k) if (!done[k] && items[k].from && has(*items[k].from, items[i].property)) add_unknown(*items[k].from, k);
+        for (const Shorthand* s : shorthands_of(items[i].property)) {
+            const std::vector<const Item*> of = longhands_in(items, *s);
+            if (of.empty() || std::any_of(of.begin(), of.end(), [&](const Item* one) { return done[static_cast<size_t>(one - items.data())]; }) || is_mixed(*s, of)) continue;
+            const std::string value = value_of(*s, of);
+            if (value.empty()) continue;
+            add(s->name, value, items[i].important);
+            for (const Item* one : of) done[static_cast<size_t>(one - items.data())] = true;
+            break;
+        }
+        if (!done[i]) add(items[i].property, items[i].value, items[i].important);
     }
-    if (parts.empty() || parts.size() > 4) return {};
-    static constexpr size_t kFrom[4][4] = {{0, 0, 0, 0}, {0, 1, 0, 1}, {0, 1, 2, 1}, {0, 1, 2, 3}};
-    return std::string(parts[kFrom[parts.size() - 1][side]]);
+    return out;
 }
 
-// Whether a declaration of `shorthand` sets `prop`
-bool resets(std::string_view shorthand, std::string_view prop) {
-    std::string of;
-    size_t side;
-    if (side_of(prop, of, side) && of == shorthand) return true;
-    const auto one_of = [&](std::initializer_list<std::string_view> names) { return std::find(names.begin(), names.end(), prop) != names.end(); };
-    if (shorthand == "inset") return prop.starts_with("inset-");
-    if (shorthand == "gap") return one_of({"row-gap", "column-gap"});
-    if (shorthand == "text-box") return one_of({"text-box-trim", "text-box-edge"});
-    if (shorthand == "overflow") return one_of({"overflow-x", "overflow-y"});
-    if (shorthand == "flex") return one_of({"flex-grow", "flex-shrink", "flex-basis"});
-    if (shorthand == "flex-flow") return one_of({"flex-direction", "flex-wrap"});
-    if (shorthand == "columns") return one_of({"column-width", "column-count"});
-    if (shorthand == "place-content") return one_of({"align-content", "justify-content"});
-    if (shorthand == "place-items") return one_of({"align-items", "justify-items"});
-    if (shorthand == "place-self") return one_of({"align-self", "justify-self"});
-    if (shorthand == "font" && prop == "line-height") return true;
-    if (!prop.starts_with(shorthand) || prop.size() <= shorthand.size() || prop[shorthand.size()] != '-') return false;
-    if (shorthand.starts_with("border")) return prop.find("radius") == std::string_view::npos && prop != "border-collapse" && prop != "border-spacing";
-    if (shorthand == "outline") return prop != "outline-offset";
-    if (shorthand == "container") return prop != "container";
-    return shorthand == "margin" || shorthand == "padding" || shorthand == "background" || shorthand == "font" || shorthand == "list-style" || shorthand == "animation" ||
-           shorthand == "transition" || shorthand == "text-decoration" || shorthand == "column-rule" || shorthand == "scroll-margin" || shorthand == "scroll-padding";
+// What a value says twice or by default is left out of its text, or added where the standard has it
+std::string shortest_text(PropId id, std::string_view prop, std::string text) {
+    const size_t space = text.find(' ');
+    const std::string_view first = std::string_view(text).substr(0, space), rest = space == std::string::npos ? std::string_view() : std::string_view(text).substr(space + 1);
+    if (id == PropId::BorderSpacing) return first == rest ? std::string(first) : text;
+    if (id == PropId::AspectRatio) {
+        if (const size_t at = text.starts_with("auto ") ? 5 : 0; text != "auto" && is_ascii_digit(text[at]) && text.find('/') == std::string::npos) text.insert(std::min(text.find(' ', at), text.size()), " / 1");
+        return text;
+    }
+    if (prop == "mask-position" || id == PropId::ObjectPosition) {
+        const Shorthand& position = *find_shorthand("background-position");
+        std::vector<std::string> xy;
+        return expand_shorthand(position, text, xy) ? shorthand_text(position, {xy[0], xy[1]}) : text;
+    }
+    if (prop == "mask-repeat" || id == PropId::BackgroundRepeat) {
+        std::string out;
+        for (size_t at = 0; at <= text.size();) {
+            const size_t end = std::min(text.find(", ", at), text.size());
+            std::string_view one = std::string_view(text).substr(at, end - at);
+            if (one == "repeat no-repeat") one = "repeat-x";
+            else if (one == "no-repeat repeat") one = "repeat-y";
+            else if (const size_t half = one.find(' '); half != std::string_view::npos && one.substr(0, half) == one.substr(half + 1)) one = one.substr(0, half);
+            if (at) out += ", ";
+            out += one;
+            at = end + 2;
+        }
+        return out;
+    }
+    if (text.find("steps(") != std::string::npos)
+        for (std::string_view word : {", end)", ", jump-end)"})
+            for (size_t at = text.find(word); at != std::string::npos; at = text.find(word, at)) text.replace(at, word.size(), ")");
+    return text;
 }
 
 } // namespace
@@ -233,129 +344,99 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
         }
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
-    return out;
+    return shortest_text(id, prop, std::move(out));
 }
 
 bool is_valid_declaration(std::string_view prop, std::string_view val, bool quirks) {
     if (prop.starts_with("--")) return true;
     const PropId id = lookup_prop_id(prop);
     if (id == PropId::Unknown) return false;
-    if ((id == PropId::SvgStyle && prop != "marker" && !is_svg_property(prop)) || (quirks && has_length_quirk(id) && lacks_unit(prop, val))) return true;
+    if (quirks && has_length_quirk(id) && lacks_unit(prop, val)) return true;
     return supports_declaration(prop, ascii_lower(val));
 }
 
-std::vector<Declaration> style_declarations(std::string_view style, bool quirks) {
+std::vector<Declaration> style_declarations(std::string_view style, StyleText kind) {
     std::vector<Declaration> out;
+    for (Item& item : read_block(style, kind)) {
+        const PropId id = lookup_prop_id(item.property);
+        out.push_back({std::move(item.property), item.from ? std::string() : std::move(item.value), item.important, id});
+    }
+    return out;
+}
+
+std::string style_text(std::string_view style, StyleText kind) { return block_text(read_block(style, kind)); }
+
+std::string declared_value(std::string_view style, std::string_view prop, StyleText kind, bool* important) {
+    if (important) *important = false;
+    if (const Shorthand* s = find_shorthand(prop)) {
+        const std::vector<Item> items = read_block(style, kind, [&](std::string_view name) {
+            if (name == prop || has(*s, name)) return true;
+            const Shorthand* other = find_shorthand(name);
+            return other && std::any_of(s->longhands.begin(), s->longhands.end(), [&](std::string_view one) { return has(*other, one); });
+        });
+        const std::vector<const Item*> of = longhands_in(items, *s);
+        if (of.empty()) return {};
+        if (important) *important = std::all_of(of.begin(), of.end(), [](const Item* one) { return one->important; });
+        return value_of(*s, of);
+    }
+    const auto& shorthands = shorthands_of(prop);
+    Declaration found;
     for (Declaration& d : parse_inline_style(style)) {
-        if (!is_valid_declaration(d.property, d.value, quirks)) continue;
-        const auto old = std::find_if(out.begin(), out.end(), [&](const Declaration& o) { return o.property == d.property; });
-        if (old != out.end()) {
-            if (old->important && !d.important) continue;
-            out.erase(old);
-        }
-        d.value = css_value_text(d.property, d.value);
-        out.push_back(std::move(d));
+        if (d.property != prop && std::none_of(shorthands.begin(), shorthands.end(), [&](const Shorthand* s) { return s->name == d.property; })) continue;
+        if ((found.important && !d.important) || !is_valid(d, kind)) continue;
+        found = std::move(d);
     }
-    return out;
+    if (important) *important = found.important;
+    if (found.property.empty()) return {};
+    for (Item& item : expand(found.property, found.value, found.important, kind))
+        if (item.property == prop) return item.from ? std::string() : std::move(item.value);
+    return {};
 }
 
-std::string declarations_text(const std::vector<Declaration>& decls) {
-    std::string out;
-    for (const Declaration& d : decls) {
-        if (!out.empty()) out += ' ';
-        out += d.property + ": " + d.value + (d.important ? " !important;" : ";");
-    }
-    return out;
-}
-
-bool is_wide(std::string_view v) {
-    for (std::string_view w : {"inherit", "initial", "unset", "revert", "revert-layer"}) if (ascii_ieq(v, w)) return true;
+bool changes_others(std::string_view style, std::string_view prop) {
+    if (prop.starts_with("--")) return false;
+    if (prop == "all" || prop == "font-variant" || find_shorthand(prop)) return true;
+    const auto has_declaration = [&](std::string_view name) {
+        for (size_t at = style.find(name); at != std::string_view::npos; at = style.find(name, at + 1))
+            if ((at == 0 || style[at - 1] == ' ') && at + name.size() < style.size() && style[at + name.size()] == ':') return true;
+        return false;
+    };
+    bool logical = false;
+    if (!side_group(prop, logical).empty() && (logical || style.find("-size:") != std::string_view::npos || style.find("-block") != std::string_view::npos || style.find("-inline") != std::string_view::npos)) return true;
+    for (const Shorthand* s : shorthands_of(prop))
+        if (has_declaration(s->name) || std::all_of(s->longhands.begin(), s->longhands.end(), [&](std::string_view one) { return one == prop || has_declaration(one); })) return true;
     return false;
 }
 
-// The value that a shorthand with a width, a style and a color has for `prop`, false if it does not set it
-bool line_value(std::string_view shorthand, std::string_view prop, std::string_view value, std::string& out) {
-    const bool border = shorthand.starts_with("border");
-    if (!border && shorthand != "outline" && shorthand != "column-rule") return false;
-    if (!prop.starts_with(shorthand) || prop.size() <= shorthand.size()) return false;
-    std::string_view rest = prop.substr(shorthand.size());
-    if (shorthand == "border") {
-        for (std::string_view side : kSides) {
-            if (!rest.starts_with(side)) continue;
-            rest.remove_prefix(side.size());
-            break;
-        }
-        if (rest.empty()) { out = value; return true; }
-    } else if (border && std::find(std::begin(kSides), std::end(kSides), shorthand.substr(6)) == std::end(kSides)) {
-        return false;
-    }
-    if (rest != "-width" && rest != "-style" && rest != "-color") return false;
-    out = contains_var(value) ? std::string() : is_wide(value) ? std::string(value) : line_part(value, rest.substr(1));
-    return true;
-}
-
-std::string declared_value(std::string_view style, std::string_view prop, bool quirks, bool* important) {
-    std::string shorthand, value;
-    size_t side = 0;
-    bool found_important = false;
-    const bool sided = side_of(prop, shorthand, side);
-    for (const Declaration& d : parse_inline_style(style)) {
-        const bool own = d.property == prop;
-        if (std::string part; !own && !(found_important && !d.important) && line_value(d.property, prop, d.value, part) && is_valid_declaration(d.property, d.value, quirks)) {
-            value = std::move(part);
-            found_important = d.important;
-            continue;
-        }
-        if ((!own && (!sided || d.property != shorthand)) || (found_important && !d.important) || !is_valid_declaration(d.property, d.value, quirks)) continue;
-        value = css_value_text(d.property, d.value);
-        if (!own) value = side_value(value, side);
-        found_important = d.important;
-    }
-    if (important) *important = found_important;
-    return value;
-}
-
-bool is_css_shorthand(std::string_view prop) {
-    static constexpr std::string_view kNames[] = {"margin", "padding", "inset", "border", "border-top", "border-right", "border-bottom", "border-left", "border-width", "border-style",
-        "border-color", "background", "font", "outline", "list-style", "animation", "transition", "text-decoration", "column-rule", "columns", "gap", "overflow", "flex", "flex-flow",
-        "place-content", "place-items", "place-self", "scroll-margin", "scroll-padding", "container"};
-    return std::find(std::begin(kNames), std::end(kNames), prop) != std::end(kNames);
-}
-
-bool shares_declarations(std::string_view style, std::string_view prop) {
-    std::string shorthand;
-    size_t side = 0;
-    return is_css_shorthand(prop) || (side_of(prop, shorthand, side) && ascii_lower(style).find(shorthand) != std::string::npos);
-}
-
-std::string change_declaration(std::string_view style, std::string_view prop, std::string_view val, bool important, bool quirks) {
-    std::vector<Declaration> decls = style_declarations(style, quirks);
-    std::string shorthand;
-    size_t side = 0;
-    if (side_of(prop, shorthand, side)) {
-        // The other sides stay when one of them goes or changes
-        const auto it = std::find_if(decls.begin(), decls.end(), [&](const Declaration& d) { return d.property == shorthand; });
-        if (it != decls.end() && !side_value(it->value, 0).empty()) {
-            const Declaration all = *it;
-            size_t at = static_cast<size_t>(it - decls.begin());
-            decls.erase(it);
-            for (size_t i = 0; i < 4; ++i, ++at) {
-                Declaration d = all;
-                d.property = side_name(shorthand, i);
-                d.prop_id = lookup_prop_id(d.property);
-                d.value = side_value(all.value, i);
-                decls.insert(decls.begin() + static_cast<std::ptrdiff_t>(at), std::move(d));
+bool change_declaration(std::string_view style, std::string_view prop, std::string_view val, bool important, StyleText kind, std::string& out) {
+    const std::vector<Item> before = read_block(style, kind);
+    std::vector<Item> items = before;
+    const auto at = [&](std::string_view name) { return std::find_if(items.begin(), items.end(), [&](const Item& item) { return item.property == name; }); };
+    if (val.empty()) {
+        const Shorthand* s = find_shorthand(prop);
+        const auto gone = [&](const Item& item) { return item.property == prop || (s && has(*s, item.property)); };
+        for (Item& item : items)
+            // The rest of a shorthand with var() still needs it
+            if (gone(item) && item.from && std::any_of(items.begin(), items.end(), [&](const Item& o) { return o.from == item.from && !gone(o); })) item.value = "revert-layer", item.from = nullptr;
+        std::erase_if(items, [&](const Item& item) { return gone(item) && item.value != "revert-layer"; });
+    } else {
+        std::vector<Item> added = expand(prop, val, important, StyleText::Plain);
+        drop_reset(items, prop, true);
+        for (Item& item : added) {
+            auto old = at(item.property);
+            bool logical = false, other = false;
+            const std::string group = side_group(item.property, logical);
+            if (old != items.end() && !group.empty() && std::any_of(old, items.end(), [&](const Item& o) { return side_group(o.property, other) == group && other != logical; })) {
+                items.erase(old);
+                old = items.end();
             }
+            if (old != items.end()) *old = std::move(item);
+            else items.push_back(std::move(item));
         }
     }
-    decls.erase(std::remove_if(decls.begin(), decls.end(), [&](const Declaration& d) { return resets(prop, d.property) || (val.empty() && d.property == prop); }), decls.end());
-    if (!val.empty()) {
-        auto same = std::find_if(decls.begin(), decls.end(), [&](const Declaration& d) { return d.property == prop; });
-        if (same == decls.end()) same = decls.insert(same, {std::string(prop), {}, false, lookup_prop_id(prop)});
-        same->value = std::string(val);
-        same->important = important;
-    }
-    return declarations_text(decls);
+    if (items == before) return false;
+    out = block_text(items);
+    return true;
 }
 
 } // namespace brwsr
