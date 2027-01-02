@@ -151,7 +151,7 @@ R"JS(
     constructor(key, of) {
       if (key !== secret) fail('TextTrackList');
       super();
-      return indexed(this, of);
+      listed.set(this, of);
     }
     get length() { return listed.get(this)().length; }
     getTrackById(id) { id = `${id}`; return listed.get(this)().find((t) => t.id === id) || null; }
@@ -166,6 +166,12 @@ R"JS(
       m.list = new TextTrackList(secret, () => sync(media).all);
     }
     return m;
+  };
+  // This list has its members as properties: a proxy has no listeners
+  const show = (m) => {
+    const has = Object.keys(m.list).filter((key) => numberOf(key) >= 0).length;
+    for (let i = m.all.length; i < has; ++i) delete m.list[i];
+    m.all.forEach((value, i) => { if (m.list[i] !== value) Object.defineProperty(m.list, i, { value, writable: false, enumerable: true, configurable: true }); });
   };
   const listChanged = (media) => {
     const m = lists.get(media);
@@ -206,6 +212,7 @@ R"JS(
     const m = listOf(media), now = [...media.children].filter((c) => c.localName === 'track').map((c) => ofElement(c).track), before = m.all.filter((t) => tracks.get(t).element);
     const fresh = now.filter((t) => !before.includes(t)), gone = before.filter((t) => !now.includes(t));
     m.all = [...now, ...m.all.filter((t) => !tracks.get(t).element)];
+    show(m);
     for (const t of gone) { tracks.get(t).media = null; tell(media, 'removetrack', t); }
     for (const t of fresh) { tracks.get(t).media = media; tell(media, 'addtrack', t); }
     return m;
@@ -235,6 +242,7 @@ R"JS(
       if (!kinds.includes(kind = `${kind}`)) throw new TypeError(`Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '${kind}' is not a valid enum value of type TextTrackKind.`);
       const track = new TextTrack(secret, { kind, label: `${label}`, language: `${language}`, mode: 'hidden', media }), m = sync(media);
       m.all.push(track);
+      show(m);
       tell(media, 'addtrack', track);
       arrange(track);
       return track;

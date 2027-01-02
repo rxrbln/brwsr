@@ -2764,10 +2764,12 @@ steps().catch((e) => { out.push('!! ' + e); out.done = true; });
     const std::string want = "| src 0,3,NaN: loadstart" + loads + " | play false: play playing resolved | seek true,0.5: seeking waiting seeking" + sought +
         " | rate: ratechange ratechange | volume: volumechange volumechange | pause true: timeupdate pause | to the end: play playing timeupdate pause ended"
         " | again false,1,0.5: seeking play waiting" + sought + " | load 0,3,true,0,1.5: plays abort emptied timeupdate ratechange loadstart" + loads +
-        " | bad 0,: abort emptied loadstart error | error 4,3: NotSupportedError | none 3: emptied | empty 0: | autoplay: loadstart";
-    CHECK(got.starts_with(want));
-    if (!got.starts_with(want)) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
-    std::fprintf(stderr, "  REST: %s\n", got.substr(std::min(got.size(), got.find("| autoplay"))).c_str());
+        " | bad 0,: abort emptied loadstart error | error 4,3: NotSupportedError | none 3: emptied | empty 0: | autoplay: loadstart durationchange loadedmetadata progress suspend loadeddata canplay canplaythrough play playing timeupdate pause ended"
+        " | later 0.3,false,0: | attribute 3: loadstart durationchange loadedmetadata seeking progress suspend timeupdate seeked loadeddata canplay canplaythrough"
+        " | has 0.3,0,1,1,IndexSizeError,[object TimeRanges]: | wrong IndexSizeError,TypeError,TypeError,NotSupportedError,1,1: | closed closed,InvalidStateError: loadstart open durationchange loadedmetadata loadeddata canplay canplaythrough"
+        " | buffered 1,1: abort emptied close loadstart open durationchange loadedmetadata loadeddata canplay canplaythrough | closed open,1:";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
 }
 
 // As Chromium, but for the settings of cues, where it does not know `line:80%,end`
@@ -2802,7 +2804,54 @@ steps().catch((e) => { out.push('!! ' + e); out.done = true; });
         p.b.tick_frame(true, 0.016f);
         if (const std::string& now = p.b.document()->get_element_by_id("v")->media_ui.captions; !seen.ends_with(now + "|")) seen += now + "|";
     }
-    std::fprintf(stderr, "%s\n%s\n", p.eval("out.join('\\n')").c_str(), seen.c_str());
+    // As Chromium 140, but settings of cues and an endless one as WebVTT and HTML have them
+    const std::string want = R"TXT([object TextTrackList] 0 null true
+[object TextTrack] captions mine en hidden [object TextTrackCueList] 0 0 1 true true TypeError TypeError TypeError TypeError Infinity
+hidden
+ 
+,0.05,0.25,false,,true,auto,auto,100,center,<b>hi</b> there, IndexSizeError IndexSizeError TypeError <b>hi</b>
+y,x,<b>hi</b> there true NotFoundError
+true  2
+
+subtitles 0 [object TextTrack] disabled 
+2 file,mine
+add TrackEvent mine true
+change
+change
+change
+add TrackEvent file true
+add TrackEvent  true
+change
+change
+no file 3
+load 2 showing
+["one",0,0.2,"",true,2,"start",10,"line-left",50,"start"] <span title="Ann">Hello <b>you</b> &amp; me</span>
+["",0.1,0.3,"rl",false,80,"end","auto","auto",100,"center"] second
+line
+["",0.4,0.5,"",true,"auto","start","auto","auto",100,"center"] <span class="red big">last</span> <?timestamp 00:00:00.450>word <i>it</i> <span lang="en">x</span> <ruby>a<rt>b</rt></ruby>
+file one/36
+element hears it
+enter true 1
+cuechange 1 Event
+file one/36,/11
+element hears it
+file /11
+element hears it
+exit 0
+cuechange 0 Event
+file 
+element hears it
+file /91
+element hears it
+file 
+element hears it
+ended 0
+2
+remove file)TXT";
+    const std::string got = p.eval("out.join('\\n')");
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
+    CHECK(seen == "|Hello you & me|Hello you & me\nsecond\nline|last word it x ab|" || std::fprintf(stderr, "  captions: %s\n", seen.c_str()) < 0);
 }
 
 // Pointer Events 4.1: an element that captured the pointer gets its events until the button is released
