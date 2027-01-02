@@ -418,6 +418,7 @@ bool Page::draw_marked_svgs() {
             ++it;
             continue;
         }
+        if (const auto now = _styles.find(*it); box && now != _styles.end() && box->style->custom_props != now->second.custom_props) box->style.edit().custom_props = now->second.custom_props;
         if (box) draw_svg_box(*box, _fonts, !near ? SvgDrawing::Later : running ? SvgDrawing::Once : SvgDrawing::Now);
         drawn |= box != nullptr;
         it = _marked_svgs.erase(it);

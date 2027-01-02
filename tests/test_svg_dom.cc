@@ -244,6 +244,27 @@ void test_geometry() {
     }
 }
 
+// Attributes take the variables of elements around the <svg>, also when these change
+void test_variables_from_outside() {
+    Browser b(300, 200, true);
+    b.load_html(R"_(<!DOCTYPE html><style>.v { --c: lime }</style><div id=d style="--c:blue"><svg id=s width=50 height=50><g><rect width=50 height=50 fill="var(--c)"/></g></svg><svg id=u width=50 height=50><use href="#s"/></svg></div>)_", Url::parse("https://svg.test/"));
+    const auto color = [&](const char* js, const char* id) {
+        std::string out, err;
+        CHECK(b.js_engine().eval(js, &out, &err));
+        b.update();
+        b.render_software();
+        const LayoutBox* const box = b.layout_root()->find_box(b.document()->get_element_by_id(id));
+        const uint8_t* const p = b.software_renderer().pixels() + (static_cast<size_t>(box->padding_box().y + 25) * static_cast<size_t>(b.software_renderer().width()) + static_cast<size_t>(box->padding_box().x + 25)) * 4u;
+        return (p[0] > 127 ? 4 : 0) | (p[1] > 127 ? 2 : 0) | (p[2] > 127 ? 1 : 0);
+    };
+    for (const char* id : {"s", "u"}) {
+        const int blue = color("d.style = '--c:blue'; d.className = ''", id), red = color("d.style.setProperty('--c', 'red')", id), lime = color("d.removeAttribute('style'); d.className = 'v'", id);
+        CHECK(blue == 1 || blue == 4); // by the order of the bytes
+        CHECK(red == 5 - blue);
+        CHECK(lime == 2);
+    }
+}
+
 // A script that moves, turns or fades an <svg> leaves its picture as it is; what the picture takes from the style draws it again
 void test_style_of_the_outer_svg() {
     Browser b(300, 200, true);
@@ -279,6 +300,7 @@ void test_style_of_the_outer_svg() {
 } // namespace
 
 void run_svg_dom_tests() {
+    test_variables_from_outside();
     test_style_of_the_outer_svg();
     test_geometry();
     test_remote_images();

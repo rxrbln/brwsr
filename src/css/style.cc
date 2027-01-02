@@ -8559,6 +8559,10 @@ bool has_marker(const ComputedStyle& st) {
     return st.list_style != ListStyle::None || st.list_image || (st.marker_style && st.marker_style->has_content);
 }
 
+bool svg_vars_changed(const Node& n, const ComputedStyle& was, const ComputedStyle& now) {
+    return n.tag == "svg" && !same_custom_props(was.custom_props.get(), now.custom_props.get());
+}
+
 StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     ComputedStyle t = a;
     // Neither layout nor paint reads these

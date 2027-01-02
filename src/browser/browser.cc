@@ -7029,7 +7029,10 @@ bool Page::wants_images(const Node* n, const ComputedStyle* old_style, const Com
 bool Page::can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                               std::vector<const Node*>& repaint) const {
     const StyleChange change = compare_styles(old_style, new_style);
-    if (change == StyleChange::None) return true;
+    if (change == StyleChange::None) {
+        if (svg_vars_changed(*n, old_style, new_style)) repaint.push_back(n);
+        return true;
+    }
     if (!n->is_element()) return false;
     if (is_svg_part(n, _styles)) {
         repaint.push_back(n);
@@ -7128,7 +7131,7 @@ bool Page::repaint_in_place(const std::vector<const Node*>& nodes) {
         const auto it = _styles.find(n);
         if (it == _styles.end()) return false;
         const ComputedStyle& st = it->second;
-        if (is_svg_part(n, _styles)) {
+        if (n->tag == "svg" || is_svg_part(n, _styles)) {
             if (!mark_svg(n)) return false;
             continue;
         }

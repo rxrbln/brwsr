@@ -1309,6 +1309,8 @@ const Node* flat_parent(const Node* n);
 
 enum class StyleChange : uint8_t { None, Paint, Layout };
 StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b);
+// Whether the picture of an <svg> may look different as its variables are others, which compare_styles() passes over
+bool svg_vars_changed(const Node& n, const ComputedStyle& was, const ComputedStyle& now);
 // Copies everything that compare_styles() counts as Paint; not the radii, as layout computes those of text runs.
 void copy_paint_style(ComputedStyle& to, const ComputedStyle& from);
 
