@@ -574,9 +574,32 @@ namespace brwsr {
 
 enum class ContentVisibility : uint8_t { Visible, Auto, Hidden };
 
+// One command of shape(). The first one is what stands behind `from`
+struct ShapeStep {
+    enum class Kind : uint8_t { Move, Line, HLine, VLine, Curve, Smooth, Arc, Close };
+    enum class From : uint8_t { Origin, Start, End }; // what a control point is relative to
+    struct Control {
+        Length x = Length::px(0), y = Length::px(0);
+        From   from = From::Origin;
+        bool operator==(const Control&) const = default;
+    };
+    Kind   kind = Kind::Move;
+    bool   by = false; // relative to where the command starts
+    Length x = Length::px(0), y = Length::px(0);
+    std::vector<Control> controls;
+    Length rx = Length::px(0), ry = Length::auto_len(); // of an arc, without the second as the first
+    bool   clockwise = false, large = false;
+    float  angle = 0.0f; // in degrees
+
+    bool operator==(const ShapeStep&) const = default;
+};
+
 struct ClipPath {
-    enum class Kind : uint8_t { None, Inset, Circle, Ellipse, Polygon, Path };
+    enum class Kind : uint8_t { None, Box, Inset, Circle, Ellipse, Polygon, Path, Shape, Url };
+    enum class Box : uint8_t { Border, Padding, Content, Margin, Fill, Stroke, View };
+    enum class Extent : uint8_t { ClosestSide, FarthestSide, ClosestCorner, FarthestCorner };
     Kind   kind = Kind::None;
+    Box    box = Box::Border;
     Length inset_t = Length::px(0);
     Length inset_r = Length::px(0);
     Length inset_b = Length::px(0);
@@ -586,10 +609,13 @@ struct ClipPath {
     Length ry = Length::auto_len();
     Length cx = Length::pct(50.0f);
     Length cy = Length::pct(50.0f);
-    bool   farthest_side = false;
+    Extent extent_x = Extent::ClosestSide, extent_y = Extent::ClosestSide; // where rx and ry are auto
+    bool   placed = false; // cx and cy were given
     bool   even_odd = false;
+    float  path_scale = 1.0f; // from the units of `path`, by zoom
     std::vector<std::pair<Length, Length>> points;
-    std::string path; // with absolute commands
+    std::vector<ShapeStep> steps;
+    std::string path; // with absolute commands; the address of a Url
 
     bool operator==(const ClipPath&) const = default;
 };

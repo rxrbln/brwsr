@@ -6935,6 +6935,31 @@ void test_border_painting() {
     CHECK(at(270, 60) == 0x9a9a9a && at(270, 89) == 0xeeeeee && at(320, 60) == 0x808080 && at(320, 75) == 0x808080);
 }
 
+// CSS Shapes 1, 3.1.1.2 and 3.4: a quarter of the way between two values
+void test_clip_path_mixes() {
+    static constexpr const char* kCases[][3] = {
+        {"path('M0 0L10 10Z')", "path('M10 10L30 50Z')", "path(\"M 2.5 2.5 L 15 20 Z\")"},
+        {"path('M0 0A10 10 0 0 0 5 5')", "path('M0 0A20 20 0 1 1 9 9')", "path(\"M 0 0 A 12.5 12.5 0 1 1 6 6\")"},
+        {"path('M0 0L10 10')", "shape(from 10px 0, line to 20px 50%)", "shape(from 2.5px 0px, line to 12.5px calc(12.5% + 7.5px))"},
+        {"shape(from 0 0, line to 10px 10px)", "shape(from 10px 0, line by 20px 50%)", "shape(from 0px 0px, line to 10px 10px)"},
+        {"shape(from 0 0, arc to 10px 10px of 5px)", "shape(from 0 0, arc to 20px 10px of 5px 9px cw large rotate 90deg)", "shape(from 0px 0px, arc to 12.5px 10px of 5px 6px cw large rotate 22.5deg)"},
+        {"circle(closest-side at 0 0)", "circle(closest-side at 10px 10px)", "circle(at 0px 0px)"},
+        {"circle(5px at 0 0)", "circle(7px at 10px 10px)", "circle(5.5px at 2.5px 2.5px)"},
+        {"circle(5px)", "circle(7px) padding-box", "circle(5px)"},
+        {"inset(0)", "xywh(0 0 50px 50px)", "inset(0px calc(25% - 12.5px) calc(25% - 12.5px) 0px)"},
+        {"polygon(0 0,1px 1px,2px 2px)", "polygon(evenodd,0 0,3px 1px,2px 2px)", "polygon(0px 0px, 1px 1px, 2px 2px)"},
+        {"shape(from 0 0, curve to 10px 10px with 1px 1px)", "shape(from 0 0, curve to 10px 10px with 1px 1px from end)", "shape(from 0px 0px, curve to 10px 10px with 1px 1px)"},
+        {"none", "circle(5px)", "none"}};
+    Browser b(300, 200, true);
+    b.load_html("<div id=d style='width:200px;height:100px'></div>", Url{});
+    for (const auto& c : kCases) {
+        std::string got, err;
+        b.js_engine().eval(std::string("(()=>{const a=d.animate([{clipPath:`") + c[0] + "`},{clipPath:`" + c[1] + "`}],1000);a.pause();a.currentTime=250;const v=getComputedStyle(d).clipPath;a.cancel();return v})()", &got, &err);
+        if (got != c[2]) std::fprintf(stderr, "%s > %s: %s %s\n", c[0], c[1], got.c_str(), err.c_str());
+        CHECK(got == c[2]);
+    }
+}
+
 // getComputedStyle() tells what a box paints
 void test_painted_texts() {
     const std::pair<const char*, const char*> cases[] = {
@@ -6969,6 +6994,31 @@ void test_painted_texts() {
         {"clip-path:rect(50px 20px 10px 80px)|clipPath", "inset(50px calc(100% - 20px) calc(100% - 10px) 80px)"},
         {"clip-path:rect(-10px calc(50% + 10px) 90px 1em)|clipPath", "inset(-10px calc(50% - 10px) calc(100% - 90px) 20px)"},
         {"clip-path:polygon(0 0,100% 0,50% 100%)|clipPath", "polygon(0px 0px, 100% 0px, 50% 100%)"},
+        {"clip-path:shape(evenodd from left top, line to right 10px bottom 20px, hline to right, vline by 10px, hline to center, close)|clipPath", "shape(evenodd from 0% 0%, line to calc(100% - 10px) calc(100% - 20px), hline to 100%, vline by 10px, hline to 50%, close)"},
+        {"clip-path:shape(nonzero from 1em 50%, move by 1px 2px, curve to 10px 20px with 5px 6px, curve by 10px 20px with 5px 6px/7px 8px, smooth to 1px 2px, smooth to 10% 20% with 3px 4px, smooth by 1px 2px with 3px 4px from origin)|clipPath", "shape(from 20px 50%, move by 1px 2px, curve to 10px 20px with 5px 6px, curve by 10px 20px with 5px 6px / 7px 8px, smooth to 1px 2px, smooth to 10% 20% with 3px 4px, smooth by 1px 2px with 3px 4px from origin)"},
+        {"clip-path:shape(from 0 0, arc to 10px 10px of 5px, arc by 10px 10px of 5px 20%, arc to 1px 1px of 5px large rotate 45deg cw, arc to 1px 1px cw of 5px, arc to 0 0 of 5px ccw small rotate .5turn)|clipPath", "shape(from 0px 0px, arc to 10px 10px of 5px, arc by 10px 10px of 5px 20%, arc to 1px 1px of 5px cw large rotate 45deg, arc to 1px 1px of 5px cw, arc to 0px 0px of 5px rotate 180deg)"},
+        {"clip-path:shape(from 0 0, curve to 10px 20px with 5px 6px from start / 7px 8px from end, curve to 10px 20px with left top, curve to 1px 2px with 3px 4px from origin)|clipPath", "shape(from 0px 0px, curve to 10px 20px with 5px 6px from start / 7px 8px from end, curve to 10px 20px with 0% 0%, curve to 1px 2px with 3px 4px)"},
+        {"clip-path:shape(from 0 0, move to 5px, hline to x-end, vline to y-start)|clipPath", "shape(from 0px 0px, move to 5px 50%, hline to 100%, vline to 0%)"},
+        {"clip-path:shape(from 0 0)|clipPath", "none"},
+        {"clip-path:shape(from 0 0, line by 1px 1px from start)|clipPath", "none"},
+        {"clip-path:shape(from 0 0, arc to 1px 1px)|clipPath", "none"},
+        {"clip-path:circle(at top)|clipPath", "circle(at 50% 0%)"},
+        {"clip-path:circle(at 10px)|clipPath", "circle(at 10px 50%)"},
+        {"clip-path:circle(5px at center)|clipPath", "circle(5px at 50% 50%)"},
+        {"clip-path:circle()|clipPath", "circle()"},
+        {"clip-path:circle(farthest-side)|clipPath", "circle(farthest-side)"},
+        {"clip-path:ellipse(closest-side closest-side)|clipPath", "ellipse()"},
+        {"clip-path:ellipse(5px closest-side)|clipPath", "ellipse(5px closest-side)"},
+        {"clip-path:ellipse(closest-side farthest-side at 50% 50%)|clipPath", "ellipse(closest-side farthest-side at 50% 50%)"},
+        {"clip-path:border-box|clipPath", "border-box"},
+        {"clip-path:fill-box|clipPath", "fill-box"},
+        {"clip-path:view-box circle(5px)|clipPath", "circle(5px) view-box"},
+        {"clip-path:border-box circle(5px)|clipPath", "circle(5px)"},
+        {"clip-path:path('M0 0') margin-box|clipPath", "path(\"M 0 0\") margin-box"},
+        {"clip-path:polygon(nonzero, 0 0)|clipPath", "polygon(0px 0px)"},
+        {"clip-path:url(#a)|clipPath", "url(\"#a\")"},
+        {"clip-path:url(#a) border-box|clipPath", "none"},
+        {"clip-path:circle(at right 10px bottom 20px)|clipPath", "circle(at calc(100% - 10px) calc(100% - 20px))"},
         {"object-fit:scale-down;object-position:right 1em|objectFit", "scale-down"},
         {"object-position:right 1em|objectPosition", "100% 20px"},
         {"transform-origin:left 25%|transformOrigin", "0px 10px"},
@@ -12752,6 +12802,7 @@ void run_css_tests() {
     test_border_sides();
     test_border_painting();
     test_painted_texts();
+    test_clip_path_mixes();
     test_timing_functions();
     test_css_animations();
     test_hover_events();

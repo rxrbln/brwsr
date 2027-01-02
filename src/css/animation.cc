@@ -6,6 +6,7 @@
 #include "core/css_math.h"
 #include "core/str.h"
 #include "css/style.h"
+#include "gfx/clip_shape.h"
 
 #include <algorithm>
 #include <array>
@@ -761,21 +762,67 @@ void mix_visibility(S& out, const S& a, const S& b, float t, const MixContext&) 
     out.visible = (t < 1.0f && a.visible) || (t > 0.0f && b.visible);
 }
 
+// CSS Shapes 1, 3.1.1.2: steps with the same commands. False if they do not fit
+bool mix_steps(std::vector<ShapeStep>& to, const std::vector<ShapeStep>& a, const std::vector<ShapeStep>& b, float t, const MixContext& c) {
+    if (a.size() != b.size()) return false;
+    to = a;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const ShapeStep &p = a[i], &q = b[i];
+        ShapeStep& s = to[i];
+        if (p.kind != q.kind || p.by != q.by || p.controls.size() != q.controls.size()) return false;
+        s.x = mix(p.x, q.x, t, c);
+        s.y = mix(p.y, q.y, t, c);
+        for (size_t k = 0; k < s.controls.size(); ++k) {
+            if (p.controls[k].from != q.controls[k].from) return false;
+            s.controls[k].x = mix(p.controls[k].x, q.controls[k].x, t, c);
+            s.controls[k].y = mix(p.controls[k].y, q.controls[k].y, t, c);
+        }
+        if (p.kind != ShapeStep::Kind::Arc) continue;
+        s.rx = mix(p.rx, q.rx, t, c);
+        if (!p.ry.is_auto() || !q.ry.is_auto()) s.ry = mix(p.ry.is_auto() ? p.rx : p.ry, q.ry.is_auto() ? q.rx : q.ry, t, c);
+        s.angle = mix(p.angle, q.angle, t, c);
+        s.clockwise = p.clockwise || q.clockwise;
+        s.large = p.large || q.large;
+    }
+    return true;
+}
+
 void mix_clip_path(S& out, const S& a, const S& b, float t, const MixContext& c) {
+    using Kind = ClipPath::Kind;
     const ClipPath &p = *a.clip_path, &q = *b.clip_path;
     ClipPath to = t < 0.5f ? p : q;
-    if (p.kind != q.kind || p.points.size() != q.points.size() || p.path != q.path) {
-        c.jump();
-    } else if (t != 0.0f && t != 1.0f) {
-        for (Length ClipPath::*m : {&ClipPath::inset_t, &ClipPath::inset_r, &ClipPath::inset_b, &ClipPath::inset_l,
-                                    &ClipPath::rx, &ClipPath::ry, &ClipPath::cx, &ClipPath::cy}) to.*m = mix(p.*m, q.*m, t, c);
-        CornerStyle corners = p.inset_corners.get();
-        const CornerStyle other = q.inset_corners.get();
-        for (size_t i = 0; i < 4; ++i) corners.x[i] = mix(corners.x[i], other.x[i], t, c), corners.y[i] = mix(corners.y[i], other.y[i], t, c);
-        to.inset_corners.set(corners);
-        for (size_t i = 0; i < to.points.size(); ++i)
-            to.points[i] = {mix(p.points[i].first, q.points[i].first, t, c), mix(p.points[i].second, q.points[i].second, t, c)};
+    const auto drawn = [](const ClipPath& s) { return s.kind == Kind::Path || s.kind == Kind::Shape; };
+    bool fits = p.box == q.box && p.even_odd == q.even_odd && (p.kind == q.kind || (drawn(p) && drawn(q)));
+    if (fits && t != 0.0f && t != 1.0f) {
+        ClipPath by = p;
+        if (drawn(p)) {
+            const bool text = p.kind == Kind::Path && q.kind == Kind::Path;
+            const auto steps = [&](const ClipPath& s) { return s.kind == Kind::Path ? shape_steps(s.path, text ? 1.0f : s.path_scale) : s.steps; };
+            by.kind = text ? Kind::Path : Kind::Shape;
+            fits = mix_steps(by.steps, steps(p), steps(q), t, c);
+            by.path = fits && text ? shape_path(by.steps, 0.0f, 0.0f, 0.0f) : "";
+            if (text) by.steps.clear();
+        } else if (p.kind == Kind::Inset) {
+            for (Length ClipPath::*m : {&ClipPath::inset_t, &ClipPath::inset_r, &ClipPath::inset_b, &ClipPath::inset_l}) by.*m = mix(p.*m, q.*m, t, c);
+            CornerStyle corners = p.inset_corners.get();
+            const CornerStyle other = q.inset_corners.get();
+            for (size_t i = 0; i < 4; ++i) corners.x[i] = mix(corners.x[i], other.x[i], t, c), corners.y[i] = mix(corners.y[i], other.y[i], t, c);
+            by.inset_corners.set(corners);
+        } else if (p.kind == Kind::Circle || p.kind == Kind::Ellipse) {
+            // Keywords of a radius have nothing in between
+            fits = !p.rx.is_auto() && !p.ry.is_auto() && !q.rx.is_auto() && !q.ry.is_auto();
+            for (Length ClipPath::*m : {&ClipPath::rx, &ClipPath::ry, &ClipPath::cx, &ClipPath::cy}) if (fits) by.*m = mix(p.*m, q.*m, t, c);
+            by.placed = p.placed || q.placed;
+        } else if (p.kind == Kind::Polygon) {
+            fits = p.points.size() == q.points.size();
+            for (size_t i = 0; fits && i < by.points.size(); ++i)
+                by.points[i] = {mix(p.points[i].first, q.points[i].first, t, c), mix(p.points[i].second, q.points[i].second, t, c)};
+        } else {
+            fits = p == q;
+        }
+        if (fits) to = std::move(by);
     }
+    if (!fits) c.jump();
     out.clip_path = std::move(to);
 }
 

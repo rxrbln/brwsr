@@ -8552,81 +8552,9 @@ struct LayoutCtx {
     }
 };
 
-bool point_in_clip_path(float px, float py, const Rect& bb, const ComputedStyle& st) {
-    const auto& cp = *st.clip_path;
-    if (cp.kind == ClipPath::Kind::None) return true;
-    if (bb.empty()) return false;
-    auto res_x = [&](const Length& l) { return l.resolve(bb.w, st.font_size, 16.0f, bb.w, bb.h); };
-    auto res_y = [&](const Length& l) { return l.resolve(bb.h, st.font_size, 16.0f, bb.w, bb.h); };
-    switch (cp.kind) {
-    case ClipPath::Kind::Inset: {
-        const float t = res_y(cp.inset_t), r = res_x(cp.inset_r), b = res_y(cp.inset_b), l = res_x(cp.inset_l);
-        return px >= bb.x + l && px <= bb.x + bb.w - r && py >= bb.y + t && py <= bb.y + bb.h - b;
-    }
-    case ClipPath::Kind::Circle: {
-        float cx = bb.x + res_x(cp.cx);
-        float cy = bb.y + res_y(cp.cy);
-        float rad = 0.0f;
-        if (cp.rx.is_auto()) {
-            float dx = cp.farthest_side ? std::max(cx - bb.x, bb.x + bb.w - cx) : std::min(cx - bb.x, bb.x + bb.w - cx);
-            float dy = cp.farthest_side ? std::max(cy - bb.y, bb.y + bb.h - cy) : std::min(cy - bb.y, bb.y + bb.h - cy);
-            rad = cp.farthest_side ? std::max(dx, dy) : std::min(dx, dy);
-        } else {
-            float diag = std::hypot(bb.w, bb.h) / std::sqrt(2.0f);
-            rad = cp.rx.resolve(diag, st.font_size, 16.0f, bb.w, bb.h);
-        }
-        if (rad <= 0.0f) return false;
-        float dx = px - cx, dy = py - cy;
-        return dx * dx + dy * dy <= rad * rad;
-    }
-    case ClipPath::Kind::Ellipse: {
-        float cx = bb.x + res_x(cp.cx);
-        float cy = bb.y + res_y(cp.cy);
-        float rx = cp.rx.is_auto()
-            ? (cp.farthest_side ? std::max(cx - bb.x, bb.x + bb.w - cx) : std::min(cx - bb.x, bb.x + bb.w - cx))
-            : res_x(cp.rx);
-        float ry = cp.ry.is_auto()
-            ? (cp.farthest_side ? std::max(cy - bb.y, bb.y + bb.h - cy) : std::min(cy - bb.y, bb.y + bb.h - cy))
-            : res_y(cp.ry);
-        if (rx <= 0.0f || ry <= 0.0f) return false;
-        float nx = (px - cx) / rx, ny = (py - cy) / ry;
-        return nx * nx + ny * ny <= 1.0f;
-    }
-    case ClipPath::Kind::Path: {
-        std::vector<Subpath> parts;
-        parse_path_d(cp.path, 1.0f, parts);
-        return point_in_path(parts, cp.even_odd, px - bb.x, py - bb.y);
-    }
-    case ClipPath::Kind::Polygon: {
-        const size_t n = cp.points.size();
-        if (n < 3) return false;
-        if (cp.even_odd) {
-            bool inside = false;
-            for (size_t i = 0, j = n - 1; i < n; j = i++) {
-                float xi = bb.x + res_x(cp.points[i].first), yi = bb.y + res_y(cp.points[i].second);
-                float xj = bb.x + res_x(cp.points[j].first), yj = bb.y + res_y(cp.points[j].second);
-                if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi))
-                    inside = !inside;
-            }
-            return inside;
-        }
-        int wn = 0;
-        for (size_t i = 0; i < n; ++i) {
-            size_t j = (i + 1) % n;
-            float xi = bb.x + res_x(cp.points[i].first), yi = bb.y + res_y(cp.points[i].second);
-            float xj = bb.x + res_x(cp.points[j].first), yj = bb.y + res_y(cp.points[j].second);
-            if (yi <= py) {
-                if (yj > py && (xj - xi) * (py - yi) - (px - xi) * (yj - yi) > 0.0f) ++wn;
-            } else {
-                if (yj <= py && (xj - xi) * (py - yi) - (px - xi) * (yj - yi) < 0.0f) --wn;
-            }
-        }
-        return wn != 0;
-    }
-    case ClipPath::Kind::None:
-        return true;
-    }
-    return true;
+bool clipped_away(const LayoutBox& b, float px, float py) {
+    const ClipPath::Kind kind = b.style->clip_path->kind;
+    return kind != ClipPath::Kind::None && kind != ClipPath::Kind::Url && !b.clip_outline().contains(px, py);
 }
 
 } // namespace
@@ -8894,8 +8822,7 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
         const auto& cst = *ch->style;
         if (cst.position != Position::Static || hit_establishes_stacking_context(*ch, false, pfg)) return false;
         if (!hit_visual_bounds_may_hit(*ch, px, py, 0.0f, 0.0f, true)) return false;
-        if (cst.clip_path->kind != ClipPath::Kind::None && !point_in_clip_path(px, py, ch->border_box, cst))
-            return false;
+        if (clipped_away(*ch, px, py)) return false;
         HitClip hc{};
         if (hit_box_clip(*ch, hc, false) && hit_clipped_by(hc, px, py)) return false;
 
@@ -8936,9 +8863,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             if (!to.invert(back) || !back.map(px, py)) return nullptr;
         }
     }
-    if (box.style->clip_path->kind != ClipPath::Kind::None &&
-        !point_in_clip_path(px, py, box.border_box, box.style))
-        return nullptr;
+    if (clipped_away(box, px, py)) return nullptr;
     if (!hit_visual_bounds_may_hit(box, px, py, sx, sy, in_fixed)) return nullptr;
 
     HitClip self_clip{};
@@ -9336,6 +9261,33 @@ Rect LayoutBox::clip_edge() const {
 Rect LayoutBox::padding_box() const {
     return {border_box.x + style->border_left, border_box.y + style->border_top, std::max(0.0f, border_box.w - style->border_left - style->border_right),
             std::max(0.0f, border_box.h - style->border_top - style->border_bottom)};
+}
+
+ClipOutline LayoutBox::clip_outline() const {
+    using Box = ClipPath::Box;
+    const ComputedStyle& st = *style;
+    const ClipPath& cp = *st.clip_path;
+    const Rect& b = border_box;
+    Rect box = b;
+    if (cp.box == Box::Padding) box = padding_box();
+    else if (cp.box == Box::Content || cp.box == Box::Fill) box = content_box;
+    else if (cp.box == Box::Margin) box = {b.x - mar_l, b.y - mar_t, b.w + mar_l + mar_r, b.h + mar_t + mar_b};
+    CornerRadii radii;
+    if (cp.kind == ClipPath::Kind::Box && st.corners) {
+        const float t = b.y - box.y, l = b.x - box.x, r = box.x + box.w - b.x - b.w, d = box.y + box.h - b.y - b.h;
+        radii = st.resolve_border_radii(b.w, b.h);
+        if (cp.box != Box::Margin) {
+            radii = radii.grown(t, r, d, l);
+        } else { // CSS Shapes 1, 5: small radii grow by less
+            const auto grow = [](float& radius, float by) {
+                const float k = by > 0.0f && radius < by ? 1.0f + std::pow(radius / by - 1.0f, 3.0f) : 1.0f;
+                radius = std::max(0.0f, radius + by * k);
+            };
+            grow(radii.tl, l), grow(radii.bl, l), grow(radii.tr, r), grow(radii.br, r);
+            grow(radii.tl_y, t), grow(radii.tr_y, t), grow(radii.bl_y, d), grow(radii.br_y, d);
+        }
+    }
+    return brwsr::clip_outline(cp, box, st.font_size, 1.0f, radii);
 }
 
 bool contains_fixed(const Node* n, const ComputedStyle& st) {

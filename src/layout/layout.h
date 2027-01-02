@@ -5,6 +5,7 @@
 #pragma once
 
 #include "css/style.h"
+#include "gfx/clip_shape.h"
 #include "gfx/display_list.h"
 #include "gfx/font.h"
 #include "gfx/image.h"
@@ -202,6 +203,7 @@ struct LayoutBox {
     Rect content_extent() const;
     Rect scrolled_extent() const; // the same for a scroller, with the margins in its flow and its padding
     Rect padding_box() const;
+    ClipOutline clip_outline() const; // of its clip-path
     Rect clip_edge() const; // of overflow: clip with its margin, otherwise the padding box
     Rect containing_block(float vw, float vh) const; // in a view of this size; for position: sticky the scroller
     // The positions that a box with scroll_w and scroll_h can scroll to; below 0 where the content begins at the other end

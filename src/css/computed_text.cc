@@ -260,12 +260,42 @@ std::string filter(const FilterOp& op, Color current) {
     }
 }
 
-std::string clip_path(const ClipPath& c, float font) {
+std::string shape_step(const ShapeStep& s, float font) {
+    using Kind = ShapeStep::Kind;
+    using From = ShapeStep::From;
+    static constexpr const char* kNames[] = {"move", "line", "hline", "vline", "curve", "smooth", "arc", "close"};
+    const auto at = [&](const Length& l) { return length(l, font); };
+    std::string out = kNames[static_cast<size_t>(s.kind)];
+    if (s.kind == Kind::Close) return out;
+    out += s.by ? " by " : " to ";
+    if (s.kind == Kind::HLine || s.kind == Kind::VLine) return out + at(s.kind == Kind::HLine ? s.x : s.y);
+    out += at(s.x) + " " + at(s.y);
+    for (size_t i = 0; i < s.controls.size(); ++i) {
+        const ShapeStep::Control& c = s.controls[i];
+        out += (i ? " / " : " with ") + at(c.x) + " " + at(c.y);
+        if (c.from != (s.by ? From::Start : From::Origin)) out += c.from == From::Start ? " from start" : c.from == From::End ? " from end" : " from origin";
+    }
+    if (s.kind != Kind::Arc) return out;
+    out += " of " + at(s.rx) + (s.ry.is_auto() ? "" : " " + at(s.ry)) + (s.clockwise ? " cw" : "") + (s.large ? " large" : "");
+    return s.angle == 0.0f ? out : out + " rotate " + number(s.angle) + "deg";
+}
+
+std::string clip_shape(const ClipPath& c, float font) {
+    using Extent = ClipPath::Extent;
     auto at = [&](const Length& l) { return length(l, font); };
-    auto radius = [&](const Length& r) { return r.is_auto() ? std::string(c.farthest_side ? "farthest-side" : "closest-side") : at(r); };
-    const std::string center = " at " + at(c.cx) + " " + at(c.cy) + ")";
+    auto radius = [&](const Length& r, Extent e) {
+        static constexpr const char* kNames[] = {"closest-side", "farthest-side", "closest-corner", "farthest-corner"};
+        return r.is_auto() ? std::string(kNames[static_cast<size_t>(e)]) : at(r);
+    };
+    const auto round = [&](std::string name, const std::string& radii) {
+        const std::string place = c.placed ? "at " + at(c.cx) + " " + at(c.cy) : "";
+        return std::move(name) + "(" + radii + (radii.empty() || place.empty() ? "" : " ") + place + ")";
+    };
+    const auto plain = [](const Length& r, Extent e) { return r.is_auto() && e == Extent::ClosestSide; };
     switch (c.kind) {
     case ClipPath::Kind::None: return "none";
+    case ClipPath::Kind::Box: return "";
+    case ClipPath::Kind::Url: return "url(" + css_string_text(c.path) + ")";
     case ClipPath::Kind::Inset: {
         const std::string sides[] = {at(c.inset_t), at(c.inset_r), at(c.inset_b), at(c.inset_l)};
         size_t n = 4;
@@ -285,12 +315,24 @@ std::string clip_path(const ClipPath& c, float font) {
         return out + ")";
     }
     case ClipPath::Kind::Path: return std::string("path(") + (c.even_odd ? "evenodd, " : "") + "\"" + c.path + "\")";
-    case ClipPath::Kind::Circle: return "circle(" + radius(c.rx) + center;
-    case ClipPath::Kind::Ellipse: return "ellipse(" + radius(c.rx) + " " + radius(c.ry) + center;
+    case ClipPath::Kind::Circle: return round("circle", plain(c.rx, c.extent_x) ? "" : radius(c.rx, c.extent_x));
+    case ClipPath::Kind::Ellipse: return round("ellipse", plain(c.rx, c.extent_x) && plain(c.ry, c.extent_y) ? "" : radius(c.rx, c.extent_x) + " " + radius(c.ry, c.extent_y));
     case ClipPath::Kind::Polygon:
         return std::string("polygon(") + (c.even_odd ? "evenodd, " : "") + list(c.points, ", ", [&](const auto& p) { return at(p.first) + " " + at(p.second); }) + ")";
+    case ClipPath::Kind::Shape: {
+        std::string out = std::string("shape(") + (c.even_odd ? "evenodd " : "") + "from " + at(c.steps[0].x) + " " + at(c.steps[0].y);
+        for (size_t i = 1; i < c.steps.size(); ++i) out += ", " + shape_step(c.steps[i], font);
+        return out + ")";
+    }
     }
     return "none";
+}
+
+std::string clip_path(const ClipPath& c, float font) {
+    static constexpr const char* kBoxes[] = {"border-box", "padding-box", "content-box", "margin-box", "fill-box", "stroke-box", "view-box"};
+    const std::string shape = clip_shape(c, font), box = kBoxes[static_cast<size_t>(c.box)];
+    if (shape.empty()) return box;
+    return c.box == ClipPath::Box::Border || c.kind == ClipPath::Kind::None ? shape : shape + " " + box;
 }
 
 const char* style_name(BorderStyle s) {

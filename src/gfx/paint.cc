@@ -272,93 +272,32 @@ std::shared_ptr<GpuGradientParams> build_gpu_gradient_params(const CssGradient& 
 }
 
 bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
-    const auto& st = *box.style;
-    const auto& cp = *st.clip_path;
-    if (cp.kind == ClipPath::Kind::None) return false;
-    const Rect bb = box.border_box;
-    if (bb.empty()) return false;
-    auto res_x = [&](const Length& l) { return l.resolve(bb.w, st.font_size, 16.0f, bb.w, bb.h); };
-    auto res_y = [&](const Length& l) { return l.resolve(bb.h, st.font_size, 16.0f, bb.w, bb.h); };
-
-    if (cp.kind == ClipPath::Kind::Inset) {
-        const float t = res_y(cp.inset_t), r = res_x(cp.inset_r), b = res_y(cp.inset_b), l = res_x(cp.inset_l);
-        Rect ir{bb.x + l, bb.y + t, std::max(0.0f, bb.w - l - r), std::max(0.0f, bb.h - t - b)};
-        const CornerStyle c = cp.inset_corners.get();
-        DisplayList::push_clip_into(out, ir, CornerRadii(res_x(c.x[0]), res_x(c.x[1]), res_x(c.x[2]), res_x(c.x[3]),
-                                                         res_y(c.y[0]), res_y(c.y[1]), res_y(c.y[2]), res_y(c.y[3])).fitted(ir.w, ir.h));
+    const ClipPath::Kind kind = box.style->clip_path->kind;
+    if (kind == ClipPath::Kind::None || kind == ClipPath::Kind::Url) return false;
+    const ClipOutline edge = box.clip_outline();
+    const Rect& b = edge.bounds;
+    if (edge.kind == ClipOutline::Kind::Box || b.empty()) {
+        DisplayList::push_clip_into(out, b, edge.radii);
         return true;
     }
-    if (cp.kind == ClipPath::Kind::Circle) {
-        float cx = bb.x + res_x(cp.cx);
-        float cy = bb.y + res_y(cp.cy);
-        float rad = 0.0f;
-        if (cp.rx.is_auto()) {
-            float dx = cp.farthest_side ? std::max(cx - bb.x, bb.x + bb.w - cx) : std::min(cx - bb.x, bb.x + bb.w - cx);
-            float dy = cp.farthest_side ? std::max(cy - bb.y, bb.y + bb.h - cy) : std::min(cy - bb.y, bb.y + bb.h - cy);
-            rad = cp.farthest_side ? std::max(dx, dy) : std::min(dx, dy);
-        } else {
-            float diag = std::hypot(bb.w, bb.h) / std::sqrt(2.0f);
-            rad = std::max(0.0f, cp.rx.resolve(diag, st.font_size, 16.0f, bb.w, bb.h));
-        }
-        auto geo = std::make_shared<ClipGeo>();
-        geo->shape = ClipShape::Circle;
-        geo->cx = cx; geo->cy = cy; geo->rx = rad; geo->ry = rad;
-        DisplayList::push_clip_geo_into(out, {cx - rad, cy - rad, rad * 2.0f, rad * 2.0f}, std::move(geo));
-        return true;
-    }
-    if (cp.kind == ClipPath::Kind::Ellipse) {
-        float cx = bb.x + res_x(cp.cx);
-        float cy = bb.y + res_y(cp.cy);
-        float rx = cp.rx.is_auto()
-            ? (cp.farthest_side ? std::max(cx - bb.x, bb.x + bb.w - cx) : std::min(cx - bb.x, bb.x + bb.w - cx))
-            : std::max(0.0f, res_x(cp.rx));
-        float ry = cp.ry.is_auto()
-            ? (cp.farthest_side ? std::max(cy - bb.y, bb.y + bb.h - cy) : std::min(cy - bb.y, bb.y + bb.h - cy))
-            : std::max(0.0f, res_y(cp.ry));
-        auto geo = std::make_shared<ClipGeo>();
-        geo->shape = ClipShape::Ellipse;
-        geo->cx = cx; geo->cy = cy; geo->rx = rx; geo->ry = ry;
-        DisplayList::push_clip_geo_into(out, {cx - rx, cy - ry, rx * 2.0f, ry * 2.0f}, std::move(geo));
-        return true;
-    }
-    if (cp.kind == ClipPath::Kind::Path) {
-        std::vector<Subpath> parts;
-        parse_path_d(cp.path, 1.0f, parts);
+    auto geo = std::make_shared<ClipGeo>();
+    geo->even_odd = edge.even_odd;
+    if (edge.kind == ClipOutline::Kind::Ellipse) {
+        geo->rx = b.w * 0.5f, geo->ry = b.h * 0.5f;
+        geo->cx = b.x + geo->rx, geo->cy = b.y + geo->ry;
+        geo->shape = geo->rx == geo->ry ? ClipShape::Circle : ClipShape::Ellipse;
+    } else {
         // One outline: the way to the next part and back cancels out in both fill rules
-        auto geo = std::make_shared<ClipGeo>();
         geo->shape = ClipShape::Polygon;
-        geo->even_odd = cp.even_odd;
-        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-        const auto add = [&](const std::pair<float, float>& pt) { geo->poly.emplace_back(bb.x + pt.first, bb.y + pt.second); };
-        for (const Subpath& part : parts) {
-            for (const auto& pt : part.pts) {
-                add(pt);
-                x0 = std::min(x0, geo->poly.back().first); y0 = std::min(y0, geo->poly.back().second);
-                x1 = std::max(x1, geo->poly.back().first); y1 = std::max(y1, geo->poly.back().second);
-            }
-            add(part.pts.front());
-            if (&part != &parts.front()) add(parts.front().pts.front());
+        for (const Subpath& part : edge.parts) {
+            geo->poly.insert(geo->poly.end(), part.pts.begin(), part.pts.end());
+            if (edge.parts.size() == 1) break;
+            geo->poly.push_back(part.pts.front());
+            if (&part != &edge.parts.front()) geo->poly.push_back(edge.parts.front().pts.front());
         }
-        DisplayList::push_clip_geo_into(out, {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)}, std::move(geo));
-        return true;
     }
-    if (cp.kind == ClipPath::Kind::Polygon && cp.points.size() >= 3) {
-        auto geo = std::make_shared<ClipGeo>();
-        geo->shape = ClipShape::Polygon;
-        geo->even_odd = cp.even_odd;
-        geo->poly.reserve(cp.points.size());
-        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-        for (const auto& pt : cp.points) {
-            float px = bb.x + res_x(pt.first);
-            float py = bb.y + res_y(pt.second);
-            geo->poly.emplace_back(px, py);
-            x0 = std::min(x0, px); y0 = std::min(y0, py);
-            x1 = std::max(x1, px); y1 = std::max(y1, py);
-        }
-        DisplayList::push_clip_geo_into(out, {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)}, std::move(geo));
-        return true;
-    }
-    return false;
+    DisplayList::push_clip_geo_into(out, b, std::move(geo));
+    return true;
 }
 
 // Two lines across the corner, each with a light edge

@@ -60,6 +60,7 @@ CORE_SRC := \
 	src/gfx/display_index.cc src/gfx/matrix.cc \
 	src/gfx/gradient_ramp.cc \
 	src/gfx/path_raster.cc \
+	src/gfx/clip_shape.cc \
 	src/gfx/glyph_outline.cc \
 	src/gfx/image_bitmap.cc \
 	src/gfx/image_sampler.cc \

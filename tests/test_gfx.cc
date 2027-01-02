@@ -386,6 +386,153 @@ void test_clip_path_shapes() {
     CHECK(white(375, 115) && white(420, 150) && white(465, 185));
 }
 
+// clip-path with every shape and box, on the elements of an <svg> and on boxes. The colours are those of Chromium in cells of 100 x 100, one
+// letter for each square of 10: a dot is an edge
+void test_clip_path_boxes() {
+    static constexpr std::pair<const char*, const char*> kCells[] = {
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:path('M10 10h40v20h-20v20h-20z')" width="60" height="60" fill="#0a7"/></svg>)_",
+         "           ggggg     ggggg     gg...     gg.       gg.                                              "},
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:circle(20px at 30px 30px)" width="60" height="60" fill="#0a7"/></svg>)_",
+         "            .g.      .ggg.     ggggg     .gggg      .gg.                                            "},
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:inset(10px 20px 5px 0 round 8px)" width="60" height="60" fill="#0a7"/></svg>)_",
+         "          .ggg.     ggggg     ggggg     ggggg     ggggg     .ggg.                                   "},
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:polygon(0 0,60px 0,30px 60px)" width="60" height="60" fill="#0a7"/></svg>)_",
+         ".gggggg.  .ggggg.    .gggg.    .ggg.      .gg.      .g.        ..        .                          "},
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:ellipse(30px 15px)" width="60" height="60" fill="#0a7"/></svg>)_",
+         "                    ..gggg.   ggggggg.  .gggggg.   .....                                            "},
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:circle(40%)" width="60" height="60" fill="#0a7"/></svg>)_",
+         "   .       .ggg.     ggggg.   .ggggg.    ggggg.    .gggg      ...                                   "},
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:circle(20px) fill-box" width="60" height="60" fill="#0a7"/></svg>)_",
+         "            .g.      .ggg.     ggggg     .gggg      .gg.                                            "},
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:inset(0) view-box" width="60" height="60" fill="#0a7"/></svg>)_",
+         "ggggggg.  ggggggg.  ggggggg.  ggggggg.  ggggggg.  ggggggg.  ggggggg.  ........                      "},
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:path(evenodd,'M0 0h60v60h-60zM15 15h30v30h-30z')" width="60" height="60" fill="#0a7"/></svg>)_",
+         "ggggggg.  ggggggg.  gg   .g.  gg   .g.  gg   .g.  gg....g.  ggggggg.  ........                      "},
+        {R"_(<svg viewBox="0 0 80 80"><rect style="clip-path:shape(from 10px 10px, arc to 50px 10px of 20px cw, vline by 50%, smooth to left 60px with 20px 20px, close)" width="60" height="60" fill="#0a7"/></svg>)_",
+         " .gggg     ggggg     ggggg    .ggggg    .g....    ..        .                                       "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:path('M10 10h40v20h-20v20h-20z')"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         "           rrrrr     r....     r....     r..       r..                                              "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:circle(20px at 30px 30px)"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         "            .r.      .....     r.bbb     ..bbb      .bb.                                            "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:inset(10px 20px 5px 0 round 8px)"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         "          .rrrrrr.  rr......  rr.bbbb.  rr.bbbb.  rr.bbbb.  rr.bbbb.  ...bbbb.    .bbbb.    .....   "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:polygon(0 0,60px 0,30px 60px)"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         ".rrrrrr.  .rrrrr.    ......    ..bb.      .bb.      .b.        ..        .                          "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:ellipse(30px 15px)"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         "                                ..bb..   ..bbbbb.  ..bbbbb.   ..bb..                                "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:circle(40%)"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         "            ..rr..   ........  ..bbbbb.  r.bbbbbb  r.bbbbbb  ..bbbbb.  ..bbbbb    ..bb.             "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:circle(20px) fill-box"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         "                        ..       bbbb     .bbbb.    .bbbb.     bbb.       ..                        "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:inset(0) view-box"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         "rrrrrrr.  rrrrrrr.  rr........rr.bbbbbbbrr.bbbbbbbrr.bbbbbbbrr.bbbbbbb...bbbbbbb  .bbbbbbb  .bbbbbbb"},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:path(evenodd,'M0 0h60v60h-60zM15 15h30v30h-30z')"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         "rrrrrrr.  rrrrrrr.  rr   ...  rr   .b.  rr   .b.  rr....b.  rr.bbbb.  ........                      "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:shape(from 10px 10px, arc to 50px 10px of 20px cw, vline by 50%, smooth to left 60px with 20px 20px, close)"><rect width="60" height="60" fill="#c40"/><rect x="20" y="20" width="60" height="60" fill="#04c"/></g></svg>)_",
+         " .rrrr     rrrrr     r....    .r.bbb    .r.bbb    ..   .    .                                       "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="path('M10 10h40v20h-20v20h-20z')" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "                       .pppk     .pppk     .pp..     .pp       .pp                                  "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="circle(20px at 30px 30px)" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "                        .pp.     .pppk     .pppk     .pppk      .pp.                                "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="inset(10px 20px 5px 0 round 8px)" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "                      .pp       kpp.      kpp.      kpp.      .pp.                                  "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="polygon(0 0,60px 0,30px 60px)" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "            .....k     ppppk     .pppk      ppp.      .pp.       p.        ..                       "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="ellipse(30px 15px)" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "                       ....     kppppk    kppppk    .pppp.                                          "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="circle(40%)" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "                       .pp.     .pppp.    .pppp.    .pppp.     .pp.                                 "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="circle(20px) fill-box" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "                       .pp.     .pppp.    .pppp.    .pppp.     ....                                 "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="inset(0) view-box" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "            k....k    kppppk    kppppk    kppppk    kppppk    kppppk    kkkkkk                      "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="path(evenodd,'M0 0h60v60h-60zM15 15h30v30h-30z')" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "            k....k    kp....    kp   .    kp   .    kp   .    kp....    kkkkkk                      "},
+        {R"_(<svg viewBox="0 0 80 80"><rect clip-path="shape(from 10px 10px, arc to 50px 10px of 20px cw, vline by 50%, smooth to left 60px with 20px 20px, close)" x="20" y="10" width="40" height="50" fill="#808" stroke="#000" stroke-width="6"/></svg>)_",
+         "              ....     .pppk     .pppk     ppppk     ppppk    .p....    ..                          "},
+        {R"_(<svg viewBox="0 0 80 80"><use href="#u" style="clip-path:circle(50%)" x="20"/></svg>)_",
+         "   ...      .pppp.    .pppp.    .pppp.    .pppp.    .pppp.     .pp.                                 "},
+        {R"_(<svg viewBox="0 0 80 80"><g transform="translate(20 10) scale(.5)" style="clip-path:inset(25% 0)"><rect width="80" height="80" fill="#0a7"/></g></svg>)_",
+         "                      ......    .gggg.    .gggg.                                                    "},
+        {R"_(<svg viewBox="0 0 80 80"><svg x="20" y="20" width="40" height="40" viewBox="0 0 10 10"><rect width="10" height="10" fill="#c40" style="clip-path:polygon(0 0,100% 0,0 100%) view-box"/></svg></svg>)_",
+         "                      ......    .rrr.     .rr.      .r.       ..        .                           "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:inset(10px)"><rect width="80" height="80" fill="#04c" style="clip-path:circle(50%)"/></g></svg>)_",
+         "           .bbbbbb.  bbbbbbb.  bbbbbbb.  bbbbbbb.  bbbbbbb.  bbbbbbb.  bbbbbbb.  ........           "},
+        {R"_(<svg viewBox="0 0 80 80"><defs><clipPath id="cp"><rect width="80" height="80" style="clip-path:circle(30px at 40px 40px)"/></clipPath></defs><g clip-path="url(#cp)"><rect width="80" height="80" fill="#0a7"/></g></svg>)_",
+         "             ....     .gggg.   .gggggg.  .gggggg.  .gggggg.  .gggggg.   .gggg.     ....             "},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:circle(x)"><rect width="80" height="80" fill="#0a7"/></g></svg>)_",
+         "gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"},
+        {R"_(<svg viewBox="0 0 80 80"><g style="clip-path:fill-box"><rect x="20" y="20" width="40" height="40" stroke-width="10" stroke="#000" fill="#808"/></g></svg>)_",
+         "                      ......    .pppp.    .pppp.    .pppp.    .pppp.    ......                      "},
+        {R"_(<svg viewBox="0 0 80 80"><g font-size="20" style="clip-path:inset(1em 0 0 1em)"><rect width="80" height="80" fill="#0a7"/></g></svg>)_",
+         "                      ........  .ggggggg  .ggggggg  .ggggggg  .ggggggg  .ggggggg  .ggggggg  .ggggggg"},
+        {R"_(<svg viewBox="0 0 80 80"><rect width="60" height="60" fill="#0a7" opacity=".999" style="clip-path:polygon(0 0)"/></svg>)_",
+         "                                                                                                    "},
+        {R"_(<svg viewBox="0 0 80 80"><line x1="10" y1="40" x2="70" y2="40" stroke="#000" stroke-width="40" style="clip-path:circle(40%)"/></svg>)_",
+         "                       ...      .kkkk     .kkkk.    .kkkk.     kkkk       ..                        "},
+        {R"_(<div style="clip-path:padding-box;"></div>)_",
+         "                      gggggg    gbbbbg    gbbbbg    gbbbbg    gbbbbg    gggggg                      "},
+        {R"_(<div style="clip-path:content-box;"></div>)_",
+         "                                 bbbb      bbbb      bbbb      bbbb                                 "},
+        {R"_(<div style="clip-path:margin-box;"></div>)_",
+         "           kkkkkkkk  kggggggk  kgbbbbgk  kgbbbbgk  kgbbbbgk  kgbbbbgk  kggggggk  kkkkkkkk           "},
+        {R"_(<div style="clip-path:circle(50%) content-box;"></div>)_",
+         "                                 .bb.      bbbb      bbbb      .bb.                                 "},
+        {R"_(<div style="clip-path:inset(0) padding-box;"></div>)_",
+         "                      gggggg    gbbbbg    gbbbbg    gbbbbg    gbbbbg    gggggg                      "},
+        {R"_(<div style="clip-path:polygon(0 0,100% 0,100% 100%) fill-box;"></div>)_",
+         "                                 .bbb       .bb        .b         .                                 "},
+        {R"_(<div style="clip-path:path('M0 0H100V80H0ZM20 20V60H80V20Z') margin-box;"></div>)_",
+         "           kkkkkkkk  k      k  k      k  k      k  k      k  kgbbbbgk  kggggggk                     "},
+        {R"_(<div style="clip-path:shape(evenodd from left top, hline to right, vline to bottom, hline to 0, close, move to 25% 25%, hline by 50%, vline by 50%, hline by -50%);"></div>)_",
+         "           kkkkkkkk  kggggggk  kg    gk  kg    gk  kg    gk  kg    gk  kggggggk  kkkkkkkk           "},
+        {R"_(<div style="clip-path:ellipse(farthest-side closest-side at 25% 25%);"></div>)_",
+         "           kkkkk..   kgggggg.  kgbbbbg.  kgbb...                                                    "},
+        {R"_(<div style="clip-path:circle(farthest-side at right 20px bottom 20px);"></div>)_",
+         "              .kkkk   .gggggk   gbbbbgk  .gbbbbgk  kgbbbbgk  kgbbbbgk  kggggggk  kkkkkkkk           "},
+        {R"_(<div style="clip-path:border-box;border-radius:30px"></div>)_",
+         "            .kkkk.   ..gggg..  kgbbb.gk  kgbbbbgk  kgbbbbgk  kg.bb.gk  ..gggg..   .kkkk.            "},
+        {R"_(<div style="clip-path:padding-box;border-radius:30px"></div>)_",
+         "                      .gggg.    gbbb.g    gbbbbg    gbbbbg    g.bb.g    .gggg.                      "},
+        {R"_(<div style="clip-path:content-box;border-radius:30px"></div>)_",
+         "                                 bbb.      bbbb      bbbb      .bb.                                 "},
+        {R"_(<div style="clip-path:margin-box;border-radius:30px"></div>)_",
+         "            .kkkk.   ..gggg..  kgbbb.gk  kgbbbbgk  kgbbbbgk  kg.bb.gk  ..gggg..   .kkkk.            "},
+        {R"_(<div style="clip-path:rect(min(10px,50%) max(50%,60px) 90% 0);"></div>)_",
+         "                     kggggg    kgbbbb    kgbbbb    kgbbbb    kgbbbb    kggggg                       "},
+        {R"_(<div style="clip-path:xywh(10px min(20px,5%) max(20px,50%) 50%);"></div>)_",
+         "            ....      gggg      gbbb      gbbb      ....                                            "},
+        {R"_(<div style="clip-path:inset(10px round 50%);"></div>)_",
+         "                       .gg.     .bbbb.    gbbbbg    gbbbbg    .bbbb.     .gg.                       "},
+        {R"_(<div style="clip-path:shape(from 50% 0, curve to 100% 50% with 100% 0, curve by -50% 50% with 0 25% / -25% 50% from start, smooth to 0 50%, line to 50% 0);"></div>)_",
+         "              .kk.     .gggg.   .bbbbg.  .gbbbbgk  .gbbbbgk   .bbbbg.    .ggg.      .k.             "},
+        {R"_(<div style="clip-path:shape(from 0 50%, arc to 100% 50% of 50% 25% large cw, arc by -50% 20px of 10px rotate 45deg);"></div>)_",
+         "                                .bbb..   kgbb.  .  ..b.        ..                                   "},
+        {R"_(<div style="clip-path:polygon(50% 50%);"></div>)_",
+         "                                                                                                    "},
+    };
+    std::string html = R"(<style>svg,div{position:absolute;width:100px;height:100px;background:#fff}div{box-sizing:border-box;width:80px;height:80px;margin:10px;border:10px solid #000;padding:10px;background:#04c content-box #0a7}div{background:linear-gradient(#04c,#04c) content-box,#0a7}</style><svg width="0" height="0" style="width:0;height:0"><rect id="u" width="40" height="60" fill="#808"/></svg>)";
+    for (size_t i = 0; i < std::size(kCells); ++i) {
+        const std::string cell = kCells[i].first, place = "left:" + std::to_string(i % 10 * 100) + "px;top:" + std::to_string(i / 10 * 100) + "px;";
+        const size_t at = cell.starts_with("<div") ? cell.find("style=\"") + 7 : 0;
+        html += at ? cell.substr(0, at) + place + cell.substr(at) : "<svg style=\"" + place + "\"" + cell.substr(4);
+    }
+    Page p(html);
+    for (size_t i = 0; i < std::size(kCells); ++i) {
+        std::string seen = kCells[i].second;
+        for (size_t k = 0; k < seen.size(); ++k) {
+            if (seen[k] == '.') continue;
+            const uint8_t* px = p.at(static_cast<int>(i % 10 * 100 + k % 10 * 10 + 5), static_cast<int>(i / 10 * 100 + k / 10 * 10 + 5));
+            constexpr std::pair<char, std::array<int, 3>> kColors[] = {{' ', {255, 255, 255}}, {'g', {0, 170, 119}}, {'r', {204, 68, 0}}, {'b', {0, 68, 204}}, {'p', {136, 0, 136}}, {'k', {0, 0, 0}}};
+            seen[k] = '?';
+            for (const auto& [name, c] : kColors)
+                if (std::abs(px[0] - c[0]) < 4 && std::abs(px[1] - c[1]) < 4 && std::abs(px[2] - c[2]) < 4) seen[k] = name;
+        }
+        if (seen != kCells[i].second) std::fprintf(stderr, "%s\n  want %s\n  got  %s\n", kCells[i].first, kCells[i].second, seen.c_str());
+        CHECK(seen == kCells[i].second);
+    }
+}
+
 void blur_bytes(uint8_t* px, int w, int h, int channels, float sigma_x, float sigma_y, bool extend) {
     CHECK(gfx::blur(gfx::Surface::memory(px, w, h, channels == 1 ? gfx::Format::A8 : gfx::Format::Rgba8), {sigma_x, sigma_y, extend ? gfx::Edge::Repeat : gfx::Edge::Zero}));
 }
@@ -3713,6 +3860,7 @@ void run_gfx_tests() {
     test_transforms();
     test_rounded_clip();
     test_clip_path_shapes();
+    test_clip_path_boxes();
     test_background_blend_and_attachment();
     test_per_corner_border_radius_css();
     test_per_corner_border_radius_pixels();

@@ -17,6 +17,7 @@
 #include "gfx/pixel_ops.h"
 #include "gfx/svg_file.h"
 #include "gfx/svg_filter.h"
+#include "gfx/clip_shape.h"
 #include "html/parser.h"
 
 #include <algorithm>
@@ -151,6 +152,8 @@ struct SvgEffects {
     bool  open = false; // overflow
     float opacity = 1.0f;
     std::string clip_path, mask, filter; // IDs
+    std::shared_ptr<const ClipPath> clip_shape;
+    bool clipped() const { return clip_shape || !clip_path.empty(); }
     MaskMode mask_mode = MaskMode::MatchSource;
 };
 
@@ -862,6 +865,16 @@ bool clips(const Node& n) {
     return false;
 }
 
+// A shape of clip-path in user units, none for a reference and what is not valid
+std::shared_ptr<const ClipPath> parse_clip_shape(std::string_view value, const SvgStyle& st, const SvgContext& ctx) {
+    const Declaration d{"clip-path", std::string(value), false, PropId::ClipPath};
+    ComputedStyle own;
+    own.font_size = st.font.size;
+    apply_declarations(own, nullptr, {&d}, 16.0f, MediaEnv{ctx.vb_w, ctx.vb_h});
+    const ClipPath& clip = *own.clip_path;
+    return clip.kind == ClipPath::Kind::None || clip.kind == ClipPath::Kind::Url ? nullptr : std::make_shared<const ClipPath>(clip);
+}
+
 // `fx` gets the effects of `node` alone, `st` is inherited.
 void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects& fx) {
     fx = {};
@@ -946,6 +959,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
             if (!ascii_ieq(v, "inherit") && parse_float(v, d)) st.line.dash_offset = d;
         } else if (ascii_ieq(k, "clip-path")) {
             fx.clip_path = extract_url_or_ref_id(v);
+            fx.clip_shape = fx.clip_path.empty() && !(node == ctx.svg_root && ctx.has_box) ? parse_clip_shape(v, st, ctx) : nullptr;
         } else if (ascii_ieq(k, "mask") || ascii_ieq(k, "mask-image")) {
             fx.mask = extract_url_or_ref_id(v);
             if (k.size() == 4) fx.mask_mode = MaskMode::MatchSource;
@@ -1749,6 +1763,9 @@ Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx, bool inside) {
     return {x0, y0, x1 - x0, y1 - y0};
 }
 
+// The same with strokes, for an element whose parent has the style `outer` (SVG 2, 8.10)
+Rect stroke_bbox(const Node* n, const SvgStyle& outer, float scale, SvgContext& ctx, bool inside);
+
 Mat2D box_units(const Rect& b) { return {b.w, 0.0f, 0.0f, b.h, b.x, b.y}; }
 
 // Attribute of a mask or pattern: a fraction of the box or user units.
@@ -1763,6 +1780,22 @@ std::vector<Subpath> rect_poly(const Rect& r, const Mat2D& m) {
     sp.closed = true;
     sp.pts = {m.apply(r.x, r.y), m.apply(r.x + r.w, r.y), m.apply(r.x + r.w, r.y + r.h), m.apply(r.x, r.y + r.h)};
     return {std::move(sp)};
+}
+
+// Draws by draw(shift, pixels, w, h) what the polygons leave, which are in pixels
+template <class Draw>
+void draw_clipped(std::vector<Subpath> edge, bool evenodd, SvgContext& ctx, uint8_t* rgba, int w, int h, Draw&& draw) {
+    const PixelRect b = path_bounds(edge).intersect({0, 0, w, h});
+    if (b.empty()) return;
+    const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+    const LayerScope scope(ctx, bw, bh);
+    if (!scope.ok) return;
+    const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
+    std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u), mask(layer.size());
+    draw(shift, layer.data(), bw, bh);
+    for (Subpath& sp : edge) for (auto& pt : sp.pts) pt = shift.apply(pt.first, pt.second);
+    raster_polys(mask.data(), bw, bh, edge, Color::white(), 1.0f, evenodd);
+    composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
 }
 
 template <class Draw>
@@ -1786,15 +1819,19 @@ void draw_in_port(const Node* n, const Rect& port, const Mat2D& at, const Mat2D&
             inside = bounded && cx0 + kPad >= x0 - kSlack && cy0 + kPad >= y0 - kSlack && cx1 - kPad <= x1 + kSlack && cy1 - kPad <= y1 + kSlack;
         }
     }
-    if (inside) { draw(Mat2D{}, rgba, w, h); return; }
-    const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
-    const LayerScope scope(ctx, bw, bh);
-    if (!scope.ok) return;
-    const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
-    std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u), mask(layer.size());
-    draw(shift, layer.data(), bw, bh);
-    raster_polys(mask.data(), bw, bh, rect_poly(port, shift.mul(at)), Color::white(), 1.0f, false);
-    composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
+    if (inside) draw(Mat2D{}, rgba, w, h);
+    else draw_clipped(edge, false, ctx, rgba, w, h, draw);
+}
+
+// A shape of clip-path in pixels; `m` maps the user units of the element to them
+std::vector<Subpath> clip_shape_edge(const Node* n, const ClipPath& clip, const Mat2D& m, const SvgStyle& outer, const SvgStyle& own, SvgContext& ctx, bool is_ref_root) {
+    using Box = ClipPath::Box;
+    Rect box{0.0f, 0.0f, ctx.vb_w, ctx.vb_h};
+    if (clip.box == Box::Fill || clip.box == Box::Content || clip.box == Box::Padding) box = object_bbox(n, m, ctx, is_ref_root);
+    else if (clip.box != Box::View) box = stroke_bbox(n, outer, m.max_scale(), ctx, is_ref_root);
+    std::vector<Subpath> edge = clip_outline(clip, box, own.font.size, std::max(1e-3f, m.max_scale())).polygons(m.max_scale());
+    for (Subpath& sp : edge) for (auto& pt : sp.pts) pt = m.apply(pt.first, pt.second);
+    return edge;
 }
 
 // Draws mask `mk` for `box`, which `m` maps to pixels: `b` is where it lets something through, inside of the given one.
@@ -2136,7 +2173,7 @@ SvgPlace place_in_svg(const Node* n, const Node* root, const Mat2D& root_to, con
         apply_svg_style(e, p.st, ctx, fx);
         p.shown = p.shown && !fx.display_none;
         for (const char* tag : {"defs", "symbol", "clippath", "mask", "pattern", "marker"}) p.drawn = p.drawn && e->tag != tag;
-        p.cut = p.cut || (i > 0 && (!fx.clip_path.empty() || !fx.mask.empty() || !fx.filter.empty() || fx.opacity < 0.999f || (e->tag == "svg" && !fx.open)));
+        p.cut = p.cut || (i > 0 && (fx.clipped() || !fx.mask.empty() || !fx.filter.empty() || fx.opacity < 0.999f || (e->tag == "svg" && !fx.open)));
         Mat2D m = own_transform(e, ctx);
         if (i == 0 && e->tag == "svg") {
             m = root_to.mul(m);
@@ -2228,6 +2265,12 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     if (fx.display_none || fx.opacity <= 0.001f) return;
 
     Mat2D m = xf.mul(own_transform(n, ctx));
+
+    if (!(done & kClipDone) && fx.clip_shape) {
+        draw_clipped(clip_shape_edge(n, *fx.clip_shape, m, orig_st, st, ctx, is_ref_root), fx.clip_shape->even_odd, ctx, rgba, w, h,
+                     [&](const Mat2D& shift, uint8_t* to, int tw, int th) { render_svg_rec(n, shift.mul(xf), orig_st, ctx, to, tw, th, is_ref_root, done | kClipDone); });
+        return;
+    }
 
     // SVG <clipPath> masking: clip offscreen layer & mask buffers tightly to element/clipPath bounding box
     if (!(done & kClipDone) && !fx.clip_path.empty()) {
@@ -2427,26 +2470,44 @@ Bounds shape_bounds(const Node* n, const Mat2D& xf, SvgContext& ctx, bool is_ref
     return b;
 }
 
-// What a subtree paints, with strokes, clips and the usual room of filters
-Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx, bool is_ref_root) {
+// What a subtree paints, with strokes, clips and the usual room of filters. With `bare` only its shapes and their strokes, exactly
+Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx, bool is_ref_root, bool bare = false) {
     Bounds all;
     if (!n->is_element() || stack_low() || (!ctx.active.empty() && !ctx.may_repeat(n))) return all;
-    const bool group = n->tag == "g" || n->tag == "a" || n->tag == "switch" || n->tag == "svg" || (is_ref_root && n->tag == "symbol");
+    const bool group = n->tag == "g" || n->tag == "a" || n->tag == "switch" || n->tag == "svg" || (is_ref_root && (n->tag == "symbol" || (bare && n->tag == "clippath")));
     const bool shape = n->tag == "path" || n->tag == "rect" || n->tag == "circle" || n->tag == "ellipse" || n->tag == "line" ||
                        n->tag == "polygon" || n->tag == "polyline" || n->tag == "text" || n->tag == "image" || n->tag == "foreignobject";
     if (!group && !shape && n->tag != "use") return all;
     SvgEffects fx;
+    const SvgStyle outer = st;
     apply_svg_style(n, st, ctx, fx);
-    if (fx.display_none || fx.opacity <= 0.001f) return all;
+    if (fx.display_none || (fx.opacity <= 0.001f && !bare)) return all;
     Mat2D m = xf.mul(own_transform(n, ctx));
     const Mat2D own = m;
     const auto cut_by_port = [&](const Rect& port, const Mat2D& at) {
+        if (bare) return;
         const std::vector<Subpath> edge = rect_poly(port, at);
         Bounds b;
         for (const auto& [x, y] : edge[0].pts) b.add(Bounds{x, y, x, y});
         all.cut(b);
     };
     SvgViewport viewport(ctx);
+    if (shape && bare) {
+        std::vector<Subpath> polys = shape_outline(n, m.scale_factor(), ctx);
+        if (!polys.empty() && st.has_stroke && st.stroke_w > 0.0f) {
+            constexpr int kAll = 1 << 24;
+            StrokeStyle line = st.line;
+            line.width = st.stroke_w;
+            line.dash.clear();
+            for (const Subpath& sp : stroke_outline(polys, line, m, {-kAll, -kAll, kAll, kAll})) for (const auto& [x, y] : sp.pts) all.add(Bounds{x, y, x, y});
+        }
+        for (const Subpath& sp : polys) for (const auto& pt : sp.pts) { const auto [x, y] = m.apply(pt.first, pt.second); all.add(Bounds{x, y, x, y}); }
+        if (polys.empty()) {
+            if (const Rect box = object_bbox(n, m, ctx); !box.empty()) polys = rect_poly(box, m);
+            for (const Subpath& sp : polys) for (const auto& [x, y] : sp.pts) all.add(Bounds{x, y, x, y});
+        }
+        return all;
+    }
     if (shape) {
         if (!st.visible || (!st.has_fill && !st.has_stroke && n->tag != "image" && n->tag != "foreignobject")) return all;
         all = shape_bounds(n, xf, ctx, is_ref_root);
@@ -2460,7 +2521,7 @@ Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& c
             if (ref->tag == "svg") m = m.mul(Mat2D{1, 0, 0, 1, svg_length(ref, "x", ctx), svg_length(ref, "y", ctx)});
             const Mat2D at = m;
             if (framed) m = m.mul(viewport.enter(ref, n));
-            all = painted_bounds(ref, m, st, ctx, true);
+            all = painted_bounds(ref, m, st, ctx, true, bare);
             SvgEffects of;
             SvgStyle inner = st;
             if (framed) apply_svg_style(ref, inner, ctx, of);
@@ -2471,19 +2532,32 @@ Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& c
             m = m.mul(Mat2D{1, 0, 0, 1, svg_length(n, "x", ctx), svg_length(n, "y", ctx)});
             const Mat2D at = m;
             m = m.mul(viewport.enter(n, nullptr));
-            for (const auto& ch : n->children) all.add(painted_bounds(ch.get(), m, st, ctx, false));
+            for (const auto& ch : n->children) all.add(painted_bounds(ch.get(), m, st, ctx, false, bare));
             if (!fx.open) cut_by_port(viewport.port, at);
         } else {
-            for (const auto& ch : n->children) all.add(painted_bounds(ch.get(), m, st, ctx, false));
+            for (const auto& ch : n->children) all.add(painted_bounds(ch.get(), m, st, ctx, false, bare));
         }
     }
-    if (all.empty()) return all;
+    if (all.empty() || bare) return all;
     if (!fx.filter.empty()) all.grow((all.x1 - all.x0) * 0.1f, (all.y1 - all.y0) * 0.1f);
+    if (fx.clip_shape) {
+        Bounds left;
+        for (const Subpath& sp : clip_shape_edge(n, *fx.clip_shape, own, outer, st, ctx, is_ref_root)) for (const auto& [x, y] : sp.pts) left.add(Bounds{x, y, x, y});
+        all.cut(left);
+    }
     if (const Node* cp = fx.clip_path.empty() ? nullptr : ctx.find_by_id(fx.clip_path); cp && cp->tag == "clippath") {
         const bool of_box = ascii_ieq(trim_view(cp->attr("clippathunits")), "objectBoundingBox");
         all.cut(shape_bounds(cp, of_box ? own.mul(box_units(object_bbox(n, own, ctx))) : own, ctx, true));
     }
     return all;
+}
+
+Rect stroke_bbox(const Node* n, const SvgStyle& outer, float scale, SvgContext& ctx, bool inside) {
+    const float k = std::max(1e-3f, scale);
+    const Node* const before = std::exchange(ctx.bare, n);
+    const Bounds b = painted_bounds(n, Mat2D{k, 0, 0, k, 0, 0}, outer, ctx, inside, true); // in pixels, for the curves
+    ctx.bare = before;
+    return b.empty() ? Rect{} : Rect{b.x0 / k, b.y0 / k, (b.x1 - b.x0) / k, (b.y1 - b.y0) / k};
 }
 
 // The size of a picture, and what painting starts with

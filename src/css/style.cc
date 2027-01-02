@@ -3489,6 +3489,269 @@ bool parse_corners(std::string_view val, PropId pid, float fp, float root_font, 
     return true;
 }
 
+// CSS Shapes 1, 3.1 and CSS Masking 1, 5.1
+class ClipPathParser {
+public:
+    ClipPathParser(float font, float root, float vw, float vh) : _font(font), _root(root), _vw(vw), _vh(vh) {}
+
+    // False if the value is not valid
+    bool parse(std::string_view val, ClipPath& out) const {
+        out = {};
+        if (ascii_ieq(trim_view(val), "none")) return true;
+        bool boxed = false;
+        for (const std::string_view t : split_css_tokens(val)) {
+            if (!boxed && geometry_box(t, out.box)) { boxed = true; continue; }
+            if (out.kind != ClipPath::Kind::None) return false;
+            const size_t open = t.find('(');
+            if (open == std::string_view::npos || open == 0 || t.back() != ')') return false;
+            if (!shape(ascii_lower(t.substr(0, open)), trim_view(t.substr(open + 1, t.size() - open - 2)), out)) return false;
+        }
+        if (out.kind == ClipPath::Kind::Url) return !boxed;
+        if (out.kind == ClipPath::Kind::None) out.kind = ClipPath::Kind::Box;
+        return boxed || out.kind != ClipPath::Kind::Box;
+    }
+
+private:
+    using Tokens = std::vector<std::string_view>;
+    float _font, _root, _vw, _vh;
+
+    static bool geometry_box(std::string_view t, ClipPath::Box& out) {
+        static constexpr std::string_view kNames[] = {"border-box", "padding-box", "content-box", "margin-box", "fill-box", "stroke-box", "view-box"};
+        for (size_t i = 0; i < std::size(kNames); ++i) if (ascii_ieq(t, kNames[i])) return out = static_cast<ClipPath::Box>(i), true;
+        return false;
+    }
+
+    static Tokens tokens(std::string_view s) {
+        const auto t = split_css_tokens(s);
+        return Tokens(t.begin(), t.end());
+    }
+
+    bool length(std::string_view t, Length& out) const {
+        Length l;
+        if (!parse_length(t, l, _font, _root, _vw, _vh) || l.is_auto() || l.is_intrinsic() || l.unit == Length::Unit::Fr) return false;
+        out = l.unit == Length::Unit::Percent || l.unit == Length::Unit::Calc ? l : Length::px(l.resolve(0.0f, _font, _root, _vw, _vh));
+        return true;
+    }
+
+    // What is left of 100% behind `a`, and behind `b` too
+    bool rest(std::string_view a, std::string_view b, Length& out) const {
+        Length l[2] = {Length::px(0.0f), Length::px(0.0f)};
+        std::string sum = "calc(100%";
+        for (size_t i = 0; i < 2; ++i) {
+            const std::string_view t = i ? b : a;
+            if (t.empty()) continue;
+            if (!length(t, l[i])) return false;
+            sum += " - (" + std::string(t) + (l[i] == Length::px(0.0f) && is_ascii_digit(t.back()) ? "px)" : ")");
+        }
+        if (l[0].math || l[1].math) return length(sum + ")", out);
+        float pct = 100.0f, px = 0.0f;
+        bool percent = true;
+        for (const Length& part : l) {
+            const bool is_pct = part.unit == Length::Unit::Percent;
+            pct -= is_pct ? part.value : part.calc_pct;
+            px -= is_pct ? 0.0f : part.value;
+            percent = percent && (is_pct || part.value == 0.0f) && part.unit != Length::Unit::Calc;
+        }
+        out = percent ? Length::pct(pct) : Length::calc(pct, px);
+        return true;
+    }
+
+    // CSS Values 4, 9: one, two or four values
+    bool position(const Tokens& t, Length& x, Length& y) const {
+        enum class Word : uint8_t { Start, End, Center, None };
+        const auto word = [](std::string_view s, bool across) {
+            if (ascii_ieq(s, across ? "left" : "top")) return Word::Start;
+            if (ascii_ieq(s, across ? "right" : "bottom")) return Word::End;
+            return ascii_ieq(s, "center") ? Word::Center : Word::None;
+        };
+        const auto named = [&](std::string_view s, bool across, Length& out) {
+            const Word w = word(s, across);
+            if (w != Word::None) out = Length::pct(w == Word::Start ? 0.0f : w == Word::End ? 100.0f : 50.0f);
+            return w != Word::None;
+        };
+        x = y = Length::pct(50.0f);
+        if (t.size() == 1) return named(t[0], true, x) || named(t[0], false, y) || length(t[0], x);
+        if (t.size() == 2) {
+            if ((named(t[0], true, x) || length(t[0], x)) && (named(t[1], false, y) || length(t[1], y))) return true;
+            return named(t[0], false, y) && named(t[1], true, x);
+        }
+        if (t.size() != 4) return false;
+        const size_t ix = word(t[0], true) == Word::None ? 2 : 0, iy = 2 - ix;
+        const auto from = [&](size_t i, bool across, Length& out) {
+            const Word w = word(t[i], across);
+            return w == Word::Start ? length(t[i + 1], out) : w == Word::End && rest(t[i + 1], {}, out);
+        };
+        return from(ix, true, x) && from(iy, false, y);
+    }
+
+    // Takes the fill rule from the front of a list
+    static void fill_rule(std::string_view word, ClipPath& out, bool& found) {
+        found = ascii_ieq(word, "evenodd") || ascii_ieq(word, "nonzero");
+        if (found) out.even_odd = ascii_ieq(word, "evenodd");
+    }
+
+    bool shape(std::string_view name, std::string_view in, ClipPath& out) const {
+        using Kind = ClipPath::Kind;
+        if (name == "url") {
+            if (in.size() > 1 && (in.front() == '"' || in.front() == '\'')) in = in.substr(1, in.size() - 2);
+            out.path = unescape_css_string(in);
+            out.kind = Kind::Url;
+            return true;
+        }
+        if (name == "inset" || name == "rect" || name == "xywh") return out.kind = Kind::Inset, inset(name, in, out);
+        if (name == "circle" || name == "ellipse") return out.kind = name == "circle" ? Kind::Circle : Kind::Ellipse, round(in, out);
+        if (name == "path") {
+            out.kind = Kind::Path;
+            out.path_scale = g_length_scale;
+            bool ruled = false;
+            fill_rule(in.substr(0, 7), out, ruled);
+            const size_t open = in.find_first_of("\"'");
+            if (open == std::string_view::npos || in.size() < open + 2) return false;
+            out.path = absolute_path_text(unescape_css_string(in.substr(open + 1, in.size() - open - 2)));
+            return !out.path.empty();
+        }
+        if (name != "polygon" && name != "shape") return false;
+        const auto items = split_top_level(in, ',');
+        out.kind = name == "polygon" ? Kind::Polygon : Kind::Shape;
+        for (size_t i = 0; i < items.size(); ++i) {
+            Tokens t = tokens(items[i]);
+            if (t.empty()) return false;
+            bool ruled = false;
+            if (i == 0) fill_rule(t[0], out, ruled);
+            if (out.kind == Kind::Polygon) {
+                if (ruled) { if (t.size() != 1) return false; continue; }
+                std::pair<Length, Length> at;
+                if (t.size() != 2 || !length(t[0], at.first) || !length(t[1], at.second)) return false;
+                out.points.push_back(at);
+                continue;
+            }
+            if (ruled) t.erase(t.begin());
+            ShapeStep& s = out.steps.emplace_back();
+            if (i == 0) {
+                if (t.empty() || !ascii_ieq(t[0], "from") || !position(Tokens(t.begin() + 1, t.end()), s.x, s.y)) return false;
+            } else if (!step(t, s)) return false;
+        }
+        return out.kind == Kind::Polygon ? !out.points.empty() : out.steps.size() > 1;
+    }
+
+    bool inset(std::string_view name, std::string_view in, ClipPath& out) const {
+        const auto t = split_css_tokens(in);
+        size_t n = 0;
+        while (n < t.size() && !ascii_ieq(t[n], "round")) ++n;
+        if (n < t.size()) {
+            CornerStyle c;
+            if (!parse_corners(trim_view(in.substr(static_cast<size_t>(t[n].data() - in.data()) + 5)), PropId::BorderRadius, _font, _root, _vw, _vh, c)) return false;
+            out.inset_corners.set(c);
+        }
+        if (n == 0 || n > 4 || (name != "inset" && n != 4)) return false;
+        if (name == "xywh") return length(t[0], out.inset_l) && length(t[1], out.inset_t) && rest(t[0], t[2], out.inset_r) && rest(t[1], t[3], out.inset_b);
+        if (name == "rect") {
+            const auto edge = [&](std::string_view s, bool far, Length& to) {
+                if (ascii_ieq(s, "auto")) return to = Length::pct(0.0f), true;
+                return far ? rest(s, {}, to) : length(s, to);
+            };
+            return edge(t[0], false, out.inset_t) && edge(t[1], true, out.inset_r) && edge(t[2], true, out.inset_b) && edge(t[3], false, out.inset_l);
+        }
+        return length(t[0], out.inset_t) && length(t[n > 1 ? 1 : 0], out.inset_r) && length(t[n > 2 ? 2 : 0], out.inset_b) &&
+               length(t[n > 3 ? 3 : n > 1 ? 1 : 0], out.inset_l);
+    }
+
+    bool round(std::string_view in, ClipPath& out) const {
+        const Tokens t = tokens(in);
+        size_t n = 0;
+        while (n < t.size() && !ascii_ieq(t[n], "at")) ++n;
+        out.placed = n < t.size();
+        if (out.placed && !position(Tokens(t.begin() + static_cast<ptrdiff_t>(n) + 1, t.end()), out.cx, out.cy)) return false;
+        const bool circle = out.kind == ClipPath::Kind::Circle;
+        if (n != 0 && n != (circle ? 1u : 2u)) return false;
+        for (size_t i = 0; i < n; ++i) {
+            static constexpr std::string_view kNames[] = {"closest-side", "farthest-side", "closest-corner", "farthest-corner"};
+            const auto* const word = std::find_if(std::begin(kNames), std::end(kNames), [&](std::string_view w) { return ascii_ieq(t[i], w); });
+            if (word != std::end(kNames)) (i ? out.extent_y : out.extent_x) = static_cast<ClipPath::Extent>(word - std::begin(kNames));
+            else if (!length(t[i], i ? out.ry : out.rx)) return false;
+        }
+        if (circle) out.ry = out.rx, out.extent_y = out.extent_x;
+        return true;
+    }
+
+    bool control(std::string_view in, bool by, std::vector<ShapeStep::Control>& out) const {
+        using From = ShapeStep::From;
+        Tokens t = tokens(in);
+        ShapeStep::Control c;
+        c.from = by ? From::Start : From::Origin;
+        bool pair = by;
+        if (t.size() > 2 && ascii_ieq(t[t.size() - 2], "from")) {
+            const std::string_view from = t.back();
+            if (ascii_ieq(from, "start")) c.from = From::Start;
+            else if (ascii_ieq(from, "end")) c.from = From::End;
+            else if (ascii_ieq(from, "origin")) c.from = From::Origin;
+            else return false;
+            t.resize(t.size() - 2);
+            pair = true;
+        }
+        if (pair ? t.size() != 2 || !length(t[0], c.x) || !length(t[1], c.y) : !position(t, c.x, c.y)) return false;
+        out.push_back(c);
+        return true;
+    }
+
+    bool step(const Tokens& t, ShapeStep& s) const {
+        using Kind = ShapeStep::Kind;
+        static constexpr std::pair<std::string_view, Kind> kNames[] = {{"move", Kind::Move}, {"line", Kind::Line}, {"hline", Kind::HLine}, {"vline", Kind::VLine},
+                                                                       {"curve", Kind::Curve}, {"smooth", Kind::Smooth}, {"arc", Kind::Arc}, {"close", Kind::Close}};
+        const auto* const name = std::find_if(std::begin(kNames), std::end(kNames), [&](const auto& k) { return ascii_ieq(t[0], k.first); });
+        if (name == std::end(kNames)) return false;
+        s.kind = name->second;
+        if (s.kind == Kind::Close) return t.size() == 1;
+        if (t.size() < 3 || (!ascii_ieq(t[1], "to") && !ascii_ieq(t[1], "by"))) return false;
+        s.by = ascii_ieq(t[1], "by");
+        if (s.kind == Kind::HLine || s.kind == Kind::VLine) {
+            const bool across = s.kind == Kind::HLine;
+            Length& to = across ? s.x : s.y;
+            if (t.size() != 3) return false;
+            if (s.by) return length(t[2], to);
+            if (ascii_ieq(t[2], "center")) return to = Length::pct(50.0f), true;
+            if (ascii_ieq(t[2], across ? "left" : "top") || ascii_ieq(t[2], across ? "x-start" : "y-start")) return to = Length::pct(0.0f), true;
+            if (ascii_ieq(t[2], across ? "right" : "bottom") || ascii_ieq(t[2], across ? "x-end" : "y-end")) return to = Length::pct(100.0f), true;
+            return length(t[2], to);
+        }
+        const auto word = [&](size_t i, std::string_view w) { return i < t.size() && ascii_ieq(t[i], w); };
+        size_t i = 2;
+        while (i < t.size() && !(word(i, "with") || word(i, "of") || word(i, "cw") || word(i, "ccw") || word(i, "large") || word(i, "small") || word(i, "rotate"))) ++i;
+        const Tokens to(t.begin() + 2, t.begin() + static_cast<ptrdiff_t>(i));
+        if (s.by ? to.size() != 2 || !length(to[0], s.x) || !length(to[1], s.y) : !position(to, s.x, s.y)) return false;
+        if (s.kind == Kind::Move || s.kind == Kind::Line) return i == t.size();
+        if (s.kind != Kind::Arc) {
+            const bool curve = s.kind == Kind::Curve;
+            if (i == t.size()) return !curve;
+            if (!word(i, "with") || i + 1 == t.size()) return false;
+            const char* const begin = t[i + 1].data();
+            const auto points = split_top_level({begin, static_cast<size_t>(t.back().data() + t.back().size() - begin)}, '/');
+            return !points.empty() && points.size() <= (curve ? 2u : 1u) && std::all_of(points.begin(), points.end(), [&](std::string_view p) { return control(p, s.by, s.controls); });
+        }
+        bool sized = false, swept = false, chosen = false, turned = false;
+        while (i < t.size()) {
+            if (!sized && word(i, "of")) {
+                sized = true;
+                if (++i == t.size() || !length(t[i++], s.rx)) return false;
+                if (i < t.size() && length(t[i], s.ry)) ++i;
+            } else if (!swept && (word(i, "cw") || word(i, "ccw"))) {
+                swept = true;
+                s.clockwise = word(i++, "cw");
+            } else if (!chosen && (word(i, "large") || word(i, "small"))) {
+                chosen = true;
+                s.large = word(i++, "large");
+            } else if (!turned && word(i, "rotate")) {
+                turned = true;
+                if (++i == t.size() || !parse_css_angle(t[i++], s.angle)) return false;
+                s.angle *= 180.0f / 3.14159265358979323846f;
+            } else {
+                return false;
+            }
+        }
+        return sized;
+    }
+};
+
 // CSS Sizing 4 5.1: auto || <number> [/ <number>]?; a ratio with 0 is like auto
 bool parse_aspect_ratio(std::string_view val, float& ratio, bool& with_auto) {
     ratio = 0.0f;
@@ -3782,188 +4045,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::ClipPath: {
-        std::string low = ascii_lower(val);
-        if (low == "none") {
-            st.clip_path = ClipPath{};
-        } else {
-            auto parse_pos_xy = [&](const std::vector<std::string_view>& ptoks, Length& out_x, Length& out_y) {
-                auto parse_one = [&](std::string_view t, Length& dst, int& axis) -> bool {
-                    axis = 0;
-                    if (ascii_ieq(t, "left")) { dst = Length::pct(0.0f); axis = 1; return true; }
-                    if (ascii_ieq(t, "right")) { dst = Length::pct(100.0f); axis = 1; return true; }
-                    if (ascii_ieq(t, "top")) { dst = Length::pct(0.0f); axis = 2; return true; }
-                    if (ascii_ieq(t, "bottom")) { dst = Length::pct(100.0f); axis = 2; return true; }
-                    if (ascii_ieq(t, "center")) { dst = Length::pct(50.0f); axis = 0; return true; }
-                    Length l;
-                    if (parse_length(t, l, fp, root_font, vw, vh) && !l.is_auto()) {
-                        if (l.unit == Length::Unit::Em || l.unit == Length::Unit::Rem ||
-                            l.unit == Length::Unit::Vw || l.unit == Length::Unit::Vh)
-                            dst = Length::px(l.resolve(0.0f, fp, root_font, vw, vh));
-                        else dst = l;
-                        return true;
-                    }
-                    return false;
-                };
-                if (ptoks.size() == 1) {
-                    Length l; int ax = 0;
-                    if (parse_one(ptoks[0], l, ax)) {
-                        if (ax == 2) { out_x = Length::pct(50.0f); out_y = l; }
-                        else { out_x = l; out_y = Length::pct(50.0f); }
-                    }
-                } else if (ptoks.size() >= 2) {
-                    Length l0, l1; int ax0 = 0, ax1 = 0;
-                    if (parse_one(ptoks[0], l0, ax0) && parse_one(ptoks[1], l1, ax1)) {
-                        if (ax0 == 2 || ax1 == 1) { out_x = l1; out_y = l0; }
-                        else { out_x = l0; out_y = l1; }
-                    }
-                }
-            };
-            auto resolve_clip_len = [&](Length l) -> Length {
-                if (l.unit == Length::Unit::Em || l.unit == Length::Unit::Rem ||
-                    l.unit == Length::Unit::Vw || l.unit == Length::Unit::Vh)
-                    return Length::px(l.resolve(0.0f, fp, root_font, vw, vh));
-                return l;
-            };
-            auto extract_fn = [&](const char* fn, std::string_view& inner) -> bool {
-                size_t fnlen = std::string_view(fn).size();
-                size_t p = low.find(fn);
-                if (p == std::string::npos) return false;
-                size_t open = p + fnlen - 1;
-                int d = 0;
-                size_t end = open;
-                for (; end < val.size(); ++end) {
-                    if (val[end] == '(') ++d;
-                    else if (val[end] == ')') { if (--d == 0) break; }
-                }
-                if (end >= val.size() || end <= open) return false;
-                inner = trim_view(val.substr(open + 1, end - open - 1));
-                return true;
-            };
-            std::string_view inner;
-            const bool rect = low.rfind("rect(", 0) == 0 || low.find(" rect(") != std::string::npos, xywh = low.find("xywh(") != std::string::npos;
-            if (low.find("path(") != std::string::npos) {
-                ClipPath cp;
-                extract_fn("path(", inner);
-                cp.even_odd = ascii_istarts_with(inner, "evenodd");
-                const size_t open = inner.find_first_of("\"'");
-                if (open != std::string_view::npos && inner.size() > open + 1) cp.path = absolute_path_text(unescape_css_string(inner.substr(open + 1, inner.size() - open - 2)));
-                if (!cp.path.empty()) cp.kind = ClipPath::Kind::Path;
-                st.clip_path = std::move(cp);
-            } else if (extract_fn(rect ? "rect(" : xywh ? "xywh(" : "inset(", inner)) {
-                ClipPath cp;
-                cp.kind = ClipPath::Kind::Inset;
-                const auto toks = split_css_tokens(inner);
-                Length ins[4];
-                size_t nins = 0;
-                bool ok = true;
-                for (size_t k = 0; k < toks.size() && ok; ++k) {
-                    if (ascii_ieq(toks[k], "round")) {
-                        CornerStyle c;
-                        ok = parse_corners(trim_view(inner.substr(static_cast<size_t>(toks[k].data() - inner.data()) + 5)), PropId::BorderRadius, fp, root_font, vw, vh, c);
-                        cp.inset_corners.set(c);
-                        break;
-                    }
-                    Length l = Length::pct(nins == 1 || nins == 2 ? 100.0f : 0.0f);
-                    ok = nins < 4 && ((rect && ascii_ieq(toks[k], "auto")) || (parse_length(toks[k], l, fp, root_font, vw, vh) && !l.is_auto()));
-                    if (ok) ins[nins++] = resolve_clip_len(l);
-                }
-                // What is left of all behind an edge; min() and the like are not supported in it
-                const auto rest = [](const Length& a, const Length& b) {
-                    const bool pct = a.unit == Length::Unit::Percent && (b.unit == Length::Unit::Percent || b.value == 0.0f);
-                    if (pct) return Length::pct(100.0f - a.value - b.value);
-                    float whole = 100.0f, px = 0.0f;
-                    for (const Length* l : {&a, &b}) {
-                        if (l->unit == Length::Unit::Percent) whole -= l->value;
-                        else whole -= l->calc_pct, px -= l->value;
-                    }
-                    return Length::calc(whole, px);
-                };
-                const Length none = Length::px(0.0f);
-                if (!ok || !nins || ((rect || xywh) && nins != 4)) break;
-                if (rect) {
-                    cp.inset_t = ins[0], cp.inset_r = rest(ins[1], none), cp.inset_b = rest(ins[2], none), cp.inset_l = ins[3];
-                } else if (xywh) {
-                    cp.inset_t = ins[1], cp.inset_r = rest(ins[2], ins[0]), cp.inset_b = rest(ins[3], ins[1]), cp.inset_l = ins[0];
-                } else {
-                    cp.inset_t = ins[0], cp.inset_r = ins[nins > 1 ? 1 : 0], cp.inset_b = ins[nins > 2 ? 2 : 0], cp.inset_l = ins[nins > 3 ? 3 : nins > 1 ? 1 : 0];
-                }
-                st.clip_path = std::move(cp);
-            } else if (extract_fn("circle(", inner)) {
-                ClipPath cp;
-                cp.kind = ClipPath::Kind::Circle;
-                auto toks = split_css_tokens(inner);
-                std::vector<std::string_view> pos_toks;
-                bool after_at = false;
-                for (auto t : toks) {
-                    if (ascii_ieq(t, "at")) { after_at = true; continue; }
-                    if (after_at) { pos_toks.push_back(t); continue; }
-                    if (ascii_ieq(t, "farthest-side")) { cp.farthest_side = true; continue; }
-                    if (ascii_ieq(t, "closest-side")) { cp.farthest_side = false; continue; }
-                    Length l;
-                    if (parse_length(t, l, fp, root_font, vw, vh) && !l.is_auto()) {
-                        cp.rx = cp.ry = resolve_clip_len(l);
-                    }
-                }
-                parse_pos_xy(pos_toks, cp.cx, cp.cy);
-                st.clip_path = std::move(cp);
-            } else if (extract_fn("ellipse(", inner)) {
-                ClipPath cp;
-                cp.kind = ClipPath::Kind::Ellipse;
-                auto toks = split_css_tokens(inner);
-                std::vector<std::string_view> pos_toks;
-                bool after_at = false;
-                int rad_cnt = 0;
-                for (auto t : toks) {
-                    if (ascii_ieq(t, "at")) { after_at = true; continue; }
-                    if (after_at) { pos_toks.push_back(t); continue; }
-                    if (ascii_ieq(t, "farthest-side")) { cp.farthest_side = true; ++rad_cnt; continue; }
-                    if (ascii_ieq(t, "closest-side")) { cp.farthest_side = false; ++rad_cnt; continue; }
-                    Length l;
-                    if (parse_length(t, l, fp, root_font, vw, vh) && !l.is_auto()) {
-                        l = resolve_clip_len(l);
-                        if (rad_cnt == 0) cp.rx = l;
-                        else if (rad_cnt == 1) cp.ry = l;
-                        ++rad_cnt;
-                    }
-                }
-                parse_pos_xy(pos_toks, cp.cx, cp.cy);
-                st.clip_path = std::move(cp);
-            } else if (extract_fn("polygon(", inner)) {
-                ClipPath cp;
-                cp.kind = ClipPath::Kind::Polygon;
-                size_t a0 = 0;
-                int pd = 0;
-                bool first = true;
-                for (size_t i = 0; i <= inner.size(); ++i) {
-                    if (i < inner.size()) {
-                        if (inner[i] == '(') ++pd;
-                        else if (inner[i] == ')' && pd > 0) --pd;
-                    }
-                    if (i == inner.size() || (inner[i] == ',' && pd == 0)) {
-                        std::string_view seg = trim_view(inner.substr(a0, i - a0));
-                        a0 = i + 1;
-                        if (seg.empty()) continue;
-                        if (first && (ascii_ieq(seg, "evenodd") || ascii_ieq(seg, "nonzero"))) {
-                            cp.even_odd = ascii_ieq(seg, "evenodd");
-                            first = false;
-                            continue;
-                        }
-                        first = false;
-                        auto ptoks = split_css_tokens(seg);
-                        if (ptoks.size() >= 2) {
-                            Length lx, ly;
-                            if (parse_length(ptoks[0], lx, fp, root_font, vw, vh) && !lx.is_auto() &&
-                                parse_length(ptoks[1], ly, fp, root_font, vw, vh) && !ly.is_auto()) {
-                                cp.points.emplace_back(resolve_clip_len(lx), resolve_clip_len(ly));
-                            }
-                        }
-                    }
-                }
-                if (cp.points.size() >= 3) {
-                    st.clip_path = std::move(cp);
-                }
-            }
-        }
+        ClipPath cp;
+        if (ClipPathParser(fp, root_font, vw, vh).parse(val, cp)) st.clip_path = std::move(cp);
         break;
     }
     case PropId::Filter:
