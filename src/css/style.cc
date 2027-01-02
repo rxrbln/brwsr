@@ -1119,14 +1119,46 @@ std::shared_ptr<CustomPropMap> make_child_custom_layer(const std::shared_ptr<con
     return m;
 }
 
+// What the children of an element with these inherit: without the values that do not inherit it is often what the element inherited
+const std::shared_ptr<const CustomPropMap>& passed_on(const std::shared_ptr<const CustomPropMap>& m) {
+    if (!m || !m->has_non_inheriting_local || m->passes) return m && m->has_non_inheriting_local ? m->passes : m;
+    std::shared_ptr<const CustomPropMap> base = passed_on(m->parent);
+    std::shared_ptr<CustomPropMap> layer;
+    if (!base) {
+        layer = std::make_shared<CustomPropMap>();
+        layer->non_inheriting_defaults = m->non_inheriting_defaults;
+        base = layer;
+    }
+    const auto add = [&](const CustomPropMap::Entry& e) {
+        if (m->non_inheriting_defaults->count(e.kv.first)) return;
+        if (!layer) base = layer = make_child_custom_layer(base);
+        if (e.removed) layer->erase_local(e.kv.first);
+        else layer->set_local(e.kv.first, e.kv.second);
+    };
+    for (const auto& e : m->local) add(e);
+    if (m->large) for (const auto& kv : *m->large) add(kv.second);
+    m->passes = std::move(base);
+    return m->passes;
+}
+
+// For more values of an element whose map others share. One with values that do not inherit is its own: they stay in reach
+std::shared_ptr<CustomPropMap> own_custom_layer(const std::shared_ptr<const CustomPropMap>& shared) {
+    if (!shared->has_non_inheriting_local) return make_child_custom_layer(shared);
+    auto m = std::make_shared<CustomPropMap>();
+    m->parent = shared->parent;
+    m->non_inheriting_defaults = shared->non_inheriting_defaults;
+    m->local = shared->local;
+    if (shared->large) m->large = std::make_unique<CustomPropMap::LargeTable>(*shared->large);
+    m->depth = shared->depth;
+    m->has_non_inheriting_local = true;
+    return m;
+}
+
 std::shared_ptr<const CustomPropMap> inherit_custom_props(
         const ComputedStyle* parent,
         const std::shared_ptr<const CustomPropMap>& root_defaults) {
     if (!parent || !parent->custom_props) return root_defaults;
-    if (!parent->custom_props->has_non_inheriting_local) return parent->custom_props;
-    // Parent explicitly wrote a non-inheriting @property: start a lightweight empty child layer
-    // so non-inheriting lookups stop at this layer (returning @property initial-value) without cloning.
-    return make_child_custom_layer(parent->custom_props);
+    return passed_on(parent->custom_props);
 }
 
 void set_custom_prop(ComputedStyle& st, std::string_view prop, std::string_view value) {
@@ -1143,7 +1175,7 @@ void set_custom_prop(ComputedStyle& st, std::string_view prop, std::string_view 
         m->set_local(prop, value);
         return;
     }
-    auto m = make_child_custom_layer(st.custom_props);
+    auto m = own_custom_layer(st.custom_props);
     m->set_local(prop, value);
     st.custom_props = std::move(m);
 }
@@ -1497,7 +1529,7 @@ void erase_custom_prop(ComputedStyle& st, std::string_view prop) {
         m->erase_local(prop);
         return;
     }
-    auto m = make_child_custom_layer(st.custom_props);
+    auto m = own_custom_layer(st.custom_props);
     m->erase_local(prop);
     st.custom_props = std::move(m);
 }
@@ -5657,8 +5689,8 @@ void resolve_custom_props(ComputedStyle& st, const ComputedStyle* parent, const 
     for (const MatchedDecl& m : decls) {
         if (m.decl->prop_id != PropId::Custom) continue;
         memo.decls.push_back(m.decl);
-        // Style attributes live as long as their element is at hand, compute_registered() goes on with registered ones
-        keeps &= m.origin != 2 && !reg_props.count(m.decl->property);
+        // Style attributes live as long as their element is at hand, and `from` has nothing that does not inherit
+        keeps &= m.origin != 2 && !(ascii_ieq(trim_view(m.decl->value), "inherit") && reg_props.count(m.decl->property));
         hash = (hash ^ std::hash<const void*>{}(m.decl)) * 1099511628211ull;
     }
     if (memo.decls.empty() && !animated) return;
@@ -6348,7 +6380,7 @@ bool same_custom_props(const CustomPropMap* a, const CustomPropMap* b) {
 bool gives_else(const ComputedStyle& was, const ComputedStyle& now, bool all) {
     if (was.display != now.display || was.in_svg != now.in_svg || was.zoom != now.zoom || was.own_zoom != now.own_zoom || was.container_type != now.container_type ||
         !was.container_names != !now.container_names || (was.container_names && *was.container_names != *now.container_names) ||
-        !same_custom_props(was.custom_props.get(), now.custom_props.get())) return true;
+        !same_custom_props((all ? was.custom_props : passed_on(was.custom_props)).get(), (all ? now.custom_props : passed_on(now.custom_props)).get())) return true;
     if (all) return was.scroll != now.scroll || !(was.transition == now.transition) || !(was.animation == now.animation) || compare_styles(was, now) != StyleChange::None;
     ComputedStyle a, b;
     inherit_style(a, was);
@@ -8586,6 +8618,7 @@ const std::pair<std::string, std::string>* CustomPropMap::lookup_pair(std::strin
 }
 
 void CustomPropMap::set_local(std::string_view key, std::string_view value) {
+    passes = nullptr;
     if (non_inheriting_defaults && non_inheriting_defaults->find(key) != non_inheriting_defaults->end()) {
         has_non_inheriting_local = true;
     }
@@ -8614,6 +8647,7 @@ void CustomPropMap::set_local(std::string_view key, std::string_view value) {
 }
 
 void CustomPropMap::erase_local(std::string_view key) {
+    passes = nullptr;
     if (non_inheriting_defaults && non_inheriting_defaults->find(key) != non_inheriting_defaults->end()) {
         has_non_inheriting_local = true;
     }

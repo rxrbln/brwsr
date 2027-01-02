@@ -70,6 +70,27 @@ struct Styled {
     }
 };
 
+// Registered properties that do not inherit, declared for every element as frameworks do: all levels share what they inherit
+void test_properties_that_do_not_inherit() {
+    std::string body;
+    for (int i = 0; i < 80; ++i) body += "<div id=d" + std::to_string(i) + " class=" + (i % 2 ? "odd" : "even") + ">";
+    Styled s("@property --n { syntax: '*'; inherits: false; initial-value: start } @property --e { syntax: '*'; inherits: false } @property --len { syntax: '<length>'; inherits: false; initial-value: 1px }"
+             "@property --all { syntax: '<length>'; inherits: true; initial-value: 7px } * { --n: own; --e: mine; --len: 2em } .odd { --len: 3px } #d3 { --plain: a; --all: 2em; font-size: 20px } #d9 { --n: inherit } #d11 { --plain: b }"
+             "#d70 { --n: initial } #d71 { --n: inherit; --e: inherit; --len: inherit } .none { --plain: initial }", body + "<p id=p class=none><b id=b></b></p>");
+    const auto is = [&](const char* id, std::string_view name, std::string_view want) {
+        const std::string* v = s[id].custom_props->lookup(name);
+        const bool ok = v ? *v == want : want.empty();
+        if (!ok) std::fprintf(stderr, "  %s of #%s: got %s\n", std::string(name).c_str(), id, v ? v->c_str() : "nothing");
+        return ok;
+    };
+    for (const char* id : {"d0", "d1", "d8", "d40", "d79"}) CHECK(is(id, "--n", "own") && is(id, "--e", "mine"));
+    CHECK(is("d0", "--len", "32px") && is("d1", "--len", "3px") && is("d2", "--len", "32px") && is("d4", "--len", "40px") && is("d78", "--len", "40px"));
+    CHECK(is("d9", "--n", "own") && is("d70", "--n", "start") && is("d71", "--n", "start") && is("d71", "--e", "mine") && is("d71", "--len", "40px") && is("d72", "--n", "own"));
+    CHECK(is("d2", "--plain", "") && is("d3", "--plain", "a") && is("d10", "--plain", "a") && is("d11", "--plain", "b") && is("d79", "--plain", "b") && is("p", "--plain", "") && is("b", "--plain", ""));
+    CHECK(is("d2", "--all", "7px") && is("d3", "--all", "40px") && is("d79", "--all", "40px") && is("b", "--all", "40px"));
+    CHECK(s["d79"].custom_props->depth < 8);
+}
+
 // Selectors 4, 6.3.1: what scripts ask is the scope, in a sheet without @scope it is the root element
 void test_scope_pseudo() {
     Browser b(800, 600, true);
@@ -13828,6 +13849,7 @@ void test_ancestor_filter() {
 void run_css_tests() {
     test_math_functions();
     test_scope_pseudo();
+    test_properties_that_do_not_inherit();
     test_font_lists_by_text();
     test_rare_parts();
     test_layout_counters();

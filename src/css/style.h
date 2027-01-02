@@ -670,6 +670,7 @@ struct CustomPropMap {
     std::unique_ptr<LargeTable> large;
     uint16_t depth = 0;
     bool has_non_inheriting_local = false;
+    mutable std::shared_ptr<const CustomPropMap> passes; // see passed_on()
 
     static constexpr size_t kPromoteThreshold = 16;
 
