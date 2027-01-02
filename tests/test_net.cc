@@ -3230,6 +3230,30 @@ onload = async () => {
     CHECK(has(got, "/f=iframe,200,"));
 }
 
+// As Chromium
+void test_render_blocking() {
+    TestServer page([](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4);
+        if (path.ends_with(".css")) return http_ok("a{}", "Content-Type: text/css\r\n");
+        if (path.ends_with(".js")) return http_ok(";", "Content-Type: text/javascript\r\n");
+        return html("<!doctype html><link rel=stylesheet href=a.css><script src=b.js></script><script src=c.js async></script><script src=d.js defer></script><script type=module src=e.js></script>"
+                    "<body><script src=f.js></script><script>onload = async () => { const g = document.createElement('script'); g.src = 'g.js'; await new Promise(f => { g.onload = f; document.head.append(g); });"
+                    "const all = performance.getEntriesByType('resource'), e = all[0], n = performance.getEntriesByType('navigation')[0];"
+                    "console.log(all.map(r => r.name.split('/').pop() + (r.renderBlockingStatus === 'blocking' ? '+' : '-')).sort().join(' '));"
+                    "console.log([n.renderBlockingStatus, e.firstInterimResponseStart, e.finalResponseHeadersStart > 0 && e.finalResponseHeadersStart === e.responseStart, e.workerCacheLookupStart, e.workerFinalSourceType === ''].join());"
+                    "console.log(Object.keys(e.toJSON()).join()); console.log('finished'); }</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* want : {"a.css+ b.js+ c.js- d.js- e.js- f.js- g.js-", "non-blocking,0,true,0,true",
+                             "name,entryType,startTime,duration,initiatorType,deliveryType,nextHopProtocol,renderBlockingStatus,workerStart,workerRouterEvaluationStart,workerCacheLookupStart,workerMatchedSourceType,workerFinalSourceType,"
+                             "redirectStart,redirectEnd,fetchStart,domainLookupStart,domainLookupEnd,connectStart,secureConnectionStart,connectEnd,requestStart,responseStart,firstInterimResponseStart,finalResponseHeadersStart,responseEnd,"
+                             "transferSize,encodedBodySize,decodedBodySize,responseStatus,serverTiming"})
+        CHECK(line_in(got, want));
+}
+
 // Beacon 3.1
 void test_beacons() {
     TestServer other([](const std::string& req) {
@@ -5711,6 +5735,7 @@ void run_net_tests() {
     test_blank_link_owner();
     test_page_fetch();
     test_resource_entries();
+    test_render_blocking();
     test_beacons();
     test_error_places();
     test_leaving_documents();

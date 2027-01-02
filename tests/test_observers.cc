@@ -266,9 +266,44 @@ void test_observers_rest() {
     CHECK(p.expect("log.join()", "size,N0 0,0,0,0,size"));
 }
 
+// As Chromium
+void test_observer_arguments() {
+    Page p;
+    p.eval("const e = f => { try { return String(f()); } catch (x) { return x.name + ': ' + x.message; } }, d = document.createElement('div'), made = C => new window[C](() => {});"
+           "var M = [[], [null, {childList: true}], [{}, {childList: true}], [d], [d, null], [d, 1], [d, {}], [d, {subtree: true}], [d, {attributes: false, attributeOldValue: true}], [d, {attributes: false, attributeFilter: ['a']}],"
+           "[d, {attributeFilter: []}], [d, {attributeFilter: 1}], [d, {attributeOldValue: true}], [d, {characterData: false, characterDataOldValue: true}], [d, {characterDataOldValue: true}], [d, {characterData: true}],"
+           "[window, {childList: true}], [document, {childList: true}]].map(a => e(() => made('MutationObserver').observe(...a)).replace(/^TypeError: Failed to execute 'observe' on 'MutationObserver':/, '!'));"
+           "var R = [() => new ResizeObserver(), () => new ResizeObserver(1), () => made('ResizeObserver').observe(), () => made('ResizeObserver').observe(d, {box: 'x'}), () => new IntersectionObserver(d => {}, {threshold: 'x'}), () => new IntersectionObserver(d => {}, {root: {}})].map(e)");
+    CHECK(p.expect("M.join('|')", "! 1 argument required, but only 0 present.|"
+                    "! parameter 1 is not of type 'Node'.|"
+                    "! parameter 1 is not of type 'Node'.|"
+                    "! The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.|"
+                    "! The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.|"
+                    "! The provided value is not of type 'MutationObserverInit'.|"
+                    "! The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.|"
+                    "! The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.|"
+                    "! The options object may only set 'attributeOldValue' to true when 'attributes' is true or not present.|"
+                    "! The options object may only set 'attributeFilter' when 'attributes' is true or not present.|"
+                    "undefined|"
+                    "! Failed to read the 'attributeFilter' property from 'MutationObserverInit': The provided value cannot be converted to a sequence.|"
+                    "undefined|"
+                    "! The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present.|"
+                    "undefined|"
+                    "undefined|"
+                    "! parameter 1 is not of type 'Node'.|"
+                    "undefined"));
+    CHECK(p.expect("R.join('|')", "TypeError: Failed to construct 'ResizeObserver': 1 argument required, but only 0 present.|"
+                    "TypeError: Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'.|"
+                    "TypeError: Failed to execute 'observe' on 'ResizeObserver': 1 argument required, but only 0 present.|"
+                    "TypeError: Failed to execute 'observe' on 'ResizeObserver': Failed to read the 'box' property from 'ResizeObserverOptions': The provided value 'x' is not a valid enum value of type ResizeObserverBoxOptions.|"
+                    "TypeError: Failed to construct 'IntersectionObserver': Failed to read the 'threshold' property from 'IntersectionObserverInit': The provided double value is non-finite.|"
+                    "TypeError: Failed to construct 'IntersectionObserver': Failed to read the 'root' property from 'IntersectionObserverInit': The provided value is not of type '(Document or Element)'."));
+}
+
 } // namespace
 
 void run_observer_tests() {
+    test_observer_arguments();
     test_resize_boxes();
     test_resize_options();
     test_resize_loop();

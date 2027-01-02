@@ -1253,6 +1253,14 @@ static const char* initiator_of(RequestDestination dest) {
     }
 }
 
+// HTML 2.5.5, 4.2.4 and 4.12.1: a style sheet or script of the <head> for which nothing is shown yet
+static bool blocks_rendering(const Node& n) {
+    const Node* const head = n.owner_doc->head();
+    for (const Node* p = n.parent; p != head; p = p->parent) if (!p) return false;
+    for (const std::string_view word : split_ws(n.attr("blocking"))) if (ascii_ieq(word, "render")) return true;
+    return n.parser_inserted && (n.tag == "link" || (!n.has_attr("async") && !n.has_attr("defer") && !ascii_ieq(trim_view(n.attr("type")), "module")));
+}
+
 HttpRequest Page::page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
                                   ReferrerPolicy referrer_policy, uint32_t document) {
     HttpRequest req;
@@ -4347,6 +4355,7 @@ bool Page::sync_stylesheets() {
                             req.policy.referrer_policy = element_referrer_policy(*node, _referrer_policy);
                             req.policy.csp = redirect_csp(csp, RequestDestination::Style, _js.element_nonce(*node));
                             apply_crossorigin(req.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
+                            req.report.render_blocking = blocks_rendering(*node);
                             css_reqs.emplace(ustr, std::move(req));
                         }
                     }
@@ -5208,6 +5217,7 @@ bool Page::script_request(const Node& script, bool is_module, const Url& url, ui
     const ReferrerPolicy referrer_policy = element_referrer_policy(script, frame ? client_referrer_policy(client_id) : _referrer_policy);
     req = page_request(to, RequestDestination::Script, mode, client, referrer_policy, frame ? static_cast<uint32_t>(script.owner_doc->root->id) : 0u);
     if (!csp_admits(req, script)) return false;
+    req.report.render_blocking = blocks_rendering(script);
     apply_crossorigin(req.policy, script.has_attr("crossorigin"), script.attr("crossorigin"));
     return true;
 }
@@ -7867,6 +7877,7 @@ bool Page::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t d
                             return true;
                         }
                         slots.push_back({false, ustr, sheet_key(ustr, sdoc->encoding), {}});
+                        req.report.render_blocking = blocks_rendering(*node);
                         css_reqs.push_back(std::move(req));
                         apply_crossorigin(css_reqs.back().policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                     }

@@ -3230,7 +3230,7 @@ struct HttpClient::FetchState {
         if (!req.report.log || !sent || !is_http_url(req.url)) return nullptr;
         auto made = std::make_shared<ResourceTiming>();
         ResourceTiming& t = *made;
-        t.document = req.report.document, t.initiator = req.report.initiator, t.url = req.url.str();
+        t.document = req.report.document, t.initiator = req.report.initiator, t.url = req.url.str(), t.render_blocking = req.report.render_blocking;
         t.start = t.fetch_start = start;
         t.end = end > 0 ? end : steady_ms();
         const bool failed = !resp.error.empty() && !resp.streamed, opaque = tainting == ResponseType::Opaque;

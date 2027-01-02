@@ -38,6 +38,7 @@ struct ResourceTiming {
     uint32_t document = 0;
     std::string initiator, url;
     double start = 0, redirect_end = 0, fetch_start = 0, end = 0;
+    bool render_blocking = false;
     bool detailed = false; // the servers allow more than start and end to be seen
     CacheUse cache = CacheUse::None;
     int status = 0;
@@ -73,6 +74,7 @@ struct ResourceReport {
     std::shared_ptr<ResourceLog> log;
     uint32_t document = 0;
     std::string initiator;
+    bool render_blocking = false; // nothing is shown before it is there
 };
 
 } // namespace brwsr

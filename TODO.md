@@ -78,8 +78,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] A frame that changes its own `window.name` is still found by the `name` of its element.
 - [ ] miro.com: React error 421, an update reaches a part of the page before it is hydrated; Chromium has none. Cause not known, perhaps timing.
 - [ ] gsmarena.com: wrap.js of confiant ends with "Cannot read properties of undefined (reading 'bind')" at a method of `navigator`; which one is not known.
-- [ ] [checked] `PerformanceResourceTiming` has no `renderBlockingStatus`, `firstInterimResponseStart` and `finalResponseHeadersStart` (linkedin.com asks for the first two).
-- [ ] [checked] `MutationObserver.observe()` without options or with a target that is no node gives no error; `VTTCue` is missing.
+- [ ] `firstInterimResponseStart` of `PerformanceResourceTiming` is always 0: the HTTP client does not note when an early answer (103) came. All steps of the
+      `PerformanceNavigationTiming` before the page are 0 too.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lists `__rv_defGetter` and `__rv_exportStar`, which nothing uses any more (rivr, reported).
 - [ ] What a module script of the page imports statically is loaded while the page stands still, and 45 s after the start not at all (`kInitialLoadScriptBudgetMs`).
 - [ ] Workers lack `Notification` and `webkitRequestFileSystem`; `location = 'javascript:…'` is ignored.
@@ -190,6 +190,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] WebM with transparency (`BlockAdditions`, `alpha_mode`): the second picture of each frame is ignored, so that what should be clear is black. Seen on shopify.com.
 - [ ] A damaged AV1 stream can hold about 2 GB of reference pictures (estimate).
 - [ ] Opus: the data for lost packets (FEC) is not used.
+- [ ] WebVTT: `VTTRegion` and regions are missing, `::cue` has no effect, and captions are drawn at the lower edge whatever `line`, `position`,
+      `size` and `vertical` of the cue say (`paint_captions()` in paint.cc). `preservesPitch = false` has no effect.
 - [ ] MediaSource (`kLazyMedia` in js_engine.cc, `append_bytes()` in player.cc): `timestampOffset`, `appendWindowStart/End`, `mode` and the
       new type of `changeType()` have no effect, and each append reads the whole stream again. Each SourceBuffer needs a buffer of
       coded frames of its own (MSE, 3.5.7 and following). A SourceBuffer without data does not count for `buffered` of the element.

@@ -10804,7 +10804,7 @@ R"JS(
       if (!this.navEntry && !_H.__brwsr_worker_port) {
         const v = { name: String(this.win.location.href), entryType: 'navigation', startTime: 0, duration: 0 };
         for (const k of _fetchSteps) v[k] = 0; // all of it was over when the clock of the page started
-        Object.assign(v, { initiatorType: 'navigation', nextHopProtocol: '', deliveryType: '', responseStatus: 0, serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[this.navType], redirectCount: 0 }, this.steps);
+        Object.assign(v, _noWorker, { initiatorType: 'navigation', nextHopProtocol: '', deliveryType: '', renderBlockingStatus: 'non-blocking', responseStatus: 0, serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[this.navType], redirectCount: 0 }, this.steps);
         this.entries.unshift(this.navEntry = _newEntry(PerformanceNavigationTiming, v),
           _newEntry(VisibilityStateEntry, { name: this.seen, entryType: 'visibility-state', startTime: 0, duration: 0 }));
       }
@@ -10869,10 +10869,12 @@ R"JS(
   const _addResource = ([iframe, name, initiatorType, nextHopProtocol, timings, start, end, ...rest]) => {
     const frame = iframe && _H.__brwsr_shown_state(iframe), line = frame ? _frameLines.get(frame.own) : iframe ? null : _pageLine;
     if (!line) return;
-    const at = (t) => t && Math.max(0, t - line.start), [cached] = rest.splice(-1);
-    const v = { name, entryType: 'resource', startTime: at(start), duration: Math.max(0, end - start), initiatorType, nextHopProtocol, deliveryType: cached ? 'cache' : '', workerStart: 0 };
+    const at = (t) => t && Math.max(0, t - line.start), [cached, blocks] = rest.splice(-2);
+    const v = { name, entryType: 'resource', startTime: at(start), duration: Math.max(0, end - start), initiatorType, nextHopProtocol, deliveryType: cached ? 'cache' : '', renderBlockingStatus: blocks ? 'blocking' : 'non-blocking', ..._noWorker };
     ['redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'secureConnectionStart', 'connectEnd', 'requestStart', 'responseStart'].forEach((k, i) => { v[k] = at(rest[i]); });
     ['transferSize', 'encodedBodySize', 'decodedBodySize', 'responseStatus'].forEach((k, i) => { v[k] = rest[10 + i]; });
+    v.firstInterimResponseStart = 0; // the client does not say when a 103 came
+    v.finalResponseHeadersStart = v.responseStart;
     v.responseEnd = at(end);
     v.serverTiming = Object.freeze(_serverTimings(timings));
     line.addResource(_newEntry(PerformanceResourceTiming, v));
@@ -10957,8 +10959,10 @@ R"JS(
   class PerformanceResourceTiming extends PerformanceEntry {}
   class VisibilityStateEntry extends PerformanceEntry {}
   class PerformanceNavigationTiming extends PerformanceResourceTiming {}
-  const _fetchSteps = ['workerStart', 'redirectStart', 'redirectEnd', 'secureConnectionStart', ..._beforePage, 'transferSize', 'encodedBodySize', 'decodedBodySize'];
-  _entryProps(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'deliveryType', 'responseStatus', 'serverTiming', ..._fetchSteps]);
+  const _noWorker = { workerStart: 0, workerRouterEvaluationStart: 0, workerCacheLookupStart: 0, workerMatchedSourceType: '', workerFinalSourceType: '' };
+  const _fetchSteps = ['redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'secureConnectionStart', 'connectEnd', 'requestStart', 'responseStart',
+    'firstInterimResponseStart', 'finalResponseHeadersStart', 'responseEnd', 'transferSize', 'encodedBodySize', 'decodedBodySize'];
+  _entryProps(PerformanceResourceTiming, ['initiatorType', 'deliveryType', 'nextHopProtocol', 'renderBlockingStatus', ...Object.keys(_noWorker), ..._fetchSteps, 'responseStatus', 'serverTiming']);
   class PerformanceServerTiming {
     constructor(key) { if (key !== _makesEntry) throw new TypeError('Illegal constructor'); }
     toJSON() { return Object.assign({}, _entryValues.get(this)); }
@@ -11745,6 +11749,11 @@ R"JS(
   const _inOrder = (set) => Array.from(set).sort((a, b) => a._order - b._order);
   const _observe = (look) => _H.__brwsr_observing(_resizeObservers.size + _intersectionObservers.size > 0, look);
   const _isElement = (n) => !!n && typeof n === 'object' && n.nodeType === 1;
+  const _needArg = (given, type, method) => { if (!given.length) throw new TypeError("Failed to " + (method ? "execute '" + method + "' on '" : "construct '") + type + "': 1 argument required, but only 0 present."); };
+  const _needCallback = (given, type) => {
+    _needArg(given, type);
+    if (typeof given[0] !== 'function') throw new TypeError("Failed to construct '" + type + "': parameter 1 is not of type 'Function'.");
+  };
   const _needElement = (n, type, method) => {
     if (!_isElement(n)) throw new TypeError("Failed to execute '" + method + "' on '" + type + "': parameter 1 is not of type 'Element'.");
   };
@@ -11874,7 +11883,7 @@ R"JS(
   const _thresholds = (given) => {
     const list = given === undefined ? [0] : given !== null && typeof given === 'object' && given[Symbol.iterator] ? Array.from(given, Number) : [Number(given)];
     for (const t of list) {
-      if (!isFinite(t)) throw new TypeError("Failed to construct 'IntersectionObserver': The provided double value is non-finite.");
+      if (!isFinite(t)) throw new TypeError("Failed to construct 'IntersectionObserver': Failed to read the 'threshold' property from 'IntersectionObserverInit': The provided double value is non-finite.");
       if (t < 0 || t > 1) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1");
     }
     return Object.freeze(list.length > 0 ? list.sort((a, b) => a - b) : [0]);
@@ -11889,9 +11898,9 @@ R"JS(
     #cb;
     static { _callIo = (obs, entries) => obs.#cb(entries, obs); }
     constructor(cb, opts) {
-      if (typeof cb !== 'function') throw new TypeError('IntersectionObserver needs a callback function');
+      _needCallback(arguments, 'IntersectionObserver');
       const o = opts || {}, root = o.root === undefined ? null : o.root;
-      if (root !== null && !_isElement(root) && root.nodeType !== 9) throw new TypeError("Failed to construct 'IntersectionObserver': member root is not of type Document or Element.");
+      if (root !== null && !_isElement(root) && root.nodeType !== 9) throw new TypeError("Failed to construct 'IntersectionObserver': Failed to read the 'root' property from 'IntersectionObserverInit': The provided value is not of type '(Document or Element)'.");
       this.#cb = _bindContext(cb);
       this._root = root;
       const margins = _rootMargin(o.rootMargin === undefined ? '' : o.rootMargin);
@@ -11906,6 +11915,7 @@ R"JS(
     get rootMargin() { return this._marginText; }
     get thresholds() { return this._thresholds; }
     observe(target) {
+      _needArg(arguments, 'IntersectionObserver', 'observe');
       _needElement(target, 'IntersectionObserver', 'observe');
       if (this._targets.has(target)) return;
       this._targets.set(target, { index: -1 });
@@ -11913,6 +11923,7 @@ R"JS(
       _observe(true);
     }
     unobserve(target) {
+      _needArg(arguments, 'IntersectionObserver', 'unobserve');
       _needElement(target, 'IntersectionObserver', 'unobserve');
       this._targets.delete(target);
       _unobserved(_intersectionObservers, this);
@@ -11957,7 +11968,7 @@ R"JS(
     #cb;
     static { _callMo = (obs, entries) => obs.#cb(entries, obs); }
     constructor(cb) {
-      if (typeof cb !== 'function') throw new TypeError('MutationObserver needs a callback function');
+      _needCallback(arguments, 'MutationObserver');
       this.#cb = _bindContext(cb);
       this._targets = new Map(); // -> options
       this._records = [];
@@ -11966,11 +11977,24 @@ R"JS(
       this._mutation = 0;
     }
     observe(target, opts) {
-      if (!target) return;
-      const o = opts || {};
-      const attr = !!o.attributes || !!o.attributeOldValue || !!o.attributeFilter;
-      const ch = !!o.childList;
-      const cd = !!o.characterData || !!o.characterDataOldValue;
+      const where = "Failed to execute 'observe' on 'MutationObserver': ";
+      _needArg(arguments, 'MutationObserver', 'observe');
+      if (!(target instanceof Node)) throw new TypeError(where + "parameter 1 is not of type 'Node'.");
+      if (opts !== undefined && opts !== null && typeof opts !== 'object' && typeof opts !== 'function') throw new TypeError(where + "The provided value is not of type 'MutationObserverInit'.");
+      const o = {};
+      for (const k of ['attributeFilter', 'attributeOldValue', 'attributes', 'characterData', 'characterDataOldValue', 'childList', 'subtree']) {
+        const v = opts ? opts[k] : undefined;
+        if (v === undefined) continue;
+        if (k === 'attributeFilter' && (v === null || typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function'))
+          throw new TypeError(where + "Failed to read the 'attributeFilter' property from 'MutationObserverInit': The provided value cannot be converted to a sequence.");
+        o[k] = k === 'attributeFilter' ? Array.from(v, String) : !!v;
+      }
+      const attr = o.attributes ?? (o.attributeOldValue !== undefined || !!o.attributeFilter), ch = !!o.childList;
+      const cd = o.characterData ?? o.characterDataOldValue !== undefined;
+      if (!attr && !ch && !cd && !o.attributeOldValue && !o.attributeFilter && !o.characterDataOldValue)
+        throw new TypeError(where + "The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
+      for (const [k, of, on] of [['attributeOldValue', 'attributes', attr], ['attributeFilter', 'attributes', attr], ['characterDataOldValue', 'characterData', cd]])
+        if (o[k] && !on) throw new TypeError(where + "The options object may only set '" + k + "' " + (k === 'attributeFilter' ? '' : 'to true ') + "when '" + of + "' is true or not present.");
       // Observing a target again replaces its options
       _setObserved(this, target, {
         observer: this,
@@ -11981,7 +12005,7 @@ R"JS(
         characterDataOldValue: !!o.characterDataOldValue,
         subtree: !!o.subtree,
         attributeOldValue: !!o.attributeOldValue,
-        attributeFilter: o.attributeFilter ? Array.from(o.attributeFilter, String) : null
+        attributeFilter: o.attributeFilter || null
       });
     }
     disconnect() {
@@ -11994,16 +12018,17 @@ R"JS(
     #cb;
     static { _callRo = (obs, entries) => obs.#cb(entries, obs); }
     constructor(cb) {
-      if (typeof cb !== 'function') throw new TypeError('ResizeObserver needs a callback function');
+      _needCallback(arguments, 'ResizeObserver');
       this.#cb = _bindContext(cb);
       this._targets = new Map();
       this._order = _observerCount++;
     }
     observe(target, opts) {
+      _needArg(arguments, 'ResizeObserver', 'observe');
       _needElement(target, 'ResizeObserver', 'observe');
       const box = opts && opts.box !== undefined ? String(opts.box) : 'content-box';
       if (box !== 'content-box' && box !== 'border-box' && box !== 'device-pixel-content-box')
-        throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': The provided value '" + box + "' is not a valid enum value of type ResizeObserverBoxOptions.");
+        throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': Failed to read the 'box' property from 'ResizeObserverOptions': The provided value '" + box + "' is not a valid enum value of type ResizeObserverBoxOptions.");
       const old = this._targets.get(target);
       if (old && old.box === box) return;
       this._targets.delete(target);
@@ -12012,6 +12037,7 @@ R"JS(
       _observe(true);
     }
     unobserve(target) {
+      _needArg(arguments, 'ResizeObserver', 'unobserve');
       _needElement(target, 'ResizeObserver', 'unobserve');
       this._targets.delete(target);
       _unobserved(_resizeObservers, this);
@@ -20930,7 +20956,7 @@ JSVal resource_values(JSRuntime* rt, DomBridge* b, const ResourceTiming& t) {
                             connected ? s.lookup_start : from, connected ? s.lookup_end : from, connected ? s.connect_start : from,
                             !secure ? 0.0 : connected ? s.secure_start : from, connected ? s.connect_end : from, request, response}) add(at(ms));
     for (const double n : {static_cast<double>(sent), static_cast<double>(t.encoded_size), static_cast<double>(t.decoded_size), static_cast<double>(t.status),
-                           t.detailed && t.cache != CacheUse::None ? 1.0 : 0.0}) add(fromNum(n));
+                           t.detailed && t.cache != CacheUse::None ? 1.0 : 0.0, t.render_blocking ? 1.0 : 0.0}) add(fromNum(n));
     rt->gcTop = gf.prev;
     return roots[0];
 }
