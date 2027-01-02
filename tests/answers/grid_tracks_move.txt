@@ -1,0 +1,44 @@
+100px > 200px: 1 | 100px | 125px | 150px
+100px 50px > 200px 100px: 1 | 100px 50px | 125px 62.5px | 150px 75px
+100px > 200px 100px: 0 | 200px 100px | 200px 100px | 200px 100px
+0fr > 1fr: 1 | 0px | 100px | 200px
+1fr 3fr > 3fr 1fr: 1 | 100px 300px | 150px 250px | 200px 200px
+1fr > 100px: 1 | 400px | 400px | 100px
+100px 1fr > 200px 2fr: 1 | 100px 300px | 125px 275px | 150px 250px
+50% > 100px: 1 | 200px | 175px | 150px
+10% > 50%: 1 | 40px | 80px | 120px
+1em > 3em: 1 | 10px | 15px | 20px
+auto > 100px: 1 | 400px | 400px | 100px
+100px auto > 200px auto: 1 | 100px 300px | 125px 275px | 150px 250px
+minmax(10px,1fr) > minmax(30px,3fr): 1 | 400px | 400px | 400px
+minmax(0,100px) > minmax(0,200px): 1 | 100px | 125px | 150px
+fit-content(100px) > fit-content(200px): 1 | 0px | 0px | 0px
+repeat(2,50px) > repeat(2,100px): 1 | 50px 50px | 62.5px 62.5px | 75px 75px
+repeat(2,50px) > 100px 100px: 0 | 100px 100px | 100px 100px | 100px 100px
+repeat(2,50px) > repeat(3,100px): 0 | 100px 100px 100px | 100px 100px 100px | 100px 100px 100px
+repeat(auto-fill,50px) > repeat(auto-fill,100px): 0 | 100px 100px 100px 100px | 100px 100px 100px 100px | 100px 100px 100px 100px
+[a] 100px [b] > [a] 200px [b]: 1 | [a] 100px [b] | [a] 125px [b] | [a] 150px [b]
+[a] 100px [b] > [c] 200px [d]: 1 | [a] 100px [b] | [a] 125px [b] | [c] 150px [d]
+none > 100px: 0 | 100px | 100px | 100px
+100px > none: 0 | 400px | 400px | 400px
+calc(10px + 10%) > 100px: 1 | 50px | 62.5px | 75px
+min-content > max-content: 1 | 0px | 0px | 0px
+subgrid > 100px: 0 | 100px | 100px | 100px
+0fr > 1fr: 1 | 5px 97.5px 97.5px | 47.5px 76.25px 76.25px | 95px 52.5px 52.5px
+10px 20px > 30px 40px: 1 | 10px 20px 170px | 15px 25px 160px | 20px 30px 150px
+100px > 200px: 0 | 200px | 200px | 200px
+10px > 20px: 0 | 20px | 20px | 20px
+100px > 200px: 1 | 100px | 125px | 150px
+@keyframes k 2500: 20px 380px / 10px
+@keyframes k 6000: 30px 370px / 10px
+@keyframes k 9000: none / 10px
+["10px 1fr","30px 1fr","none"]
+@keyframes t 5000: 30px / 20px
+all: grid-template-columns,grid-template-rows
+places: 0 100, 100 300, 0 100
+by script: 100px 150px
+canceled: 50px 50px
+empty: none / none
+one row: none / 10px
+out of flow: none / 10px
+end

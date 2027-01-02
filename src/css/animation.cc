@@ -517,6 +517,11 @@ Length mix(const Length& a, const Length& b, float t, const MixContext& c) {
         px = l.unit == Length::Unit::Percent ? 0.0f : l.unit == Length::Unit::Calc ? l.value : l.resolve(0.0f, c.font, c.root, c.vw, c.vh);
         return true;
     };
+    if (a.unit == Length::Unit::Fr && b.unit == Length::Unit::Fr) {
+        Length l = a;
+        l.value += (b.value - a.value) * t;
+        return l;
+    }
     float pct0 = 0.0f, px0 = 0.0f, pct1 = 0.0f, px1 = 0.0f;
     if (!parts(a, pct0, px0) || !parts(b, pct1, px1)) return a == b || (c.jump() && t < 0.5f) ? a : b;
     const float pct = pct0 + (pct1 - pct0) * t, px = px0 + (px1 - px0) * t;
@@ -764,6 +769,51 @@ void mix_display(S& out, const S& a, const S& b, float t, const MixContext& c) {
     const bool shown = t > 0.0f && t < 1.0f && (a.display == Display::None) != (b.display == Display::None);
     c.jump();
     out.display = (shown ? a.display != Display::None : t < 0.5f) ? a.display : b.display;
+}
+
+// CSS Grid 2, 7.2.5: track by track if both lists have the same form
+GridTrack mix(const GridTrack& a, const GridTrack& b, float t, const MixContext& c) {
+    const auto fits = [](const GridTrack& x) { return !x.is_minmax && x.max_len.unit == Length::Unit::FitContent; };
+    if (a.is_minmax != b.is_minmax || fits(a) != fits(b)) return t < 0.5f ? a : b;
+    const auto length = [&](const Length& x, const Length& y) {
+        Length l = mix(x, y, t, c);
+        if (l.unit != Length::Unit::Calc) l.value = std::max(0.0f, l.value);
+        return l;
+    };
+    return {length(a.min_len, b.min_len), length(a.max_len, b.max_len), a.is_minmax};
+}
+
+template <bool Rows>
+struct TrackList {
+    static constexpr auto tracks = Rows ? &GridStyle::rows : &GridStyle::cols;
+    static constexpr auto lines = Rows ? &GridStyle::row_lines : &GridStyle::col_lines;
+    static constexpr auto repeat = Rows ? &GridStyle::rows_repeat : &GridStyle::cols_repeat;
+    static constexpr auto subgrid = Rows ? &GridStyle::subgrid_rows : &GridStyle::subgrid_cols;
+};
+
+template <bool Rows>
+bool same_tracks(const S& a, const S& b) {
+    using L = TrackList<Rows>;
+    const GridStyle &x = *a.grid, &y = *b.grid;
+    return &x == &y || (x.*L::tracks == y.*L::tracks && x.*L::lines == y.*L::lines && x.*L::repeat == y.*L::repeat && x.*L::subgrid == y.*L::subgrid);
+}
+
+template <bool Rows>
+void mix_tracks(S& out, const S& a, const S& b, float t, const MixContext& c) {
+    using L = TrackList<Rows>;
+    const GridStyle &x = *a.grid, &y = *b.grid, &near = t < 0.5f ? x : y;
+    const bool same = same_tracks<Rows>(a, b), pairs = !same && !(x.*L::tracks).empty() && (x.*L::tracks).size() == (y.*L::tracks).size() &&
+        (x.*L::repeat).tracks.empty() && (y.*L::repeat).tracks.empty() && (x.*L::repeat).fixed == (y.*L::repeat).fixed;
+    if (!same && !pairs) c.jump();
+    GridStyle g = *out.grid;
+    g.*L::tracks = near.*L::tracks;
+    g.*L::lines = near.*L::lines;
+    g.*L::repeat = near.*L::repeat;
+    g.*L::subgrid = near.*L::subgrid;
+    MixContext each = c; // single tracks may jump
+    each.discrete = nullptr;
+    for (size_t i = 0; pairs && i < (g.*L::tracks).size(); ++i) (g.*L::tracks)[i] = mix((x.*L::tracks)[i], (y.*L::tracks)[i], t, each);
+    out.grid = std::move(g);
 }
 
 // Visible as long as one of both is
@@ -1140,7 +1190,7 @@ enum Field : uint8_t {
     kBorderLeftWidth, kTopLeftRadius, kTopRightRadius, kBottomRightRadius, kBottomLeftRadius, kOutline, kOutlineWidth, kOutlineOffset, kWidth, kHeight, kMinWidth, kMaxWidth, kMinHeight, kMaxHeight, kTop, kRight, kBottom, kLeft,
     kMarginTop, kMarginRight, kMarginBottom, kMarginLeft, kPaddingTop, kPaddingRight, kPaddingBottom, kPaddingLeft,
     kVisibility, kLetterSpacing, kWordSpacing, kTextIndent, kFontSize, kLineHeight, kFontWeight, kZIndex, kFill, kFlexGrow, kFlexShrink,
-    kFlexBasis, kRowGap, kColGap, kPointerEvents, kDisplay, kFields
+    kFlexBasis, kRowGap, kColGap, kPointerEvents, kDisplay, kGridColumns, kGridRows, kFields
 };
 static_assert(kFields <= FieldSet::kTextField);
 
@@ -1210,6 +1260,8 @@ constexpr FieldOps kOps[] = {
     field<&S::col_gap>("column-gap"),
     field<&S::pointer_events_none>("pointer-events"),
     {"display", mix_display, same_members<&S::display>},
+    {"grid-template-columns", mix_tracks<false>, same_tracks<false>},
+    {"grid-template-rows", mix_tracks<true>, same_tracks<true>},
 };
 static_assert(std::size(kOps) == kFields);
 
@@ -1327,6 +1379,9 @@ FieldSet fields_of(PropId pid, std::string_view name, const ComputedStyle& st) {
     case P::RowGap: return bits(kRowGap);
     case P::ColumnGap: return bits(kColGap);
     case P::PointerEvents: return bits(kPointerEvents);
+    case P::GridTemplateColumns: return bits(kGridColumns);
+    case P::GridTemplateRows: return bits(kGridRows);
+    case P::Grid: case P::GridTemplate: return bits(kGridColumns, kGridRows);
     default: return {};
     }
 }
@@ -1535,6 +1590,7 @@ void field_values(const ComputedStyle& st, const FieldSet& fields, std::vector<s
         case kFlexShrink: return number_text(st.flex_shrink);
         case kPointerEvents: return st.pointer_events_none ? "none" : "auto";
         case kDisplay: return std::string(display_name(st.display));
+        case kGridColumns: case kGridRows: return grid_tracks_text(st, f == kGridRows, nullptr);
         default: {
             std::string out;
             painted_property_text(st, f == kMask ? "mask-image" : field_name(f), nullptr, [](std::string_view url) { return std::string(url); }, out);

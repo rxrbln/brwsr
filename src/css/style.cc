@@ -794,6 +794,7 @@ bool parse_grid_tracks(std::string_view raw, float font_px, float root_px, float
                         for (const auto& s : bucket) sub_line_bytes += sizeof(std::string) + s.size();
                     }
                     if (budget && !budget->take((reps - 1) * (sub.size() * sizeof(GridTrack) + sub_line_bytes))) return false;
+                    if (repeat && !automatic) repeat->fixed.push_back({static_cast<uint32_t>(tracks.size()), static_cast<uint32_t>(sub.size()), static_cast<uint32_t>(reps)});
                     tracks.reserve(tracks.size() + reps * sub.size());
                     lines.reserve(lines.size() + reps * sub.size());
                     for (size_t k = 0; k < reps; ++k) {
@@ -6326,6 +6327,11 @@ void each_length(ComputedStyle& st, F&& f) {
     if (CornerStyle c = st.corners.get(); st.corners) {
         for (size_t i = 0; i < 4; ++i) f(c.x[i]), f(c.y[i]);
         st.corners.set(c);
+    }
+    if (const GridStyle& g = *st.grid; !g.cols.empty() || !g.rows.empty() || !g.auto_cols.empty() || !g.auto_rows.empty()) {
+        GridStyle& own = st.grid.edit();
+        for (std::vector<GridTrack>* list : {&own.cols, &own.rows, &own.cols_repeat.tracks, &own.rows_repeat.tracks, &own.auto_cols, &own.auto_rows})
+            for (GridTrack& t : *list) f(t.min_len), f(t.max_len);
     }
 }
 

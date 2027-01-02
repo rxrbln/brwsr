@@ -432,6 +432,7 @@ struct GridAutoRepeat {
     GridLineNameList line_names = {};       // M + 1 line name buckets of one repetition, or empty if unnamed
     std::vector<std::string> before_names = {}; // line names attached directly before repeat()
     std::vector<std::string> after_names = {};  // line names attached directly after repeat()
+    std::vector<std::array<uint32_t, 3>> fixed = {}; // the repeat() with a number: place, tracks, times
 
     bool operator==(const GridAutoRepeat&) const = default;
 };

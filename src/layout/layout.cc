@@ -6367,6 +6367,7 @@ struct LayoutCtx {
         box.content_box.h = own_h;
         for (float& x : col_x) x -= content_x;
         for (float& y : row_y) y -= content_y;
+        if (items.empty() && st.grid->cols.empty() && !st.grid->areas.cols && !st.grid->subgrid_cols) col_w.clear(), col_x.clear(); // nothing makes an implicit one
         box.grid_tracks = std::make_unique<LayoutBox::GridTracks>(LayoutBox::GridTracks{col_w, row_h, std::move(col_x), std::move(row_y)});
         last_grid_row_h = std::move(row_h);
     }
