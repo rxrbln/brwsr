@@ -186,7 +186,7 @@ void test_leaving() {
 
 // HTML 8.10.1.4: the user says who opens the addresses of a scheme
 void test_protocol_handlers() {
-    const std::string page = "<title>mail</title><body style='margin:0'><a id=a href='mailto:a b@c.d?x=\xC3\xA4&y=%20#z' style='display:block;height:300px'>x</a></body>";
+    const std::string page = "<meta charset=utf-8><title>mail</title><body style='margin:0'><a id=a href='mailto:a b@c.d?x=\xC3\xA4&y=%20#z' style='display:block;height:300px'>x</a></body>";
     const FileServer server({{"/a", {"text/html", page}}, {"/mail", {"text/html", "<title>got</title>"}}});
     const TestDir dir("handlers");
     const std::string add = "navigator.registerProtocolHandler('MAILTO', 'mail?to=%s&again=%s')";
