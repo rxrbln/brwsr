@@ -343,7 +343,7 @@ struct GridLine {
 using GridLineNameList = std::vector<std::vector<std::string>>;
 
 struct Length {
-    enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc, MaxContent, MinContent, FitContent };
+    enum class Unit : uint8_t { Auto, Px, Percent, Em, Rem, Vw, Vh, Fr, Calc, MaxContent, MinContent, FitContent, Stretch };
     float value = 0.0f;
     float calc_pct = 0.0f; // for calc(pct% + px)
     Unit  unit = Unit::Auto;
@@ -360,6 +360,7 @@ struct Length {
     static Length max_content() { return {0.0f, 0.0f, Unit::MaxContent}; }
     static Length min_content() { return {0.0f, 0.0f, Unit::MinContent}; }
     static Length fit_content() { return {0.0f, 0.0f, Unit::FitContent}; }
+    static Length stretch() { return {0.0f, 0.0f, Unit::Stretch}; }
     static Length calc(float pct_v, float px_v) { return {px_v, pct_v, Unit::Calc}; }
     static Length math_expr(MathExpr expr) { return {0.0f, 1.0f, Unit::Calc, MathRef(std::move(expr))}; }
 
@@ -369,6 +370,7 @@ struct Length {
         case Unit::MaxContent:
         case Unit::MinContent:
         case Unit::FitContent: return 0.0f;
+        case Unit::Stretch:    return ref_px; // the margin box; the layout knows the margins
         case Unit::Px:         return value;
         case Unit::Percent:    return limit_length(ref_px * (value * 0.01f));
         case Unit::Em:         return limit_length(value * font_px);

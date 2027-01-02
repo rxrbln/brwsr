@@ -500,7 +500,7 @@ Color mix(const Color& a, const Color& b, float t, const MixContext&) {
 
 Length mix(const Length& a, const Length& b, float t, const MixContext& c) {
     auto parts = [&](const Length& l, float& pct, float& px) {
-        if (l.is_auto() || l.is_intrinsic() || l.unit == Length::Unit::Fr || l.math) return false;
+        if (l.is_auto() || l.is_intrinsic() || l.unit == Length::Unit::Stretch || l.unit == Length::Unit::Fr || l.math) return false;
         pct = l.unit == Length::Unit::Percent ? l.value : l.unit == Length::Unit::Calc ? l.calc_pct : 0.0f;
         px = l.unit == Length::Unit::Percent ? 0.0f : l.unit == Length::Unit::Calc ? l.value : l.resolve(0.0f, c.font, c.root, c.vw, c.vh);
         return true;

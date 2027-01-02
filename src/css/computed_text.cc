@@ -55,6 +55,7 @@ std::string length(const Length& l, float font, float root = 16.0f, float vw = 0
     case Length::Unit::MaxContent: return "max-content";
     case Length::Unit::MinContent: return "min-content";
     case Length::Unit::FitContent: return "fit-content";
+    case Length::Unit::Stretch: return "stretch";
     case Length::Unit::Percent: return number(l.value) + "%";
     case Length::Unit::Fr: return number(l.value) + "fr";
     case Length::Unit::Calc:

@@ -1189,6 +1189,14 @@ void parse_counter_list(std::string_view val, int default_num,
 }
 
 // Unknown names are valid, as they could be from @counter-style; they count in decimal numbers.
+// What width and height take (CSS Sizing 4, 6.1)
+bool parse_size(std::string_view v, Length& out, float font_px, float root_px, float vw, float vh) {
+    v = trim_view(v);
+    if (!ascii_ieq(v, "stretch") && !ascii_ieq(v, "-webkit-fill-available")) return parse_length(v, out, font_px, root_px, vw, vh);
+    out = Length::stretch();
+    return true;
+}
+
 bool parse_flex_basis(std::string_view v, Length& out, float font_px, float root_px, float vw, float vh) {
     v = trim_view(v);
     Length l = Length::max_content();
@@ -1196,7 +1204,7 @@ bool parse_flex_basis(std::string_view v, Length& out, float font_px, float root
     else if (!ascii_ieq(v, "content")) {
         float n = 0.0f;
         scan_css_number(v, n);
-        if (!parse_length(v, l, font_px, root_px, vw, vh) || l.is_auto() || l.unit == Length::Unit::Fr || n < 0.0f) return false;
+        if (!parse_size(v, l, font_px, root_px, vw, vh) || l.is_auto() || l.unit == Length::Unit::Fr || n < 0.0f) return false;
     }
     out = l;
     return true;
@@ -4196,40 +4204,40 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Width:
-        parse_length(val, st.width, fp, root_font, vw, vh);
+        parse_size(val, st.width, fp, root_font, vw, vh);
         break;
     case PropId::Height:
-        parse_length(val, st.height, fp, root_font, vw, vh);
+        parse_size(val, st.height, fp, root_font, vw, vh);
         break;
     case PropId::InlineSize:
-        parse_length(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.height : st.width, fp, root_font, vw, vh);
+        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.height : st.width, fp, root_font, vw, vh);
         break;
     case PropId::BlockSize:
-        parse_length(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.width : st.height, fp, root_font, vw, vh);
+        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.width : st.height, fp, root_font, vw, vh);
         break;
     case PropId::MinWidth:
-        parse_length(val, st.min_width, fp, root_font, vw, vh);
+        parse_size(val, st.min_width, fp, root_font, vw, vh);
         break;
     case PropId::MaxWidth:
-        parse_length(val, st.max_width, fp, root_font, vw, vh);
+        parse_size(val, st.max_width, fp, root_font, vw, vh);
         break;
     case PropId::MinHeight:
-        parse_length(val, st.min_height, fp, root_font, vw, vh);
+        parse_size(val, st.min_height, fp, root_font, vw, vh);
         break;
     case PropId::MaxHeight:
-        parse_length(val, st.max_height, fp, root_font, vw, vh);
+        parse_size(val, st.max_height, fp, root_font, vw, vh);
         break;
     case PropId::MinInlineSize:
-        parse_length(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.min_height : st.min_width, fp, root_font, vw, vh);
+        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.min_height : st.min_width, fp, root_font, vw, vh);
         break;
     case PropId::MaxInlineSize:
-        parse_length(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.max_height : st.max_width, fp, root_font, vw, vh);
+        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.max_height : st.max_width, fp, root_font, vw, vh);
         break;
     case PropId::MinBlockSize:
-        parse_length(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.min_width : st.min_height, fp, root_font, vw, vh);
+        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.min_width : st.min_height, fp, root_font, vw, vh);
         break;
     case PropId::MaxBlockSize:
-        parse_length(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.max_width : st.max_height, fp, root_font, vw, vh);
+        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.max_width : st.max_height, fp, root_font, vw, vh);
         break;
     case PropId::Top:
         parse_length(val, st.top, fp, root_font, vw, vh);

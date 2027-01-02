@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -6973,6 +6974,211 @@ colw: U0,0,1000,490 L0,0,306,490 I0,0,306,490 L336.7,0,306,490 I336.7,0,306,490 
 ifl: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490)");
 }
 
+// CSS Sizing 4, 6.1: `stretch` as width, height, limit and flex basis. The boxes are those of Chromium, from the corner of the parent
+void test_stretch_sizes() {
+    const auto check = [](const char* page, const char* script, const std::string& want) {
+        Browser b(1280, 744, true);
+        b.load_html(page, Url{});
+        std::string got, err;
+        b.js_engine().eval(script, &got, &err);
+        std::istringstream now(got), then(want);
+        for (std::string x, y; std::getline(then, y);) {
+            x.clear();
+            std::getline(now, x);
+            if (x != y) std::fprintf(stderr, "  %s, in Chromium %s\n", x.c_str(), y.c_str());
+            CHECK(x == y);
+        }
+    };
+    check(R"_(<!DOCTYPE html><body><style>*{box-sizing:content-box}body{margin:0}.c{width:400px;position:relative}.h{height:200px}.s{width:stretch}.v{height:stretch}b{display:block;border:1px solid;padding:3px;margin:5px 7px 11px 13px;font:10px/12px monospace}</style>
+<div class="c"><b class="s">x</b></div>
+<div class="c"><b class="s" style="display:inline-block">x</b></div>
+<div class="c"><b class="s" style="float:left">x</b><i style="display:block;clear:both"></i></div>
+<div class="c"><b class="s" style="display:table">x</b></div>
+<div class="c"><b class="s" style="box-sizing:border-box">x</b></div>
+<div class="c" style="display:flex"><b class="s">x</b></div>
+<div class="c" style="display:flex"><b class="s">x</b><b class="s">y</b></div>
+<div class="c" style="display:flex"><b class="s" style="flex:none">x</b><b>y</b></div>
+<div class="c" style="display:flex;flex-direction:column;align-items:center"><b class="s">x</b></div>
+<div class="c" style="display:grid;justify-items:start;grid-template-columns:150px 250px"><b class="s">x</b><b class="s">y</b></div>
+<div class="c h"><b class="s v" style="position:absolute">x</b></div>
+<div class="c h"><b class="s v" style="position:absolute;left:20px;top:30px">x</b></div>
+<div class="c h"><b class="v">x</b></div>
+<div class="c h" style="border:1px solid"><b class="v">x</b></div>
+<div class="c h" style="display:flow-root"><b class="v">x</b></div>
+<div class="c h" style="display:flow-root"><b class="v" style="margin:10% 0">x</b></div>
+<div class="c"><b class="v">x</b></div>
+<div class="c h" style="display:flex;align-items:start"><b class="v">x</b></div>
+<div class="c h" style="display:flex;flex-direction:column"><b class="v">x</b><b>y</b></div>
+<div class="c h" style="display:grid;align-items:start"><b class="v">x</b></div>
+<div class="c" style="display:grid;align-items:start"><b class="v">x</b><b style="grid-area:1/1;height:80px">y</b></div>
+<div class="c h" style="display:flow-root"><b style="min-height:stretch">x</b></div>
+<div class="c h" style="display:flow-root"><b style="max-height:stretch;height:900px">x</b></div>
+<div class="c"><b style="max-width:stretch;width:900px">x</b></div>
+<div class="c"><b style="min-width:stretch;width:50px">x</b></div>
+<div class="c"><b style="min-height:stretch">x</b></div>
+<div class="c"><b style="max-height:stretch;height:30px">x</b></div>
+<div class="c"><div style="float:left"><b class="s">xxxx</b></div><i style="display:block;clear:both"></i></div>
+<div class="c"><div style="float:left"><b style="min-width:stretch">xxxx</b></div><i style="display:block;clear:both"></i></div>
+<div class="c"><b class="s" style="margin:0 auto">x</b></div>
+<div class="c"><b class="s" style="margin:0 10%">x</b></div>
+<div class="c"><b class="s" style="margin:0 min(10%,30px)">x</b></div>
+<div class="c"><b class="s" style="margin:0 -20px">x</b></div>
+<div style="width:10px"><b class="s">x</b></div>
+<div class="c"><canvas class="s" width="100" height="50" style="margin:4px"></canvas></div>
+<div class="c h" style="display:flow-root"><canvas class="v" width="100" height="50" style="margin:4px;display:block"></canvas></div>
+<div class="c"><input class="s" style="margin:4px;border:1px solid;padding:1px"></div>
+<div class="c"><button class="s" style="margin:4px;border:1px solid;padding:1px">x</button></div>
+<div class="c" style="display:flex"><b style="flex-basis:stretch;flex-shrink:0">x</b><b>y</b></div>
+<div class="c" style="writing-mode:vertical-lr;height:200px"><b style="inline-size:stretch">x</b></div>
+<div class="c h" style="display:flow-root"><b class="v" style="float:left">x</b></div>
+<div class="c h" style="display:flow-root"><b class="v" style="display:inline-block">x</b></div>
+<div class="c h" style="display:flow-root"><div class="v" style="margin-top:20px"><b style="height:50%">x</b></div></div>
+<div class="c h"><div class="v"><b style="height:50%">x</b></div></div>
+<div style="display:none"><b id="n" style="width:-webkit-fill-available;min-width:stretch;max-height:stretch">x</b></div>)_", R"_((()=>{const o=[...document.querySelectorAll('.c>*,.c>div>b,div[style="width:10px"]>b')].filter(e=>e.tagName!='I').map(e=>{const r=e.getBoundingClientRect(),p=e.parentNode.getBoundingClientRect(),q=v=>Math.round(v*10)/10;return [q(r.x-p.x),q(r.y-p.y),q(r.width),q(r.height)].join(' ')});
+const c=getComputedStyle(document.getElementById('n'));o.push(c.width,c.minWidth,c.maxHeight);
+return o.join('\n')})())_", R"(13 0 380 20
+13 5 380 20
+13 5 380 20
+13 0 380 20
+13 0 380 20
+13 5 380 20
+13 5 180 20
+213 5 180 20
+13 5 380 20
+413 5 14 20
+13 5 380 20
+13 5 130 20
+163 5 230 20
+13 5 380 184
+33 35 360 154
+13 0 380 200
+14 6 380 184
+13 5 380 184
+0 40 400 120
+13 0 380 20
+13 5 14 184
+13 5 380 148
+13 169 380 20
+13 5 380 184
+13 109 380 20
+13 5 380 88
+13 5 380 184
+13 5 380 184
+13 0 380 20
+13 0 380 20
+13 0 380 20
+13 0 380 38
+0 0 52.1 36
+13 5 32.1 20
+0 0 52.1 36
+13 5 32.1 20
+0 0 400 20
+40 0 320 20
+30 0 340 20
+-20 0 440 20
+13 0 8 20
+4 4 392 196
+4 4 384 192
+4 4 392 19
+4 4 392 19
+13 5 380 20
+413 5 14 20
+13 5 20 184
+13 5 14 184
+13 5 14 184
+0 20 400 180
+13 0 380 98
+0 0 400 200
+13 0 380 108
+stretch
+stretch
+stretch)");
+    check(R"_(<!DOCTYPE html><body><style>body{margin:0}.c{width:400px;height:200px}b{display:block;padding:3px;margin:5px 7px 11px 13px;font:10px/12px monospace;height:stretch}</style>
+<div class="c" style="border-top:1px solid"><b>x</b></div>
+<div class="c" style="border-bottom:1px solid"><b>x</b></div>
+<div class="c" style="padding-top:1px"><b>x</b></div>
+<div class="c" style="padding-bottom:1px"><b>x</b></div>
+<div class="c"><p style="margin:0;height:10px"></p><b>x</b></div>
+<div class="c"><b>x</b><p style="margin:0;height:10px"></p></div>
+<div class="c" style="border-top:1px solid"><p style="margin:0;height:10px"></p><b>x</b></div>
+<div class="c">text<b>x</b>text</div>
+<div class="c" style="height:auto;min-height:200px"><b>x</b></div>
+<div class="c" style="overflow:hidden"><b>x</b></div>
+<div class="c"><b style="display:flow-root">x</b></div>
+<div class="c"><b style="display:flex">x</b></div>
+<div class="c"><b style="display:table">x</b></div>
+<div class="c"><b style="height:auto;min-height:stretch">x</b></div>
+<div class="c"><b style="height:900px;max-height:stretch">x</b></div>
+<div class="c"><b style="margin-top:-20px;margin-bottom:0">x</b></div>
+<div class="c" style="display:flow-root"><b style="margin-top:-20px;margin-bottom:0">x</b></div>
+<div class="c" style="display:flow-root"><b style="margin:auto">x</b></div>
+<div class="c" style="display:flow-root"><b style="box-sizing:border-box;padding-top:190px">x</b></div>
+<div class="c" style="display:table"><b>x</b></div>
+<div class="c" style="display:table-cell"><b>x</b></div>
+<div class="c" style="display:flex"><b style="align-self:center;max-height:stretch;height:900px;flex:none">x</b></div>
+<div class="c" style="display:flex;flex-direction:column"><b style="flex:none">x</b></div>
+<div class="c" style="display:flex;flex-direction:column"><b style="flex-basis:stretch;height:10px;flex-shrink:0">x</b></div>
+<div class="c" style="display:flex;flex-direction:column;width:600px;height:auto"><b style="width:stretch">x</b></div>
+<div class="c" style="display:inline-flex;width:auto"><b style="width:stretch">xxxx</b><b>y</b></div>
+<div class="c" style="display:inline-block;width:auto"><b style="width:stretch">xxxx</b></div>
+<div class="c" style="width:max-content"><b style="width:300px;max-width:stretch">xxxx</b></div>
+<div class="c" style="float:left;width:auto"><b style="min-width:stretch;width:20px">xxxx</b><p style="margin:0;width:90px"></p></div>
+<div class="c" style="position:relative"><b style="position:absolute;inset:10px 20px 30px 40px;width:stretch;margin:5px">x</b></div>
+<div class="c" style="position:relative"><b style="position:absolute;right:20px;bottom:0;width:stretch;margin:5px">x</b></div>
+<div class="c" style="position:relative"><b style="position:absolute;width:10px;height:10px;min-width:stretch;min-height:stretch;margin:5px">x</b></div>
+<div class="c" style="position:relative;padding-left:50px"><b style="position:absolute;width:stretch;margin:5px">x</b></div>
+<div class="c" style="position:relative;padding-left:50px"><b style="position:absolute;width:300px;max-width:stretch;left:200px;margin:5px">x</b></div>
+<div class="c" style="display:grid;grid-template-columns:100px 1fr"><b style="width:stretch;justify-self:end">x</b><b style="width:300px;max-width:stretch;max-height:stretch;height:300px">x</b></div>
+<div class="c" style="display:grid;grid-template-columns:auto;justify-content:start"><b style="width:stretch">xxxx</b></div>
+<div class="c" style="display:grid;grid-template-columns:max-content;height:auto"><b style="width:stretch">xxxx</b><b style="min-height:stretch">xxxx</b></div>
+<div class="c" style="display:block"><b style="height:150px;display:block;aspect-ratio:auto"><b style="width:stretch;aspect-ratio:4;height:auto">x</b></b></div>
+<div class="c" style="display:flow-root"><b style="aspect-ratio:1;width:auto;float:left">x</b></div>
+<table style="border-spacing:0;width:400px"><tr><td style="width:stretch;padding:0">a</td><td style="padding:0"><b style="width:stretch">b</b></td></tr></table>
+<div class="c"><span style="display:block;width:-webkit-fill-available"><b style="display:inline-block;width:-webkit-fill-available;height:-webkit-fill-available">x</b></span></div>)_", R"_((()=>{const q=v=>Math.round(v*10)/10;
+return [...document.querySelectorAll('.c,td')].map(c=>{const p=c.getBoundingClientRect();return [...c.querySelectorAll('b')].map(e=>{const r=e.getBoundingClientRect();return [q(r.x-p.x),q(r.y-p.y),q(r.width),q(r.height)].join(' ')}).join(' / ')+(c.tagName=='TD'||/auto/.test(c.style.width)?' of '+q(p.width):'')}).join('\n')})())_", R"(13 6 380 195
+13 0 380 189
+13 6 380 195
+13 0 380 189
+13 15 380 200
+13 0 380 200
+13 16 380 195
+13 24 380 200
+13 0 380 18
+13 5 380 184
+13 0 380 200
+13 0 380 200
+13 0 12 200
+13 0 380 200
+13 0 380 200
+13 0 380 200
+13 -20 380 220
+0 0 400 200
+13 5 380 193
+13 5 380 184
+13 5 380 184
+13 5 12 184
+13 5 380 184
+13 5 380 184
+13 5 1245 18 of 1265
+13 5 30.1 184 / 63.1 5 12 184 of 82.1
+13 5 30.1 184 of 50.1
+13 0 306 200
+13 5 70 184 of 90
+45 15 330 150
+5 5 370 190
+5 5 390 190
+55 5 390 190
+205 5 240 190
+13 5 80 306 / 113 5 306 306
+13 5 30.1 184
+13 5 30.1 18 / 13 39 30.1 18
+13 0 380 156 / 29 8 354 93
+13 5 184 184
+ of 91.8
+13 5 288.2 18 of 308.2
+13 5 380 18)");
+}
+
 // CSSOM 9: the resolved value of a margin is the used one, with what an automatic one takes; the values are those of Chromium
 void test_used_margins() {
     Browser b(1000, 800, true);
@@ -12883,6 +13089,7 @@ void run_css_tests() {
     test_clip_path_mixes();
     test_used_margins();
     test_float_heights();
+    test_stretch_sizes();
     test_timing_functions();
     test_css_animations();
     test_hover_events();
