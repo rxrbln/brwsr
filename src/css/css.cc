@@ -2986,7 +2986,7 @@ static constexpr std::pair<std::string_view, PropId> kPropNames[] = {
     {"text-shadow", PropId::TextShadow}, {"text-transform", PropId::TextTransform}, {"text-underline-offset", PropId::TextUnderlineOffset},
     {"text-wrap", PropId::TextWrap}, {"text-wrap-mode", PropId::TextWrapMode}, {"text-wrap-style", PropId::TextWrapStyle}, {"timeline-scope", PropId::TimelineScope},
     {"top", PropId::Top}, {"transform", PropId::Transform}, {"transform-origin", PropId::TransformOrigin}, {"transform-style", PropId::TransformStyle},
-    {"transition", PropId::Transition}, {"transition-delay", PropId::TransitionDelay}, {"transition-duration", PropId::TransitionDuration},
+    {"transition", PropId::Transition}, {"transition-behavior", PropId::TransitionBehavior}, {"transition-delay", PropId::TransitionDelay}, {"transition-duration", PropId::TransitionDuration},
     {"transition-property", PropId::TransitionProperty}, {"transition-timing-function", PropId::TransitionTimingFunction}, {"translate", PropId::Translate},
     {"unicode-bidi", PropId::UnicodeBidi}, {"vertical-align", PropId::VerticalAlign}, {"view-timeline", PropId::ViewTimeline},
     {"view-timeline-axis", PropId::ViewTimelineAxis}, {"view-timeline-inset", PropId::ViewTimelineInset}, {"view-timeline-name", PropId::ViewTimelineName},

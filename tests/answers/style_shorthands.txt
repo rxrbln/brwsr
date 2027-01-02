@@ -55,10 +55,15 @@ background-position: center | background-position: center center; | background-p
 background-position: 0 0 | background-position: 0px 0px; | background-position-x=0px; background-position-y=0px
 background-position: right 1px top 2px | background-position: right 1px top 2px; | background-position-x=right 1px; background-position-y=top 2px
 background-position: 1px, 2px 3px | background-position: 1px center, 2px 3px; | background-position-x=1px, 2px; background-position-y=center, 3px
-mask: none | mask: none; | mask-clip=border-box; mask-composite=add; mask-image=none; mask-mode=match-source; mask-origin=border-box; mask-repeat=repeat; mask-size=auto
-mask: url(a) center / contain no-repeat | mask: url("a") center center / contain no-repeat; | mask-clip=border-box; mask-composite=add; mask-image=url("a"); mask-mode=match-source; mask-origin=border-box; mask-repeat=no-repeat; mask-size=contain
-mask: url(a) content-box | mask: url("a") content-box; | mask-clip=content-box; mask-composite=add; mask-image=url("a"); mask-mode=match-source; mask-origin=content-box; mask-repeat=repeat; mask-size=auto
-mask: url(a) exclude luminance | mask: url("a") exclude luminance; | mask-clip=border-box; mask-composite=exclude; mask-image=url("a"); mask-mode=luminance; mask-origin=border-box; mask-repeat=repeat; mask-size=auto
+mask: none | mask: none; | -webkit-mask-position-x=0%; -webkit-mask-position-y=0%; mask-clip=border-box; mask-composite=add; mask-image=none; mask-mode=match-source; mask-origin=border-box; mask-repeat=repeat; mask-size=auto
+mask: url(a) center / contain no-repeat | mask: url("a") center center / contain no-repeat; | -webkit-mask-position-x=center; -webkit-mask-position-y=center; mask-clip=border-box; mask-composite=add; mask-image=url("a"); mask-mode=match-source; mask-origin=border-box; mask-repeat=no-repeat; mask-size=contain
+mask: url(a) content-box | mask: url("a") content-box; | -webkit-mask-position-x=0%; -webkit-mask-position-y=0%; mask-clip=content-box; mask-composite=add; mask-image=url("a"); mask-mode=match-source; mask-origin=content-box; mask-repeat=repeat; mask-size=auto
+mask: url(a) exclude luminance | mask: url("a") exclude luminance; | -webkit-mask-position-x=0%; -webkit-mask-position-y=0%; mask-clip=border-box; mask-composite=exclude; mask-image=url("a"); mask-mode=luminance; mask-origin=border-box; mask-repeat=repeat; mask-size=auto
+mask-position: left | mask-position: left center; | -webkit-mask-position-x=left; -webkit-mask-position-y=center
+mask-position: right 3px bottom 4px | mask-position: right 3px bottom 4px; | -webkit-mask-position-x=right 3px; -webkit-mask-position-y=bottom 4px
+mask-position: center, 5% 6% | mask-position: center center, 5% 6%; | -webkit-mask-position-x=center, 5%; -webkit-mask-position-y=center, 6%
+mask-position: 0 0 | mask-position: 0px 0px; | -webkit-mask-position-x=0px; -webkit-mask-position-y=0px
+mask-position: inherit | mask-position: inherit; | -webkit-mask-position-x=inherit; -webkit-mask-position-y=inherit
 font: 12px a | font: 12px a; | font-family=a; font-feature-settings=normal; font-kerning=auto; font-optical-sizing=auto; font-size=12px; font-stretch=normal; font-style=normal; font-variation-settings=normal; font-weight=normal; line-height=normal
 font: italic 12px/1.5 a, b | font: italic 12px / 1.5 a, b; | font-family=a, b; font-feature-settings=normal; font-kerning=auto; font-optical-sizing=auto; font-size=12px; font-stretch=normal; font-style=italic; font-variation-settings=normal; font-weight=normal; line-height=1.5
 font: bold 1em serif | font: bold 1em serif; | font-family=serif; font-feature-settings=normal; font-kerning=auto; font-optical-sizing=auto; font-size=1em; font-stretch=normal; font-style=normal; font-variation-settings=normal; font-weight=bold; line-height=normal
@@ -149,13 +154,14 @@ animation: a 1s steps(2, end) 0s | animation: 1s steps(2) 0s 1 normal none runni
 animation-range: cover | animation-range: cover; | animation-range-end=cover; animation-range-start=cover
 animation-range: entry 10% exit 20% | animation-range: entry 10% exit 20%; | animation-range-end=exit 20%; animation-range-start=entry 10%
 animation-range: cover 0% cover 100% | animation-range: cover; | animation-range-end=cover; animation-range-start=cover
-transition: none | transition: none; | transition-delay=0s; transition-duration=0s; transition-property=none; transition-timing-function=ease
-transition: all | transition: all; | transition-delay=0s; transition-duration=0s; transition-property=all; transition-timing-function=ease
-transition: 1s | transition: 1s; | transition-delay=0s; transition-duration=1s; transition-property=all; transition-timing-function=ease
-transition: width 1s, height 2s linear | transition: width 1s, height 2s linear; | transition-delay=0s, 0s; transition-duration=1s, 2s; transition-property=width, height; transition-timing-function=ease, linear
-transition: all 1s ease-in 0s | transition: 1s ease-in; | transition-delay=0s; transition-duration=1s; transition-property=all; transition-timing-function=ease-in
-transition: opacity .2s | transition: opacity 0.2s; | transition-delay=0s; transition-duration=0.2s; transition-property=opacity; transition-timing-function=ease
-transition: --x 1s | transition: --x 1s; | transition-delay=0s; transition-duration=1s; transition-property=--x; transition-timing-function=ease
+transition: none | transition: none; | transition-behavior=normal; transition-delay=0s; transition-duration=0s; transition-property=none; transition-timing-function=ease
+transition: all | transition: all; | transition-behavior=normal; transition-delay=0s; transition-duration=0s; transition-property=all; transition-timing-function=ease
+transition: 1s | transition: 1s; | transition-behavior=normal; transition-delay=0s; transition-duration=1s; transition-property=all; transition-timing-function=ease
+transition: width 1s, height 2s linear | transition: width 1s, height 2s linear; | transition-behavior=normal, normal; transition-delay=0s, 0s; transition-duration=1s, 2s; transition-property=width, height; transition-timing-function=ease, linear
+transition: all 1s ease-in 0s | transition: 1s ease-in; | transition-behavior=normal; transition-delay=0s; transition-duration=1s; transition-property=all; transition-timing-function=ease-in
+transition: opacity .2s | transition: opacity 0.2s; | transition-behavior=normal; transition-delay=0s; transition-duration=0.2s; transition-property=opacity; transition-timing-function=ease
+transition: --x 1s | transition: --x 1s; | transition-behavior=normal; transition-delay=0s; transition-duration=1s; transition-property=--x; transition-timing-function=ease
+transition: display 1s allow-discrete, left 2s | transition: display 1s allow-discrete, left 2s; | transition-behavior=allow-discrete, normal; transition-delay=0s, 0s; transition-duration=1s, 2s; transition-property=display, left; transition-timing-function=ease, ease
 container: a | container: a; | container-name=a; container-type=normal
 container: a / normal | container: a; | container-name=a; container-type=normal
 container: a / inline-size | container: a / inline-size; | container-name=a; container-type=inline-size

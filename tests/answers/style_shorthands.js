@@ -8,7 +8,7 @@ var out = [];
     border: ['0', 'solid', 'red', '1px solid', 'medium none', '2px dashed rgb(1,2,3)', 'initial'], 'border-top': ['0', 'medium', '2px dotted blue'], 'border-width': ['1px 2px'], 'border-style': ['solid dotted'], 'border-color': ['red red', 'red blue'],
     'border-block': ['none', '1px solid red'], 'border-inline-start': ['1px solid red'], 'border-radius': ['1px', '1px 2px 3px', '1px / 1px', '50% / 10%', '1px 2px / 3px'], 'border-image': ['none', 'url(a) 1', 'url(a) 1 2 fill round stretch', 'url(a) 100% / 1 / 0 stretch'],
     background: ['none', 'red', 'transparent', 'url(a) center', 'url(a) no-repeat center / cover', 'linear-gradient(red, blue) 0 0', 'repeat-x', 'border-box', 'padding-box border-box', 'fixed', 'left top', 'right 10px bottom 5px', 'RGB(1,2,3) url(x) 50%', '0 0 / auto', 'inherit'],
-    'background-position': ['center', '0 0', 'right 1px top 2px', '1px, 2px 3px'], mask: ['none', 'url(a) center / contain no-repeat', 'url(a) content-box', 'url(a) exclude luminance'],
+    'background-position': ['center', '0 0', 'right 1px top 2px', '1px, 2px 3px'], mask: ['none', 'url(a) center / contain no-repeat', 'url(a) content-box', 'url(a) exclude luminance'], 'mask-position': ['left', 'right 3px bottom 4px', 'center, 5% 6%', '0 0', 'inherit'],
     font: ['12px a', 'italic 12px/1.5 a, b', 'bold 1em serif', 'condensed 12px a', 'menu'], 'font-synthesis': ['none', 'weight style'],
     'list-style': ['none', 'square', 'inside', 'none inside', 'url(a) square outside', 'none none', '"x"'], outline: ['0', 'solid', 'red', '1px solid red'], columns: ['auto', '2', '10px', 'auto 2', '2 auto'], 'column-rule': ['1px solid red'],
     'text-decoration': ['none', 'underline overline', 'underline 2px', 'line-through dotted from-font', 'underline red wavy'], 'text-wrap': ['nowrap', 'balance', 'nowrap pretty'], 'white-space': ['normal', 'pre', 'pre-wrap', 'nowrap', 'preserve nowrap'],
@@ -17,7 +17,7 @@ var out = [];
     'grid-row': ['1', 'span 2', 'a', '1 / auto', 'a / a', 'a / b'], 'grid-area': ['a', '1 / 2', '1 / 2 / 3', 'a / b / a / b', '1 / auto / auto / auto'], 'grid-template': ['none', '"a b" "c d"', '"a b" 10px "c d" 20px / 1fr 2fr', '[x] "a" 10px [y]', '1fr / repeat(2, 1fr)'],
     grid: ['none', 'auto-flow dense 10px / 1fr', '1fr / auto-flow', '"a" 1fr / 1fr', '10px / 20px'],
     animation: ['a 1s', 'none', 'ease', 'a 1s, b 2s ease-in', 'x infinite', 'paused 1s linear a', 'a 1s steps(2, end) 0s'], 'animation-range': ['cover', 'entry 10% exit 20%', 'cover 0% cover 100%'],
-    transition: ['none', 'all', '1s', 'width 1s, height 2s linear', 'all 1s ease-in 0s', 'opacity .2s', '--x 1s'],
+    transition: ['none', 'all', '1s', 'width 1s, height 2s linear', 'all 1s ease-in 0s', 'opacity .2s', '--x 1s', 'display 1s allow-discrete, left 2s'],
     container: ['a', 'a / normal', 'a / inline-size'], 'contain-intrinsic-size': ['auto 1px', 'auto 1px auto 2px'], 'text-box': ['normal', 'trim-both cap alphabetic'], '-webkit-text-stroke': ['1px red', '0'], marker: ['none'],
     'scroll-timeline': ['--a', '--a block, --b x'], 'view-timeline': ['--a 1px'], 'position-try': ['most-width flip-block'], 'page-break-after': ['always'],
   };
@@ -25,7 +25,7 @@ var out = [];
   for (const n in V) for (const v of V[n]) {
     const s = fresh(n + ':' + v).style, text = s.cssText;
     // Lists of names are sorted: a text does not say in which order a shorthand got its parts
-    const parts = [...s].filter((k) => !/^(font-variant|font-size-adjust|transition-behavior|-webkit-mask-position|mask-position)/.test(k)).sort().map((k) => k + '=' + s.getPropertyValue(k));
+    const parts = [...s].filter((k) => !/^(font-variant|font-size-adjust)/.test(k)).sort().map((k) => k + '=' + s.getPropertyValue(k));
     out.push(n + ': ' + v + ' | ' + text + ' | ' + parts.join('; ') + (fresh(text).style.cssText === text ? '' : ' | not stable: ' + fresh(text).style.cssText));
   }
   // `name:value`, `name:value:important`, or `-name` to remove it

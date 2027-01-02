@@ -273,7 +273,7 @@ private:
     }
 
     std::string transition() const {
-        const Lists l(*this, {"transition-property", "transition-duration", "transition-timing-function", "transition-delay"});
+        const Lists l(*this, {"transition-property", "transition-duration", "transition-timing-function", "transition-delay", "transition-behavior"});
         std::string out;
         for (size_t i = 0; i < l.items[0].size(); ++i) {
             std::string line;
@@ -282,6 +282,7 @@ private:
             if (late || l.at(1, i) != "0s") add(line, l.at(1, i));
             if (l.at(2, i) != "ease") add(line, l.at(2, i));
             if (late) add(line, l.at(3, i));
+            if (l.at(4, i) != "normal") add(line, l.at(4, i));
             out += (i ? ", " : "") + (line.empty() ? "all" : line);
         }
         return out;
@@ -425,7 +426,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "scroll-margin-block-end", "scroll-margin-block-start", "scroll-margin-inline-end", "scroll-margin-inline-start", "scroll-padding-block-end",
             "scroll-padding-block-start", "scroll-padding-inline-end", "scroll-padding-inline-start", "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type", "resize", "scrollbar-color", "scrollbar-gutter", "scrollbar-width", "tab-size", "table-layout", "text-align",
             "text-align-last", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-indent", "text-overflow", "text-shadow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
-            "transform", "transform-origin", "transform-style", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
+            "transform", "transform-origin", "transform-style", "transition-behavior", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
             "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "word-spacing", "writing-mode", "z-index", "zoom", "-webkit-border-image", "-webkit-line-clamp", "-webkit-text-fill-color",
             "-webkit-text-stroke-color", "-webkit-text-stroke-width",
             "animation-composition", "animation-range-end", "animation-range-start", "animation-timeline", "font-variant-numeric", "position-anchor", "position-area", "position-try-fallbacks",

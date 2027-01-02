@@ -830,6 +830,15 @@ bool Page::is_in_transition(const Node* n, std::string_view property) const {
     return std::any_of(it->second.begin(), it->second.end(), [&](const auto& t) { return fields.has(t.first); });
 }
 
+// Whether an element that gets display: none is still shown for a time (CSS Transitions 2, 3.1)
+static bool stays_shown(const TransitionStyle& list) {
+    for (size_t i = list.properties.size(); i-- > 0;) {
+        if (list.properties[i] != "display" && list.properties[i] != "all") continue;
+        return AnimationStyle::at(list.discrete, i, false) && std::max(0.0, AnimationStyle::at(list.durations, i, 0.0)) + AnimationStyle::at(list.delays, i, 0.0) > 0.0;
+    }
+    return list.properties.empty() && !list.discrete.empty() && list.discrete[0] && !list.durations.empty() && list.durations[0] + AnimationStyle::at(list.delays, 0, 0.0) > 0.0;
+}
+
 // Starts, keeps, turns or ends the transitions of an element after a restyle (CSS Transitions 1, 3)
 void Page::update_transitions_of(const Node* n, const ComputedStyle& before, OldStyles& shown_before, Recolored& recolored,
                                     std::vector<const Node*>& inheriting, const StyleScope& at) {
@@ -843,7 +852,8 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
         note_transition_event(n, t.first, "transitioncancel", std::clamp(passed_of(t.second), 0.0, t.second.duration), _anim_time_sec);
         note_style_animation_end(n, t.second.number, true);
     };
-    if (sit == at.styles->end() || before.display == Display::None || sit->second.display == Display::None) {
+    const bool gone = sit != at.styles->end() && sit->second.display == Display::None;
+    if (sit == at.styles->end() || before.display == Display::None || (gone && !(sit->second.transition.p && stays_shown(*sit->second.transition.p)))) {
         for (const auto& t : running) cancel(t);
         return;
     }
@@ -876,7 +886,8 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
             t.timing = AnimationStyle::at(list.timings, item - 1, TimingFunction{});
         }
         ComputedStyle probe = *after;
-        const bool starts = differing.has(field) && t.duration + delay > 0.0 && mix_fields(probe, before, *after, bit, 0.5f, root_font, at.env);
+        const bool starts = differing.has(field) && t.duration + delay > 0.0 &&
+                            (mix_fields(probe, before, *after, bit, 0.5f, root_font, at.env) || (item > 0 && AnimationStyle::at(list.discrete, item - 1, false)));
         if (starts && was_running && !differing_fields(*old->second.from, *after).has(field)) {
             // Back to where it came from: only as long as it was on the way
             const RunningTransition& o = old->second;
@@ -906,7 +917,8 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
     st.color = after->color;
     _transitions[n] = std::move(running);
     set_animated_color(n, color, recolored, *at.styles);
-    if (inherited_values_differ(*after, st)) inheriting.push_back(n);
+    if (gone && st.display != Display::None) n->not_shown = false; // what is inside gets its styles again
+    if (gone ? st.display != Display::None : inherited_values_differ(*after, st)) inheriting.push_back(n);
 }
 
 void Page::show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font, const MediaEnv& env) const {
@@ -955,6 +967,7 @@ bool Page::tick_css_transitions() {
             const bool ended = passed_of(t) >= t.duration;
             if (ended) note_style_animation_end(n, t.number, false);
             if (ended) note_transition_event(n, entry->first, "transitionend", t.duration, t.start + t.duration);
+            if (ended && t.to->display == Display::None && t.from->display != Display::None && field_name(entry->first) == "display") n->owner_doc->note_dirty_subtree(const_cast<Node*>(n)); // gone now
             entry = ended ? it->second.erase(entry) : std::next(entry);
         }
         it = it->second.empty() ? _transitions.erase(it) : std::next(it);
@@ -980,6 +993,7 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
         const auto it = _transitions.find(n);
         if (it == _transitions.end()) continue;
         for (auto& [field, t] : it->second) {
+            if (passed_of(t) >= t.duration) continue; // over
             JsEngine::StyleAnimation& a = out.emplace_back();
             a.number = known(t.number);
             a.target = n;

@@ -2221,6 +2221,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::TransitionProperty:
     case PropId::TransitionDuration:
     case PropId::TransitionDelay:
+    case PropId::TransitionBehavior:
     case PropId::TransitionTimingFunction:
     case PropId::Transition: {
         static const TransitionStyle initial;
@@ -4700,6 +4701,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::TransitionProperty:
     case PropId::TransitionDuration:
     case PropId::TransitionDelay:
+    case PropId::TransitionBehavior:
     case PropId::TransitionTimingFunction:
     case PropId::Transition: {
         TransitionStyle t = st.transition.p ? *st.transition.p : TransitionStyle{};
@@ -7139,7 +7141,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         };
         counters_touched = uses(st) || uses(old_style);
     }
-    if (!fresh && st.display == Display::None && old_style->display != Display::None) {
+    if (!fresh && st.display == Display::None && (old_style->display != Display::None || !node->not_shown)) { // a transition may have shown it
         // Nothing below has a style any more
         walk_nodes(node, true, [&](const Node* n) {
             const auto old = n != node ? out.find(n) : out.end();

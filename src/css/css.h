@@ -270,6 +270,7 @@ enum class PropId : uint16_t {
     TransitionProperty,
     TransitionDuration,
     TransitionDelay,
+    TransitionBehavior,
     TransitionTimingFunction,
     Transition,
     Opacity,

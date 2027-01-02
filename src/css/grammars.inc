@@ -365,6 +365,7 @@ constexpr Grammar kGrammars[] = {
     {"transform-origin", "<@origin>"},
     {"transform-style", "flat | preserve-3d"},
     {"transition", "none || <time 0> || <@easing> || <time> || [normal | allow-discrete] | [[all | <ident>] || <time 0> || <@easing> || <time> || [normal | allow-discrete]]#"},
+    {"transition-behavior", "[normal | allow-discrete]#"},
     {"transition-delay", "<time>#"},
     {"transition-duration", "<time 0>#"},
     {"transition-property", "none | <ident>#"},

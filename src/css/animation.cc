@@ -231,18 +231,26 @@ bool parse_transition_property(TransitionStyle& t, PropId pid, std::string_view 
     case PropId::TransitionDuration: ok = parse_list(items, n.durations, parse_duration); break;
     case PropId::TransitionDelay: ok = parse_list(items, n.delays, parse_seconds); break;
     case PropId::TransitionTimingFunction: ok = parse_list(items, n.timings, parse_timing_function); break;
+    case PropId::TransitionBehavior:
+        n.discrete.clear();
+        for (const std::string_view item : items) {
+            n.discrete.push_back(ascii_ieq(item, "allow-discrete"));
+            if (!n.discrete.back() && !ascii_ieq(item, "normal")) return false;
+        }
+        break;
     default:
         n = {};
         for (const std::string_view item : items) {
             double duration = 0.0, delay = 0.0, v = 0.0;
             int times = 0;
-            bool has_timing = false;
+            bool has_timing = false, discrete = false;
             TimingFunction timing;
             std::string property;
             for (const std::string_view part : split_items(item, ' ')) {
                 if (times < 2 && parse_seconds(part, v)) (times++ ? delay : duration) = v;
                 else if (!has_timing && parse_timing_function(part, timing)) has_timing = true;
-                else if (ascii_ieq(part, "allow-discrete") || ascii_ieq(part, "normal")) continue;
+                else if (ascii_ieq(part, "allow-discrete")) discrete = true;
+                else if (ascii_ieq(part, "normal")) continue;
                 else if (property.empty()) property = ascii_lower(part);
                 else return false;
             }
@@ -251,7 +259,9 @@ bool parse_transition_property(TransitionStyle& t, PropId pid, std::string_view 
             n.durations.push_back(duration);
             n.delays.push_back(delay);
             n.timings.push_back(std::move(timing));
+            n.discrete.push_back(discrete);
         }
+        if (std::find(n.discrete.begin(), n.discrete.end(), true) == n.discrete.end()) n.discrete.clear();
         break;
     }
     if (ok) t = std::move(n);
@@ -264,6 +274,7 @@ void copy_transition_property(TransitionStyle& to, const TransitionStyle& from, 
     case PropId::TransitionDuration: to.durations = from.durations; break;
     case PropId::TransitionDelay: to.delays = from.delays; break;
     case PropId::TransitionTimingFunction: to.timings = from.timings; break;
+    case PropId::TransitionBehavior: to.discrete = from.discrete; break;
     default: to = from; break;
     }
 }
@@ -411,6 +422,7 @@ bool animation_property_text(const ComputedStyle& st, PropId pid, std::string& o
     case PropId::TransitionDuration: out = list_text(t.durations, "0s", time_text); break;
     case PropId::TransitionDelay: out = list_text(t.delays, "0s", time_text); break;
     case PropId::TransitionTimingFunction: out = list_text(t.timings, "ease", easing); break;
+    case PropId::TransitionBehavior: out = list_text(t.discrete, "normal", [](bool v) { return v ? "allow-discrete" : "normal"; }); break;
     case PropId::Animation:
         out.clear();
         for (size_t i = 0; i < a.names.size(); ++i) {
@@ -426,7 +438,7 @@ bool animation_property_text(const ComputedStyle& st, PropId pid, std::string& o
         out.clear();
         for (size_t i = 0; i < t.properties.size(); ++i)
             out += (i ? ", " : "") + t.properties[i] + " " + time_text(AnimationStyle::at(t.durations, i, 0.0f)) + " " +
-                   AnimationStyle::at(t.timings, i, TimingFunction{}).str() + " " + time_text(AnimationStyle::at(t.delays, i, 0.0f));
+                   AnimationStyle::at(t.timings, i, TimingFunction{}).str() + " " + time_text(AnimationStyle::at(t.delays, i, 0.0f)) + (AnimationStyle::at(t.discrete, i, false) ? " allow-discrete" : "");
         if (out.empty()) out = "all 0s ease 0s";
         break;
     default: return false;
@@ -755,6 +767,13 @@ void mix_line_height(S& out, const S& a, const S& b, float t, const MixContext& 
 void mix_perspective(S& out, const S& a, const S& b, float t, const MixContext& c) {
     if (a.perspective < 0.0f || b.perspective < 0.0f) out.perspective = c.jump() && t < 0.5f ? a.perspective : b.perspective;
     else out.perspective = std::max(0.0f, mix(a.perspective, b.perspective, t, c));
+}
+
+// CSS Display 4, 2.9: all but `none` as long as one of both is not
+void mix_display(S& out, const S& a, const S& b, float t, const MixContext& c) {
+    const bool shown = t > 0.0f && t < 1.0f && (a.display == Display::None) != (b.display == Display::None);
+    c.jump();
+    out.display = (shown ? a.display != Display::None : t < 0.5f) ? a.display : b.display;
 }
 
 // Visible as long as one of both is
@@ -1108,7 +1127,7 @@ enum Field : uint8_t {
     kBorderLeftWidth, kRadius, kOutline, kOutlineWidth, kOutlineOffset, kWidth, kHeight, kMinWidth, kMaxWidth, kMinHeight, kMaxHeight, kTop, kRight, kBottom, kLeft,
     kMarginTop, kMarginRight, kMarginBottom, kMarginLeft, kPaddingTop, kPaddingRight, kPaddingBottom, kPaddingLeft,
     kVisibility, kLetterSpacing, kWordSpacing, kTextIndent, kFontSize, kLineHeight, kFontWeight, kZIndex, kFill, kFlexGrow, kFlexShrink,
-    kFlexBasis, kRowGap, kColGap, kPointerEvents, kFields
+    kFlexBasis, kRowGap, kColGap, kPointerEvents, kDisplay, kFields
 };
 static_assert(kFields <= FieldSet::kTextField);
 
@@ -1174,6 +1193,7 @@ constexpr FieldOps kOps[] = {
     field<&S::row_gap>("row-gap"),
     field<&S::col_gap>("column-gap"),
     field<&S::pointer_events_none>("pointer-events"),
+    {"display", mix_display, same_members<&S::display>},
 };
 static_assert(std::size(kOps) == kFields);
 
@@ -1427,6 +1447,7 @@ bool same_place(const ComputedStyle& a, const ComputedStyle& b) {
 FieldSet transition_fields(std::string_view property) {
     if (ascii_ieq(property, "all")) return {{~uint64_t{0}, ~uint64_t{0}}};
     const std::string name = ascii_lower(property);
+    if (name == "display") return FieldSet::of(kDisplay);
     return fields_of(lookup_prop_id(name), name);
 }
 

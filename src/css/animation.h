@@ -71,6 +71,7 @@ struct TransitionStyle {
     std::vector<std::string> properties;
     std::vector<double> durations, delays;
     std::vector<TimingFunction> timings;
+    std::vector<bool> discrete; // transition-behavior: allow-discrete
 
     bool operator==(const TransitionStyle&) const = default;
 };

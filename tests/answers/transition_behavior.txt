@@ -1,0 +1,29 @@
+value normal: normal / normal
+value allow-discrete: allow-discrete / allow-discrete
+value normal, allow-discrete: normal, allow-discrete / normal, allow-discrete
+value ALLOW-DISCRETE: allow-discrete / allow-discrete
+value discrete:  / normal
+value allow-discrete normal:  / normal
+value :  / normal
+shorthand opacity 1s allow-discrete: opacity 1s allow-discrete / allow-discrete / opacity 1s allow-discrete / 5
+shorthand allow-discrete display 1s ease-in 2s, left 1s normal: display 1s ease-in 2s allow-discrete, left 1s / allow-discrete, normal / display 1s ease-in 2s allow-discrete, left 1s / 5
+shorthand all: all / normal / all / 5
+shorthand allow-discrete: allow-discrete / allow-discrete / allow-discrete / 5
+shorthand opacity 1s allow-discrete normal:  /  / all / 0
+shorthand none: none / normal / none / 5
+text: transition: opacity 1s allow-discrete;
+hide: display,opacity | start block 1 true true | 40 block 0.6 true true | 60 block 0.4 true true | 75 block 0.25 true true | end none 0 false false | 0
+hide, normal:  | start none 0 false false | 40 none 0 false false | 60 none 0 false false | 75 none 0 false false | end none 0 false false | 0
+hide, not listed:  | start none 0 false false | 40 none 0 false false | 60 none 0 false false | 75 none 0 false false | end none 0 false false | 0
+hide, listed: display,opacity | start block 1 true true | 40 block 0.6 true true | 60 block 0.4 true true | 75 block 0.25 true true | end none 0 false false | 0
+hide, behavior of the other:  | start none 0 false false | 40 none 0 false false | 60 none 0 false false | 75 none 0 false false | end none 0 false false | 0
+hide, no time:  | start none 0 false false | 40 none 0 false false | 60 none 0 false false | 75 none 0 false false | end none 0 false false | 0
+show:  | start block 1 true true | 40 block 1 true true | 60 block 1 true true | 75 block 1 true true | end block 1 true true | 0
+block to flex: display | start block true true | 40 block true true | 60 flex true true | 75 flex true true | end flex true true | 0
+block to flex, normal:  | start flex true true | 40 flex true true | 60 flex true true | 75 flex true true | end flex true true | 0
+width to auto:  | start 1 true true | 40 1 true true | 60 1 true true | 75 1 true true | end 1 true true | 0
+shadow inset: box-shadow | start rgb(255, 0, 0) 0px 0px 1px 0px true true | 40 rgb(255, 0, 0) 0px 0px 1px 0px true true | 60 rgb(255, 0, 0) 0px 0px 1px 0px inset true true | 75 rgb(255, 0, 0) 0px 0px 1px 0px inset true true | end rgb(255, 0, 0) 0px 0px 1px 0px inset true true | 0
+shadow inset, normal:  | start rgb(255, 0, 0) 0px 0px 1px 0px inset true true | 40 rgb(255, 0, 0) 0px 0px 1px 0px inset true true | 60 rgb(255, 0, 0) 0px 0px 1px 0px inset true true | 75 rgb(255, 0, 0) 0px 0px 1px 0px inset true true | end rgb(255, 0, 0) 0px 0px 1px 0px inset true true | 0
+back: block | 2 | block |  | block | true | block | true | none | 0 | 0 | 0
+events: transitionrun display block | transitionstart display block | transitionend display none | none 0
+end

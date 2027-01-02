@@ -81,7 +81,7 @@ constexpr Row kRows[] = {
     {"animation", Kind::Animation, true, "animation-duration=auto animation-timing-function=ease animation-delay=0s animation-iteration-count=1 animation-direction=normal"
      " animation-fill-mode=none animation-play-state=running animation-name=none animation-timeline=auto animation-range-start=normal animation-range-end=normal"},
     {"animation-range", Kind::Range, true, "animation-range-start animation-range-end"},
-    {"transition", Kind::Transition, true, "transition-duration=0s transition-timing-function=ease transition-delay=0s transition-property=all"},
+    {"transition", Kind::Transition, true, "transition-duration=0s transition-timing-function=ease transition-delay=0s transition-behavior=normal transition-property=all"},
     {"container", Kind::Container, true, "container-name container-type=normal"},
     {"text-wrap", Kind::Parts, false, "text-wrap-mode=wrap text-wrap-style=auto"}, {"white-space", Kind::WhiteSpace, false, "white-space-collapse=collapse text-wrap-mode=wrap"},
     {"text-box", Kind::TextBox, true, "text-box-trim=none text-box-edge=auto"}, {"marker", Kind::Same, true, "marker-start marker-mid marker-end"},
@@ -499,7 +499,7 @@ bool expand(const Shorthand& s, std::string_view value, Values& v) {
         return expand_list(value, v, [](const Words& w, Values& one) { return split_position(w, one[0], one[1]); });
     case Kind::Transition:
     case Kind::Animation: {
-        const size_t listed = s.kind == Kind::Animation ? 8 : 4;
+        const size_t listed = s.kind == Kind::Animation ? 8 : 5;
         Values lists(listed);
         const bool ok = expand_list(value, lists, [&](const Words& w, Values& one) {
             if (!match_words(w, std::span(s.longhands).first(listed), one)) return false;
@@ -672,10 +672,11 @@ std::string shorthand_text(const Shorthand& s, const std::vector<std::string_vie
             } else if (s.kind == Kind::Animation) {
                 for (size_t k = 0; k < listed; ++k) add(k);
             } else if (s.kind == Kind::Transition) {
-                if (differs(3)) add(3);
+                if (differs(4)) add(4);
                 if (differs(0) || differs(2)) add(0);
                 if (differs(1)) add(1);
                 if (differs(2)) add(2);
+                if (differs(3)) add(3);
                 if (one.empty()) one = "all";
             } else if (s.kind == Kind::Range) {
                 const std::string_view start = lists[0][i], end = lists[1][i], name = start.substr(0, start.find(' '));
