@@ -176,6 +176,12 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] AV1: only key frames, enough for AVIF pictures; brwsr says no to AV1 video.
 - [ ] WebM with transparency (`BlockAdditions`, `alpha_mode`): the second picture of each frame is ignored, so that what should be clear is black. Seen on shopify.com.
 - [ ] A damaged AV1 stream can hold about 2 GB of reference pictures (estimate).
+- [ ] Opus: packets of speech (SILK and hybrid) are refused, and a file ends up to 648 samples too late.
+- [ ] [checked] The Opus encoder does not return for a stereo sine at 128 kbit/s.
+- [ ] [checked] AAC: the first second of a file differs from the reference (39 dB, later 136 dB). HE-AAC is missing.
+- [ ] Vorbis has no decoder. MP3 is decoded in brwsr, not in krnl. FLAC, MP3 and PCM are not compared with a reference.
+- [ ] More than two channels: what is above two is not mixed down.
+- [ ] Web Audio is rendered on the thread of the page, 100 ms ahead: a longer script interrupts it. Its effects belong into krnl/lib/media.
 
 ## 5. krnl
 

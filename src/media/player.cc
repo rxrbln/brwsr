@@ -5,6 +5,7 @@
 #include "media/player.h"
 
 #include "media/media_types.h"
+#include "media/audio_output.h"
 
 #include <algorithm>
 #include <array>
@@ -56,6 +57,7 @@ constexpr int64_t kSyncAudioRescueMs      = 6;
 constexpr size_t   kLiveMaxInputBytes      = 256u * 1024u;     // 256 KiB rolling encoded input cap
 constexpr uint32_t kLiveOutRate            = 48000u;
 constexpr uint32_t kLiveOutChannels        = 2u;
+constexpr double   kVoiceAheadFrames       = AudioOutput::kRate; // a second, in which scripts may keep this thread
 constexpr size_t   kLiveMaxPcmFrames       = 48000u * 6u;      // 6.0 s max buffered PCM (~2.3 MB)
 #ifndef BRWSR_KRNL
 constexpr size_t   kLiveBackpressureFrames = 48000u * 4u;      // 4.0 s backpressure pause threshold
@@ -966,77 +968,15 @@ private:
 // ============================================================================
 class LiveResampler {
 public:
-    void reset() {
-        src_rate_ = 0;
-        has_prev_ = false;
-        prev_l_ = 0.0f;
-        prev_r_ = 0.0f;
-        phase_ = 0.0;
-    }
-
+    void reset() { resampler_ = {}; }
     void push_frame(const media::AudioFrame& src, std::vector<float>& out) {
         if (!src.valid()) return;
-        const uint32_t sr = src.sample_rate;
-        const uint32_t ch = src.channels;
-        const uint32_t nf = src.frames;
-
-        if (sr == kLiveOutRate && ch == kLiveOutChannels) {
-            const size_t old_sz = out.size();
-            out.resize(old_sz + static_cast<size_t>(nf) * 2u);
-            for (size_t i = 0; i < static_cast<size_t>(nf) * 2u; ++i) {
-                out[old_sz + i] = std::clamp(src.samples[i], -1.0f, 1.0f);
-            }
-            prev_l_ = src.samples[static_cast<size_t>(nf - 1u) * 2u];
-            prev_r_ = src.samples[static_cast<size_t>(nf - 1u) * 2u + 1u];
-            has_prev_ = true;
-            src_rate_ = sr;
-            phase_ = 0.0;
-            return;
-        }
-
-        if (src_rate_ != sr) {
-            src_rate_ = sr;
-            has_prev_ = false;
-            phase_ = 0.0;
-        }
-
-        auto get_lr = [&](int idx, float& l, float& r) {
-            if (idx < 0) {
-                l = prev_l_;
-                r = prev_r_;
-                return;
-            }
-            const uint32_t ui = std::min<uint32_t>(static_cast<uint32_t>(idx), nf - 1u);
-            const float* p = src.samples.data() + static_cast<size_t>(ui) * ch;
-            l = p[0];
-            r = (ch >= 2u) ? p[1] : p[0];
-        };
-
-        const double step = static_cast<double>(sr) / static_cast<double>(kLiveOutRate);
-        double pos = has_prev_ ? (phase_ - 1.0) : phase_;
-        const double limit = static_cast<double>(nf - 1u);
-        while (pos <= limit + 1e-9) {
-            const int i0 = static_cast<int>(std::floor(pos));
-            const int i1 = i0 + 1;
-            const float frac = static_cast<float>(pos - static_cast<double>(i0));
-            float l0 = 0.0f, r0 = 0.0f, l1 = 0.0f, r1 = 0.0f;
-            get_lr(i0, l0, r0);
-            get_lr(i1, l1, r1);
-            out.push_back(std::clamp(l0 + (l1 - l0) * frac, -1.0f, 1.0f));
-            out.push_back(std::clamp(r0 + (r1 - r0) * frac, -1.0f, 1.0f));
-            pos += step;
-        }
-        phase_ = pos - limit;
-        get_lr(static_cast<int>(nf - 1u), prev_l_, prev_r_);
-        has_prev_ = true;
+        if (!resampler_.is_for(src.sample_rate, kLiveOutRate, kLiveOutChannels)) resampler_.start(src.sample_rate, kLiveOutRate, kLiveOutChannels);
+        resampler_.push(src, 1.0f, out);
     }
 
 private:
-    uint32_t src_rate_ = 0;
-    bool     has_prev_ = false;
-    float    prev_l_ = 0.0f;
-    float    prev_r_ = 0.0f;
-    double   phase_ = 0.0;
+    media::AudioResampler resampler_;
 };
 
 // ============================================================================
@@ -1588,24 +1528,24 @@ struct AudioWindowPolicy {
     size_t bg_chunk_frames;
 };
 
-AudioWindowPolicy audio_window_policy(uint32_t rate) {
+AudioWindowPolicy audio_window_policy(uint32_t rate, double speed) {
     const auto prof = active_memory_profile();
-    const uint32_t r = rate ? rate : 48000u;
+    const double r = (rate ? rate : 48000u) * std::clamp(speed, 1.0, 4.0);
     if (prof.tier == DeviceTier::WatchULV) {
         return {
-            static_cast<size_t>(r) * 2u,       // 2.0s max ahead (~768 KB)
+            static_cast<size_t>(r * 2),       // 2.0s max ahead (~768 KB)
             static_cast<size_t>(r),            // 1.0s low-water trigger
-            static_cast<size_t>(r) / 6u,       // 0.16s sync rescue
-            static_cast<size_t>(r) / 2u,       // 0.5s initial eager decode
-            static_cast<size_t>(r) / 2u,       // 0.5s per background batch
+            static_cast<size_t>(r / 6),       // 0.16s sync rescue
+            static_cast<size_t>(r / 2),       // 0.5s initial eager decode
+            static_cast<size_t>(r / 2),       // 0.5s per background batch
         };
     }
     return {
-        static_cast<size_t>(r) * 3u,           // 3.0s max ahead (~1.15 MB)
-        static_cast<size_t>(r) * 3u / 2u,      // 1.5s low-water trigger
-        static_cast<size_t>(r) / 5u,           // 0.2s sync rescue
-        static_cast<size_t>(r) * 3u / 4u,      // 0.75s initial eager decode
-        static_cast<size_t>(r) * 3u / 4u,      // 0.75s per background batch
+        static_cast<size_t>(r * 3),           // 3.0s max ahead (~1.15 MB)
+        static_cast<size_t>(r * 3 / 2),      // 1.5s low-water trigger
+        static_cast<size_t>(r / 2),           // 0.5s sync rescue
+        static_cast<size_t>(r * 3 / 4),      // 0.75s initial eager decode
+        static_cast<size_t>(r * 3 / 4),      // 0.75s per background batch
     };
 }
 
@@ -1615,101 +1555,79 @@ bool plays_video(const media::MediaPipeline& pipe) {
     return pipe.has_video_decoder() && vs && decodes_video(vs->codec);
 }
 
-// Helper: step an open MediaPipeline's audio decoder for up to max_frames or max_ms,
-// resampling chunks to (dst_rate, dst_ch) and splicing cleanly past skip_before_us / skip_packets.
-struct AudioStepResult {
+} // namespace
+
+struct MediaElementPlayer::AudioStepResult {
     std::vector<float> pcm;
-    size_t frames = 0;
-    int64_t end_us = 0;
-    int64_t last_pkt_pts_us = -1;
-    size_t packets = 0;
-    double max_duration = 0.0;
+    int64_t begins_us = -1; // set if the sound begins later than it was asked for
     bool eof = false;
 };
 
-void step_audio_pipeline(media::MediaPipeline& pipe,
-                         uint32_t dst_rate, uint32_t dst_ch,
-                         size_t max_frames, int64_t max_ms,
-                         int64_t resume_from_us,
-                         int64_t skip_up_to_pkt_pts_us,
-                         bool trim_overlap,
-                         size_t skip_nop_packets,
-                         AudioStepResult& res) {
-    res = AudioStepResult{};
-    res.end_us = resume_from_us;
-    res.last_pkt_pts_us = skip_up_to_pkt_pts_us;
-    if (!pipe.is_open() || !pipe.has_audio_decoder() || max_frames == 0) {
-        res.eof = true;
-        return;
+// Decodes the sound of some data from one place on. With more data it goes on where it was, without a seam
+struct MediaElementPlayer::AudioPipe {
+    static constexpr int64_t kWarmUpUs = 100000; // that decoders want to see before the first sample counts
+    static constexpr int64_t kGapUs = 30000, kMaxGapUs = 2000000;
+
+    media::MediaPipeline media;
+    media::AudioResampler resampler;
+    int64_t from_us = 0, next_us = 0; // where it was asked to begin; where the next packet belongs
+    bool begun = false;
+    size_t drop = 0; // frames before from_us
+
+    bool open(const std::vector<uint8_t>& buf, int64_t from) {
+        if (!media.open(buf.data(), buf.size()) || !media.has_audio_decoder()) return false;
+        from_us = from;
+        media.seek_us(std::max<int64_t>(0, from - kWarmUpUs));
+        return true;
+    }
+    bool open_more(const std::vector<uint8_t>& buf, AudioPipe& before) {
+        if (!before.begun) return open(buf, before.from_us);
+        if (!media.open(buf.data(), buf.size()) || !media.has_audio_decoder()) return false;
+        media.continue_audio(before.media);
+        resampler = std::move(before.resampler);
+        from_us = before.from_us, next_us = before.next_us, begun = before.begun, drop = before.drop;
+        return true;
     }
 
-    const int64_t t0 = mono_ms();
-    media::AudioFrame chunk;
-    media::AudioFrame conv;
-    bool got_a = false;
-    size_t skipped_nop = 0;
-    int64_t cur_us = resume_from_us;
-
-    while (res.frames < max_frames) {
-        if (res.frames > 0 && max_ms > 0 && (mono_ms() - t0) >= max_ms) break;
-        if (!pipe.step(&chunk, &got_a, nullptr, nullptr)) {
-            res.eof = true;
-            break;
-        }
-        if (!got_a || !chunk.valid()) continue;
-
-        const bool has_pts = (chunk.pts_us != media::kNoPts);
-        if (!has_pts && skipped_nop < skip_nop_packets) {
-            ++skipped_nop;
-            continue;
-        }
-        if (trim_overlap && has_pts && skip_up_to_pkt_pts_us >= 0 && chunk.pts_us <= skip_up_to_pkt_pts_us) {
-            continue; // Already decoded packet before MSE append/resume
-        }
-        ++res.packets;
-
-        const media::AudioFrame* src_af = &chunk;
-        if (chunk.sample_rate != dst_rate || chunk.channels != dst_ch) {
-            media::AudioResampler::convert(chunk, dst_rate, dst_ch, 1.0f, conv);
-            if (!conv.valid()) continue;
-            src_af = &conv;
-        }
-
-        const int64_t chunk_dur_us = (dst_rate > 0)
-            ? static_cast<int64_t>((static_cast<uint64_t>(src_af->frames) * 1000000ULL) / dst_rate)
-            : 0;
-        const int64_t chunk_pts_us = has_pts ? chunk.pts_us : cur_us;
-        const int64_t chunk_end_us = chunk_pts_us + chunk_dur_us;
-
-        size_t start_frame = 0;
-        if (trim_overlap && has_pts && resume_from_us > 0) {
-            if (chunk_pts_us < resume_from_us && chunk_end_us > resume_from_us) {
-                int64_t ov_us = resume_from_us - chunk_pts_us;
-                size_t ov_frames = static_cast<size_t>((static_cast<uint64_t>(ov_us) * dst_rate) / 1000000ULL);
-                if (ov_frames < src_af->frames) start_frame = ov_frames;
+    // `is_all`: nothing will follow the data that is there
+    void step(uint32_t rate, uint32_t channels, size_t max_frames, int64_t max_ms, bool is_all, AudioStepResult& res) {
+        res = {};
+        const int64_t t0 = mono_ms();
+        media::AudioFrame chunk;
+        const auto take = [&](const media::AudioFrame& in) {
+            const size_t at = res.pcm.size();
+            resampler.push(in, 1.0f, res.pcm);
+            const size_t n = std::min(drop * channels, res.pcm.size() - at);
+            res.pcm.erase(res.pcm.begin() + static_cast<std::ptrdiff_t>(at), res.pcm.begin() + static_cast<std::ptrdiff_t>(at + n));
+            drop -= n / channels;
+        };
+        while (res.pcm.size() < max_frames * channels) {
+            if (!res.pcm.empty() && max_ms > 0 && mono_ms() - t0 >= max_ms) break;
+            bool got = false;
+            if (!media.step(&chunk, &got, nullptr, nullptr)) {
+                if (is_all && begun) resampler.finish(res.pcm);
+                res.eof = true;
+                break;
             }
-            trim_overlap = false;
+            if (!got || !chunk.valid()) continue;
+            if (!resampler.is_for(chunk.sample_rate, rate, channels)) resampler.start(chunk.sample_rate, rate, channels);
+            const int64_t pts = chunk.pts_us != media::kNoPts ? chunk.pts_us : next_us;
+            if (!begun) {
+                begun = true;
+                if (pts < from_us) drop = static_cast<size_t>((from_us - pts) * rate / 1000000);
+                else if (pts > from_us + kGapUs) res.begins_us = pts;
+            } else if (pts > next_us + kGapUs) {
+                media::AudioFrame gap;
+                gap.sample_rate = chunk.sample_rate, gap.channels = chunk.channels;
+                gap.frames = static_cast<uint32_t>(std::min(pts - next_us, kMaxGapUs) * chunk.sample_rate / 1000000);
+                gap.samples.assign(size_t(gap.frames) * gap.channels, 0.0f);
+                take(gap);
+            }
+            next_us = pts + static_cast<int64_t>(chunk.frames) * 1000000 / chunk.sample_rate;
+            take(chunk);
         }
-
-        const size_t take_frames = static_cast<size_t>(src_af->frames) - start_frame;
-        if (take_frames == 0) continue;
-        const size_t sample_off = start_frame * dst_ch;
-        const size_t sample_cnt = take_frames * dst_ch;
-        if (sample_off + sample_cnt > src_af->samples.size()) continue;
-
-        res.pcm.insert(res.pcm.end(),
-                       src_af->samples.data() + sample_off,
-                       src_af->samples.data() + sample_off + sample_cnt);
-        res.frames += take_frames;
-        cur_us = std::max(cur_us, chunk_end_us);
-        res.end_us = cur_us;
-        if (has_pts) res.last_pkt_pts_us = chunk.pts_us;
-        double end_sec = static_cast<double>(cur_us) * 1e-6;
-        if (end_sec > res.max_duration) res.max_duration = end_sec;
     }
-}
-
-} // namespace
+};
 
 struct MediaElementPlayer::AsyncAudioState {
 #ifndef BRWSR_KRNL
@@ -1717,11 +1635,9 @@ struct MediaElementPlayer::AsyncAudioState {
     std::condition_variable cv;
 #endif
     bool in_flight = false;
-    uint64_t generation = 0;
-    uint64_t result_gen = 0;
     bool has_result = false;
     AudioStepResult result;
-    std::unique_ptr<media::MediaPipeline> pipe;
+    std::unique_ptr<AudioPipe> pipe;
 };
 
 struct MediaElementPlayer::AsyncVideoState {
@@ -2079,92 +1995,63 @@ MediaElementPlayer::~MediaElementPlayer() {
     wait_video_worker();
 }
 
+// What the worker has decoded counts: its decoder is past it
 void MediaElementPlayer::wait_audio_worker() {
     if (!_audio_async) return;
 #ifndef BRWSR_KRNL
-    std::unique_lock<std::mutex> lk(_audio_async->mu);
-    ++_audio_async->generation;
-    _audio_async->cv.wait(lk, [&]() { return !_audio_async->in_flight; });
-    if (_audio_async->pipe && !_audio_pipe) {
-        _audio_pipe = std::move(_audio_async->pipe);
-    } else {
-        _audio_async->pipe.reset();
+    {
+        std::unique_lock<std::mutex> lk(_audio_async->mu);
+        _audio_async->cv.wait(lk, [&]() { return !_audio_async->in_flight; });
     }
-    _audio_async->has_result = false;
-    _audio_async->result = AudioStepResult{};
-#else
-    ++_audio_async->generation;
-    _audio_async->has_result = false;
-    _audio_async->pipe.reset();
 #endif
+    harvest_audio_worker();
 }
 
 void MediaElementPlayer::harvest_audio_worker() {
     if (!_audio_async) return;
     AudioStepResult harvested;
-    bool got = false;
-#ifndef BRWSR_KRNL
     {
-        std::lock_guard<std::mutex> lk(_audio_async->mu);
+#ifndef BRWSR_KRNL
+        const std::lock_guard<std::mutex> lk(_audio_async->mu);
+#endif
         if (_audio_async->in_flight || !_audio_async->has_result) return;
-        if (_audio_async->result_gen == _audio_async->generation) {
-            harvested = std::move(_audio_async->result);
-            if (_audio_async->pipe) _audio_pipe = std::move(_audio_async->pipe);
-            got = true;
-        } else {
-            _audio_async->pipe.reset();
-        }
+        harvested = std::move(_audio_async->result);
+        _audio_pipe = std::move(_audio_async->pipe);
         _audio_async->has_result = false;
         _audio_async->result = AudioStepResult{};
     }
-#else
-    if (!_audio_async->has_result) return;
-    if (_audio_async->result_gen == _audio_async->generation) {
-        harvested = std::move(_audio_async->result);
-        if (_audio_async->pipe) _audio_pipe = std::move(_audio_async->pipe);
-        got = true;
-    }
-    _audio_async->has_result = false;
-    _audio_async->result = AudioStepResult{};
-#endif
-    if (!got) return;
-    if (!harvested.pcm.empty()) {
-        for (float s : harvested.pcm) _audio_pcm.push_back(s);
-        _audio_decoded_end_us = std::max(_audio_decoded_end_us, harvested.end_us);
-        if (harvested.last_pkt_pts_us >= 0) _audio_last_pkt_pts_us = harvested.last_pkt_pts_us;
-        _audio_packets_decoded += harvested.packets;
-        const size_t end_frame = _audio_base_frame + buffered_audio_frames();
-        if (end_frame > _audio_decoded_total_frames) _audio_decoded_total_frames = end_frame;
-        if (harvested.max_duration > duration) duration = harvested.max_duration;
-    }
-    if (harvested.eof) {
-        _audio_eof = true;
-        double adur = static_cast<double>(_audio_base_frame + buffered_audio_frames()) /
-                      static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
-        if (adur > duration) duration = adur;
-    }
+    take_decoded_audio(harvested);
+}
+
+size_t MediaElementPlayer::take_decoded_audio(const AudioStepResult& res) {
+    const double rate = static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
+    if (res.begins_us >= 0 && _audio_pcm.empty()) _audio_base_frame = static_cast<size_t>(static_cast<double>(res.begins_us) * 1e-6 * rate);
+    for (const float v : res.pcm) _audio_pcm.push_back(v);
+    const size_t end_frame = _audio_base_frame + buffered_audio_frames();
+    _audio_decoded_end_us = static_cast<int64_t>(static_cast<double>(end_frame) * 1e6 / rate);
+    if (!res.pcm.empty() && end_frame > _audio_decoded_total_frames) _audio_decoded_total_frames = end_frame;
+    if (res.eof) _audio_eof = true;
+    if (!res.pcm.empty() || res.eof) duration = std::max(duration, static_cast<double>(end_frame) / rate);
+    return _audio_ch ? res.pcm.size() / _audio_ch : 0;
 }
 
 const std::vector<uint8_t>& MediaElementPlayer::active_audio_buf() const {
     return !_audio_raw.empty() ? _audio_raw : _raw;
 }
 
-bool MediaElementPlayer::open_audio_pipe_locked(std::unique_ptr<media::MediaPipeline>& pipe,
-                                                const std::vector<uint8_t>& buf, int64_t seek_us_pos) {
-    if (buf.empty()) return false;
-    pipe = std::make_unique<media::MediaPipeline>();
-    if (!pipe->open(buf.data(), buf.size())) {
-        pipe.reset();
-        return false;
-    }
-    double d = static_cast<double>(pipe->duration_us()) * 1e-6;
-    if (d > duration) duration = d;
-    if (!pipe->has_audio_decoder()) {
-        pipe.reset();
-        return false;
-    }
-    pipe->seek_us(std::max<int64_t>(0, seek_us_pos));
-    return true;
+bool MediaElementPlayer::refresh_audio_pipe() {
+    const std::vector<uint8_t>& buf = active_audio_buf();
+    if (_audio_pipe && !_audio_buf_dirty && _audio_pipe_data == buf.data() && _audio_pipe_size == buf.size()) return true;
+    auto pipe = std::make_unique<AudioPipe>();
+    const bool ok = _audio_pipe ? pipe->open_more(buf, *_audio_pipe) : pipe->open(buf, _audio_decoded_end_us);
+    duration = std::max(duration, static_cast<double>(pipe->media.duration_us()) * 1e-6);
+    _audio_pipe = ok ? std::move(pipe) : nullptr;
+    _audio_pipe_data = ok ? buf.data() : nullptr;
+    _audio_pipe_size = ok ? buf.size() : 0;
+    _audio_buf_dirty = false;
+    _audio_eof = !ok;
+    _audio_has_track |= ok;
+    return ok;
 }
 
 void MediaElementPlayer::discard_consumed_audio() {
@@ -2176,6 +2063,11 @@ void MediaElementPlayer::discard_consumed_audio() {
     const size_t drop_samples = consumed * _audio_ch;
     for (size_t i = 0; i < drop_samples && !_audio_pcm.empty(); ++i) _audio_pcm.pop_front();
     _audio_base_frame += consumed;
+}
+
+void MediaElementPlayer::stop_voice() {
+    if (_voice) _voice->clear();
+    _audio_pushed_frame = _audio_cursor_frame;
 }
 
 void MediaElementPlayer::reset_audio_stream(double seek_sec) {
@@ -2190,8 +2082,7 @@ void MediaElementPlayer::reset_audio_stream(double seek_sec) {
     _audio_base_frame = static_cast<size_t>(clamped * static_cast<double>(_audio_rate));
     _audio_cursor_frame = _audio_base_frame;
     _audio_decoded_end_us = static_cast<int64_t>(clamped * 1e6);
-    _audio_last_pkt_pts_us = -1;
-    _audio_packets_decoded = 0;
+    stop_voice();
 }
 
 size_t MediaElementPlayer::step_audio_sync(size_t target_ahead_frames, int64_t max_ms) {
@@ -2199,65 +2090,22 @@ size_t MediaElementPlayer::step_audio_sync(size_t target_ahead_frames, int64_t m
     const std::vector<uint8_t>& abuf = active_audio_buf();
     if (abuf.empty()) return 0;
 
-    // If a background worker currently owns _audio_pipe, don't duplicate decode synchronously unless needed.
+    const auto ahead = [this] {
+        const size_t end_frame = _audio_base_frame + buffered_audio_frames();
+        return end_frame > _audio_cursor_frame ? end_frame - _audio_cursor_frame : 0;
+    };
+    if (ahead() >= target_ahead_frames) return 0;
 #ifndef BRWSR_KRNL
-    if (_audio_async) {
-        std::lock_guard<std::mutex> lk(_audio_async->mu);
-        if (_audio_async->in_flight) return 0;
-    }
+    wait_audio_worker(); // what it does now is needed first, and takes kAsyncAudioChunkMs at most
 #endif
-
-    const size_t end_frame = _audio_base_frame + buffered_audio_frames();
-    const size_t buffered_ahead = (end_frame > _audio_cursor_frame) ? (end_frame - _audio_cursor_frame) : 0;
+    const size_t buffered_ahead = ahead();
     if (buffered_ahead >= target_ahead_frames) return 0;
     if (_audio_eof && !_audio_buf_dirty) return 0;
 
-    bool reopened = false;
-    const bool pipe_fresh = _audio_pipe && !_audio_buf_dirty &&
-                            _audio_pipe_data == abuf.data() && _audio_pipe_size == abuf.size();
-    if (!pipe_fresh) {
-        const int64_t resume_us = _audio_decoded_end_us;
-        if (!open_audio_pipe_locked(_audio_pipe, abuf, resume_us)) {
-            _audio_pipe.reset();
-            _audio_pipe_data = nullptr;
-            _audio_pipe_size = 0;
-            _audio_buf_dirty = false;
-            _audio_eof = true;
-            return 0;
-        }
-        _audio_pipe_data = abuf.data();
-        _audio_pipe_size = abuf.size();
-        _audio_buf_dirty = false;
-        _audio_eof = false;
-        _audio_has_track = true;
-        reopened = true;
-    }
-
-    const size_t need_frames = target_ahead_frames - buffered_ahead;
+    if (!refresh_audio_pipe()) return 0;
     AudioStepResult res;
-    step_audio_pipeline(*_audio_pipe, _audio_rate, _audio_ch, need_frames, max_ms,
-                        _audio_decoded_end_us,
-                        reopened ? _audio_last_pkt_pts_us : -1,
-                        reopened && (_audio_decoded_end_us > 0 || _audio_last_pkt_pts_us >= 0),
-                        reopened ? _audio_packets_decoded : 0u,
-                        res);
-
-    if (!res.pcm.empty()) {
-        for (float s : res.pcm) _audio_pcm.push_back(s);
-        _audio_decoded_end_us = std::max(_audio_decoded_end_us, res.end_us);
-        if (res.last_pkt_pts_us >= 0) _audio_last_pkt_pts_us = res.last_pkt_pts_us;
-        _audio_packets_decoded += res.packets;
-        const size_t new_end = _audio_base_frame + buffered_audio_frames();
-        if (new_end > _audio_decoded_total_frames) _audio_decoded_total_frames = new_end;
-        if (res.max_duration > duration) duration = res.max_duration;
-    }
-    if (res.eof) {
-        _audio_eof = true;
-        double adur = static_cast<double>(_audio_base_frame + buffered_audio_frames()) /
-                      static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
-        if (adur > duration) duration = adur;
-    }
-    return res.frames;
+    _audio_pipe->step(_audio_rate, _audio_ch, target_ahead_frames - buffered_ahead, max_ms, !_mse_mode || _mse_eos, res);
+    return take_decoded_audio(res);
 }
 
 void MediaElementPlayer::kick_audio_prefetch_if_needed() {
@@ -2266,51 +2114,25 @@ void MediaElementPlayer::kick_audio_prefetch_if_needed() {
     if (abuf.empty() || !_audio_async) return;
     if (_audio_eof && !_audio_buf_dirty) return;
 
-    const auto pol = audio_window_policy(_audio_rate);
+    const auto pol = audio_window_policy(_audio_rate, static_cast<double>(playback_rate));
     const size_t end_frame = _audio_base_frame + buffered_audio_frames();
     const size_t ahead = (end_frame > _audio_cursor_frame) ? (end_frame - _audio_cursor_frame) : 0;
     if (ahead >= pol.low_water_frames) return;
 
-    uint64_t gen = 0;
 #ifndef BRWSR_KRNL
     {
         std::lock_guard<std::mutex> lk(_audio_async->mu);
         if (_audio_async->in_flight) return;
-        gen = _audio_async->generation;
     }
-#else
-    gen = _audio_async->generation;
 #endif
 
     // Ensure _audio_pipe is open on the current buffer before handing ownership to the worker.
-    bool reopened = false;
-    const bool pipe_fresh = _audio_pipe && !_audio_buf_dirty &&
-                            _audio_pipe_data == abuf.data() && _audio_pipe_size == abuf.size();
-    if (!pipe_fresh) {
-        if (!open_audio_pipe_locked(_audio_pipe, abuf, _audio_decoded_end_us)) {
-            _audio_pipe.reset();
-            _audio_pipe_data = nullptr;
-            _audio_pipe_size = 0;
-            _audio_buf_dirty = false;
-            _audio_eof = true;
-            return;
-        }
-        _audio_pipe_data = abuf.data();
-        _audio_pipe_size = abuf.size();
-        _audio_buf_dirty = false;
-        _audio_eof = false;
-        _audio_has_track = true;
-        reopened = true;
-    }
-
+    if (!refresh_audio_pipe()) return;
     const size_t want_frames = std::min(pol.bg_chunk_frames,
                                         (pol.target_ahead_frames > ahead) ? (pol.target_ahead_frames - ahead) : pol.bg_chunk_frames);
     const uint32_t rate = _audio_rate;
     const uint32_t ch = _audio_ch;
-    const int64_t resume_us = _audio_decoded_end_us;
-    const int64_t last_pts = reopened ? _audio_last_pkt_pts_us : -1;
-    const bool trim_ov = reopened && (resume_us > 0 || last_pts >= 0);
-    const size_t skip_nop = reopened ? _audio_packets_decoded : 0u;
+    const bool is_all = !_mse_mode || _mse_eos;
     std::shared_ptr<AsyncAudioState> state = _audio_async;
 
 #ifndef BRWSR_KRNL
@@ -2324,11 +2146,10 @@ void MediaElementPlayer::kick_audio_prefetch_if_needed() {
     state->pipe = std::move(_audio_pipe);
 #endif
 
-    global_thread_pool().submit([state, gen, rate, ch, want_frames, resume_us, last_pts, trim_ov, skip_nop]() {
+    global_thread_pool().submit([state, rate, ch, want_frames, is_all]() {
         AudioStepResult res;
         if (state->pipe) {
-            step_audio_pipeline(*state->pipe, rate, ch, want_frames, kAsyncAudioChunkMs,
-                                resume_us, last_pts, trim_ov, skip_nop, res);
+            state->pipe->step(rate, ch, want_frames, kAsyncAudioChunkMs, is_all, res);
         } else {
             res.eof = true;
         }
@@ -2336,14 +2157,12 @@ void MediaElementPlayer::kick_audio_prefetch_if_needed() {
         {
             std::lock_guard<std::mutex> lk(state->mu);
             state->result = std::move(res);
-            state->result_gen = gen;
             state->has_result = true;
             state->in_flight = false;
         }
         state->cv.notify_all();
 #else
         state->result = std::move(res);
-        state->result_gen = gen;
         state->has_result = true;
         state->in_flight = false;
 #endif
@@ -2479,13 +2298,12 @@ void MediaElementPlayer::clear() {
     _audio_raw.clear();
     _video_raw.clear();
     _audio_pcm.clear();
-    _audio_gain_scratch.clear();
     _audio_base_frame = 0;
     _audio_cursor_frame = 0;
     _audio_decoded_total_frames = 0;
     _audio_decoded_end_us = 0;
-    _audio_last_pkt_pts_us = -1;
-    _audio_packets_decoded = 0;
+    _voice.reset();
+    _audio_pushed_frame = 0;
     _audio_pipe.reset();
     _audio_pipe_data = nullptr;
     _audio_pipe_size = 0;
@@ -2546,7 +2364,7 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
     const bool is_audio_mime = (mime_hint.find("audio/") != std::string_view::npos);
     const bool is_video_mime = (mime_hint.find("video/") != std::string_view::npos);
     const double saved_t = current_time;
-    const auto apol = audio_window_policy(_audio_rate);
+    const auto apol = audio_window_policy(_audio_rate, static_cast<double>(playback_rate));
     const auto vprof = active_memory_profile();
     const size_t init_vframes = std::max<size_t>(2u, vprof.video_window_frames);
     bool ok = false;
@@ -2581,13 +2399,9 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
         // Synchronize with any in-flight background audio worker before mutating _audio_raw,
         // WITHOUT clearing _audio_pcm or re-decoding from byte 0!
         wait_audio_worker();
-        harvest_audio_worker();
         const double prev_end = _audio_buffered.empty() ? 0.0 : _audio_buffered.back().end;
         const size_t prev_decoded = _audio_decoded_total_frames;
         append_media_bytes_smart(_audio_raw, data, len);
-        _audio_pipe.reset();
-        _audio_pipe_data = nullptr;
-        _audio_pipe_size = 0;
         _audio_buf_dirty = true;
         _audio_eof = false;
 
@@ -2645,16 +2459,12 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
         }
     } else {
         wait_audio_worker();
-        harvest_audio_worker();
         wait_video_worker();
         harvest_video_worker();
         const double prev_end = _muxed_buffered.empty() ? 0.0 : _muxed_buffered.back().end;
         const size_t prev_decoded = _audio_decoded_total_frames;
         const size_t prev_vframes = _video_frames.size();
         append_media_bytes_smart(_raw, data, len);
-        _audio_pipe.reset();
-        _audio_pipe_data = nullptr;
-        _audio_pipe_size = 0;
         _audio_buf_dirty = true;
         _audio_eof = false;
         _video_pipe.reset();
@@ -3123,8 +2933,6 @@ bool MediaElementPlayer::decode_loaded(Node* target_node) {
     _audio_cursor_frame = 0;
     _audio_decoded_total_frames = 0;
     _audio_decoded_end_us = 0;
-    _audio_last_pkt_pts_us = -1;
-    _audio_packets_decoded = 0;
     _audio_pipe.reset();
     _audio_pipe_data = nullptr;
     _audio_pipe_size = 0;
@@ -3146,7 +2954,7 @@ bool MediaElementPlayer::decode_loaded(Node* target_node) {
 
     const auto prof = active_memory_profile();
     const size_t init_vframes = std::max<size_t>(2u, prof.video_window_frames);
-    const auto apol = audio_window_policy(_audio_rate);
+    const auto apol = audio_window_policy(_audio_rate, static_cast<double>(playback_rate));
 
     bool ok = false;
     if (!_raw.empty()) {
@@ -3203,6 +3011,7 @@ bool MediaElementPlayer::note_failed_source() {
 void MediaElementPlayer::pause() {
     play_waiting = false;
     paused = true;
+    stop_voice();
 }
 
 void MediaElementPlayer::seek(double seconds, Node* target_node) {
@@ -3219,11 +3028,12 @@ void MediaElementPlayer::seek(double seconds, Node* target_node) {
     const size_t buf_end = _audio_base_frame + buffered_audio_frames();
     if (target_frame < _audio_base_frame || target_frame > buf_end) {
         reset_audio_stream(current_time);
-        const auto apol = audio_window_policy(_audio_rate);
+        const auto apol = audio_window_policy(_audio_rate, static_cast<double>(playback_rate));
         step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs);
     } else {
         _audio_cursor_frame = target_frame;
         discard_consumed_audio();
+        stop_voice();
     }
 
     // If seeking outside the currently cached video window, reset the sliding window to target_time.
@@ -3561,7 +3371,53 @@ size_t MediaElementPlayer::live_input_buffered_bytes() const {
 #endif
 }
 
-bool MediaElementPlayer::tick(double dt_sec, PlatformAudio* audio_out, Node* target_node,
+bool MediaElementPlayer::feed_voice(AudioOutput* audio_out) {
+    if (!audio_out || _audio_rate != AudioOutput::kRate || _audio_ch != 2) return false;
+    if (!_voice) {
+        _voice = audio_out->new_voice();
+        _audio_pushed_frame = _audio_cursor_frame;
+    }
+    _voice->set_gain(muted ? 0.0f : std::clamp(volume, 0.0f, 1.0f));
+    const double speed = std::clamp(static_cast<double>(playback_rate), 0.25, 4.0);
+    if (speed != _voice_speed) {
+        stop_voice();
+        _voice_speed = speed;
+    }
+    const size_t end = _audio_base_frame + buffered_audio_frames();
+    double waiting = _voice->waiting();
+    if (waiting <= 0 && _audio_cursor_frame < _audio_base_frame) return false; // before the first sound
+    if (_audio_pushed_frame < _audio_cursor_frame) _audio_pushed_frame = _audio_cursor_frame;
+    _voice_scratch.clear();
+    if (speed == 1.0) {
+        const size_t n = std::min(end - std::min(end, _audio_pushed_frame), static_cast<size_t>(std::max(0.0, kVoiceAheadFrames - waiting)));
+        const auto from = _audio_pcm.begin() + static_cast<std::ptrdiff_t>((_audio_pushed_frame - _audio_base_frame) * 2);
+        _voice_scratch.assign(from, from + static_cast<std::ptrdiff_t>(n * 2));
+        _audio_pushed_frame += n;
+    } else {
+        if (waiting <= 0) _stretch.reset(static_cast<double>(_audio_pushed_frame));
+        static constexpr float kSilence[2] = {};
+        std::array<float, 2> frame;
+        const auto at = [&](int64_t i) {
+            const int64_t k = i - static_cast<int64_t>(_audio_base_frame);
+            if (k < 0 || i >= static_cast<int64_t>(end)) return kSilence;
+            frame = {_audio_pcm[static_cast<size_t>(k) * 2], _audio_pcm[static_cast<size_t>(k) * 2 + 1]};
+            return static_cast<const float*>(frame.data());
+        };
+        const auto has_more = [&] {
+            const double needs = _audio_eof ? 1.0 : static_cast<double>(media::TempoStretch::kNeeds);
+            return waiting + static_cast<double>(_voice_scratch.size() / 2) < kVoiceAheadFrames && _stretch.position() + needs <= static_cast<double>(end);
+        };
+        while (has_more()) _stretch.step(speed, at, _voice_scratch);
+        _audio_pushed_frame = std::min(end, static_cast<size_t>(_stretch.position()));
+    }
+    if (!_voice_scratch.empty()) _voice->push(_voice_scratch.data(), _voice_scratch.size() / 2);
+    waiting += static_cast<double>(_voice_scratch.size() / 2);
+    const double heard = static_cast<double>(_audio_pushed_frame) - waiting * speed;
+    _audio_cursor_frame = std::max(_audio_cursor_frame, static_cast<size_t>(std::max(0.0, heard)));
+    return waiting > 0;
+}
+
+bool MediaElementPlayer::tick(double dt_sec, AudioOutput* audio_out, Node* target_node,
                               bool& out_timeupdate, bool& out_ended) {
     out_timeupdate = false;
     out_ended = false;
@@ -3572,30 +3428,23 @@ bool MediaElementPlayer::tick(double dt_sec, PlatformAudio* audio_out, Node* tar
             sync_node_ui(target_node);
             return false;
         }
-        const double step = std::max(0.0, dt_sec) * std::clamp(static_cast<double>(playback_rate), 0.25, 4.0);
-        const double exact_frames = step * static_cast<double>(_audio_rate) + _live_frame_frac;
-        const size_t want_frames = static_cast<size_t>(std::floor(exact_frames));
-        _live_frame_frac = exact_frames - static_cast<double>(want_frames);
-
-        const size_t avail = buffered_audio_frames();
-        const size_t take = std::min(avail, want_frames);
-        if (take > 0u) {
-            const size_t sample_cnt = take * _audio_ch;
-            if (audio_out && audio_out->is_open()) {
-                const float gain = muted ? 0.0f : std::clamp(volume, 0.0f, 1.0f);
-                _audio_gain_scratch.resize(sample_cnt);
-                for (size_t i = 0; i < sample_cnt; ++i) {
-                    _audio_gain_scratch[i] = _audio_pcm[i] * gain;
-                }
-                audio_out->queue_f32(_audio_gain_scratch.data(), _audio_gain_scratch.size());
-            }
-            for (size_t i = 0; i < sample_cnt && !_audio_pcm.empty(); ++i) _audio_pcm.pop_front();
-            _audio_base_frame += take;
-            _audio_cursor_frame = _audio_base_frame;
-            const double played_sec = static_cast<double>(take) / static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
-            current_time += played_sec;
-            _timeupdate_accum += played_sec;
+        size_t take = 0;
+        if (audio_out) {
+            const size_t before = _audio_cursor_frame;
+            feed_voice(audio_out);
+            take = _audio_cursor_frame - before;
+            discard_consumed_audio();
+        } else {
+            const double exact_frames = std::max(0.0, dt_sec) * std::clamp(static_cast<double>(playback_rate), 0.25, 4.0) * _audio_rate + _live_frame_frac;
+            const size_t want_frames = static_cast<size_t>(std::floor(exact_frames));
+            _live_frame_frac = exact_frames - static_cast<double>(want_frames);
+            take = std::min(buffered_audio_frames(), want_frames);
+            _audio_cursor_frame = _audio_base_frame + take;
+            discard_consumed_audio();
         }
+        const double played_sec = static_cast<double>(take) / static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
+        current_time += played_sec;
+        _timeupdate_accum += played_sec;
 
         if (_live_eof && buffered_audio_frames() == 0u) {
             paused = true;
@@ -3616,13 +3465,9 @@ bool MediaElementPlayer::tick(double dt_sec, PlatformAudio* audio_out, Node* tar
     harvest_audio_worker();
     harvest_video_worker();
 
-    const double step = std::max(0.0, dt_sec) * std::clamp(static_cast<double>(playback_rate), 0.25, 4.0);
-    current_time += step;
-    _timeupdate_accum += step;
-
     // Ensure streaming audio buffer stays topped up without blocking the Engine Thread
     if (!active_audio_buf().empty()) {
-        const auto apol = audio_window_policy(_audio_rate);
+        const auto apol = audio_window_policy(_audio_rate, static_cast<double>(playback_rate));
         const size_t buf_end = _audio_base_frame + buffered_audio_frames();
         const size_t ahead = (buf_end > _audio_cursor_frame) ? (buf_end - _audio_cursor_frame) : 0;
         if (ahead < apol.critical_frames && (!_audio_eof || _audio_buf_dirty)) {
@@ -3631,38 +3476,19 @@ bool MediaElementPlayer::tick(double dt_sec, PlatformAudio* audio_out, Node* tar
         kick_audio_prefetch_if_needed();
     }
 
-    // Push newly elapsed audio slice to PlatformAudio and discard consumed PCM behind playback
-    if (!_audio_pcm.empty() && audio_out && audio_out->is_open()) {
-        const size_t buffered = buffered_audio_frames();
-        const size_t total_end = _audio_base_frame + buffered;
-        const size_t target_frame = std::min(total_end,
-                                             static_cast<size_t>(current_time * static_cast<double>(_audio_rate)));
-        if (target_frame > _audio_cursor_frame) {
-            if (_audio_cursor_frame < _audio_base_frame) _audio_cursor_frame = _audio_base_frame;
-            if (target_frame > _audio_cursor_frame) {
-                const size_t rel_start = _audio_cursor_frame - _audio_base_frame;
-                const size_t count = target_frame - _audio_cursor_frame;
-                const float gain = muted ? 0.0f : std::clamp(volume, 0.0f, 1.0f);
-                const size_t sample_off = rel_start * _audio_ch;
-                const size_t sample_cnt = count * _audio_ch;
-                _audio_gain_scratch.resize(sample_cnt);
-                for (size_t i = 0; i < sample_cnt; ++i) {
-                    _audio_gain_scratch[i] = _audio_pcm[sample_off + i] * gain;
-                }
-                audio_out->queue_f32(_audio_gain_scratch.data(), _audio_gain_scratch.size());
-                _audio_cursor_frame = target_frame;
-                discard_consumed_audio();
-            }
-        }
-    } else if (!_audio_pcm.empty()) {
-        const size_t total_end = _audio_base_frame + buffered_audio_frames();
-        const size_t target_frame = std::min(total_end,
-                                             static_cast<size_t>(current_time * static_cast<double>(_audio_rate)));
-        if (target_frame > _audio_cursor_frame) {
-            _audio_cursor_frame = target_frame;
-            discard_consumed_audio();
-        }
+    const double before = current_time;
+    if (feed_voice(audio_out)) {
+        current_time = std::max(current_time, audio_time());
+    } else {
+        // Sound that is late stops the picture as well
+        const bool comes = _audio_decoded_total_frames > 0 && (!_audio_eof || (_mse_mode && !_mse_eos));
+        if (!audio_out || !comes || current_time * _audio_rate < static_cast<double>(_audio_base_frame))
+            current_time += std::max(0.0, dt_sec) * std::clamp(static_cast<double>(playback_rate), 0.25, 4.0);
+        _audio_cursor_frame = std::max(_audio_cursor_frame, std::min(_audio_base_frame + buffered_audio_frames(),
+                                                                     static_cast<size_t>(current_time * static_cast<double>(_audio_rate))));
     }
+    discard_consumed_audio();
+    _timeupdate_accum += current_time - before;
 
     if (duration > 0.0 && current_time >= duration) {
         if (_mse_mode && !_mse_eos) {
@@ -3671,7 +3497,7 @@ bool MediaElementPlayer::tick(double dt_sec, PlatformAudio* audio_out, Node* tar
         } else if (loop) {
             current_time = std::fmod(current_time, duration);
             reset_audio_stream(current_time);
-            const auto apol = audio_window_policy(_audio_rate);
+            const auto apol = audio_window_policy(_audio_rate, static_cast<double>(playback_rate));
             step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs);
             reset_video_window();
         } else {

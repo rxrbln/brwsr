@@ -1444,7 +1444,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _attached_streams.clear();
     _media_session.close_all();
     close_document();
-    _audio.clear();
     _viewport_meta = ViewportMeta{};
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
@@ -1830,7 +1829,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             const NodeRef ref(n);
             load_media_element(n, {}, !_headless); // its events may drop the player
             if (!ref || !(mp = ensure_media_player(n))) return {};
-            if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
             const bool ok = mp->play() && !mp->play_waiting;
             const bool failed = !ok && mp->network_state == 3 && n->has_attr("src"); // with a list it waits for the next <source>
             if (failed) mp->play_waiting = false;
@@ -1879,7 +1877,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (arg != "reopen") {
                 mp->pause();
                 mp->clear();
-                if (!_headless) _audio.clear();
                 mp->current_src = arg.empty() ? std::string(n->attr("src")) : std::string(arg);
                 mp->sync_node_ui(n);
                 if (_doc) _doc->dirty_paint = true;
@@ -1937,11 +1934,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_audio_decode_handler([](const uint8_t* data, size_t len, uint32_t& rate, uint32_t& ch, std::vector<float>& pcm) -> bool {
         return decode_audio_bytes(data, len, rate, ch, pcm);
     });
-    _js.set_audio_push_handler([this](const float* pcm, size_t samples, uint32_t rate, uint32_t ch) {
-        if (_headless || !pcm || samples == 0) return;
-        if (!_audio.is_open()) _audio.open(rate, ch);
-        if (_audio.is_open()) _audio.queue_f32(pcm, samples);
-    });
+    _js.set_audio_output([this] { return audio_output(); });
     _js.set_hit_query([this](Node* root, float x, float y, bool all, std::vector<Node*>& out) {
         flush_layout();
         const LayoutBox* layout = _layout.get();
@@ -5552,7 +5545,6 @@ bool Browser::take_arrived_fetches() {
                 load_media_element(mn, {}, !_headless);
             } else {
                 if (mn->has_attr("autoplay") && !mp->play_waiting) {
-                    if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
                     mp->play();
                 }
                 mp->sync_node_ui(mn);
@@ -8742,7 +8734,6 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
         mp->stop_live_stream();
         mp->ready_state = 0;
         mp->current_time = 0.0;
-        if (!_headless) _audio.clear();
     }
     mp->current_src = ustr;
     mp->error_sent = false;
@@ -8766,7 +8757,6 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
         if (!needs_container_demux) {
             if (mp->start_live_stream(_http, u, node, mime_hint, &req.policy)) {
                 if (node->has_attr("autoplay")) {
-                    if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
                     if (!mp->play_waiting) mp->play();
                     _js.dispatch_event(node, "play");
                 }
@@ -8829,7 +8819,6 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
     }
     if (!mp->load_bytes(media_data, media_size, node)) return failed();
     if (node->has_attr("autoplay") && !mp->play_waiting) {
-        if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
         mp->play();
     }
     mp->sync_node_ui(node);
@@ -8850,7 +8839,6 @@ void Browser::toggle_playback(NodeRef media) {
     if (start) {
         if (mp->ready_state == 0) load_media_element(media, {}, !_headless); // its events may drop the player
         if (!media || !(mp = ensure_media_player(media))) return;
-        if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
         if (!mp->play() && mp->network_state == 3) return mp->pause();
     } else {
         mp->pause();
@@ -8928,6 +8916,14 @@ void Browser::collect_media_elements(bool allow_remote) {
     if (allow_remote) tell_held_media();
 }
 
+AudioOutput* Browser::audio_output() {
+    if (!_audio && !_headless && mono_ms() >= _audio_retry_ms) {
+        _audio = AudioOutput::open();
+        _audio_retry_ms = mono_ms() + 5000; // a device may be plugged in
+    }
+    return _audio.get();
+}
+
 bool Browser::tick_media_players(float dt_sec) {
     if (!_doc || (_media_players.empty() && _attached_streams.empty())) return false;
     bool any_dirty = false;
@@ -8973,12 +8969,11 @@ bool Browser::tick_media_players(float dt_sec) {
         if (!(player = player_of(n))) continue;
         const int prev_ready = player->ready_state;
         bool timeupdate = false, ended = false;
-        if (player->tick(static_cast<double>(dt_sec), _headless ? nullptr : &_audio, n, timeupdate, ended)) {
+        if (player->tick(static_cast<double>(dt_sec), player->paused ? nullptr : audio_output(), n, timeupdate, ended)) {
             any_dirty = true;
         }
         const bool starts = player->play_waiting && player->ready_state > 0;
         if (starts) {
-            if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
             player->play();
             player->sync_node_ui(n);
             any_dirty = true;
