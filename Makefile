@@ -43,7 +43,7 @@ CORE_SRC := \
 	src/css/invalidation.cc src/css/length_math.cc \
 	src/css/style.cc \
 	src/css/anchor.cc src/css/animation.cc src/css/timeline.cc src/css/transform.cc \
-	src/css/computed_text.cc src/css/computed_names.cc src/css/declaration_text.cc src/css/shorthands.cc src/css/svg_values.cc \
+	src/css/computed_text.cc src/css/computed_names.cc src/css/declaration_text.cc src/css/shorthands.cc src/css/math_text.cc src/css/svg_values.cc \
 	src/layout/layout.cc src/layout/columns.cc src/layout/field_text.cc src/layout/space3d.cc \
 	src/gfx/font.cc \
 	src/gfx/font_file.cc src/gfx/font_color.cc src/gfx/font_layout.cc src/gfx/text_run.cc src/gfx/moving_layers.cc \

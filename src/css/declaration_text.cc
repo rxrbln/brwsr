@@ -2,9 +2,11 @@
 // Copyright (C) 2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "core/css_math.h"
 #include "core/str.h"
 #include "css/css.h"
 #include "css/declaration_text.h"
+#include "css/math_text.h"
 #include "css/shorthands.h"
 #include "css/style.h"
 
@@ -325,6 +327,12 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
                     i = close;
                 } else if (is({"rgb", "rgba", "hsl", "hsla", "hwb"}) && !ascii_istarts_with(trim_view(val.substr(end + 1, close - end - 1)), "from ") && parse_css_color(val.substr(i, close - i), color)) {
                     out += css_color_text(color);
+                    i = close;
+                } else if (std::string math = is_math_function(val.substr(i, close - i)) ? math_function_text(val.substr(i, close - i)) : std::string(); !math.empty()) {
+                    out += math;
+                    i = close;
+                } else if (std::string text = val[close - 1] == ')' ? color_function_text(name, val.substr(end + 1, close - end - 2)) : std::string(); !text.empty()) {
+                    out += text;
                     i = close;
                 } else {
                     out += name;
