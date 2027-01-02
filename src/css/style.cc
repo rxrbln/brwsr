@@ -3103,7 +3103,7 @@ void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     bool kerning = s.font_kerning != ComputedStyle::FontKerning::None;
     if (s.font_features) for (const auto& [tag, value] : *s.font_features) if (tag == font_tag("kern")) kerning = value != 0;
     FontFeatures features = s.font_numeric || s.font_features ? used_features(s) : FontFeatures{};
-    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->kerning == kerning && s.font_families->features == features && s.font_families->no_synthesis == s.no_synthesis && s.font_families->axes == s.font_axes && s.font_families->scope == env.frame)) return;
+    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->kerning == kerning && s.font_families->features == features && s.font_families->no_synthesis == s.no_synthesis && s.font_families->axes == s.font_axes && s.font_families->scope == font_scope(env.page, env.frame))) return;
     auto list = std::make_shared<FontFamilyList>(*s.font_families);
     list->ligatures = on;
     list->kerning = kerning;
@@ -3112,7 +3112,7 @@ void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     list->features = std::move(features);
     list->no_synthesis = s.no_synthesis;
     list->axes = s.font_axes;
-    list->scope = env.frame;
+    list->scope = font_scope(env.page, env.frame);
     s.font_families = std::move(list);
 }
 

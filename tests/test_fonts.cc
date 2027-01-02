@@ -1332,6 +1332,32 @@ void test_frame_fonts() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// Pages with one font engine, as tabs: the same family is another file in each, in frames with the same number, too
+void test_fonts_of_pages() {
+    const auto engine = std::make_shared<FontEngine>();
+    const auto face = [](int advance) { return "<style>@font-face{font-family:F;src:url(" + data_url(make_font({{'A', advance, advance, 800}, {0xE123, advance, advance, 800}})) + ")} span{font:100px F}</style>"; };
+    const auto turn = [](Browser& b) { for (int i = 0; i < 4; ++i) { b.tick_frame(true, 0.016f); b.update(); } };
+    const auto widths = [](Browser& b) {
+        std::string out, err;
+        b.js_engine().eval("(() => { const c = document.createElement('canvas').getContext('2d'); c.font = '100px F'; const w = (d) => Math.round(d.getElementById('a').getBoundingClientRect().width);"
+                           "return [w(document), w(f.contentDocument), Math.round(c.measureText('A').width)].join() })()", &out, &err);
+        return out + err;
+    };
+    const auto html = [&](int page, int frame) { return "<!DOCTYPE html>" + face(page) + "<span id=a>A</span><iframe id=f srcdoc=\"" + face(frame) + "<span id=a>A</span>\"></iframe>"; };
+    auto one = std::make_unique<Browser>(400, 300, true, DeviceProfile::Desktop, engine);
+    Browser two(400, 300, true, DeviceProfile::Desktop, engine), none(400, 300, true, DeviceProfile::Desktop, engine);
+    one->load_html(html(700, 500), Url::parse("https://one.test/"));
+    two.load_html(html(300, 200), Url::parse("https://two.test/"));
+    none.load_html("<!DOCTYPE html><style>span{font:100px F}</style><span id=a>A</span><iframe id=f srcdoc='<span id=a>A</span>'></iframe>", Url::parse("https://none.test/"));
+    for (int i = 0; i < 2; ++i) for (Browser* b : {one.get(), &two, &none}) turn(*b);
+    const std::string plain = widths(none);
+    CHECK(widths(*one) == "70,50,70" && widths(two) == "30,20,30" && plain.find("70") == plain.npos && plain.find("30") == plain.npos);
+    one.reset();
+    two.js_engine().eval("document.body.append('x')", nullptr, nullptr);
+    turn(two);
+    CHECK(widths(two) == "30,20,30" && widths(none) == plain);
+}
+
 // Text has the size that the style gives, also between whole pixels and above and below the usual ones
 void test_font_sizes() {
     FontEngine e;
@@ -1649,6 +1675,7 @@ void run_font_tests() {
     test_light_system_font();
     test_frame_font_after_layout();
     test_frame_fonts();
+    test_fonts_of_pages();
     test_font_policies();
     test_fonts_of_forced_layout();
     test_fonts_between_scripts();

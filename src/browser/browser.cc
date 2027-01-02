@@ -506,6 +506,7 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile,
       _fonts_holder(shared_fonts ? std::move(shared_fonts) : std::make_shared<FontEngine>()),
       _fonts(*_fonts_holder) {
     init_rivr_media_jit();
+    _js.set_font_page(_font_page);
     _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
     _sw.resize(_w, _h);
     _tabs.push_back(TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, 1.0f});
@@ -554,6 +555,7 @@ Browser::~Browser() {
     }
 #endif
     close_document();
+    _fonts.forget_page(_font_page);
 }
 
 // HTML "navigate": a document that is being unloaded goes nowhere else
@@ -793,12 +795,14 @@ void Browser::set_dpr(float dpr) {
 MediaEnv Browser::media_env() const {
     MediaEnv env{_layout_w, _layout_h, _dpr, is_touch_device()};
     env.glyphs = &_glyphs;
+    env.page = _font_page;
     return env;
 }
 
 MediaEnv Browser::frame_env(const IframeState& st, uint32_t frame) const {
     MediaEnv env{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), frame};
     env.glyphs = &_glyphs;
+    env.page = _font_page;
     return env;
 }
 
@@ -1479,7 +1483,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _has_animated_images = false;
     _tiles.clear();
     _seen_module_urls.clear();
-    _fonts.cancel_font_loads();
+    _fonts.cancel_font_loads(_font_page);
     _fired_sheets.clear();
     _sheet_events_seen = 0;
     _failed_sheet_urls.clear();
@@ -7573,7 +7577,7 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
 
 std::string Browser::font_document(uint32_t frame) {
     const ResourceScope scope = resource_scope(frame);
-    return scope.doc && scope.doc->root ? std::to_string(_page_number) + '.' + std::to_string(scope.doc->root->id) + ' ' : std::string();
+    return scope.doc && scope.doc->root ? std::to_string(_font_page) + '.' + std::to_string(_page_number) + '.' + std::to_string(scope.doc->root->id) + ' ' : std::string();
 }
 
 FontFaceDecl Browser::font_decl(const FontFaceRule& rule, const Url& base, const DocumentCsp& csp, uint32_t frame) {
@@ -7589,7 +7593,7 @@ FontFaceDecl Browser::font_decl(const FontFaceRule& rule, const Url& base, const
         _font_sources.emplace(d.urls.back(), FontSource{frame, u.str()});
     }
     d.family = rule.family;
-    d.scope = frame;
+    d.scope = font_scope(_font_page, frame);
     d.weight_min = rule.weight_min;
     d.weight_max = rule.weight_max;
     d.stretch_min = rule.stretch_min;
@@ -7626,7 +7630,7 @@ void Browser::declare_web_fonts() {
     for (const auto& [id, st] : _iframes)
         if (st.doc_keepalive) declare(st.sheets, st.base_url.valid ? st.base_url : st.url, csp_of(*st.doc_keepalive), id);
     declare_script_fonts(decls);
-    if (!_fonts.declare_fonts(std::move(decls))) return;
+    if (!_fonts.declare_fonts(std::move(decls), _font_page)) return;
     note_glyph_units();
     for (const ResourceScope& scope : resource_scopes()) scope.doc->dirty_layout = true;
 }
@@ -7634,8 +7638,8 @@ void Browser::declare_web_fonts() {
 // Takes the fonts that text needs, with their requests
 void Browser::take_wanted_fonts(std::vector<FontLoad>& loads) {
     if (!_initial_load_done && initial_load_remaining_ms() < 3000) return;
-    while (_fonts.wants_fonts()) { // a refused one is replaced by the next of its rule
-        for (std::string& key : _fonts.take_wanted_fonts()) {
+    while (_fonts.wants_fonts(_font_page)) { // a refused one is replaced by the next of its rule
+        for (std::string& key : _fonts.take_wanted_fonts(_font_page)) {
             const auto of = _font_sources.find(key);
             const ResourceScope scope = of == _font_sources.end() ? ResourceScope{} : resource_scope(of->second.frame);
             HttpRequest req;
@@ -7736,7 +7740,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     sdoc->stylesheets_dirty = false;
     st.sheets_synced = true;
 
-    const MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device()};
+    const MediaEnv menv = frame_env(st, iframe_node->id);
     const Url& ibase = st.base_url.valid ? st.base_url : st.url;
     if (!sync_shadow_sheets(resource_scope(iframe_node->id), menv, deadline_ms <= 0 || mono_ms() < deadline_ms)) st.sheets_synced = false;
     const std::string doc_base_str = base_url().str();
@@ -14185,7 +14189,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 bool Browser::has_active_work() const {
     if (_effect_watch.waits() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& f) { return f.second.watch.waits(); }) || needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
     if (_doc && (!_doc->image_changes.empty() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& kv) { return kv.second.doc_keepalive && !kv.second.doc_keepalive->image_changes.empty(); }))) return true;
-    if ((_fonts.wants_fonts() || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
+    if ((_fonts.wants_fonts(_font_page) || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;
     if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||
         !_pending_scripts.empty() || !_pending_async_media.empty() ||

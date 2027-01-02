@@ -960,6 +960,7 @@ private:
     }, 256, 6, [this](const Url& url) { return _http.has_h2_session(url); }};
     std::shared_ptr<FontEngine> _fonts_holder;
     FontEngine& _fonts;
+    const uint32_t _font_page = _fonts.new_page(); // other pages use the engine, too
     mutable PageGlyphs _glyphs{_fonts};
     JsEngine   _js;
     PlatformAudio _audio;

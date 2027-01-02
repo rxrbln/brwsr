@@ -53,6 +53,8 @@ namespace brwsr {
 
 namespace {
 
+uint32_t page_of(uint64_t scope) { return static_cast<uint32_t>(scope >> 32); }
+
 // Compact 5x7 crisp pixel glyphs for ASCII 32..126 + bullet/replacement fallback (zero external deps)
 struct MiniGlyph { uint8_t rows[7]; };
 static constexpr MiniGlyph kFont5x7[96] = {
@@ -812,9 +814,9 @@ struct FontEngine::Impl {
         return number;
     }
 
-    std::unordered_map<std::string, WebFamily> web_families;
+    std::unordered_map<uint64_t, std::unordered_map<std::string, WebFamily>> web_families; // by scope and name
     std::unordered_map<std::string, WebFamily> installed_used;
-    std::vector<FontFaceDecl> declared;
+    std::unordered_map<uint32_t, std::vector<FontFaceDecl>> declared; // by page
     std::unordered_set<std::string> loading; // URLs
     // Icon fonts, the last resort for private use characters
     std::vector<WebFaceRef> icon_faces;
@@ -936,11 +938,11 @@ struct FontEngine::Impl {
         return names[std::clamp(static_cast<int>(fam), 0, 2)];
     }
 
-    // Families of frames have the number of the frame behind their name
-    static std::string family_key(const std::string& name, uint32_t scope) { return scope ? name + '\x01' + std::to_string(scope) : name; }
     const WebFamily* web_family(const std::string& name, const FontFamilyList* families) const {
-        const auto it = families && families->scope ? web_families.find(family_key(name, families->scope)) : web_families.find(name);
-        return it == web_families.end() ? nullptr : &it->second;
+        const auto of = web_families.find(families ? families->scope : 0);
+        if (of == web_families.end()) return nullptr;
+        const auto it = of->second.find(name);
+        return it == of->second.end() ? nullptr : &it->second;
     }
 
     // Another number for each state of the web fonts, in any engine; never 0
@@ -1218,6 +1220,7 @@ struct FontEngine::Impl {
         }
         if (cp >= 0xE000u) {
             for (const auto& icon : icon_faces) {
+                if (page_of(icon->decl.scope) != page_of(families ? families->scope : 0)) continue;
                 if (const uint32_t gid = icon->font->file->glyph_index(cp)) {
                     out.face = &icon->instance(weight, italic, px, families);
                     out.gid = gid;
@@ -1723,14 +1726,21 @@ struct FontEngine::Impl {
     }
 
     void bump_families(const std::unordered_set<const WebFace*>& changed) {
-        for (auto& [name, fam] : web_families)
+        for (auto& [scope, set] : web_families) for (auto& [name, fam] : set)
             if (std::any_of(fam.faces.begin(), fam.faces.end(), [&](const WebFaceRef& f) { return changed.count(f.get()) != 0; })) ++fam.version;
         families_changed();
     }
 
+    // A face of this page, or with false of another one, waits for its request
+    bool is_wanted(uint32_t page, bool of_page) const {
+        for (const auto& [scope, set] : web_families) if ((page_of(scope) == page) == of_page) for (const auto& [name, fam] : set)
+            for (const auto& f : fam.faces) if (f->state == WebFace::State::Wanted) return true;
+        return false;
+    }
+
     // What is loaded from there already
     std::shared_ptr<const PreparedFont> file_of(const std::string& url) const {
-        for (const auto& [name, fam] : web_families)
+        for (const auto& [scope, set] : web_families) for (const auto& [name, fam] : set)
             for (const auto& f : fam.faces) if (f->declared && f->font && f->decl.urls[f->next_url] == url) return f->font;
         return nullptr;
     }
@@ -1739,7 +1749,7 @@ struct FontEngine::Impl {
         auto face = std::make_shared<WebFace>();
         face->decl = d;
         face->declared = true;
-        auto& fam = web_families[family_key(d.family, d.scope)];
+        auto& fam = web_families[d.scope][d.family];
         if (!fam.id) fam.id = next_family_id++;
         else ++fam.version;
         fam.faces.push_back(face);
@@ -1747,8 +1757,10 @@ struct FontEngine::Impl {
     }
 
     WebFace* find_declared(const FontFaceDecl& d) const {
-        const auto fam = web_families.find(family_key(d.family, d.scope));
-        if (fam == web_families.end()) return nullptr;
+        const auto of = web_families.find(d.scope);
+        if (of == web_families.end()) return nullptr;
+        const auto fam = of->second.find(d.family);
+        if (fam == of->second.end()) return nullptr;
         for (const auto& f : fam->second.faces) if (f->declared && f->decl == d) return f.get();
         return nullptr;
     }
@@ -2235,16 +2247,17 @@ std::shared_ptr<const PreparedFont> FontEngine::prepare_font(const uint8_t* data
     return make_prepared(std::move(sfnt));
 }
 
-bool FontEngine::declare_fonts(std::vector<FontFaceDecl> decls) {
+bool FontEngine::declare_fonts(std::vector<FontFaceDecl> decls, uint32_t page) {
 #ifndef BRWSR_KRNL
     std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
-    if (decls == _impl->declared) return false;
+    auto& declared = _impl->declared[page];
+    if (decls == declared) return false;
     using WebFace = Impl::WebFace;
     // Files that are there are kept, and how far each rule was
     std::unordered_map<std::string, std::shared_ptr<const PreparedFont>> have;
     std::unordered_map<std::string, std::vector<Impl::WebFaceRef>> known; // by family
-    for (auto it = _impl->web_families.begin(); it != _impl->web_families.end();) {
+    for (auto& [scope, set] : _impl->web_families) if (page_of(scope) == page) for (auto it = set.begin(); it != set.end();) {
         auto& faces = it->second.faces;
         for (const auto& f : faces) {
             if (!f->declared) continue;
@@ -2254,16 +2267,16 @@ bool FontEngine::declare_fonts(std::vector<FontFaceDecl> decls) {
         const auto end = std::remove_if(faces.begin(), faces.end(), [](const auto& f) { return f->declared; });
         if (end != faces.end()) ++it->second.version;
         faces.erase(end, faces.end());
-        it = faces.empty() ? _impl->web_families.erase(it) : std::next(it);
+        it = faces.empty() ? set.erase(it) : std::next(it);
     }
     auto& icons = _impl->icon_faces;
-    icons.erase(std::remove_if(icons.begin(), icons.end(), [](const auto& f) { return f->declared; }), icons.end());
+    icons.erase(std::remove_if(icons.begin(), icons.end(), [&](const auto& f) { return f->declared && page_of(f->decl.scope) == page; }), icons.end());
     _impl->drop_private_use_glyphs();
     for (const FontFaceDecl& d : decls) {
         if (d.family.empty() || d.urls.empty()) continue;
         const auto face = _impl->add_declared(d);
         if (const auto it = have.find(d.urls.front()); it != have.end()) { _impl->set_font(face, it->second); continue; }
-        const auto of = known.find(Impl::family_key(d.family, d.scope));
+        const auto of = known.find(d.family);
         if (of == known.end()) continue;
         const auto old = std::find_if(of->second.begin(), of->second.end(), [&](const auto& f) { return f->decl == d; });
         if (old == of->second.end()) continue;
@@ -2271,7 +2284,7 @@ bool FontEngine::declare_fonts(std::vector<FontFaceDecl> decls) {
         if ((*old)->font) _impl->set_font(face, (*old)->font);
         else face->state = (*old)->state;
     }
-    _impl->declared = std::move(decls);
+    declared = std::move(decls);
     _impl->families_changed();
     return true;
 }
@@ -2284,8 +2297,19 @@ void FontEngine::add_font(const FontFaceDecl& d) {
     auto font = is_local_font(d.urls.front()) ? nullptr : _impl->file_of(d.urls.front()); // another rule may have it
     const auto face = _impl->add_declared(d);
     if (font) _impl->set_font(face, std::move(font));
-    _impl->declared.push_back(d);
+    _impl->declared[page_of(d.scope)].push_back(d);
     _impl->families_changed();
+}
+
+void FontEngine::forget_page(uint32_t page) {
+    cancel_font_loads(page);
+    declare_fonts({}, page);
+#ifndef BRWSR_KRNL
+    std::unique_lock<std::shared_mutex> lk(_impl->mu);
+#endif
+    _impl->declared.erase(page);
+    auto& all = _impl->web_families;
+    for (auto it = all.begin(); it != all.end();) it = page_of(it->first) == page && it->second.empty() ? all.erase(it) : std::next(it);
 }
 
 FontLoad FontEngine::font_load(const FontFaceDecl& d) const {
@@ -2307,13 +2331,15 @@ void FontEngine::want_font(const FontFaceDecl& d) {
     _wanted.store(true, std::memory_order_relaxed);
 }
 
-bool FontEngine::loading_fonts(uint32_t scope) const {
+bool FontEngine::loading_fonts(uint64_t scope) const {
 #ifndef BRWSR_KRNL
     std::shared_lock<std::shared_mutex> lk(_impl->mu);
 #endif
-    for (const auto& [name, fam] : _impl->web_families)
+    const auto of = _impl->web_families.find(scope);
+    if (of == _impl->web_families.end()) return false;
+    for (const auto& [name, fam] : of->second)
         for (const auto& f : fam.faces)
-            if (f->decl.scope == scope && (f->state == Impl::WebFace::State::Wanted || f->state == Impl::WebFace::State::Loading)) return true;
+            if ((f->state == Impl::WebFace::State::Wanted || f->state == Impl::WebFace::State::Loading)) return true;
     return false;
 }
 
@@ -2334,20 +2360,28 @@ std::vector<FontFaceDecl> FontEngine::fonts_for(std::string_view text, int weigh
     return out;
 }
 
-std::vector<std::string> FontEngine::take_wanted_fonts() {
+bool FontEngine::wants_fonts(uint32_t page) const {
+    if (!_wanted.load(std::memory_order_relaxed)) return false;
+#ifndef BRWSR_KRNL
+    std::shared_lock<std::shared_mutex> lk(_impl->mu);
+#endif
+    return _impl->is_wanted(page, true);
+}
+
+std::vector<std::string> FontEngine::take_wanted_fonts(uint32_t page) {
     std::vector<std::string> urls;
-    if (!wants_fonts()) return urls;
+    if (!_wanted.load(std::memory_order_relaxed)) return urls;
 #ifndef BRWSR_KRNL
     std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
-    _wanted.store(false, std::memory_order_relaxed);
-    for (const auto& [name, fam] : _impl->web_families) {
+    for (const auto& [scope, set] : _impl->web_families) if (page_of(scope) == page) for (const auto& [name, fam] : set) {
         for (const auto& f : fam.faces) {
             if (f->state != Impl::WebFace::State::Wanted) continue;
             f->state = Impl::WebFace::State::Loading;
             if (_impl->loading.insert(f->decl.urls[f->next_url]).second) urls.push_back(f->decl.urls[f->next_url]);
         }
     }
+    _wanted.store(_impl->is_wanted(page, false), std::memory_order_relaxed);
     return urls;
 }
 
@@ -2358,7 +2392,7 @@ void FontEngine::finish_font(const std::string& url, std::shared_ptr<const Prepa
     using State = Impl::WebFace::State;
     _impl->loading.erase(url);
     std::unordered_set<const Impl::WebFace*> changed;
-    for (const auto& [name, fam] : _impl->web_families) {
+    for (const auto& [scope, set] : _impl->web_families) for (const auto& [name, fam] : set) {
         for (const auto& f : fam.faces) {
             if (!f->declared || f->state == State::Loaded || f->state == State::Failed || f->decl.urls[f->next_url] != url) continue;
             if (font) _impl->set_font(f, font);
@@ -2371,18 +2405,21 @@ void FontEngine::finish_font(const std::string& url, std::shared_ptr<const Prepa
     if (!changed.empty()) _impl->bump_families(changed);
 }
 
-void FontEngine::cancel_font_loads() {
+void FontEngine::cancel_font_loads(uint32_t page) {
 #ifndef BRWSR_KRNL
     std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
-    _impl->loading.clear();
     using State = Impl::WebFace::State;
     std::unordered_set<const Impl::WebFace*> idle;
-    for (const auto& [name, fam] : _impl->web_families)
+    for (const auto& [scope, set] : _impl->web_families) if (page_of(scope) == page) for (const auto& [name, fam] : set)
         for (const auto& f : fam.faces)
-            if (f->state == State::Wanted || f->state == State::Loading) { f->state = State::Idle; idle.insert(f.get()); }
+            if (f->state == State::Wanted || f->state == State::Loading) {
+                _impl->loading.erase(f->decl.urls[f->next_url]);
+                f->state = State::Idle;
+                idle.insert(f.get());
+            }
     if (!idle.empty()) _impl->bump_families(idle);
-    _wanted.store(false, std::memory_order_relaxed);
+    _wanted.store(_impl->is_wanted(page, false), std::memory_order_relaxed);
 }
 
 bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
@@ -2398,7 +2435,7 @@ bool FontEngine::load_font_memory(std::string_view family_name, const uint8_t* d
 #ifndef BRWSR_KRNL
     std::unique_lock<std::shared_mutex> lk(_impl->mu);
 #endif
-    auto& fam = _impl->web_families[Impl::family_key(face->decl.family, face->decl.scope)];
+    auto& fam = _impl->web_families[face->decl.scope][face->decl.family];
     if (!fam.id) fam.id = _impl->next_family_id++;
     // A second one of the same style replaces the first
     const auto same = std::find_if(fam.faces.begin(), fam.faces.end(), [&](const auto& f) { return !f->declared && f->same_style(*face); });
@@ -2420,8 +2457,8 @@ bool FontEngine::has_web_font(std::string_view family_name) const {
 #ifndef BRWSR_KRNL
     std::shared_lock<std::shared_mutex> slk(_impl->mu);
 #endif
-    auto it = _impl->web_families.find(key);
-    return it != _impl->web_families.end() && it->second.loaded();
+    const Impl::WebFamily* family = _impl->web_family(key, nullptr);
+    return family && family->loaded();
 }
 
 uint64_t FontEngine::state() const {

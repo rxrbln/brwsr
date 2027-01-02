@@ -25,7 +25,7 @@ GlyphUnits PageGlyphs::of(const ComputedStyle& font) {
         if (o.family == u.family && o.px == u.px && o.weight == u.weight && o.italic == u.italic &&
             (o.families == u.families || (o.families && u.families && *o.families == *u.families))) return o.units;
     if (_count >= kMost) {
-        for (const auto& [k, list] : _used) for (const Used& o : list) if (o.families) _forgotten.insert(o.families->scope);
+        for (const auto& [k, list] : _used) for (const Used& o : list) if (o.families) _forgotten.insert(static_cast<uint32_t>(o.families->scope));
         _used.clear();
         _count = 0;
     }
@@ -43,7 +43,7 @@ std::vector<uint32_t> PageGlyphs::changed() {
         const GlyphUnits units = measure(u);
         if (units == u.units) continue;
         u.units = units;
-        out.insert(u.families->scope);
+        out.insert(static_cast<uint32_t>(u.families->scope));
     }
     return {out.begin(), out.end()};
 }

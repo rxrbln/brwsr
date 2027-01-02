@@ -626,6 +626,7 @@ struct EngineState {
     double task_limit_ms = kScriptTaskMs, patience_ms = kScriptPatienceMs;
     JsEngine::CancelCheck cancel_check;
     double fetch_patience_ms = std::numeric_limits<double>::infinity();
+    uint32_t font_page = 0; // FontEngine::new_page()
     bool hidden = false; // HTML 6.2: nobody sees the page; its frames are not drawn then
     uint64_t layout_serial = 1; // raised by each layout and scrolling
     FrameRouter<RuntimeState> runtimes;
@@ -22328,7 +22329,7 @@ void init_dom_bindings(DomBridge* b) {
             const std::string v = r->toString(a[2]);
             Canvas2D* cur = canvas_now();
             const Node* frame = n->owner_doc && n->owner_doc->root ? frame_of_document(*br->engine, n->owner_doc->root->id) : nullptr;
-            return (cur && cur->set_font(v, frame ? frame->id : 0)) ? JS_TRUE : JS_FALSE;
+            return (cur && cur->set_font(v, font_scope(br->engine->font_page, frame ? frame->id : 0u))) ? JS_TRUE : JS_FALSE;
         }
         else if (op == "filter" && argc >= 3) {
             const std::string v = r->toString(a[2]);
@@ -28797,6 +28798,7 @@ void JsEngine::set_cancel_check(CancelCheck fn, double after_ms) {
 }
 void JsEngine::set_resource_log(std::shared_ptr<ResourceLog> log) { _impl->state.resources = std::move(log); }
 void JsEngine::set_fetch_patience(double ms) { _impl->state.fetch_patience_ms = ms; }
+void JsEngine::set_font_page(uint32_t page) { _impl->state.font_page = page; }
 void JsEngine::set_hidden(bool hidden) { _impl->state.hidden = hidden; }
 
 double JsEngine::page_time_ms() const {
@@ -29325,6 +29327,7 @@ void JsEngine::set_task_limit(double) {}
 void JsEngine::set_cancel_check(CancelCheck, double) {}
 void JsEngine::set_resource_log(std::shared_ptr<ResourceLog>) {}
 void JsEngine::set_fetch_patience(double) {}
+void JsEngine::set_font_page(uint32_t) {}
 void JsEngine::set_hidden(bool) {}
 void JsEngine::tree_changed_by_host() {}
 void JsEngine::run_animation_frame() {}

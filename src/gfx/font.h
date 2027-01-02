@@ -111,7 +111,7 @@ struct PrewarmGlyphReq {
 // A CSS @font-face rule
 struct FontFaceDecl {
     std::string family; // normalized
-    uint32_t scope = 0; // the <iframe> that declares it, 0 for the page
+    uint64_t scope = 0; // font_scope() of the document that declares it
     float weight_min = 400.0f, weight_max = 400.0f;
     float stretch_min = 100.0f, stretch_max = 100.0f; // percent
     bool italic = false, upright = true;
@@ -170,21 +170,24 @@ public:
                              const FontFamilyList* families = nullptr);
     void prewarm_glyphs(const std::vector<PrewarmGlyphReq>& reqs);
     // The @font-face rules of the page, in the order of the sheets. A file is only wanted once text needs it.
-    // True if they differ from the ones before
-    bool declare_fonts(std::vector<FontFaceDecl> decls);
+    // True if they differ from the ones before. Pages that use the engine together have numbers from new_page(), and
+    // each sees and replaces only its own rules
+    bool declare_fonts(std::vector<FontFaceDecl> decls, uint32_t page = 0);
+    uint32_t new_page() { return _last_page.fetch_add(1u, std::memory_order_relaxed) + 1u; }
+    void forget_page(uint32_t page);
     void add_font(const FontFaceDecl& d); // one more behind them
     FontLoad font_load(const FontFaceDecl& d) const;
     void want_font(const FontFaceDecl& d);
-    bool loading_fonts(uint32_t scope) const;
+    bool loading_fonts(uint64_t scope) const;
     // Those that the text needs, loaded or not
     std::vector<FontFaceDecl> fonts_for(std::string_view utf8_text, int weight, bool italic, const FontFamilyList& families) const;
-    bool wants_fonts() const { return _wanted.load(std::memory_order_relaxed); }
-    std::vector<std::string> take_wanted_fonts();
+    bool wants_fonts(uint32_t page = 0) const;
+    std::vector<std::string> take_wanted_fonts(uint32_t page = 0);
     // Decodes a font file, on any thread; null if it cannot be used.
     static std::shared_ptr<const PreparedFont> prepare_font(const uint8_t* data, size_t len);
     // Ends the load of a URL. Without a font the faces that use it try their next one.
     void finish_font(const std::string& url, std::shared_ptr<const PreparedFont> font);
-    void cancel_font_loads();
+    void cancel_font_loads(uint32_t page = 0);
     bool load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
                           int weight = 400, bool italic = false);
     bool register_web_font(std::string_view family_name, int weight, bool italic,
@@ -202,7 +205,8 @@ private:
     struct Cluster; // a letter as readers see it
     std::vector<Cluster> clusters(std::string_view text, const TextFont& font);
     std::unique_ptr<Impl> _impl;
-    std::atomic<bool> _wanted{false};
+    std::atomic<bool> _wanted{false}; // by any page
+    std::atomic<uint32_t> _last_page{0};
 };
 
 } // namespace brwsr
