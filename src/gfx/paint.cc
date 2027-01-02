@@ -1196,6 +1196,15 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
 
 using LayerPtr = std::shared_ptr<const LayerParams>;
 
+// The filters with the <filter> elements that the layout found for them
+FilterList painted_filters(const LayoutBox& box, const FilterList& filters, bool backdrop) {
+    FilterList out = filters;
+    const auto is_url = [](const FilterOp& f) { return f.kind == FilterOp::Kind::Url; };
+    size_t at = backdrop && box.style->filters ? static_cast<size_t>(std::count_if(box.style->filters->begin(), box.style->filters->end(), is_url)) : 0;
+    for (FilterOp& f : out) if (is_url(f) && at < box.svg_filters.size()) f.svg = box.svg_filters[at++];
+    return out;
+}
+
 void paint_backdrop(const LayoutBox& box, float opacity, std::vector<DrawCmd>& out) {
     const Rect& bb = box.border_box;
     DrawCmd cmd;
@@ -1204,7 +1213,7 @@ void paint_backdrop(const LayoutBox& box, float opacity, std::vector<DrawCmd>& o
     cmd.radii = box.style->resolve_border_radii(bb.w, bb.h);
     cmd.opacity = opacity;
     auto lp = std::make_shared<LayerParams>();
-    for (const FilterOp& f : *box.style->backdrop_filters) {
+    for (const FilterOp& f : painted_filters(box, *box.style->backdrop_filters, true)) {
         if (f.kind == FilterOp::Kind::Opacity) cmd.opacity *= f.amount; // the page shows through by the rest
         else if (f.kind != FilterOp::Kind::DropShadow && (f.kind != FilterOp::Kind::Blur || f.amount > 0.0f)) lp->filters.push_back(f);
     }
@@ -1221,7 +1230,7 @@ LayerPtr layer_params_for(const LayoutBox& box) {
     auto lp = std::make_shared<LayerParams>();
     lp->opacity = st.opacity;
     lp->blend = st.mix_blend_mode;
-    if (st.filters) lp->filters = *st.filters;
+    if (st.filters) lp->filters = painted_filters(box, *st.filters, false);
     for (FilterOp& f : lp->filters) if (f.current_color) f.color = st.color;
     return lp;
 }
@@ -1230,20 +1239,28 @@ bool is_masked(const LayoutBox& box) { return box.style->mask || box.clip_mask; 
 
 // Opens the layer of a box. A mask comes after the filters, which then get a layer of their own.
 void open_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const LayerPtr& layer) {
-    if (!is_masked(box) || layer->filters.empty()) { out.push_back(DisplayList::push_layer_cmd(layer)); return; }
+    if (!is_masked(box) || layer->filters.empty()) {
+        out.push_back(DisplayList::push_layer_cmd(layer));
+        if (has_svg_filter(layer->filters)) out.back().rect = box.border_box;
+        return;
+    }
     auto outer = std::make_shared<LayerParams>(*layer), inner = std::make_shared<LayerParams>();
     std::swap(outer->filters, inner->filters);
     out.push_back(DisplayList::push_layer_cmd(std::move(outer)));
     out.push_back(DisplayList::push_layer_cmd(std::move(inner)));
+    if (has_svg_filter(out.back().layer->filters)) out.back().rect = box.border_box;
 }
 
 void close_layer(std::vector<DrawCmd>& out, size_t start);
+
+// A <filter> can fill a box that has no content
+bool draws_alone(const LayerParams& lp) { return std::any_of(lp.filters.begin(), lp.filters.end(), [](const FilterOp& f) { return f.svg != nullptr; }); }
 
 // Masks what the box has painted since open_layer() and closes its layer.
 void close_box_layer(std::vector<DrawCmd>& out, size_t start, const LayoutBox& box) {
     if (!is_masked(box)) { close_layer(out, start); return; }
     const size_t head = box.style->filters && !box.style->filters->empty() ? 2 : 1;
-    if (out.size() == start + head) { out.resize(start); return; }
+    if (out.size() == start + head && !draws_alone(*out.back().layer)) { out.resize(start); return; }
     if (head == 2) DisplayList::pop_layer_into(out);
     if (box.style->mask) paint_mask(box, out);
     if (box.clip_mask) paint_clip_mask(box, out);
@@ -1255,8 +1272,8 @@ void close_box_layer(std::vector<DrawCmd>& out, size_t start, const LayoutBox& b
 void close_layer(std::vector<DrawCmd>& out, size_t start) {
     constexpr size_t kMaxFold = 16; // the overlap test is quadratic
     const size_t n = out.size() - start - 1;
-    if (n == 0) { out.pop_back(); return; }
     const LayerParams& lp = *out[start].layer;
+    if (n == 0 && !draws_alone(lp)) { out.pop_back(); return; }
     bool fold = n <= kMaxFold && lp.blend == BlendMode::Normal && lp.filters.empty();
     std::vector<Rect> ink;
     for (size_t i = start + 1; fold && i < out.size(); ++i) {

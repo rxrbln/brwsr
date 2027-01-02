@@ -1084,6 +1084,64 @@ void test_svg_filter_functions() {
     for (const auto& e : is) CHECK(p.is(e.x, e.y, e.r, e.g, e.b, 4));
 }
 
+// Filter Effects 1, 5: filter: url(#id) on boxes. The colours are those of Chromium 140
+void test_filter_references() {
+    Page p(R"_(<!DOCTYPE html><style>body{margin:0;background:#fff}.b{position:absolute;width:60px;height:40px;background:#c04020}</style>
+<svg width="0" height="0" style="position:absolute"><defs>
+<filter id="gray"><feColorMatrix type="saturate" values="0"/></filter>
+<filter id="blur"><feGaussianBlur stdDeviation="4"/></filter>
+<filter id="off" x="-50%" y="-50%" width="200%" height="200%" color-interpolation-filters="sRGB"><feOffset dx="20" dy="10" result="o"/><feFlood flood-color="#0000ff"/><feComposite in2="o" operator="in" result="s"/><feMerge><feMergeNode in="s"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+<filter id="duo" color-interpolation-filters="sRGB"><feColorMatrix values=".33 .33 .33 0 0 .33 .33 .33 0 0 .33 .33 .33 0 0 0 0 0 1 0"/><feComponentTransfer><feFuncR type="table" tableValues="0.1 1"/><feFuncG type="table" tableValues="0 .8"/><feFuncB type="table" tableValues=".4 .2"/></feComponentTransfer></filter>
+<filter id="flood" x="0" y="0" width="1" height="1"><feFlood flood-color="#00ff00"/></filter>
+<filter id="user" filterUnits="userSpaceOnUse" x="10" y="10" width="30" height="20"><feOffset/></filter>
+<filter id="goo" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="5" result="b"/><feColorMatrix in="b" values="1 0 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0 19 -9"/></filter>
+<filter id="none"></filter>
+<filter id="disp" color-interpolation-filters="sRGB"><feFlood flood-color="rgb(255,128,0)"/><feDisplacementMap in="SourceGraphic" scale="20" xChannelSelector="R" yChannelSelector="G"/></filter>
+</defs></svg>
+<div class=b style="left:10px;top:10px;filter:url(#gray)"></div>
+<div class=b style="left:110px;top:10px;filter:url('#blur')"></div>
+<div class=b style="left:210px;top:10px;filter:url(#off)"></div>
+<div class=b style="left:310px;top:10px;filter:url(#duo)"></div>
+<div class=b style="left:410px;top:10px;background:none;filter:url(#flood)"></div>
+<div class=b style="left:510px;top:10px;filter:url(#user)"></div>
+<div class=b style="left:10px;top:110px;background:none;filter:url(#goo)"><i class=b style="left:0;width:25px;height:30px;border-radius:12px"></i><i class=b style="left:30px;width:25px;height:30px;border-radius:12px"></i></div>
+<div class=b style="left:110px;top:110px;filter:url(#nothing)"></div>
+<div class=b style="left:210px;top:110px;filter:url(#none)"></div>
+<div class=b style="left:310px;top:110px;filter:url(#off) blur(2px)"></div>
+<div class=b style="left:410px;top:110px;filter:invert(1) url(#gray)"></div>
+<div class=b style="left:510px;top:110px;filter:url(#disp)"></div>
+<div class=b style="left:10px;top:210px"></div><div class=b style="left:30px;top:220px;background:none;backdrop-filter:url(#gray)"></div>
+<div class=b style="left:110px;top:210px;filter:url(#off);transform:scale(1.5) rotate(20deg);transform-origin:0 0"></div>
+<div class=b style="left:210px;top:210px;opacity:.5;filter:url(#off)"></div>
+<div class=b style="left:310px;top:210px;filter:url(#off);clip-path:inset(0 -10px -5px 0)"></div>
+<svg class=b style="left:410px;top:210px;filter:url(#off)"><circle cx="30" cy="20" r="15" fill="#ff0"/></svg>
+<svg class=b style="left:510px;top:210px" filter="url(#gray)"><circle cx="30" cy="20" r="15" fill="#ff0"/></svg>
+<div id=t class=b style="left:10px;top:310px;filter:url(#gray)"></div>
+<div style="position:absolute;left:110px;top:310px;filter:url(#gray);font:20px/24px sans-serif;color:#c00">Some red text</div>)_");
+    const struct { int x, y, r, g, b; } is[] = {
+        {40, 30, 108, 108, 108}, {110, 30, 220, 151, 133}, {140, 12, 209, 117, 97}, {240, 30, 192, 64, 32},
+        {280, 55, 0, 0, 255}, {340, 30, 111, 76, 83}, {440, 30, 0, 255, 0}, {515, 30, 255, 255, 255},
+        {535, 30, 192, 64, 32}, {37, 125, 191, 64, 32}, {37, 112, 255, 255, 255}, {140, 130, 192, 64, 32},
+        {240, 130, 192, 64, 32}, {380, 140, 0, 0, 255}, {440, 130, 176, 176, 176}, {506, 130, 192, 64, 32},
+        {565, 130, 255, 255, 255}, {20, 220, 192, 64, 32}, {50, 240, 108, 108, 108}, {50, 255, 255, 255, 255},
+        {150, 250, 192, 64, 32}, {190, 290, 0, 0, 255}, {240, 230, 223, 159, 143}, {280, 255, 127, 127, 255},
+        {375, 240, 0, 0, 255}, {384, 240, 255, 255, 255}, {340, 253, 0, 0, 255}, {340, 257, 255, 255, 255},
+        {440, 230, 255, 255, 0}, {415, 215, 192, 64, 32}, {480, 255, 0, 0, 255}, {540, 230, 247, 247, 247},
+        {515, 215, 108, 108, 108}, {40, 330, 108, 108, 108},
+    };
+    for (const auto& e : is) {
+        const bool same = p.is(e.x, e.y, e.r, e.g, e.b, 4);
+        CHECK(same);
+        if (!same) std::printf("  at %d %d\n", e.x, e.y);
+    }
+    std::string got, err;
+    p.b.js_engine().eval("document.querySelector('#gray feColorMatrix').setAttribute('values', '1'); t.style.filter = 'url(\"#flood\")';"
+                         "getComputedStyle(t).filter", &got, &err);
+    CHECK(got == "url(\"#flood\")");
+    p.b.render_software();
+    CHECK(p.is(40, 30, 192, 64, 32, 4) && p.is(50, 240, 192, 64, 32, 4) && p.is(40, 330, 0, 255, 0, 4));
+}
+
 // clip-path: url(#id) on boxes, drawn and hit as by Chromium
 // SVG 2, 15.6; the answers are those of Chromium 140
 void test_svg_hits() {
@@ -4017,6 +4075,7 @@ void run_gfx_tests() {
     test_svg_filter_image();
     test_svg_filter();
     test_svg_filter_functions();
+    test_filter_references();
     test_svg_hits();
     test_clip_path_references();
     test_svg_gradient_masks();

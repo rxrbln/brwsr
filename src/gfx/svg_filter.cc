@@ -126,11 +126,37 @@ public:
 
     PixelRect area() const { return bounds(_region); }
 
-    bool run(uint8_t* rgba) {
+    float reach() const {
+        float sum = 0.0f;
+        bool fills = false;
+        const auto most = [&](const Node& n, std::string_view name, float def) {
+            float v = 0.0f;
+            for (const float e : numbers(n.attr(name))) v = std::max(v, std::fabs(e));
+            return (n.has_attr(name) ? v : def) * (_bbox_units ? std::max(_f.w, _f.h) : 1.0f);
+        };
+        for (const auto& ch : _filter.children) {
+            if (!ch->is_element()) continue;
+            const Node& n = *ch;
+            const bool shadow = n.tag == "fedropshadow";
+            if (shadow || n.tag == "fegaussianblur") sum += static_cast<float>(gfx::blur_reach(most(n, "stddeviation", shadow ? 2.0f : 0.0f)));
+            if (shadow || n.tag == "feoffset") sum += std::max(most(n, "dx", shadow ? 2.0f : 0.0f), most(n, "dy", shadow ? 2.0f : 0.0f));
+            if (n.tag == "femorphology") sum += most(n, "radius", 0.0f);
+            if (n.tag == "fedisplacementmap") sum += most(n, "scale", 0.0f) * 0.5f;
+            if (n.tag == "feconvolvematrix") sum += most(n, "order", 3.0f);
+            if (n.tag == "fespecularlighting" || n.tag == "fediffuselighting") sum += 1.0f;
+            if (n.tag == "fetile") sum += std::max(_region.w, _region.h);
+            fills = fills || n.tag == "feflood" || n.tag == "feturbulence" || n.tag == "feimage" || n.tag == "fetile" || n.tag == "fediffuselighting" ||
+                    n.tag == "fecomponenttransfer" || n.tag == "fecolormatrix" || n.tag == "fecomposite" || n.tag == "feconvolvematrix";
+        }
+        const float edge = std::max({_f.x - _region.x, _f.y - _region.y, _region.x + _region.w - _f.x - _f.w, _region.y + _region.h - _f.y - _f.h, 0.0f});
+        return std::ceil(std::min(fills ? std::max(sum, edge) : sum, 1e6f));
+    }
+
+    bool run(uint8_t* rgba, bool premultiplied) {
         std::vector<float> px(static_cast<size_t>(_w) * static_cast<size_t>(_h) * 4u);
         for (size_t i = 0; i < px.size(); i += 4) {
             const float a = static_cast<float>(rgba[i + 3]) / 255.0f;
-            for (size_t k = 0; k < 3; ++k) px[i + k] = static_cast<float>(rgba[i + k]) / 255.0f * a;
+            for (size_t k = 0; k < 3; ++k) px[i + k] = static_cast<float>(rgba[i + k]) / 255.0f * (premultiplied ? 1.0f : a);
             px[i + 3] = a;
         }
         _source.at = bounds(_region);
@@ -147,7 +173,7 @@ public:
         }
         for (size_t i = 0; i < px.size(); i += 4) {
             const float a = std::clamp(px[i + 3], 0.0f, 1.0f);
-            for (size_t k = 0; k < 3; ++k) rgba[i + k] = a > 0.0f ? to_u8(px[i + k] / a) : uint8_t{0};
+            for (size_t k = 0; k < 3; ++k) rgba[i + k] = premultiplied ? to_u8(std::min(px[i + k], a)) : a > 0.0f ? to_u8(px[i + k] / a) : uint8_t{0};
             rgba[i + 3] = to_u8(a);
         }
         return true;
@@ -756,9 +782,11 @@ PixelRect svg_filter_area(const Node& filter, const SvgFilterFrame& frame) {
     return FilterRun(filter, frame, 0, 0).area();
 }
 
-bool apply_svg_filter(const Node& filter, const SvgFilterFrame& frame, uint8_t* rgba, int w, int h) {
+float svg_filter_reach(const Node& filter, const SvgFilterFrame& frame) { return FilterRun(filter, frame, 0, 0).reach(); }
+
+bool apply_svg_filter(const Node& filter, const SvgFilterFrame& frame, uint8_t* rgba, int w, int h, bool premultiplied) {
     if (!rgba || w <= 0 || h <= 0) return false;
-    return FilterRun(filter, frame, w, h).run(rgba);
+    return FilterRun(filter, frame, w, h).run(rgba, premultiplied);
 }
 
 } // namespace brwsr

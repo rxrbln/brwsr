@@ -686,7 +686,7 @@ std::shared_ptr<const FilterList> mix(const std::shared_ptr<const FilterList>& a
     FilterList out;
     for (size_t i = 0; i < std::max(x.size(), y.size()); ++i) {
         const FilterOp from = i < x.size() ? x[i] : identity(y[i]), to = i < y.size() ? y[i] : identity(x[i]);
-        if (from.kind != to.kind || from.current_color != to.current_color) return c.jump() && t < 0.5f ? a : b;
+        if (from.kind != to.kind || from.current_color != to.current_color || from.kind == FilterOp::Kind::Url) return c.jump() && t < 0.5f ? a : b;
         FilterOp op = from;
         for (float FilterOp::*m : {&FilterOp::amount, &FilterOp::dx, &FilterOp::dy}) op.*m = mix(from.*m, to.*m, t, c);
         op.color = mix(from.color, to.color, t, c);
@@ -1031,7 +1031,7 @@ std::shared_ptr<const FilterList> add(const std::shared_ptr<const FilterList>& a
         }
         using K = FilterOp::Kind;
         FilterOp& op = out[i];
-        pairs = op.kind == more.kind && op.current_color == more.current_color;
+        pairs = op.kind == more.kind && op.current_color == more.current_color && op.kind != FilterOp::Kind::Url;
         op.amount += more.amount - (op.kind == K::Brightness || op.kind == K::Contrast || op.kind == K::Opacity || op.kind == K::Saturate ? 1.0f : 0.0f);
         op.dx += more.dx;
         op.dy += more.dy;

@@ -9,6 +9,7 @@
 #include "gfx/display_index.h"
 #include "gfx/gl_tex_retire.h"
 #include "gfx/svg.h"
+#include "gfx/svg_filter.h"
 #include "gfx/sw_raster.h"
 
 #include <algorithm>
@@ -220,6 +221,7 @@ uint64_t hash_cmd(uint64_t h, const DrawCmd& cmd, std::vector<Place>* places) {
             fnv_mix_float(h, f.dx);
             fnv_mix_float(h, f.dy);
             fnv_mix_color(h, f.color);
+            if (f.svg) fnv_mix_u32(h, static_cast<uint32_t>(f.svg->hash)), fnv_mix_u32(h, static_cast<uint32_t>(f.svg->hash >> 32));
         }
     };
     fnv_mix_u32(h, static_cast<uint32_t>(cmd.op) + 0x300u);

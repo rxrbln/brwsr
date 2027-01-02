@@ -2509,7 +2509,8 @@ bool GlGpuAccel::draw_backdrop(Rect r, const Rect& clip, const FilterList& filte
     std::vector<gfx::Effect> chain;
     if (!_impl->ready || r.empty() || opacity <= 0.0f) return false;
     filter_chain(filters, scale, true, chain);
-    if (chain.empty()) return false;
+    const bool svg = has_svg_filter(filters);
+    if (chain.empty() && !svg) return false;
     Impl::AutoScope scope(_impl.get());
     _impl->flush_batch();
 
@@ -2518,6 +2519,7 @@ bool GlGpuAccel::draw_backdrop(Rect r, const Rect& clip, const FilterList& filte
     if (area.empty()) return true;
     float m = 0.0f;
     for (const gfx::Effect& e : chain) m += static_cast<float>(e.reach_x());
+    if (svg) m = std::ceil(filter_outset(filters) * scale);
     const Rect src = rect_intersect(r, {area.x - m, area.y - m, area.w + m * 2.0f, area.h + m * 2.0f});
     const auto in_x = [&](float v) { return std::clamp(static_cast<int>(v), 0, _impl->vp_w); };
     const auto in_y = [&](float v) { return std::clamp(static_cast<int>(v), 0, _impl->vp_h); };
@@ -2535,11 +2537,12 @@ bool GlGpuAccel::draw_backdrop(Rect r, const Rect& clip, const FilterList& filte
     _impl->bind_tex0(_impl->capture_tex);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x0, bottom, w, h);
     gfx::Image image;
-    if (!_impl->run_effects(gfx::Surface::of_texture(_impl->capture_tex, w, h, tw, th), want, chain, image)) {
+    if (svg || !_impl->run_effects(gfx::Surface::of_texture(_impl->capture_tex, w, h, tw, th), want, chain, image)) {
         const auto start = std::chrono::steady_clock::now();
         std::vector<uint8_t> px(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
         glReadPixels(x0, bottom, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-        apply_filters(px.data(), w, h, filters, scale, true);
+        // The rows are from the bottom up
+        apply_filters(px.data(), w, h, filters, Affine{scale, 0, 0, -scale, -static_cast<float>(x0), static_cast<float>(y1)}, true, {r.x / scale, r.y / scale, r.w / scale, r.h / scale});
         _impl->bind_tex0(_impl->capture_tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         add_filter_time(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());

@@ -921,11 +921,11 @@ FillStyleRef parse_mask_fill(const std::vector<SvgRule>& entries, const SvgStyle
     return own.mask;
 }
 
-// The functions and references of `filter`; those of an <svg> with a box are drawn with the box unless it has references too.
+// The functions and references of `filter`; those of an <svg> with a box are drawn with the box.
 void parse_filters(std::string_view value, const SvgStyle& st, const SvgContext& ctx, bool boxed, std::vector<FilterStep>& out) {
+    if (boxed) { out.clear(); return; }
     std::vector<FilterStep> steps;
     std::string functions;
-    bool references = false;
     const auto flush = [&] {
         FilterStep step;
         if (trim_view(functions).empty()) return true;
@@ -949,11 +949,9 @@ void parse_filters(std::string_view value, const SvgStyle& st, const SvgContext&
         value.remove_prefix(part.size());
         if (!ascii_istarts_with(part, "url(")) { functions.append(part).append(" "); continue; }
         if (!flush()) return;
-        references = true;
         steps.push_back({std::string(extract_url_or_ref_id(part)), {}});
     }
     if (!flush()) return;
-    if (boxed && !references) steps.clear();
     out = std::move(steps);
 }
 
@@ -2036,6 +2034,20 @@ void unpremultiply(std::vector<uint8_t>& px) {
     }
 }
 
+// Draws what an <feImage> refers to into `at` of user space
+void draw_filter_image(const Node& image, const Rect& at, const Mat2D& to_px, Color current_color, SvgContext& ctx, uint8_t* rgba, int w, int h) {
+    const std::string_view href = trim_view(svg_href(&image));
+    if (href.empty() || href.front() != '#') { draw_picture(&image, at, to_px, 1.0f, ctx, rgba, w, h); return; }
+    const Node* target = ctx.find_by_id(extract_ref_id(href));
+    if (!target) return;
+    const ActiveRef ref(ctx, target, &image);
+    if (!ref.ok) return;
+    SvgStyle own;
+    own.current_color = current_color;
+    own.vars = ctx.vars;
+    render_svg_rec(target, to_px.mul(Mat2D{1, 0, 0, 1, at.x, at.y}), own, ctx, rgba, w, h, true);
+}
+
 // Draws the element with the first `count` filters of `uses`, the last one on what those before it give.
 void render_filtered(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
                      bool is_ref_root, const std::vector<FilterUse>& uses, size_t count, const Mat2D& m, Color current_color) {
@@ -2064,16 +2076,7 @@ void render_filtered(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgCont
     SvgFilterFrame frame{m, box.x, box.y, box.w, box.h, ctx.vb_w, ctx.vb_h, current_color};
     int layer_w = 0, layer_h = 0;
     frame.picture = [&](const Node& image, const Rect& at, std::vector<uint8_t>& to) {
-        const std::string_view href = trim_view(svg_href(&image));
-        if (href.empty() || href.front() != '#') { draw_picture(&image, at, frame.to_px, 1.0f, ctx, to.data(), layer_w, layer_h); return; }
-        const Node* target = ctx.find_by_id(extract_ref_id(href));
-        if (!target) return;
-        const ActiveRef ref(ctx, target, &image);
-        if (!ref.ok) return;
-        SvgStyle own;
-        own.current_color = current_color;
-        own.vars = ctx.vars;
-        render_svg_rec(target, frame.to_px.mul(Mat2D{1, 0, 0, 1, at.x, at.y}), own, ctx, to.data(), layer_w, layer_h, true);
+        draw_filter_image(image, at, frame.to_px, current_color, ctx, to.data(), layer_w, layer_h);
     };
     // What lies a little outside the picture can still be blurred or moved into it.
     const int gx = w / 4 + 1, gy = h / 4 + 1;
@@ -2887,6 +2890,21 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
     out.rgba.assign(static_cast<size_t>(p.w) * static_cast<size_t>(p.h) * 4u, 0);
     render_svg_rec(svg_node, p.xf, p.style, p.ctx, out.rgba.data(), p.w, p.h);
     return true;
+}
+
+void apply_svg_filter_ref(const SvgFilterRef& ref, const Affine& to_px, const Rect& box, uint8_t* rgba, int w, int h) {
+    if (!ref.filter) return;
+    SvgContext ctx;
+    ctx.svg_root = ref.filter.get();
+    ctx.vb_w = box.w;
+    ctx.vb_h = box.h;
+    ctx.canvas_px = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+    ctx.index_tree(ctx.svg_root, true);
+    SvgFilterFrame frame{to_px.mul(Mat2D{1, 0, 0, 1, box.x, box.y}), 0.0f, 0.0f, box.w, box.h, box.w, box.h, ref.current};
+    frame.picture = [&](const Node& image, const Rect& at, std::vector<uint8_t>& to) {
+        draw_filter_image(image, at, frame.to_px, ref.current, ctx, to.data(), w, h);
+    };
+    apply_svg_filter(*ref.filter, frame, rgba, w, h, true);
 }
 
 std::shared_ptr<Image> draw_svg_mask(const SvgMaskUse& use, FontEngine* fonts, Rect& at) {

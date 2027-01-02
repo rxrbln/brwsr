@@ -6946,6 +6946,10 @@ bool Page::can_keep_layout(const Node* n, const ComputedStyle& old_style, const 
     if (has_marker(new_style) &&
         (!new_style.background.transparent() || text_lines(_styles, n, &new_style).any())) return false;
     if ((new_style.refers_to_svg() || old_style.refers_to_svg()) && (new_style.mask != old_style.mask || *new_style.clip_path != *old_style.clip_path)) return false; // drawn by the layout
+    for (const auto list : {&ComputedStyle::filters, &ComputedStyle::backdrop_filters}) {
+        const auto &a = old_style.*list, &b = new_style.*list;
+        if (a != b && (ComputedStyle::refers(a) || ComputedStyle::refers(b)) && !(a && b && *a == *b)) return false;
+    }
     // Images that are not there have to be loaded first
     for (const FillStyleRef* fill : {&new_style.bg, &new_style.mask})
         if (*fill) for (const FillImage& i : (*fill)->images) if (!i.url.empty() && !_images.count(i.url)) return false;

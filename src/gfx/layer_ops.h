@@ -6,6 +6,7 @@
 
 #include "css/filter_ops.h"
 #include "css/style.h"
+#include "gfx/display_list.h"
 #include "gfx/gpu.h"
 #include "gfx/path_raster.h"
 
@@ -13,6 +14,9 @@
 #include <vector>
 
 namespace brwsr {
+
+// Whether it refers to a <filter>, which runs on the CPU.
+bool has_svg_filter(const FilterList& filters);
 
 // Distance in px by which the filters can move or spread colour.
 float filter_outset(const FilterList& filters);
@@ -24,9 +28,9 @@ int filter_spreads(const FilterList& filters);
 int filter_reduction(const FilterList& filters, float scale);
 
 // Applies the filters in order to a w x h premultiplied buffer; `scale` converts px to pixels.
-// With `repeat_edge` blurs go on beyond the buffer with its edge pixels.
+// With `repeat_edge` blurs go on beyond the buffer with its edge pixels. A <filter> needs the whole `to_px`, and the border box.
 void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale, bool repeat_edge = false);
-void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, const Affine& to_px, bool repeat_edge = false); // from the units of the filters to pixels
+void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, const Affine& to_px, bool repeat_edge = false, const Rect& box = {}); // from the units of the filters to pixels
 
 // Appends the same as effects for the GPU.
 void filter_chain(const FilterList& filters, float scale, bool repeat_edge, std::vector<gfx::Effect>& out);

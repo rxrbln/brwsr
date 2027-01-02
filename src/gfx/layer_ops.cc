@@ -5,6 +5,7 @@
 #include "gfx/layer_ops.h"
 #include "gfx/blur.h"
 #include "gfx/pixel_ops.h"
+#include "gfx/svg_filter.h"
 
 #include <algorithm>
 #include <cmath>
@@ -63,6 +64,7 @@ ColorMatrix color_matrix(const FilterOp& op) {
     case FilterOp::Kind::Blur:
     case FilterOp::Kind::Opacity:
     case FilterOp::Kind::DropShadow:
+    case FilterOp::Kind::Url:
         break;
     }
     return c;
@@ -123,10 +125,13 @@ void drop_shadow(uint8_t* px, int w, int h, const FilterOp& op, const Affine& to
 
 } // namespace
 
+bool has_svg_filter(const FilterList& filters) { return std::any_of(filters.begin(), filters.end(), [](const FilterOp& f) { return f.kind == FilterOp::Kind::Url; }); }
+
 float filter_outset(const FilterList& filters) {
     float out = 0.0f;
     for (const FilterOp& f : filters) {
-        if (f.kind == FilterOp::Kind::Blur) out += static_cast<float>(gfx::blur_reach(f.amount));
+        if (f.svg) out += f.svg->reach;
+        else if (f.kind == FilterOp::Kind::Blur) out += static_cast<float>(gfx::blur_reach(f.amount));
         else if (f.kind == FilterOp::Kind::DropShadow)
             out += static_cast<float>(gfx::blur_reach(f.amount)) + std::min(std::ceil(std::max(std::fabs(f.dx), std::fabs(f.dy))), 1e8f);
     }
@@ -134,12 +139,13 @@ float filter_outset(const FilterList& filters) {
 }
 
 int filter_spreads(const FilterList& filters) {
-    return static_cast<int>(std::count_if(filters.begin(), filters.end(), [](const FilterOp& f) {
-        return f.kind == FilterOp::Kind::Blur || f.kind == FilterOp::Kind::DropShadow;
-    }));
+    int n = 0;
+    for (const FilterOp& f : filters) n += f.kind == FilterOp::Kind::Blur || f.kind == FilterOp::Kind::DropShadow ? 1 : f.svg ? 2 : 0;
+    return n;
 }
 
 int filter_reduction(const FilterList& filters, float scale) {
+    if (has_svg_filter(filters)) return 1;
     constexpr float kKeepSigma = 4.0f; // with this much blur left, scaling up again adds no visible error
     constexpr float kMaxCell = 64.0f; // the surface is padded by a few cells
     float sigma = 0.0f;
@@ -156,7 +162,9 @@ float total_blur(const FilterList& filters) {
 void filter_chain(const FilterList& filters, float scale, bool repeat_edge, std::vector<gfx::Effect>& out) {
     for (const FilterOp& f : filters) {
         const gfx::Blur blur{f.amount * scale, f.amount * scale, repeat_edge ? gfx::Edge::Repeat : gfx::Edge::Zero};
-        if (f.kind == FilterOp::Kind::Blur) {
+        if (f.kind == FilterOp::Kind::Url) {
+            continue; // not for the GPU
+        } else if (f.kind == FilterOp::Kind::Blur) {
             if (blur.sigma_x > gfx::kNoBlur) out.push_back(gfx::Effect::of(blur));
         } else if (f.kind != FilterOp::Kind::DropShadow) {
             out.push_back(gfx::Effect::of(matrix_of(f)));
@@ -180,7 +188,7 @@ void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float s
     apply_filters(px, w, h, filters, Affine{scale, 0, 0, scale}, repeat_edge);
 }
 
-void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, const Affine& to_px, bool repeat_edge) {
+void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, const Affine& to_px, bool repeat_edge, const Rect& box) {
     const gfx::Surface all = gfx::Surface::memory(px, w, h, gfx::Format::Rgba8);
     for (const FilterOp& f : filters) {
         switch (f.kind) {
@@ -189,6 +197,9 @@ void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, const A
             break;
         case FilterOp::Kind::DropShadow:
             drop_shadow(px, w, h, f, to_px);
+            break;
+        case FilterOp::Kind::Url:
+            if (f.svg) apply_svg_filter_ref(*f.svg, to_px, box, px, w, h);
             break;
         default:
             gfx::apply(all, matrix_of(f));

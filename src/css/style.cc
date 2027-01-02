@@ -453,6 +453,12 @@ bool parse_scroll_edges(PropId pid, std::string_view val, Edges& out, float font
     return true;
 }
 
+// What is between the brackets of url()
+std::string url_argument(std::string_view in) {
+    if (in.size() > 1 && (in.front() == '"' || in.front() == '\'')) in = in.substr(1, in.size() - 2);
+    return unescape_css_string(in);
+}
+
 // Parses `none` or a list of filter functions. Returns false for invalid or unsupported values.
 bool parse_filter_list(std::string_view val, FilterList& out, Color current_color,
                        float font_px, float root_px, float vw, float vh) {
@@ -469,16 +475,24 @@ bool parse_filter_list(std::string_view val, FilterList& out, Color current_colo
         const size_t open = val.find('(');
         if (open == std::string_view::npos) return false;
         size_t close = open + 1;
+        char quote = 0;
         for (int depth = 1; close < val.size(); ++close) {
-            if (val[close] == '(') ++depth;
-            else if (val[close] == ')' && --depth == 0) break;
+            const char c = val[close];
+            if (c == '\\') ++close;
+            else if (quote) quote = c == quote ? '\0' : quote;
+            else if (c == '"' || c == '\'') quote = c;
+            else if (c == '(') ++depth;
+            else if (c == ')' && --depth == 0) break;
         }
         if (close >= val.size()) return false;
         const std::string_view name = trim_view(val.substr(0, open));
         const std::string_view arg = trim_view(val.substr(open + 1, close - open - 1));
         val.remove_prefix(close + 1);
         FilterOp op;
-        if (ascii_ieq(name, "blur")) {
+        if (ascii_ieq(name, "url")) {
+            op.kind = FilterOp::Kind::Url;
+            op.url = url_argument(arg);
+        } else if (ascii_ieq(name, "blur")) {
             op.kind = FilterOp::Kind::Blur;
             op.amount = arg.empty() ? 0.0f : parse_px_val(arg, font_px, root_px, vw, vh, -1.0f);
             if (!(op.amount >= 0.0f)) return false;
@@ -3626,8 +3640,7 @@ private:
     bool shape(std::string_view name, std::string_view in, ClipPath& out) const {
         using Kind = ClipPath::Kind;
         if (name == "url") {
-            if (in.size() > 1 && (in.front() == '"' || in.front() == '\'')) in = in.substr(1, in.size() - 2);
-            out.path = unescape_css_string(in);
+            out.path = url_argument(in);
             out.kind = Kind::Url;
             return true;
         }

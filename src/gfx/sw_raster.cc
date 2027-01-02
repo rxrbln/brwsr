@@ -297,6 +297,7 @@ struct Surface {
     IClip  target{0, 0, 0, 0};
     double inv[9] = {1, 0, 0, 1, 0, 0, 0, 0, 1}; // parent pixel -> own pixel, as in Planar
     std::shared_ptr<const LayerParams> layer; // effects for the finished surface
+    Rect   box; // the border box in command coordinates, for a <filter>
     int    reduce = 1; // factor by which the surface is larger than the output needs
 
     uint8_t* px_row(int y) { return fb + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u; }
@@ -343,7 +344,7 @@ void draw_backdrop(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii) {
     const IClip area = sf.clip().intersect(pixel_bounds(r));
     if (area.empty()) return;
     // CSS samples only inside the element, repeating its edge pixels.
-    const int m = gfx::blur_reach(sigma);
+    const int m = cmd.layer && has_svg_filter(cmd.layer->filters) ? static_cast<int>(std::ceil(filter_outset(cmd.layer->filters) * sf.scale)) : gfx::blur_reach(sigma);
     const IClip box = pixel_bounds(r).intersect({0, 0, sf.w, sf.h});
     const IClip src = box.intersect({area.x0 - m, area.y0 - m, area.x1 + m, area.y1 + m});
     const int bw = src.x1 - src.x0, bh = src.y1 - src.y0;
@@ -351,7 +352,8 @@ void draw_backdrop(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii) {
     for (int y = 0; y < bh; ++y)
         std::memcpy(buf.data() + static_cast<size_t>(y) * bw * 4u,
                     sf.px_row(src.y0 + y) + static_cast<size_t>(src.x0) * 4u, static_cast<size_t>(bw) * 4u);
-    if (cmd.layer) apply_filters(buf.data(), bw, bh, cmd.layer->filters, sf.scale, true);
+    if (cmd.layer) apply_filters(buf.data(), bw, bh, cmd.layer->filters, Affine{sf.scale, 0, 0, sf.scale, -static_cast<float>(src.x0), -static_cast<float>(src.y0)}, true,
+                                 {r.x / sf.scale, r.y / sf.scale, r.w / sf.scale, r.h / sf.scale});
     else gfx::blur(gfx::Surface::memory(buf.data(), bw, bh, gfx::Format::Rgba8), {sigma, sigma, gfx::Edge::Repeat});
 
     const CornerRadii cr = radii.fitted(r.w, r.h);
@@ -1133,6 +1135,7 @@ private:
         off.shift_y = static_cast<float>(sf.shift_y * k - oy);
         off.target = target;
         off.layer = cmd.layer;
+        off.box = cmd.rect;
         const double inv[6] = {k, 0, 0, k, -ox, -oy};
         std::copy(inv, inv + 6, off.inv);
         push_surface(std::move(off));
@@ -1205,7 +1208,7 @@ private:
         uint32_t opacity = 255u;
         BlendMode blend = BlendMode::Normal;
         if (off.layer) {
-            apply_filters(off.own.data(), off.w, off.h, off.layer->filters, off.scale);
+            apply_filters(off.own.data(), off.w, off.h, off.layer->filters, Affine{off.scale, 0, 0, off.scale, off.shift_x, off.shift_y}, false, off.box);
             if (off.layer.get() != _plain) {
                 opacity = clamp_u8(off.layer->opacity * 255.0f);
                 blend = off.layer->blend;

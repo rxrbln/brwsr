@@ -250,6 +250,7 @@ std::string border_image(const BorderImage& b, std::string_view name, float font
 }
 
 std::string filter(const FilterOp& op, Color current) {
+    if (op.kind == FilterOp::Kind::Url) return "url(" + css_string_text(op.url) + ")";
     static constexpr const char* kNames[] = {"blur", "brightness", "contrast", "grayscale", "hue-rotate", "invert", "opacity", "saturate", "sepia", "drop-shadow"};
     const std::string name = std::string(kNames[static_cast<size_t>(op.kind)]) + "(";
     switch (op.kind) {

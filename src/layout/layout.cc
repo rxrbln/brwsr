@@ -20,6 +20,7 @@
 #include "gfx/path_raster.h"
 #include "gfx/svg.h"
 #include "gfx/svg_file.h"
+#include "gfx/svg_filter.h"
 
 #include <algorithm>
 #include <array>
@@ -10255,6 +10256,19 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         auto& bidx = *root_box->box_index;
         bidx.reserve(styles.size());
         const auto flex_order = [](const LayoutBox& b) { return b.style->position == Position::Absolute || b.style->position == Position::Fixed ? 0 : b.style->order; };
+        std::unordered_map<const Node*, std::shared_ptr<const Node>> filter_copies;
+        const auto filter_of = [&](const Node* n, const LayoutBox& b) {
+            auto& copy = filter_copies[n];
+            if (!copy) copy = clone_svg_subtree_detached(n);
+            const auto of = styles.find(n);
+            auto ref = std::make_shared<SvgFilterRef>();
+            ref->filter = copy;
+            ref->current = of != styles.end() ? of->second.color : b.style->color;
+            const Rect& r = b.border_box;
+            ref->reach = svg_filter_reach(*n, {{}, 0.0f, 0.0f, r.w, r.h, r.w, r.h});
+            ref->hash = hash_svg(n, nullptr, fonts) * 31u + ref->current.to_rgba32();
+            return std::shared_ptr<const SvgFilterRef>(std::move(ref));
+        };
         std::function<void(LayoutBox&)> finalize_box = [&](LayoutBox& b) {
             if (b.node && (b.generated == LayoutBox::Before || b.generated == LayoutBox::After)) {
                 const LayoutBox*& of = bidx.generated[b.node][b.generated == LayoutBox::After];
@@ -10314,6 +10328,19 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                     const Node* const n = b.node->owner_doc->get_element_by_id(id);
                     return n && n->tag == tag ? n : nullptr;
                 };
+                b.svg_filters.clear();
+                float spread = b.style->filters ? filter_outset(*b.style->filters) : 0.0f;
+                for (const auto* list : {&b.style->filters, &b.style->backdrop_filters}) {
+                    if (*list) for (const FilterOp& f : **list) {
+                        if (f.kind != FilterOp::Kind::Url) continue;
+                        const std::string_view id = f.url;
+                        const Node* n = id.starts_with("#") ? masks_as(id.substr(1), "filter") : nullptr;
+                        // As in Blink, one without primitives leaves boxes alone
+                        if (n && std::none_of(n->children.begin(), n->children.end(), [](const auto& c) { return c->is_element() && c->tag.starts_with("fe"); })) n = nullptr;
+                        b.svg_filters.push_back(n ? filter_of(n, b) : nullptr);
+                        if (n && list == &b.style->filters) spread += b.svg_filters.back()->reach;
+                    }
+                }
                 const size_t masks = b.style->mask.refers() ? b.mask_images.size() : 0;
                 b.mask_areas.assign(masks, {});
                 for (size_t i = 0; i < masks; ++i) {
@@ -10330,8 +10357,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                     auto drawn = std::make_unique<LayoutBox::ClipMask>();
                     SvgMaskUse use = use_of(clip);
                     if (b.style->filters) { // they come before the clip
-                        const float o = filter_outset(*b.style->filters);
-                        use.limit = {use.limit.x - o, use.limit.y - o, use.limit.w + 2.0f * o, use.limit.h + 2.0f * o};
+                        use.limit = {use.limit.x - spread, use.limit.y - spread, use.limit.w + 2.0f * spread, use.limit.h + 2.0f * spread};
                     }
                     drawn->image = draw_svg_mask_cached(use, fonts, drawn->at);
                     if (!drawn->image || drawn->image->width > 0) b.clip_mask = std::move(drawn);

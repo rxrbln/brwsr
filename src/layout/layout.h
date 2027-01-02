@@ -168,6 +168,7 @@ struct LayoutBox {
         Rect at;
         bool operator==(const ClipMask&) const = default;
     };
+    std::vector<std::shared_ptr<const SvgFilterRef>> svg_filters; // of each url() in filter and backdrop-filter, null for none
     std::unique_ptr<ClipMask> clip_mask; // null if clip-path has no reference or that to none
     struct FieldMarks {
         Rect caret; // without a width if it is not shown

@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace brwsr {
@@ -28,8 +29,21 @@ struct SvgFilterFrame {
 // The pixels that the filter can draw to, not limited to any picture.
 PixelRect svg_filter_area(const Node& filter, const SvgFilterFrame& frame);
 
-// Applies `filter` to a w x h layer of straight RGBA8. Returns false and leaves the layer alone if
+// How far, in user units, a pixel can be from those that it is made of, or from the bounding box
+float svg_filter_reach(const Node& filter, const SvgFilterFrame& frame);
+
+// Applies `filter` to a w x h layer of RGBA8, straight or premultiplied. Returns false and leaves the layer alone if
 // the filter needs too much memory.
-bool apply_svg_filter(const Node& filter, const SvgFilterFrame& frame, uint8_t* rgba, int w, int h);
+bool apply_svg_filter(const Node& filter, const SvgFilterFrame& frame, uint8_t* rgba, int w, int h, bool premultiplied = false);
+
+// A <filter> that a box refers to, with all that drawing it on any thread needs
+struct SvgFilterRef {
+    std::shared_ptr<const Node> filter; // a copy with what it refers to
+    Color    current = Color::black();
+    float    reach = 0.0f;
+    uint64_t hash = 0; // of the content
+};
+// On premultiplied pixels; `box` is the border box, which `to_px` maps to them
+void apply_svg_filter_ref(const SvgFilterRef& ref, const Affine& to_px, const Rect& box, uint8_t* rgba, int w, int h);
 
 } // namespace brwsr

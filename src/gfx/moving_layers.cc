@@ -5,6 +5,7 @@
 #include "gfx/moving_layers.h"
 
 #include "gfx/display_index.h"
+#include "gfx/svg_filter.h"
 
 namespace brwsr {
 
@@ -235,6 +236,8 @@ private:
         const auto grow = [&](const DrawCmd& c) {
             if (c.op != DrawOp::PushLayer) return;
             for (const FilterOp& f : c.layer->filters)
+                if (f.svg) more += f.svg->reach;
+                else
                 if (f.kind == FilterOp::Kind::Blur || f.kind == FilterOp::Kind::DropShadow) more += 3.0f * f.amount + std::max(std::fabs(f.dx), std::fabs(f.dy));
         };
         size_t depth = 0; // of the scopes around the group and in it

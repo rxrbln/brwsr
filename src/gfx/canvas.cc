@@ -261,7 +261,7 @@ bool Canvas2D::set_font_stretch(std::string_view word) {
 
 bool Canvas2D::set_filter(std::string_view css) {
     FilterList list;
-    if (!css.empty() && !parse_css_filter(css, _state.font_size, _vw, _vh, list)) return false;
+    if (!css.empty() && (!parse_css_filter(css, _state.font_size, _vw, _vh, list) || has_svg_filter(list))) return false;
     _state.filter_css = css;
     _state.filter = list.empty() ? nullptr : std::make_shared<const FilterList>(std::move(list));
     return true;

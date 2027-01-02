@@ -1451,7 +1451,7 @@ struct GlRenderer::Impl {
                 if (!view.m.affine() && !shown.empty()) scale = std::min(scale, std::sqrt(4.0f * static_cast<float>(vw) * static_cast<float>(vh) / (shown.w * shown.h)));
                 if (!(scale > 1e-4f)) break;
                 visible.y -= shift_y;
-                bool on_gpu = use_gpu && !cmd.layer->filters.empty() && gpu_accel.has_effects(), failed = false;
+                bool on_gpu = use_gpu && !cmd.layer->filters.empty() && !has_svg_filter(cmd.layer->filters) && gpu_accel.has_effects(), failed = false;
                 const LayerTex* lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, on_gpu, own, failed);
                 if (failed) {
                     on_gpu = false;
