@@ -5143,22 +5143,17 @@ void Page::collect_images(const ResourceScope& scope) {
         // Mark keys attempted immediately so failed/in-flight URLs never stall future hover/style passes
         for (const auto& kv : img_reqs) attempted.insert(kv.first);
 
-        // In interactive mode, ALWAYS fetch remote images asynchronously via zero-copy shared
-        // responses on background HTTP workers so FCP and layouts never block on image I/O.
-        // Those of frames also without a window, or each frame would wait for the one before it.
+        // ALWAYS fetch remote images asynchronously via zero-copy shared responses on background
+        // HTTP workers so FCP, scripts and layouts never block on image I/O.
         std::vector<std::pair<std::string, HttpRequest>> sync_reqs;
-        if (!_headless || scope.frame) {
-            for (auto& kv : img_reqs) {
-                if (kv.second.url.scheme == "http" || kv.second.url.scheme == "https") {
-                    std::string resolved = kv.second.url.str();
-                    uint64_t fid = _http.fetch_async_shared(kv.second, 6);
-                    _pending_async_images[fid] = PendingImageFetch{kv.first, std::move(resolved), scope.frame, 0, !lazy_keys.count(kv.first), mono_ms()};
-                } else {
-                    sync_reqs.push_back(std::move(kv));
-                }
+        for (auto& kv : img_reqs) {
+            if (kv.second.url.scheme == "http" || kv.second.url.scheme == "https") {
+                std::string resolved = kv.second.url.str();
+                uint64_t fid = _http.fetch_async_shared(kv.second, 6);
+                _pending_async_images[fid] = PendingImageFetch{kv.first, std::move(resolved), scope.frame, 0, !lazy_keys.count(kv.first), mono_ms()};
+            } else {
+                sync_reqs.push_back(std::move(kv));
             }
-        } else {
-            sync_reqs = std::move(img_reqs);
         }
 
         if (!sync_reqs.empty()) {
@@ -5348,13 +5343,13 @@ bool Page::run_arrived_script(const PendingScript& script) {
     return true;
 }
 
-// There is no loop of events behind a step of a headless browser, so that waits for scripts and for the images of frames
+// There is no loop of events behind a step of a headless browser, so that waits for scripts and for images
 void Page::await_fetches(int64_t budget_ms, bool scripts) {
     if (!_headless) return;
     const auto waits = [&] {
         const int64_t first = mono_ms() - kArrivalPatienceMs;
         return (scripts && !_pending_scripts.empty()) ||
-               std::any_of(_pending_async_images.begin(), _pending_async_images.end(), [&](const auto& kv) { return kv.second.frame && kv.second.since > first; });
+               std::any_of(_pending_async_images.begin(), _pending_async_images.end(), [&](const auto& kv) { return kv.second.since > first; });
     };
     for (const int64_t end = mono_ms() + budget_ms; waits() && mono_ms() < end && !(_is_cancelled && _is_cancelled()) && !has_pending_navigation();)
         if (!drain_async_fetches()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -7343,6 +7338,10 @@ void Page::update_page(bool load_page_iframes) {
         if (_doc->resources_dirty || !_fonts_synced) {
             declare_web_fonts();
             collect_visible_images();
+            if (_headless && !_load_event_pending && !_pending_async_images.empty()) {
+                await_fetches(kArrivalPatienceMs, false);
+                if (!_doc) return;
+            }
             _fonts_synced = true;
             _doc->resources_dirty = false;
         }
