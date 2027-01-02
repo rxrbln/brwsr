@@ -10080,6 +10080,7 @@ void run_segment_tests();
 void run_removed_tests();
 void run_net_tests();
 void run_frame_tests();
+void run_window_tests();
 void run_editing_forms_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
@@ -11412,6 +11413,7 @@ int main(int argc, char** argv) {
     part(test_web_audio_dsp_and_mse_streaming);
     part(test_stacking_hit_test_and_flex_modal_regressions);
     part(test_crash_oob_uaf_safety_regressions);
+    part(run_window_tests);
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
