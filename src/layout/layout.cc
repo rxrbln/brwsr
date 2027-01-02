@@ -7971,8 +7971,8 @@ struct LayoutCtx {
 
             // CSS 2.1 10.3.7 and 10.6.4: automatic margins take the space that is left between both insets
             const bool rtl = (block ? block->style : pbox.style)->direction == Direction::Rtl;
-            const auto place = [](const Length& before, const Length& after, AlignItems self, float space, bool centers) {
-                if (before.is_auto() && after.is_auto()) return centers || space > 0.0f ? space * 0.5f : 0.0f;
+            const auto place = [](const Length& before, const Length& after, AlignItems self, float space, bool centers, bool from_end) {
+                if (before.is_auto() && after.is_auto()) return centers || space > 0.0f ? space * 0.5f : from_end ? space : 0.0f;
                 if (before.is_auto()) return space;
                 const AlignItems al = after.is_auto() ? AlignItems::Auto : used_align(plain_align(self), 0.0f);
                 return al == AlignItems::Center ? space * 0.5f : al == AlignItems::FlexEnd ? space : 0.0f;
@@ -7980,13 +7980,13 @@ struct LayoutCtx {
             const float w = ob->border_box.w, h = ob->border_box.h;
             if (!ost.left.is_auto()) {
                 nx = ref_x + in_l + ob->mar_l;
-                if (in_x) nx += place(ost.margin.left, ost.margin.right, justify_at(plain_align(ost.justify_self), 0.0f, rtl), ref_w - in_l - in_r - w - ob->mar_l - ob->mar_r, false);
+                if (in_x) nx += place(ost.margin.left, ost.margin.right, justify_at(plain_align(ost.justify_self), 0.0f, rtl), ref_w - in_l - in_r - w - ob->mar_l - ob->mar_r, false, rtl);
             } else if (!ost.right.is_auto()) {
                 nx = ref_x + ref_w - in_r - w - ob->mar_r;
             }
             if (!ost.top.is_auto()) {
                 ny = ref_y + in_t + ob->mar_t;
-                if (in_y) ny += place(ost.margin.top, ost.margin.bottom, ost.align_self, ref_h - in_t - in_b - h - ob->mar_t - ob->mar_b, true);
+                if (in_y) ny += place(ost.margin.top, ost.margin.bottom, ost.align_self, ref_h - in_t - in_b - h - ob->mar_t - ob->mar_b, true, false);
             } else if (!ost.bottom.is_auto()) {
                 ny = ref_y + ref_h - in_b - h - ob->mar_b;
             }
@@ -8213,9 +8213,9 @@ struct LayoutCtx {
         float bx = x + box->mar_l;
         if (!has_forced_w && !shrink_to_fit && st.margin.left.is_auto() && st.margin.right.is_auto() && border_w < containing_w) {
             bx = x + (containing_w - border_w) * 0.5f;
-        } else if (!has_forced_w && !shrink_to_fit && st.margin.left.is_auto() && border_w < containing_w) {
+        } else if (!has_forced_w && !shrink_to_fit && st.margin.left.is_auto() && border_w + box->mar_r < containing_w) {
             bx = x + (containing_w - border_w - box->mar_r);
-        } else if (const Node* p = node->parent; p && p->is_element() && !has_forced_w && !shrink_to_fit && !st.margin.right.is_auto()) {
+        } else if (const Node* p = node->parent; p && p->is_element() && !has_forced_w && !shrink_to_fit && (!st.margin.right.is_auto() || border_w + box->mar_l > containing_w)) {
             bx += align_shift(style_of(p), containing_w - border_w - box->mar_l - box->mar_r);
         }
         float by = y + box->mar_t;
