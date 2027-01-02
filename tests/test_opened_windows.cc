@@ -6,6 +6,7 @@
 #include "file_server.h"
 #include "html/dom.h"
 #include "js/js_engine.h"
+#include "test_dir.h"
 
 #include <chrono>
 #include <cstdio>
@@ -200,6 +201,19 @@ void test_links() {
     CHECK(p.b.tab_count() == 5 && p.says(0, "document.title", "Main"));
 }
 
+// <a download> of an object URL, as pages save what they made
+void test_blob_download() {
+    const TestDir dir("blob_download");
+    Windows p;
+    p.b.set_download_dir(dir.path);
+    p.b.load_html("<a id=a download='list.csv'>a</a><a id=b download>b</a>", Url::parse("http://x.test/"));
+    p.acts("a.href = URL.createObjectURL(new Blob(['x,y\\n1,2\\n'], { type: 'text/csv' })); a.click(); URL.revokeObjectURL(a.href)");
+    const auto& all = p.b.downloads();
+    CHECK(all.size() == 1 && all[0].completed && all[0].filename == "list.csv" && all[0].bytes == 8);
+    p.acts("b.href = a.href; b.click()");
+    CHECK(all.size() == 1);
+}
+
 } // namespace
 
 void run_opened_window_tests() {
@@ -210,4 +224,5 @@ void run_opened_window_tests() {
     test_blank();
     test_frames();
     test_links();
+    test_blob_download();
 }

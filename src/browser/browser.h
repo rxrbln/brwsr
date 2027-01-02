@@ -748,8 +748,10 @@ private:
     void update_autocomplete();
     void log_console(std::string msg);
     void sync_js_console();
-    bool save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name,
-                               const std::vector<uint8_t>& data);
+    bool save_downloaded_bytes(std::string_view url, std::string_view suggested_name, std::string_view data);
+    bool save_downloaded_bytes(std::string_view url, std::string_view suggested_name, const std::vector<uint8_t>& data) {
+        return save_downloaded_bytes(url, suggested_name, std::string_view(reinterpret_cast<const char*>(data.data()), data.size()));
+    }
     // browser/animations.cc
     struct RunningAnimation {
         std::string name;

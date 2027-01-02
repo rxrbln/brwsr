@@ -12026,7 +12026,6 @@ void Page::follow_link(NodeRef link, bool by_script, ClickActivation::Tab tab) {
     nav.source = link;
     nav.by_user = !by_script;
     if (!nav.url.valid) return;
-    if (nav.url.scheme == "blob" && link->has_attr("download")) return log_console("blob: addresses cannot be downloaded yet: " + nav.url.str());
     const Node* frame = containing_frame(link->owner_doc);
     if (link->has_attr("download")) {
         // A frame needs the user for it
@@ -12039,7 +12038,10 @@ void Page::follow_link(NodeRef link, bool by_script, ClickActivation::Tab tab) {
         const RequestPolicy policy = navigation_policy(client, element_referrer_policy(*link, client_referrer_policy(client_id)));
         JsEngine::NavigationAsk ask;
         ask.url = url, ask.source = link, ask.user = !by_script, ask.download = &name;
-        if (frame || _js.ask_navigation(ask)) start_download(nav.url, name, policy);
+        if (!frame && !_js.ask_navigation(ask)) return;
+        if (nav.url.scheme != "blob") start_download(nav.url, name, policy);
+        else if (const auto file = _js.read_blob(client_id, nav.url.str(false))) save_downloaded_bytes(url, name.empty() ? path_file_name(nav.url.path) : name, file->bytes);
+        else log_console("[download] There is nothing at this address any more: " + url);
         return;
     }
     start_navigation(std::move(nav), *link, navigation_target(*link), tab);
@@ -13894,8 +13896,7 @@ void Browser::show_banner(std::string msg, float seconds) {
     _shared._dirty_present = true;
 }
 
-bool Page::save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name,
-                                    const std::vector<uint8_t>& data) {
+bool Page::save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name, std::string_view data) {
     std::string fname = safe_file_name(suggested_name);
     DownloadRecord rec;
     rec.url = std::string(url_str);
