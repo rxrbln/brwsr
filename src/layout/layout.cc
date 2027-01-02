@@ -5684,9 +5684,9 @@ struct LayoutCtx {
     // What an item asks of the tracks it is in: its least, min-content and max-content size with margins (CSS Grid 6.6, 12.5)
     struct TrackNeed { size_t at, span; float least, min, max; };
 
-    // CSS Grid 12.3 to 12.8; avail < 0: the size depends on the content, but is not below floor; tight: for a min-content size
+    // CSS Grid 12.3 to 12.8; avail < 0: the size depends on the content, but is not below floor, and fr not above ceiling; tight: for a min-content size
     std::vector<float> size_tracks(const std::vector<GridTrack>& defs, float gap, float avail, float floor, float font, bool stretch, bool tight,
-                                   std::vector<TrackNeed>& needs) const {
+                                   std::vector<TrackNeed>& needs, float ceiling = std::numeric_limits<float>::infinity()) const {
         constexpr float kInf = std::numeric_limits<float>::infinity();
         enum class Kind : uint8_t { Fixed, Auto, Min, Max };
         struct Track {
@@ -5835,7 +5835,7 @@ struct LayoutCtx {
                 for (const TrackNeed& need : needs) if (crosses_fr(need)) size = std::max(size, fr_size(need.at, need.at + need.span, need.max - gaps_in(need.span)));
                 float sum = gaps_in(n);
                 for (const Track& k : t) sum += std::max(k.base, k.fr * size);
-                if (sum < floor) size = fr_size(0, n, floor - gaps_in(n));
+                if (sum < floor || sum > ceiling) size = fr_size(0, n, std::max(floor, std::min(sum, ceiling)) - gaps_in(n));
             }
             for (Track& k : t) if (k.fr >= 0.0f) k.base = std::max(k.base, k.fr * size);
         }
@@ -5936,7 +5936,7 @@ struct LayoutCtx {
         return sum;
     }
 
-    void layout_grid(LayoutBox& box, float content_x, float content_y, float content_w, float content_h, float min_content_h,
+    void layout_grid(LayoutBox& box, float content_x, float content_y, float content_w, float content_h, float min_content_h, float max_content_h,
                      std::vector<DeferredOof>& out_of_flow, const SubgridTracks* subgrid = nullptr) {
         const bool later = std::exchange(stretched_later, nullptr) == box.node;
         std::vector<const Node*> children;
@@ -6154,7 +6154,7 @@ struct LayoutCtx {
             }
         }
 
-        if (!sg_rows) row_h = size_tracks(rows, eff_row_gap, content_h, min_content_h, st.font_size, st.align_content == JustifyContent::Stretch, false, needs);
+        if (!sg_rows) row_h = size_tracks(rows, eff_row_gap, content_h, min_content_h, st.font_size, st.align_content == JustifyContent::Stretch, false, needs, max_content_h);
 
         const auto rows_sum = [&] {
             float sum = nrows > 1 ? eff_row_gap * static_cast<float>(nrows - 1) : 0.0f;
@@ -6167,7 +6167,7 @@ struct LayoutCtx {
         if (!sg_rows && content_h < 0.0f && gap_of(st.row_gap, 100.0f, st) != eff_row_gap) {
             content_h = std::max(min_content_h, total_rows_h);
             eff_row_gap = gap_of(st.row_gap, content_h, st);
-            row_h = size_tracks(rows, eff_row_gap, content_h, min_content_h, st.font_size, st.align_content == JustifyContent::Stretch, false, needs);
+            row_h = size_tracks(rows, eff_row_gap, content_h, min_content_h, st.font_size, st.align_content == JustifyContent::Stretch, false, needs, max_content_h);
             total_rows_h = rows_sum();
         }
         float row_start_y = content_y;
@@ -8564,10 +8564,10 @@ struct LayoutCtx {
             layout_flex(*box, content_x, content_y, content_w, child_ch, deferred_out_of_flow, containing_h);
         } else if (st.display == Display::Grid || st.display == Display::InlineGrid) {
             const bool known_h = ratio_h || forced_border_h >= 0.0f || has_definite_h(st.height, containing_h);
-            float min_h = 0.0f;
-            if (has_definite_h(st.min_height, containing_h))
-                min_h = std::max(0.0f, height_of(*box, st.min_height, std::max(0.0f, containing_h)) - (st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f));
-            layout_grid(*box, content_x, content_y, content_w, known_h ? child_ch : -1.0f, min_h, deferred_out_of_flow, subgrid);
+            const auto limit = [&](const Length& l, float none) {
+                return !has_definite_h(l, containing_h) ? none : std::max(0.0f, height_of(*box, l, std::max(0.0f, containing_h)) - (st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f));
+            };
+            layout_grid(*box, content_x, content_y, content_w, known_h ? child_ch : -1.0f, limit(st.min_height, 0.0f), limit(st.max_height, std::numeric_limits<float>::infinity()), deferred_out_of_flow, subgrid);
         } else if (st.display == Display::Table) {
             layout_table_of(*box, node, content_x, content_y, content_w, child_ch, containing_h);
         } else if (const int columns = st.display == Display::Block || st.display == Display::InlineBlock || st.display == Display::ListItem || st.display == Display::TableCell

@@ -7406,6 +7406,22 @@ void test_flex_by_content() {
 24: 0,0,200,12 0,0,200,12)_");
 }
 
+// CSS Grid 12.7.1: fr in a grid with max-height: what Chromium 140 makes of these
+void test_grid_ceiling() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:40px;position:relative;display:flow-root}</style>
+<section><div style="display:grid;grid-template-rows:1fr 1fr;max-height:10px"><div style="height:30px"></div><div></div></div></section>
+<section><div style="display:grid;grid-template-rows:1fr 2fr;max-height:60px"><div style="height:30px"></div><div></div></div></section>
+<section><div style="display:grid;grid-template-rows:1fr 1fr;max-height:80px"><div style="height:30px"></div><div>a</div></div></section>
+<section><div style="display:grid;grid-template-rows:20px 1fr;max-height:30px;gap:5px"><div></div><div style="min-height:0;overflow:hidden">a<br>b<br>c</div></div></section>
+<section><div style="display:grid;grid-template-rows:20px 1fr;max-height:40%"><div></div><div style="overflow:hidden">a<br>b<br>c</div></div></section>
+<section><div style="display:grid;grid-template-rows:20px 1fr;max-height:30px;padding:2px;box-sizing:border-box"><div></div><div style="overflow:hidden">a<br>b<br>c</div></div></section>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,10 0,0,200,10 0,0,200,30 0,30,200,0
+1: 0,0,200,60 0,0,200,60 0,0,200,30 0,30,200,30
+2: 0,0,200,60 0,0,200,60 0,0,200,30 0,30,200,30
+3: 0,0,200,30 0,0,200,30 0,0,200,20 0,25,200,5
+4: 0,0,200,56 0,0,200,56 0,0,200,20 0,20,200,36
+5: 0,0,200,30 0,0,200,30 2,2,196,20 2,22,196,6)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13641,6 +13657,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_grid_ceiling();
     test_flex_by_content();
     test_moved_baselines();
     test_absolute_in_lines();
