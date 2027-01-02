@@ -3896,7 +3896,7 @@ void test_frame_keeps_origin() {
             return html("own<script>const n = document.body.appendChild(document.createElement('iframe'));"
                         "const at = f => { try { return !!f(); } catch (_) { return false; } };"
                         "console.log('sees page ' + [at(() => parent.document.body), at(() => top.document.body), at(() => document.cookie),"
-                        "at(() => Array.pageFrame.contentDocument.body)]);</script>");
+                        "at(() => parent.Array.pageFrame.contentDocument.body)]);</script>");
         return html("<iframe id=a src='" + other_url + "/frame'></iframe><iframe id=b src='/own' sandbox='allow-scripts'></iframe>"
                     "<iframe id=c src='/own'></iframe><script>"
                     "const [a, b, c] = ['a', 'b', 'c'].map(i => document.getElementById(i)), loaded = f => new Promise(r => f.onload = r);"

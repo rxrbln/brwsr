@@ -356,6 +356,9 @@ bool is_bad_port(uint16_t port, std::string_view scheme = {});
 // True for loopback hosts exempt from Mixed Content (127.0.0.0/8, ::1, localhost, *.localhost).
 bool is_loopback_host(std::string_view host);
 
+// Secure Contexts 3.2 "Is url potentially trustworthy?"
+bool is_trustworthy_url(const Url& u);
+
 // True if loading `target_url` from `initiator_url` for `destination` is blocked as active mixed content.
 bool is_mixed_content_blocked(const Url& initiator_url,
                               const Url& target_url,

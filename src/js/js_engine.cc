@@ -59,6 +59,7 @@
 #include "js/web_storage.h"
 #include "net/http.h"
 #include "net/public_suffix.h"
+#include "net/security.h"
 #include "url/url.h"
 
 // Embed rivr's ES6+ SSA JIT directly without duplicating its 45KLOC source.
@@ -631,6 +632,7 @@ struct EngineState {
     std::function<uint32_t(DomBridge& maker, std::unique_ptr<WorkerScope>)> start_worker; // number of the maker's port, 0 = failed
     std::function<void(DomBridge& maker, uint32_t port)> end_worker;
     std::unordered_map<uint32_t, uint32_t> window_of;  // by the root node id of the document
+    std::unordered_map<uint32_t, double> activated;    // when the user last acted in it, by running_document_id()
 
     DomBridge* bridge_of(uint32_t document) const {
         const auto r = runtimes.of(document);
@@ -4147,6 +4149,7 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std
     const u32 outer = std::exchange(rt->compileReferrer, rt->internProp("<inline>")), outer_scope = std::exchange(rt->compileScope, scope);
     const std::string handler = "function " + type + (shape.on_error ? "(event, source, lineno, colno, error) {\n" : "(event) {\n") + code + "\n}";
     std::string wrapped = "(" + handler + ")";
+    const JSRuntime::RealmOf realm(rt, scope);
     Parser parser(wrapped, rt); // the source alone must be a function body
     Ast* prog = parser.parseProgram();
     if (prog->list.size() != 1 || prog->list[0]->kind != AstKind::ExprStmt || !prog->list[0]->a ||
@@ -4809,6 +4812,25 @@ JSVal call_in_context(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
     return v[3];
 }
 
+// eval() of a frame: also for a caller outside, the code runs with the document of the frame
+JSVal eval_of_frame(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    JSVal v[2] = { r->alsContext, JS_UNDEF };
+    GcFrame gf{r->gcTop, v, 2};
+    r->gcTop = &gf;
+    ErrFrame ef;
+    r->pushErrFrame(ef);
+    const bool ok = setjmp(ef.env) == 0;
+    if (ok) {
+        r->alsContext = r->curNativeCl->upvals[0]->val;
+        v[1] = natEval(r, th, a, argc);
+    }
+    r->errTop = ef.prev;
+    r->alsContext = v[0];
+    r->gcTop = gf.prev;
+    if (!ok) r->throwVal(r->thrownVal);
+    return v[1];
+}
+
 JSVal bind_context(JSRuntime* r, JSVal fn) {
     JSClosure* cl = r->newClosure(nullptr, call_in_context, 2);
     JSVal root = fromPtr(TAG_FUNC, cl);
@@ -4992,42 +5014,6 @@ constexpr const char* kWebApiPrelude = R"JS(
     queueMicrotask: G.queueMicrotask
   };
 
-  // ES2019 §23.1.3.10-11: Array.prototype.flat / flatMap must support generic array-like `this`
-  // (e.g. `arguments` in jQuery 3.6+ domManip: `[].flat.call(arguments)`).
-  if (typeof Array.prototype.flat === 'function') {
-    const _origFlat = Array.prototype.flat;
-    Object.defineProperty(Array.prototype, 'flat', {
-      value: function flat(depth) {
-        if (this === null || this === undefined) throw new TypeError('Array.prototype.flat called on null or undefined');
-        if (Array.isArray(this)) return arguments.length ? _origFlat.call(this, depth) : _origFlat.call(this);
-        const o = Object(this);
-        const len = o.length >>> 0;
-        const arr = new Array(len);
-        for (let i = 0; i < len; i++) {
-          if (i in o) arr[i] = o[i];
-        }
-        return arguments.length ? _origFlat.call(arr, depth) : _origFlat.call(arr);
-      },
-      writable: true, enumerable: false, configurable: true
-    });
-  }
-  if (typeof Array.prototype.flatMap === 'function') {
-    const _origFlatMap = Array.prototype.flatMap;
-    Object.defineProperty(Array.prototype, 'flatMap', {
-      value: function flatMap(cb, thisArg) {
-        if (this === null || this === undefined) throw new TypeError('Array.prototype.flatMap called on null or undefined');
-        if (Array.isArray(this)) return arguments.length > 1 ? _origFlatMap.call(this, cb, thisArg) : _origFlatMap.call(this, cb);
-        const o = Object(this);
-        const len = o.length >>> 0;
-        const arr = new Array(len);
-        for (let i = 0; i < len; i++) {
-          if (i in o) arr[i] = o[i];
-        }
-        return arguments.length > 1 ? _origFlatMap.call(arr, cb, thisArg) : _origFlatMap.call(arr, cb);
-      },
-      writable: true, enumerable: false, configurable: true
-    });
-  }
 
   const _urlStr = typeof _H.__brwsr_url === 'string' ? _H.__brwsr_url : 'about:blank';
   const _vw = typeof _H.__brwsr_vw === 'number' ? _H.__brwsr_vw : 1280;
@@ -5955,6 +5941,13 @@ R"JS(
   function _hasAttribute(el, name) { return _H.__brwsr_raw_has_attribute.call(el, name); }
   const _setDocument = _H.__brwsr_set_document;
   const _bindContext = _H.__brwsr_bind_context;
+  // By what an object is and not by its prototype: each window has built-in objects of its own
+  const _getterOf = (C, name) => { const d = C && Object.getOwnPropertyDescriptor(C.prototype, name); return d && (d.get || d.value); };
+  const _isKind = (method) => (v) => { if (!method || typeof v !== 'object' || v === null) return false; try { method.call(v); return true; } catch (_) { return false; } };
+  const _isMap = _isKind(_getterOf(Map, 'size')), _isSet = _isKind(_getterOf(Set, 'size'));
+  const _isPlainBuffer = _isKind(_getterOf(ArrayBuffer, 'byteLength')), _isSharedBuffer = _isKind(_getterOf(G.SharedArrayBuffer, 'byteLength'));
+  const _isBuffer = _H.__brwsr_is_buffer = (v) => _isPlainBuffer(v) || _isSharedBuffer(v);
+  _H.__brwsr_is_date = _isKind(Date.prototype.getTime);
   // Console Standard 1.1.10: a table where the data has rows, else a plain log
   G.console.table = function table(data, columns) {
     if (data === null || typeof data !== 'object') return G.console.log(...arguments);
@@ -5966,7 +5959,7 @@ R"JS(
       else single = true;
       rows.push([String(key), cells, inner, v]);
     };
-    if (data instanceof Map || data instanceof Set) { let i = 0; for (const v of data) add(i++, v); }
+    if (_isMap(data) || _isSet(data)) { let i = 0; for (const v of data) add(i++, v); }
     else for (const k of Object.keys(data)) add(k, data[k]);
     const show = (v) => (typeof v === 'object' && v !== null) ? Object.prototype.toString.call(v) : String(v);
     const lines = [['(index)', ...heads, ...(single ? ['Value'] : [])]];
@@ -9760,8 +9753,8 @@ R"JS(
   const _navPlugins = [];
   const _navMimeTypes = [];
   // Nobody is asked: what the browser can not do is denied
-  const _permissionStates = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', 'persistent-storage': 'denied', 'window-management': 'denied' };
-  for (const name of ['camera', 'microphone', 'clipboard-read', 'clipboard-write', 'storage-access', 'screen-wake-lock', 'background-sync', 'accelerometer', 'gyroscope', 'magnetometer'])
+  const _permissionStates = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', 'persistent-storage': 'denied', 'screen-wake-lock': 'denied', 'window-management': 'denied' };
+  for (const name of ['camera', 'microphone', 'clipboard-read', 'clipboard-write', 'storage-access', 'background-sync', 'accelerometer', 'gyroscope', 'magnetometer'])
     _permissionStates[name] = 'granted';
   class PermissionStatus extends G.EventTarget {
     constructor(name, state) {
@@ -9893,6 +9886,11 @@ R"JS(
     }
   });
   Navigator.prototype.javaEnabled = function() { return false; };
+)JS"
+#include "navigator.js.h"
+#include "navigator_media.js.h"
+#include "navigator_requests.js.h"
+R"JS(
   G.navigator = Object.create(Navigator.prototype);
 
   // --- Per-iframe Window Proxy factory (for live scripted <iframe>s) ---
@@ -9903,7 +9901,7 @@ R"JS(
   function _getSharedProtos() {
     const list = [];
     for (const nm of ['EventTarget', 'Node', 'Element', 'HTMLElement', 'Document',
-                      'MessagePort', 'XMLHttpRequest', 'MutationObserver', 'Promise', 'Function']) {
+                      'MessagePort', 'XMLHttpRequest', 'MutationObserver']) {
       if (G[nm] && G[nm].prototype) list.push(G[nm].prototype);
     }
     return list;
@@ -9956,6 +9954,20 @@ R"JS(
     'beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow',
     'popstate','rejectionhandled','storage','unhandledrejection','unload']);
   _H.__brwsr_frame_missing = (own, name) => own._missing(name); // value of a name that the global object of a frame does not have
+  // ECMA-262 9.3: what each window has of its own. Made when a script runs in the frame or the page asks for one of them
+  const _intrinsics = ('AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array Boolean DataView Date DisposableStack Error EvalError ' +
+    'FinalizationRegistry Float16Array Float32Array Float64Array Function Int8Array Int16Array Int32Array Intl Iterator JSON Map Math Number Object Promise Proxy RangeError ' +
+    'ReferenceError Reflect RegExp Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TypeError Uint8Array Uint8ClampedArray Uint16Array Uint32Array URIError WeakMap WeakRef WeakSet ' +
+    'decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval isFinite isNaN parseFloat parseInt unescape').split(' ').filter((name) => name in G);
+  const _consoleMembers = Object.getOwnPropertyDescriptors(G.console);
+  const _frameContext = new WeakMap(); // global object of a frame -> node id of its document
+  const _enterRealm = _H.__brwsr_enter_realm = (own) => {
+    const made = _H.__brwsr_new_realm(own, _frameContext.get(own));
+    if (!made) return;
+    for (const name of _intrinsics)
+      if (Object.hasOwn(made, name) && !Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
+    if (!Object.hasOwn(own, 'console')) Object.defineProperty(own, 'console', { value: Object.create({}, _consoleMembers), writable: true, enumerable: false, configurable: true });
+  };
   // The members that the browser gives to each window, for the global objects of frames to inherit
   let _frameBase = null;
   function _makeFrameBase() {
@@ -9968,6 +9980,9 @@ R"JS(
     for (const name of Object.getOwnPropertyNames(Window.prototype)) add(name);
     for (const [name, v] of _windowMembers) add(name, v);
     add('constructor', Window);
+    for (const name of [..._intrinsics, 'console']) Object.defineProperty(base, name, {
+      get() { const own = this._brwsr_own; if (own) _enterRealm(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
+      set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: false, configurable: true });
     for (const [name, value] of [['Infinity', 1 / 0], ['NaN', 0 / 0], ['undefined', undefined]]) Object.defineProperty(base, name, { value });
     Object.defineProperty(base, Symbol.toStringTag, { value: 'Window', configurable: true });
     return base;
@@ -10038,10 +10053,9 @@ R"JS(
       try { return fn.apply(this, arguments); }
       finally { _setDocument(prevCtx); }
     };
-    const _evalHere = _inFrame((text) => _H.__brwsr_eval_in(own, text));
+    const _evalHere = _inFrame((text) => { _enterRealm(own); return _H.__brwsr_eval_in(own, text); });
     const _job = (fn) => _inFrame(function() { try { return fn.apply(this, arguments); } catch (e) { _H.__brwsr_report(e); } });
     const _task = (cb) => { if (typeof cb === 'function') return _job(cb); const text = String(cb); return _job(() => { _evalHere(text); }); };
-    const _frameEval = { eval(x) { return typeof x === 'string' ? _evalHere(x) : x; } }.eval;
     const own = { __proto__: _frameBase || (_frameBase = _makeFrameBase()),
       document: d,
       get location() { return ilocObj; },
@@ -10166,6 +10180,7 @@ R"JS(
       }
     };
     own._brwsr_own = own;
+    _frameContext.set(own, docId);
     const line = new _Timeline(own, _clockNow());
     _frameLines.set(own, line);
     own.performance = _newPerformance(line);
@@ -10179,7 +10194,7 @@ R"JS(
     const iwinProxy = new Proxy(own, {
       getPrototypeOf() { return Window.prototype; },
       get(target, prop) {
-        if (prop === 'eval' && !Object.hasOwn(target, prop)) return _frameEval; // called from outside it still runs here
+        if (prop === 'eval' && !Object.hasOwn(target, prop)) _enterRealm(own);
         if (prop in target) return target[prop];
         if (isIndex(prop)) return _windowOf(child(+prop)) || undefined;
         return typeof prop === 'string' ? missing(prop) : undefined;
@@ -10274,7 +10289,6 @@ R"JS(
   G.scrollX = 0; G.scrollY = 0; G.pageXOffset = 0; G.pageYOffset = 0;
   G.screenX = 0; G.screenY = 0; G.screenLeft = 0; G.screenTop = 0;
   G.top = G; G.parent = G; G.frames = G; G.frameElement = null; G.opener = null; G.name = '';
-  G.isSecureContext = locationObj.protocol === 'https:';
 )JS"
 #include "frame_windows.js.h"
 #include "worker_scope.js.h"
@@ -11678,7 +11692,7 @@ R"JS(
           if (p instanceof Blob) u8 = p._u8 || _utf8ToBytes(p._text || '');
           else if (p instanceof Uint8Array) u8 = p;
           else if (ArrayBuffer.isView(p)) u8 = new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
-          else if (p instanceof ArrayBuffer || (typeof G.SharedArrayBuffer === 'function' && p instanceof G.SharedArrayBuffer)) u8 = new Uint8Array(p);
+          else if (_isBuffer(p)) u8 = new Uint8Array(p);
           else u8 = _utf8ToBytes(String(p));
           chunks.push(u8);
           total += u8.length;
@@ -12349,7 +12363,7 @@ R"JS(
       return body.toString();
     }
     if (body instanceof Blob) { defaultType(body.type); return body._u8; }
-    if (body instanceof ArrayBuffer || (typeof G.SharedArrayBuffer === 'function' && body instanceof G.SharedArrayBuffer)) return new Uint8Array(body);
+    if (_isBuffer(body)) return new Uint8Array(body);
     if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
     defaultType('text/plain;charset=UTF-8');
     return String(body);
@@ -13121,7 +13135,7 @@ R"JS(
         const f = { doc: _fontNative('document') || doc, number: 0, state: 'unloaded', family: String(family), d: {}, css: false };
         for (const k in _fontDescriptors) f.d[k] = descriptors && descriptors[k] !== undefined ? String(descriptors[k]) : _fontDescriptors[k][1];
         let bytes = null;
-        if (source instanceof ArrayBuffer) bytes = new Uint8Array(source);
+        if (_isPlainBuffer(source)) bytes = new Uint8Array(source);
         else if (ArrayBuffer.isView(source)) bytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
         f.number = _fontMake(f, bytes ? null : String(source), bytes);
         _fontInit(this, f);
@@ -13854,7 +13868,7 @@ R"JS(
       return e;
     });
     for (const c of [G.EventTarget, G.Event, G.Node, G.Request, G.Response, G.Headers, G.FormData, G.Range, G.Selection, G.Location, G.History,
-                     G.Navigator, G.CSSStyleSheet, G.CSSStyleDeclaration, G.NodeList, G.HTMLCollection]) _H.__brwsr_cloneable(c, null);
+                     G.Navigator, G.StorageManager, G.UserActivation, G.CredentialsContainer, G.Credential, G.MediaSession, G.MediaMetadata, G.ChapterInformation, G.MediaCapabilities, G.WakeLock, G.CSSStyleSheet, G.CSSStyleDeclaration, G.NodeList, G.HTMLCollection]) _H.__brwsr_cloneable(c, null);
     regLazy(0, ['CanvasGradient', 'CanvasPattern', 'CanvasRenderingContext2D', 'Path2D', 'ImageBitmap', 'createImageBitmap', 'ImageData', 'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D']);
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
@@ -15697,7 +15711,17 @@ constexpr const char* kLazyServiceWorker = R"JS(
   G.Cache = Cache; G.CacheStorage = CacheStorage;
   G.ServiceWorker = ServiceWorker; G.ServiceWorkerRegistration = ServiceWorkerRegistration;
   G.ServiceWorkerContainer = ServiceWorkerContainer;
-  if (!G.caches) G.caches = new CacheStorage();
+  const _caches = new CacheStorage();
+  if (!G.caches) G.caches = _caches;
+  _H.__brwsr_cache_bytes = () => {
+    let sum = 0;
+    for (const cache of _caches._c.values())
+      for (const e of cache._entries) {
+        const body = e.response._data;
+        sum += e.url.length + (typeof body === 'string' || body instanceof Uint8Array ? body.length : body && Number(e.response._headers.get('content-length')) || 0);
+      }
+    return sum;
+  };
 
 })(globalThis, this);
 )JS";
@@ -15736,6 +15760,10 @@ constexpr const char* kLazyIndexedDB = R"JS(
     }
     return area;
   }
+  _H.__brwsr_idb_bytes = () => { // about what a file of the databases would need
+    const area = _idbAreas.get(_H.__brwsr_idb_area());
+    return area && area.dbs.size ? JSON.stringify(Object.fromEntries(area.dbs), (_, v) => typeof v === 'bigint' ? String(v) : v).length : 0;
+  };
   // Runs fn as a microtask, or as a timer if the time limit ends a script before that
   function _idbSoon(area, fn) {
     area.todo.push(_bind(fn));
@@ -15858,9 +15886,9 @@ constexpr const char* kLazyIndexedDB = R"JS(
   }
   function _idbTypeRank(k) {
     if (typeof k === 'number') return 1;
-    if (k instanceof Date) return 2;
+    if (_H.__brwsr_is_date(k)) return 2;
     if (typeof k === 'string') return 3;
-    if (ArrayBuffer.isView(k) || k instanceof ArrayBuffer) return 4;
+    if (ArrayBuffer.isView(k) || _H.__brwsr_is_buffer(k)) return 4;
     if (Array.isArray(k)) return 5;
     return 6;
   }
@@ -18215,7 +18243,7 @@ constexpr const char* kLazyStreams = R"JS(
       const ts = new TransformStream({
         transform(chunk, controller) {
           const u8 = (chunk instanceof Uint8Array) ? chunk
-            : (chunk instanceof ArrayBuffer ? new Uint8Array(chunk)
+            : (_H.__brwsr_is_buffer(chunk) ? new Uint8Array(chunk)
             : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
           const s = dec.decode(u8, { stream: true });
           if (s.length > 0) controller.enqueue(s);
@@ -18239,7 +18267,7 @@ constexpr const char* kLazyStreams = R"JS(
       const ts = new TransformStream({
         transform(chunk) {
           const u = (chunk instanceof Uint8Array) ? chunk
-            : (chunk instanceof ArrayBuffer ? new Uint8Array(chunk)
+            : (_H.__brwsr_is_buffer(chunk) ? new Uint8Array(chunk)
             : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
           chunks.push(u); total += u.length;
         },
@@ -18309,7 +18337,7 @@ constexpr const char* kLazyStreams = R"JS(
       const ts = new TransformStream({
         transform(chunk) {
           const u = (chunk instanceof Uint8Array) ? chunk
-            : (chunk instanceof ArrayBuffer ? new Uint8Array(chunk)
+            : (_H.__brwsr_is_buffer(chunk) ? new Uint8Array(chunk)
             : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
           chunks.push(u); total += u.length;
         },
@@ -18413,6 +18441,7 @@ void run_lazy_prelude_chunk(DomBridge* br, JSRuntime* rt, int chunk_id) {
     const uint32_t bit = 1u << static_cast<uint32_t>(chunk_id);
     if (br->loaded_lazy_mask & bit) return;
     br->loaded_lazy_mask |= bit;
+    const JSRuntime::ScopeSwitch scope(rt, u32{0}); // all windows share what it makes
     const CachedPreludeAst& cached = get_cached_prelude_ast(chunk_id + 1);
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(cached.prog, false);
@@ -20922,6 +20951,7 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 
 #include "frame_windows.h"
 #include "worker_scope.h"
+#include "navigator.h"
 
 #include "modules.h"
 
@@ -21304,6 +21334,28 @@ void init_dom_bindings(DomBridge* b) {
         if (argc > 1) r->scriptScopeFor(a[0], a[1]);
         return JS_UNDEF;
     }, "__brwsr_frame_scope"));
+    // (global object of a frame, its context): an object with the built-in objects of its new realm, undefined if it has one
+    set_hook(b, rt, "__brwsr_new_realm", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 1 || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
+        const u32 scope = r->scriptScopeFor(a[0], JS_UNDEF);
+        if (!scope || r->scriptScopes[scope].realm) return JS_UNDEF;
+        JSVal made = fromPtr(TAG_OBJ, r->newObject(0, r->objProto));
+        GcFrame gf{r->gcTop, &made, 1};
+        r->gcTop = &gf;
+        const bool is_new = r->newRealm(a[0], JS_UNDEF, asPtr<JSObject>(made));
+        if (is_new && argc > 1 && isNum(a[1])) {
+            const u32 realm = r->scriptScopes[scope].realm;
+            JSClosure* eval = r->newClosure(nullptr, eval_of_frame, 1);
+            eval->nativeName = "eval";
+            eval->nativeLen = 1;
+            eval->realm = realm;
+            r->realms[realm]->own.evalFnVal = fromPtr(TAG_FUNC, eval); // keeps it
+            eval->upvals[0] = r->newUpval(a[1]);
+            r->setProp(made, r->internProp("eval"), fromPtr(TAG_FUNC, eval), nullptr, true);
+        }
+        r->gcTop = gf.prev;
+        return is_new ? made : JS_UNDEF;
+    }, "__brwsr_new_realm"));
     set_hook(b, rt, "__brwsr_frame_global", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal { return frame_global(r); }, "__brwsr_frame_global"));
     // (global object, text): what eval() of that frame does
     set_hook(b, rt, "__brwsr_eval_in", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -23497,6 +23549,9 @@ void init_dom_bindings(DomBridge* b) {
         return MseRegistry::is_type_supported(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_mse_is_supported"));
 
+    set_hook(b, rt, "__brwsr_decodes_smoothly", make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc && isNum(a[0]) && decodes_smoothly(asNum(a[0])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_decodes_smoothly"));
     set_hook(b, rt, "__brwsr_can_play_type", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const MediaSupport s = argc < 1 ? MediaSupport::No : play_support(r->toString(a[0]));
         return fromPtr(TAG_STR, r->newString(s == MediaSupport::Probably ? "probably" : s == MediaSupport::Maybe ? "maybe" : ""));
@@ -25358,6 +25413,7 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_crypto_pbkdf2"));
 
     init_worker_hooks(b);
+    init_navigator(b);
 
 #ifndef RIVR_JS_WASM
     // --- Fallback WebAssembly 1.0 interpreter hooks (superseded by rivr Wasm 2.0 JIT when RIVR_JS_WASM is enabled) ---
@@ -25721,114 +25777,12 @@ void init_dom_bindings(DomBridge* b) {
         rt->initLazyGlobal("Atomics", atm_gid);
     }
 
-    // ECMA-262 §23.1.3.30: Array.prototype.splice is intentionally generic and must work
-    // on Proxy-wrapped arrays and array-like objects (fast-pathing native arrays to natArrSplice).
-    if (rt->arrProto) {
-        JSVal sp_fn = make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-            if (isTag(th, TAG_ARR)) return natArrSplice(r, th, a, argc);
-            if (isNullish(th)) r->throwTypeError("Array.prototype.splice called on null or undefined");
-            if (!isObjectLike(th)) th = r->boxPrimitive(th);
-            std::vector<JSVal> roots;
-            roots.reserve(3 + argc);
-            roots.push_back(th);       // roots[0] = th
-            roots.push_back(JS_UNDEF); // roots[1] = outV
-            roots.push_back(JS_UNDEF); // roots[2] = fv scratch
-            for (u32 i = 0; i < argc; ++i) roots.push_back(a[i]);
-            GcFrame gf{r->gcTop, roots.data(), roots.size()};
-            r->gcTop = &gf;
-
-            uint64_t len = toGenericLen(r, roots[0]);
-            int64_t start = 0;
-            if (argc > 0) {
-                double sd = r->toNumberVal(roots[3]);
-                if (std::isnan(sd) || sd == -INFINITY) start = 0;
-                else if (sd == INFINITY) start = static_cast<int64_t>(len);
-                else {
-                    int64_t rel = static_cast<int64_t>(std::trunc(sd));
-                    start = (rel < 0) ? std::max<int64_t>(static_cast<int64_t>(len) + rel, 0)
-                                      : std::min<int64_t>(rel, static_cast<int64_t>(len));
-                }
-            }
-            int64_t del = 0;
-            u32 ins = 0;
-            if (argc == 0) {
-                del = 0;
-            } else if (argc == 1) {
-                del = static_cast<int64_t>(len) - start;
-            } else {
-                ins = argc - 2;
-                double dd = r->toNumberVal(roots[4]);
-                if (std::isnan(dd) || dd <= 0.0) del = 0;
-                else if (dd == INFINITY) del = static_cast<int64_t>(len) - start;
-                else del = std::min<int64_t>(static_cast<int64_t>(std::trunc(dd)), static_cast<int64_t>(len) - start);
-            }
-            if (len - static_cast<uint64_t>(del) + ins > 9007199254740991ULL)
-                r->throwTypeError("Invalid array length");
-
-            u32 out_len = static_cast<u32>(std::min<int64_t>(del, static_cast<int64_t>(kMaxDenseArr)));
-            roots[1] = arrSpeciesCreate(r, roots[0], out_len);
-
-            for (int64_t k = 0; k < del; ++k) {
-                JSVal fromV = fromNum(static_cast<double>(start + k));
-                if (r->evalBin(B_IN, fromV, roots[0]) == JS_TRUE) {
-                    roots[2] = r->getElem(roots[0], fromV);
-                    if (isTag(roots[1], TAG_ARR)) {
-                        JSArray* res = asPtr<JSArray>(roots[1]);
-                        r->arrSetAt(res, static_cast<u32>(k), roots[2]);
-                    } else {
-                        r->setElem(roots[1], fromNum(static_cast<double>(k)), roots[2], nullptr, true);
-                    }
-                } else if (isTag(roots[1], TAG_ARR)) {
-                    r->markArrHole(asPtr<JSArray>(roots[1]), static_cast<u32>(k));
-                }
-            }
-            if (isTag(roots[1], TAG_ARR)) asPtr<JSArray>(roots[1])->len = out_len;
-            else r->setProp(roots[1], r->propLength, fromNum(static_cast<double>(del)), nullptr, true);
-
-            if (static_cast<int64_t>(ins) < del) {
-                for (int64_t k = start; k < static_cast<int64_t>(len) - del; ++k) {
-                    JSVal fromV = fromNum(static_cast<double>(k + del));
-                    JSVal toV = fromNum(static_cast<double>(k + static_cast<int64_t>(ins)));
-                    if (r->evalBin(B_IN, fromV, roots[0]) == JS_TRUE) {
-                        roots[2] = r->getElem(roots[0], fromV);
-                        r->setElem(roots[0], toV, roots[2], nullptr, true);
-                    } else {
-                        r->delElem(roots[0], toV, true);
-                    }
-                }
-                for (int64_t k = static_cast<int64_t>(len); k > static_cast<int64_t>(len) - del + static_cast<int64_t>(ins); --k) {
-                    r->delElem(roots[0], fromNum(static_cast<double>(k - 1)), true);
-                }
-            } else if (static_cast<int64_t>(ins) > del) {
-                for (int64_t k = static_cast<int64_t>(len) - del; k > start; --k) {
-                    JSVal fromV = fromNum(static_cast<double>(k + del - 1));
-                    JSVal toV = fromNum(static_cast<double>(k + static_cast<int64_t>(ins) - 1));
-                    if (r->evalBin(B_IN, fromV, roots[0]) == JS_TRUE) {
-                        roots[2] = r->getElem(roots[0], fromV);
-                        r->setElem(roots[0], toV, roots[2], nullptr, true);
-                    } else {
-                        r->delElem(roots[0], toV, true);
-                    }
-                }
-            }
-            for (u32 k = 0; k < ins; ++k) {
-                r->setElem(roots[0], fromNum(static_cast<double>(start + k)), roots[5 + k], nullptr, true);
-            }
-            r->setProp(roots[0], r->propLength, fromNum(static_cast<double>(static_cast<int64_t>(len) - del + static_cast<int64_t>(ins))), nullptr, true);
-
-            JSVal res = roots[1];
-            r->gcTop = gf.prev;
-            return res;
-        }, "splice");
-        asPtr<JSClosure>(sp_fn)->nativeLen = 2;
-        rt->setObjProp(rt->arrProto, rt->internProp("splice"), sp_fn);
-    }
-
     // Execute the Web API prelude with GC disabled throughout bootstrap using
     // the process-wide cached immutable Ast (zero 415 KB copy, zero re-parse, zero bootstrap GC cycles).
     ErrFrame ef;
     rt->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
+        install_console(rt); // the scripts of the browser keep its functions for the frames
         const CachedPreludeAst& cached_prelude = get_cached_prelude_ast(0);
         Compiler comp(*rt);
         JSProto* p = comp.compileProgram(cached_prelude.prog, false);
@@ -26065,7 +26019,6 @@ void init_dom_bindings(DomBridge* b) {
         if (JSObject* tp = get_ctor_proto(tc.second)) b->tag_protos[tc.first] = tp;
     }
 
-    install_console(rt);
     // Recalibrate GC counters once after prelude bootstrap completes so permanent
     // Web API prototypes/closures don't trigger an immediate GC cycle on first page script.
     rt->allocSinceGC = 0;
@@ -26182,6 +26135,7 @@ struct JsEngine::Impl {
         const uint32_t realm = runtimes.realm_of(document);
         const auto ended = runtimes.leave(document);
         state.window_of.erase(document);
+        state.activated.erase(document);
         if (ended) {
             end(*ended);
             state.hub.drop(realm);
@@ -26230,6 +26184,7 @@ struct JsEngine::Impl {
         state.windows.clear();
         state.window_number.clear();
         state.window_of.clear();
+        state.activated.clear();
         state.console.clear();
         state.console_groups = 0;
         state.page = nullptr;
@@ -26454,6 +26409,12 @@ uint32_t JsEngine::active_document_id() const {
 uint32_t JsEngine::running_document_id() const {
     const DomBridge* b = _impl->state.running;
     return !b ? 0u : b->detached ? ~0u : ::brwsr::running_document_id(b->rt, b);
+}
+
+void JsEngine::note_user_activation(const Document& doc) { note_activation(_impl->state, doc); }
+
+void JsEngine::consume_user_activation() {
+    for (auto& [document, when] : _impl->state.activated) when = -std::numeric_limits<double>::infinity();
 }
 
 Node* JsEngine::frame_element(const Document& doc) const {
@@ -27220,6 +27181,7 @@ void JsEngine::notify_node_destroyed(const Node* n) {
         b->placing_frame = true;
         roots[3] = isTag(b->iframe_win_factory, TAG_FUNC) ? rt.call(b->iframe_win_factory, rt.globalThisVal, roots, 3) : JS_UNDEF;
         if (isTag(roots[3], TAG_OBJ)) own = rt.getProp(roots[3], hidden_prop(rt, "brwsr_own"));
+        if (const JSVal enter = get_hook(b, rt_ptr, "__brwsr_enter_realm"); isTag(own, TAG_OBJ) && isTag(enter, TAG_FUNC)) rt.call(enter, JS_UNDEF, &own, 1);
     }
     b->placing_frame = false;
     rt_ptr->errTop = ef.prev;
@@ -29093,6 +29055,8 @@ uint32_t JsEngine::active_document_id() const { return 0; }
 uint32_t JsEngine::running_document_id() const { return 0; }
 uint32_t JsEngine::blank_frame_owner(const Node&) const { return 0; }
 Node* JsEngine::frame_element(const Document&) const { return nullptr; }
+void JsEngine::note_user_activation(const Document&) {}
+void JsEngine::consume_user_activation() {}
 uint32_t JsEngine::responsible_document_id(const Document& doc) const { return doc.root ? static_cast<uint32_t>(doc.root->id) : 0u; }
 void JsEngine::detach() {}
 void JsEngine::set_module_fetcher(ModuleFetcher) {}

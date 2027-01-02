@@ -89,6 +89,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] An iframe that is removed and put back within one script keeps its document; it has to load again.
 - [ ] Places of errors differ from Chromium for attributes set by scripts, in `eval` and with `//# sourceURL`.
 - [ ] Resource timing has no entries for Workers, media streams, cancelled requests and unused preloads.
+- [ ] Frames of the same origin have the built-in objects of ECMAScript and `console` of their own, but share those of the browser: `frame.HTMLElement === HTMLElement`, also `URL`
+      and `WebAssembly`. What a frame adds to their prototypes is seen in the page and can keep the frame in memory. The browser's own scripts have to
+      run once for each window, or its interfaces have to be made for each. Until then they are interpreted in such frames, compiled only for the page (`JSRuntime::mayRunCompiled`).
 - [ ] `importScripts()` runs on the engine thread and holds up the page.
 - [ ] A Worker runs on the thread of its page, in turn with it (`JsEngine::Impl::tick`). Several Workers never run at the same time: JetStream's bomb-workers
       did not end within 100 s. A Worker that computes holds up timers, events and drawing of its page, so its tasks end after `kWorkerTaskMs` (1 minute; 10 for a page).
@@ -146,6 +149,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] A function that stands before a top-level `let`, `const` or `class` of a classic script does not know the declaration: reading it too early gives `undefined`, writing to the `const` is not refused.
 - [ ] [checked] `sort()` ignores elements of the prototype in holes.
 - [ ] [checked] Attributes of a single array element have no effect: after `Object.defineProperty(a, 1, {enumerable: false})` or `{writable: false}` it is listed and can be changed as before, and a getter at the end of an array does not count for its length.
+- [ ] [checked] A private name belongs to the text of a class, not to each evaluation of it: a mixin with `#fields` that is applied twice in one prototype chain throws a TypeError.
+- [ ] [checked] In a frame, functions with "use strict" run as sloppy code if the script is 4 KB or larger.
 - [ ] [checked] `queueMicrotask()` refuses a proxy of a function.
 - [ ] Regular expressions in functions that never run are not checked early.
 - [ ] `src/net/content_decoder.cc` has a loop of its own for the blocks of DEFLATE, since it works in parts; rivr/lib/deflate/inflate.h could offer that.

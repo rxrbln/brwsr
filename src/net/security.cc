@@ -1752,6 +1752,11 @@ bool is_loopback_host(std::string_view host) {
     return false;
 }
 
+bool is_trustworthy_url(const Url& u) {
+    if (u.scheme == "http" || u.scheme == "ws") return is_loopback_host(u.host);
+    return u.scheme == "https" || u.scheme == "wss" || u.scheme == "file" || u.scheme == "about" || u.scheme == "data";
+}
+
 bool is_mixed_content_blocked(const Url& initiator_url,
                               const Url& target_url,
                               RequestDestination destination) {

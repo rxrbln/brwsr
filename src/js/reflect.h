@@ -293,7 +293,7 @@ const char* reflected_word(const ReflectWords& words, std::string_view value, st
 JSVal reflected_tokens(JSRuntime* r, DomBridge* br, JSObject* wrapper, uint32_t node, size_t index) {
     if (br->token_list_pids.empty()) br->token_list_pids.resize(reflected_attributes().size(), UINT32_MAX);
     u32& pid = br->token_list_pids[index];
-    if (pid == UINT32_MAX) pid = r->newPrivateId("tokens");
+    if (pid == UINT32_MAX) pid = r->newPrivateId("tokens", JSRuntime::PRIV_FIELD);
     JSVal roots[2] = {fromPtr(TAG_OBJ, wrapper), r->getObjProp(wrapper, pid)};
     if (roots[1] != JS_UNDEF) return roots[1];
     GcFrame gf{r->gcTop, roots, 2};

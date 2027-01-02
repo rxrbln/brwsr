@@ -37,6 +37,7 @@ public:
     explicit OriginFile(OriginPlace place = {}) : _place(std::move(place)) {}
 
     explicit operator bool() const { return !_place.path.empty(); }
+    int64_t size() const; // as it is now, -1 if there is none
     bool changed() const; // since the last read() or replace()
     Read read(std::string& out);
     void damaged(); // what read() returned makes no sense: a copy is kept when the file is replaced

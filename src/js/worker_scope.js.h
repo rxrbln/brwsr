@@ -73,7 +73,7 @@ R"JS(
     'AbortController AbortSignal Blob BroadcastChannel ByteLengthQueuingStrategy Cache CacheStorage CanvasGradient CanvasPattern CloseEvent CompressionStream CountQueuingStrategy Crypto ' +
     'CryptoKey CustomEvent DOMException DOMMatrix DOMMatrixReadOnly DOMPoint DOMPointReadOnly DOMQuad DOMRect DOMRectReadOnly DOMStringList DecompressionStream ErrorEvent Event EventSource ' +
     'EventTarget File FileList FileReader FileReaderSync FontFace FormData Headers IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRequest ' +
-    'IDBTransaction IDBVersionChangeEvent ImageBitmap ImageData Lock LockManager MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D ' +
+    'IDBTransaction IDBVersionChangeEvent ImageBitmap ImageData Lock LockManager MediaCapabilities MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D ' +
     'Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList PerformanceResourceTiming PermissionStatus Permissions ProgressEvent ' +
     'PromiseRejectionEvent ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader ' +
     'Request Response StorageManager SubtleCrypto TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLPattern ' +
@@ -104,7 +104,7 @@ R"JS(
     const place = Object.create(WorkerLocation.prototype), old = G.navigator, navigator = Object.create(WorkerNavigator.prototype);
     for (const k of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'])
       Object.defineProperty(WorkerLocation.prototype, k, { get() { return base[k]; }, enumerable: true, configurable: true });
-    for (const k of ['appCodeName', 'appName', 'appVersion', 'deviceMemory', 'hardwareConcurrency', 'language', 'languages', 'locks', 'onLine', 'permissions', 'platform', 'product', 'storage', 'userAgent', 'userAgentData'])
+    for (const k of ['appCodeName', 'appName', 'appVersion', 'deviceMemory', 'hardwareConcurrency', 'language', 'languages', 'locks', 'mediaCapabilities', 'onLine', 'permissions', 'platform', 'product', 'storage', 'userAgent', 'userAgentData'])
       if (k in old) Object.defineProperty(WorkerNavigator.prototype, k, { get() { return old[k]; }, enumerable: true, configurable: true });
     const importScripts = function importScripts(...urls) {
       if (module) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
@@ -120,7 +120,7 @@ R"JS(
     };
     const own = {
       self: G, location: place, navigator, name: _H.__brwsr_worker_name, importScripts, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerLocation, WorkerNavigator,
-      isSecureContext: G.isSecureContext || /^https:/.test(_originKey()), origin: /^null/.test(_originKey()) ? 'null' : _originKey(), crossOriginIsolated: false,
+      isSecureContext: _secure, origin: /^null/.test(_originKey()) ? 'null' : _originKey(), crossOriginIsolated: false,
       postMessage(message, transfer) { port.postMessage([message], transfer); },
       close() { _H.__brwsr_worker_close(); }
     };

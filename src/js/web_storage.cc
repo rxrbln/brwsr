@@ -73,6 +73,11 @@ void StorageArea::changed(StorageChange change, const StorageWriter& by) {
     for (WebStorage* tab : _tabs) tab->push({this, shared, tab == by.tab ? std::optional<uint32_t>(by.document) : std::nullopt});
 }
 
+size_t StorageArea::bytes_used() const {
+    const std::lock_guard<std::mutex> hold(_lock);
+    return _bytes;
+}
+
 bool StorageArea::set(std::string_view key, std::string_view value, const StorageWriter& by) {
     const std::lock_guard<std::mutex> hold(_lock);
     const auto it = _index.find(key);
