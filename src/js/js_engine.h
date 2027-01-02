@@ -187,6 +187,7 @@ public:
     struct DialogHandlers {
         std::function<DialogResult(const DialogCall& call)> ask;
         std::function<void(uint32_t document)> print;
+        std::function<void(std::string scheme, std::string url, bool add)> protocol; // a page for the addresses of a scheme
     };
     struct HistoryHandlers {
         std::function<void(int delta)> go; // later, not in the call

@@ -17,7 +17,7 @@
 namespace brwsr {
 
 struct Dialog {
-    enum class Kind : uint8_t { Alert, Confirm, Prompt, Leave, Print };
+    enum class Kind : uint8_t { Alert, Confirm, Prompt, Leave, Print, Handler };
     Kind kind = Kind::Alert;
     std::string title;      // who asks
     std::string message;    // lines end with \n

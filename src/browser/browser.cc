@@ -1305,6 +1305,7 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
     if (is_javascript_url(trimmed)) {
         return execute_javascript_url(trimmed);
     }
+    if (std::string page = _handlers.page_for(trimmed); !page.empty()) trimmed = std::move(page);
     if (trimmed.find("://") == std::string::npos &&
         !ascii_istarts_with(trimmed, "about:") &&
         !ascii_istarts_with(trimmed, "data:") &&
@@ -1748,7 +1749,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!script_may_navigate_frame(client, frame)) return log_console("[security] Blocked navigation of a frame by another one");
         PendingNavigation nav;
         nav.kind = PendingNavigation::Kind::Get;
-        nav.url = Url::parse(url);
+        nav.url = openable(Url::parse(url), url);
         nav.fragment = !reload && nav.url.has_fragment;
         if (nav.url.valid && !is_javascript_url(url)) navigate_frame(frame, nav, client);
     }, [this](Node& frame, std::string_view url) {
@@ -1766,7 +1767,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         return false;
     });
     _js.set_frame_fragment_handler([this](Node& frame, const std::string& fragment) { show_in_frame(frame, fragment); });
-    _js.set_dialog_handlers({[this](const JsEngine::DialogCall& call) { return script_dialog(call); }, [this](uint32_t document) { print(document); }});
+    _js.set_dialog_handlers({[this](const JsEngine::DialogCall& call) { return script_dialog(call); }, [this](uint32_t document) { print(document); },
+                             [this](std::string scheme, std::string url, bool add) { protocol_handler(std::move(scheme), std::move(url), add); }});
     _js.set_history_handlers({[this](int delta) {
         if (is_leaving(_doc.get())) return;
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
@@ -1788,7 +1790,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             _pending_nav.url = _current_url;
             return;
         }
-        Url target = Url::resolve(this->base_url(), trim_view(url));
+        Url target = openable(Url::resolve(this->base_url(), trim_view(url)), url);
         if (!target.valid || is_javascript_url(url) || target.scheme == "blob" || !is_url_allowed_from(_current_url, target)) return;
         _pending_nav = {};
         _pending_nav.kind = PendingNavigation::Kind::Get;
@@ -6723,6 +6725,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     _js.run_animation_frame();
     for (const NodeRef& link : std::exchange(_script_links, {}))
         if (link && _doc) execute_javascript_url(link->attr("href"), link);
+    if (!_asked_handlers.empty()) ask_for_handlers();
     if (has_any_pending_navigation()) {
         flush_pending_navigation();
         return true;
@@ -12078,7 +12081,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
         // Middle-click (button == 1): open link in a new background tab
         for (Node* cur = hit; cur; cur = cur->parent) {
             if (cur->is_element() && cur->tag == "a" && cur->has_attr("href")) {
-                Url next = Url::resolve(document_base(*cur), cur->attr("href"));
+                Url next = openable(Url::resolve(document_base(*cur), cur->attr("href")), cur->attr("href"));
                 const uint32_t client_id = node_document_id(*cur);
                 const Url& client = client_url(client_id);
                 if (next.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(client, next)) {
@@ -12195,7 +12198,7 @@ void Browser::follow_link(NodeRef link, bool by_script) {
     }
     PendingNavigation nav;
     nav.kind = PendingNavigation::Kind::Get;
-    nav.url = Url::resolve(document_base(*link), raw_href);
+    nav.url = openable(Url::resolve(document_base(*link), raw_href), raw_href);
     nav.fragment = raw_href.find('#') != std::string_view::npos;
     if (!nav.url.valid) return;
     if (nav.url.scheme == "blob" && link->has_attr("download")) return log_console("blob: addresses cannot be downloaded yet: " + nav.url.str());
@@ -13655,6 +13658,14 @@ void Browser::load_persistent_data() {
         }
     }
     _http.load_cookies(_config_dir + "/cookies.tsv");
+    _handlers.load(_config_dir + "/handlers.tsv");
+#endif
+}
+
+void Browser::save_handlers() const {
+#ifndef BRWSR_KRNL
+    if (_config_dir.empty() || (_headless && !_config_dir_explicit) || !ensure_dir_recursive(_config_dir)) return;
+    _handlers.save(_config_dir + "/handlers.tsv");
 #endif
 }
 
@@ -13847,7 +13858,7 @@ void Browser::open_context_menu(int mx, int my, Node* hit) {
     for (Node* cur = hit; cur; cur = cur->parent) {
         if (!cur->is_element()) continue;
         if (_ctx_link_url.empty() && cur->tag == "a" && cur->has_attr("href")) {
-            Url u = Url::resolve(document_base(*cur), cur->attr("href"));
+            Url u = openable(Url::resolve(document_base(*cur), cur->attr("href")), cur->attr("href"));
             if (u.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(_current_url, u)) _ctx_link_url = u.str();
         }
         if (_ctx_image_url.empty() && cur->tag == "img") {

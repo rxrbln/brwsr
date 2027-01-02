@@ -28,8 +28,8 @@ void text_into(std::vector<DrawCmd>& dst, std::string text, Rect r, Color color,
     dst.push_back(std::move(cmd));
 }
 
-const char* yes_label(Dialog::Kind k) { return k == Dialog::Kind::Leave ? "Leave" : "OK"; }
-const char* no_label(Dialog::Kind k) { return k == Dialog::Kind::Leave ? "Stay" : "Cancel"; }
+const char* yes_label(Dialog::Kind k) { return k == Dialog::Kind::Leave ? "Leave" : k == Dialog::Kind::Handler ? "Allow" : "OK"; }
+const char* no_label(Dialog::Kind k) { return k == Dialog::Kind::Leave ? "Stay" : k == Dialog::Kind::Handler ? "Block" : "Cancel"; }
 constexpr const char* kBlockLabel = "No more dialogs from this page";
 
 } // namespace

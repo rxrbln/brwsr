@@ -6,6 +6,7 @@
 
 #include "browser/address_bar.h"
 #include "browser/dialog.h"
+#include "browser/protocol_handlers.h"
 
 #include "core/defaults.h"
 #include "core/url.h"
@@ -1050,6 +1051,12 @@ private:
         bool blocked = false;             // by the user
         std::vector<uint32_t> print_when_loaded; // documents
     } _page_dialogs;
+    ProtocolHandlers _handlers;
+    std::vector<ProtocolHandlers::Entry> _asked_handlers; // for the next tick
+    void protocol_handler(std::string scheme, std::string url, bool add);
+    void ask_for_handlers();
+    void save_handlers() const;
+    Url openable(Url url, std::string_view written) const; // the page for an address of another kind, if the user allowed one
     int _unloading = 0; // beforeunload, pagehide or unload run: no dialogs
     JsEngine::DialogResult script_dialog(const JsEngine::DialogCall& call);
     DialogAnswer ask(Dialog d);

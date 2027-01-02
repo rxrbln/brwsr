@@ -28,4 +28,10 @@ void init_dialogs(DomBridge* b) {
         if (br && !br->detached && br->dialogs && br->dialogs->print) br->dialogs->print(document_argument(r, br, a, argc));
         return JS_UNDEF;
     }, "__brwsr_print"));
+    // (scheme, address of this origin with %s, register or unregister)
+    set_hook(b, rt, "__brwsr_protocol_handler", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (argc > 2 && br && !br->detached && br->dialogs && br->dialogs->protocol) br->dialogs->protocol(r->toString(a[0]), r->toString(a[1]), a[2] == JS_TRUE);
+        return JS_UNDEF;
+    }, "__brwsr_protocol_handler"));
 }

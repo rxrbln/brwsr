@@ -108,6 +108,36 @@ bool Browser::may_leave(Node* frame) {
     return !stay;
 }
 
+// HTML 8.10.1.4. Without anybody to ask the request is cancelled
+void Browser::protocol_handler(std::string scheme, std::string url, bool add) {
+    if (!add) {
+        _asked_handlers.erase(std::remove_if(_asked_handlers.begin(), _asked_handlers.end(), [&](const auto& e) { return e.scheme == scheme && e.url == url; }), _asked_handlers.end());
+        if (_handlers.remove(scheme, url)) save_handlers();
+    } else if (_dialogs && !_handlers.find(scheme, url)) {
+        _asked_handlers.push_back({std::move(scheme), std::move(url), false});
+    }
+}
+
+void Browser::ask_for_handlers() {
+    for (ProtocolHandlers::Entry& e : std::exchange(_asked_handlers, {})) {
+        if (!_dialogs || _page_dialogs.blocked || _handlers.find(e.scheme, e.url)) continue;
+        const std::string site = Url::parse(e.url).host;
+        Dialog d;
+        d.kind = Dialog::Kind::Handler;
+        d.title = "Open all " + e.scheme + ": links with " + site + "?";
+        d.message = site + " will then see the address of each such link that you follow, on any page.";
+        e.allowed = ask(std::move(d)).accepted;
+        _handlers.add(std::move(e));
+        save_handlers();
+    }
+}
+
+Url Browser::openable(Url url, std::string_view written) const {
+    if (url.valid) return url;
+    const std::string page = _handlers.page_for(written);
+    return page.empty() ? url : Url::parse(page);
+}
+
 bool Browser::close_page() {
     if (!may_leave()) return false;
     leave_document(nullptr);

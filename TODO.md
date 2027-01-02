@@ -105,7 +105,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `navigator.mediaSession` keeps what the page says, but nothing shows it, and no key for media calls its handlers.
 - [ ] `navigator.wakeLock` refuses. The window could hold one: `SDL_DisableScreenSaver()` while the page is visible, with WakeLockSentinel.
 - [ ] Permissions Policy is missing, the header as well as `allow` on `<iframe>`. It would decide about `getGamepads()`, `mediaSession`, geolocation, full screen and others.
-- [ ] No key system: Encrypted Media wants Clear Key in every browser, `requestMediaKeySystemAccess()` refuses it, too. `registerProtocolHandler()` checks its arguments and registers nothing.
+- [ ] No key system: Encrypted Media wants Clear Key in every browser, `requestMediaKeySystemAccess()` refuses it, too.
 - [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, CookieStore, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Scheduler, URLPattern, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU, Trusted Types.
 
 ### CSS and layout

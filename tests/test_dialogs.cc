@@ -7,6 +7,7 @@
 #include "browser/dialog.h"
 #include "file_server.h"
 #include "html/parser.h"
+#include "test_dir.h"
 
 #include <chrono>
 #include <functional>
@@ -31,7 +32,7 @@ struct Asked {
     size_t next = 0;
     explicit Asked(std::vector<DialogAnswer> a) : answers(std::move(a)) {
         b.set_dialog_handler([this](const Dialog& d) {
-            log += std::string(log.empty() ? "" : "|") + "ACPLX"[static_cast<int>(d.kind)] + (d.may_block ? "+" : "") + ":" + d.message + (d.text.empty() ? "" : "=" + d.text);
+            log += std::string(log.empty() ? "" : "|") + "ACPLXH"[static_cast<int>(d.kind)] + (d.may_block ? "+" : "") + ":" + d.message + (d.text.empty() ? "" : "=" + d.text);
             return answers[std::min(next++, answers.size() - 1)];
         });
     }
@@ -100,7 +101,7 @@ void test_time() {
     auto doc = parse_html("<body></body>");
     js.attach(doc.get(), "https://example.com/", 400, 300);
     js.set_task_limit(300);
-    js.set_dialog_handlers({[](const JsEngine::DialogCall&) { std::this_thread::sleep_for(std::chrono::milliseconds(400)); return JsEngine::DialogResult{true, {}}; }, {}});
+    js.set_dialog_handlers({[](const JsEngine::DialogCall&) { std::this_thread::sleep_for(std::chrono::milliseconds(400)); return JsEngine::DialogResult{true, {}}; }, {}, {}});
     std::string out, err;
     js.eval("let n = 0; document.body.onclick = () => { confirm(); for (let i = 0; i < 1e5; ++i) ++n; }; document.body.click(); for (let i = 0; i < 1e5; ++i) ++n; n", &out, &err);
     CHECK(same(out + err, "200000"));
@@ -181,6 +182,48 @@ void test_leaving() {
         p.b.close_tab(0);
         CHECK(p.b.tab_count() == 1 && same(p.title(), "there"));
     }
+}
+
+// HTML 8.10.1.4: the user says who opens the addresses of a scheme
+void test_protocol_handlers() {
+    const std::string page = "<title>mail</title><body style='margin:0'><a id=a href='mailto:a b@c.d?x=\xC3\xA4&y=%20#z' style='display:block;height:300px'>x</a></body>";
+    const FileServer server({{"/a", {"text/html", page}}, {"/mail", {"text/html", "<title>got</title>"}}});
+    const TestDir dir("handlers");
+    const std::string add = "navigator.registerProtocolHandler('MAILTO', 'mail?to=%s&again=%s')";
+    const auto opens = [&](Asked& p, const std::string& how) {
+        p.b.navigate(server.origin + "/a");
+        p.turn();
+        if (how == "click") p.click();
+        else if (how == "address") p.b.navigate("mailto:x");
+        else p.eval(how);
+        p.turn();
+        return p.title() == "got" ? p.b.current_url().str() : std::string("-");
+    };
+    const std::string got = server.origin + "/mail?to=mailto%3Aa%20b%40c.d%3Fx%3D%25C3%25A4%26y%3D%2520%23z&again=%s";
+    {
+        Asked p({{}, {true, false, {}}});
+        p.b.set_config_dir(dir.path);
+        p.b.navigate(server.origin + "/a");
+        CHECK(same(p.eval(add + "; " + add + "; document.title"), "mail") && p.log.empty()); // the script goes on
+        p.turn();
+        CHECK(p.log.starts_with("H:127.0.0.1 will") && p.log.find('|') == p.log.npos && same(opens(p, "click"), "-"));
+        p.eval(add);
+        p.eval("navigator.registerProtocolHandler('web+x', 'mail?x=%s'); navigator.unregisterProtocolHandler('web+x', 'mail?x=%s')"); // before the question
+        p.turn();
+        CHECK(p.log.find('|') == p.log.npos); // not asked again
+        p.eval("navigator.registerProtocolHandler('mailto', 'mail?to=%s&again=%s&2')");
+        p.turn();
+        CHECK(same(opens(p, "click"), got + "&2"));
+    }
+    Asked p({{true, false, {}}});
+    p.b.set_config_dir(dir.path); // the next start
+    CHECK(same(opens(p, "click"), got + "&2") && same(opens(p, "location = 'mailto:x'"), server.origin + "/mail?to=mailto%3Ax&again=%s&2") &&
+          same(opens(p, "address"), server.origin + "/mail?to=mailto%3Ax&again=%s&2") && p.log.empty());
+    CHECK(same(opens(p, "navigator.unregisterProtocolHandler('mailto', 'mail?to=%s&again=%s&2')"), "-") && same(opens(p, "click"), "-"));
+
+    ProtocolHandlers h;
+    h.add({"irc", "https://e.com/%s", true});
+    CHECK(same(h.page_for(" IRC://me:pw@host/a b\n?c#d "), "https://e.com/irc%3A%2F%2Fhost%2Fa%2520b%3Fc%23d") && h.page_for("ircs://host/").empty() && h.page_for("").empty());
 }
 
 InputEvent key(KeyCode code, bool shift = false) {
@@ -322,6 +365,7 @@ void run_dialog_tests() {
     test_frames();
     test_print();
     test_leaving();
+    test_protocol_handlers();
     test_box();
 #ifndef BRWSR_KRNL
     test_window();
