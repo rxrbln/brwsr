@@ -5102,19 +5102,20 @@ void test_agent3_web_platform_apis() {
                 const wNe = Atomics.wait(i32, 0, 99);
                 const wTo = Atomics.wait(i32, 0, 77, 0);
                 const notf = Atomics.notify(i32, 0, 1);
-                const blobSz = new Blob([sab]).size;
+                let blob = '';
+                try { new Blob([sab]); } catch (e) { blob = e.name; } // takes no shared memory
                 return [
                     present,
                     sab instanceof SharedArrayBuffer,
                     sab.byteLength === 16,
                     a1, a2, a3, a4, a5, a6, a7, a8, loaded,
-                    lf, wNe, wTo, notf === 0, blobSz === 16
+                    lf, wNe, wTo, notf === 0, blob
                 ].join('|');
             })();
         )JS", &res, &err);
         if (!ok) std::fprintf(stderr, "Agent3 SAB/Atomics error: %s\n", err.c_str());
         CHECK(ok);
-        CHECK(res == "true|true|true|10|15|12|28|28|31|50|50|77|true|not-equal|timed-out|true|true");
+        CHECK(res == "true|true|true|10|15|12|28|28|31|50|50|77|true|not-equal|timed-out|true|TypeError");
     }
 }
 

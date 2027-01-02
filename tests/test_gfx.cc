@@ -3631,7 +3631,7 @@ void test_svg_changes() {
     CHECK(left(0, 0, 255));
     after("box.className = ''");
     CHECK(left(0, 255, 0));
-    after("stop.setAttribute('stop-color', 'blue')"); // in another <svg>
+    after("document.getElementById('stop').setAttribute('stop-color', 'blue')"); // in another <svg>
     CHECK(left(0, 255, 0) && right(0, 0, 255));
     after("box.style.setProperty('--c', 'red'); v.style.setProperty('--c', 'red')");
     CHECK(p.is(50, 30, 255, 0, 0));
