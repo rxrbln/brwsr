@@ -8227,7 +8227,9 @@ void test_wave2_browser_loader_redirects() {
             CHECK(b.navigate(base + "/loop"));
             if (b.js_engine().available()) {
                 CHECK(loop_hits.load() == 4);
-                CHECK(!b.has_pending_navigation());
+                CHECK(b.has_pending_navigation()); // one load ends, the page goes on at its next step
+                b.tick_frame(true, 0.016f);
+                CHECK(loop_hits.load() == 8);
             }
         }
         {
