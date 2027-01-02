@@ -9,6 +9,7 @@
 #include "browser/protocol_handlers.h"
 
 #include "core/defaults.h"
+#include "core/memory_profile.h"
 #include "core/url.h"
 #include "css/css.h"
 #include "css/style.h"
@@ -88,7 +89,7 @@ struct KeptPage {
     std::string title;
     std::vector<SessionEntry> history;
     int history_idx = -1;
-    float scroll_x = 0.0f, scroll_y = 0.0f, zoom = 1.0f;
+    float zoom = 0.0f; // if the user has changed it
 };
 
 struct TabState {
@@ -201,7 +202,7 @@ struct BrowserShared {
     ProtocolHandlers _handlers;
     std::vector<TabState> _tabs;
     int _active_tab = 0;
-    uint64_t _scroll_requests = 0, _dl_gen = 0; // numbers that no two pages have
+    uint64_t _scroll_requests = 0, _dl_gen = 0, _seen = 0; // numbers that no two pages have
     AsyncWakeupCallback _wakeup;
     std::string _config_dir;
     bool _config_dir_explicit = false;
@@ -332,7 +333,7 @@ public:
     void render_software();
     void render_gl(GlRenderer& gl);
 
-    bool may_leave(Node* frame = nullptr); // asks the documents in the page or frame; false if the user wants to stay
+    bool may_leave(Node* frame = nullptr, bool asks = true); // asks the documents in the page or frame; false if the user wants to stay, or would have to be asked
     void set_hidden(bool hidden);            // HTML 6.2: nobody sees the page, as in a tab behind
     bool close_page();                       // with the window: false if the user wants to stay
     // One that leaves the document; history.back() to another entry of it does not, and scripts go on
@@ -1175,6 +1176,10 @@ private:
     void ask_for_handlers();
     Url openable(Url url, std::string_view written) const; // the page for an address of another kind, if the user allowed one
     bool _hidden = false;
+    uint64_t _seen = 0;       // the higher, the later
+    bool _typed = false;      // by the user, into this document
+    bool may_be_given_up();
+    std::unique_ptr<KeptPage> give_up();
     bool _closed = false;     // its tab is gone, a function of it may still run
     float _behind_sec = 0.0f; // since it was seen last
     struct WindowFit {
@@ -1503,6 +1508,8 @@ private:
         std::string error;
         const char* kind = "navigate";
         bool by_browser = false;
+        float zoom = 0.0f;             // that the user had chosen
+        bool discarded = false;        // the document was there before its page was given up
         uint64_t id = 0;
     };
     std::unique_ptr<Navigation> _document_request; // that runs
@@ -1661,6 +1668,7 @@ public:
     bool waits_for_document() const { return _page->_document_request != nullptr; }
     void stop_load() { _page->stop_document_request(); }
     Url shown_url() const { return _page->shown_url(); }
+    void set_memory_check(std::function<MemoryState()> check) { _memory_check = std::move(check); }
     void set_quit_token(CancelToken token) { _shared._quit = token; } // for those behind
     const DisplayList& display_list() const { return _page->display_list(); }
     const SoftwareRenderer& software_renderer() const { return _page->software_renderer(); }
@@ -1700,6 +1708,9 @@ private:
     BrowserShared _shared;
     Page* _page = nullptr; // in front
     std::vector<std::unique_ptr<Page>> _closed_pages; // until none of their functions can run
+    std::function<MemoryState()> _memory_check = memory_state;
+    float _memory_sec = 0.0f; // since the last one
+    void save_memory(float dt_sec);
     Page& add_page(TabState& tab);
     void show(int index);
     void show(const Page& page);

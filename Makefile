@@ -25,7 +25,7 @@ USE_OPENSSL  ?= 1
 USE_RIVR_JS  ?= 1
 
 CORE_SRC := \
-	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc krnl/lib/encoding/encoding.cc krnl/lib/gfx/blur.cc krnl/lib/gfx/pixel.cc krnl/lib/gfx/effect.cc krnl/lib/gfx/gl.cc \
+	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc src/core/memory_profile.cc krnl/lib/encoding/encoding.cc krnl/lib/gfx/blur.cc krnl/lib/gfx/pixel.cc krnl/lib/gfx/effect.cc krnl/lib/gfx/gl.cc \
 	src/core/url.cc \
 	src/net/tls.cc \
 	src/net/http2.cc \

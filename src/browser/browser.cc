@@ -1409,7 +1409,7 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
         return false;
     }
     if (ask && !may_leave()) {
-        _address.set(_current_url.for_display());
+        if (in_front()) _address.set(_current_url.for_display());
         _dirty_chrome = true;
         return false;
     }
@@ -1523,6 +1523,7 @@ bool Page::show_response(const Navigation& nav, HttpResponse res) {
         entry = std::move(fresh);
     }
     _nav_kind = nav.kind;
+    _js.set_discarded(nav.discarded);
     bool ok = false;
     if (failed) {
         load_html("<!doctype html><html><head><title>Load Error</title><style>"
@@ -1541,6 +1542,7 @@ bool Page::show_response(const Navigation& nav, HttpResponse res) {
                        url.scheme == "data" ? local_document_referrer(from.referrer, from.referrer_policy) : res.referrer, last_modified_of(res));
     }
     _nav_kind = "navigate";
+    if (ok && nav.zoom > 0.0f) set_zoom(nav.zoom);
     return ok;
 }
 
@@ -1549,7 +1551,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     leave_document(nullptr);
     _pending_nav = {};
     _page_dialogs = {};
-    _loaded = false;
+    _loaded = _typed = false;
     _fullscreen_asks.clear();
     _fills_window = false;
     _referrer = referrer;
@@ -1560,7 +1562,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _csp = {{nullptr, _current_url.origin()}, {}};
     _referrer_policy = referrer_policy;
     if (!csp_header.empty()) _csp.all.append(csp_header);
-    _address.set(base_url.for_display());
+    if (in_front()) _address.set(base_url.for_display());
     _scroll_x = _target_scroll_x = 0.0f;
     _scroll_y = _target_scroll_y = 0.0f;
     _told_scroll_x = _told_scroll_y = 0.0f;
@@ -1606,7 +1608,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _has_deferred_lazy_images = false;
     _last_lazy_check_scroll_y = 0.0f;
     _has_animated_images = false;
-    _tiles.clear();
+    if (in_front()) _tiles.clear();
     _seen_module_urls.clear();
     _fonts.cancel_font_loads(_id);
     _fired_sheets.clear();
@@ -6649,6 +6651,7 @@ void Page::come_to_front() {
 }
 
 void Page::go_behind() {
+    _seen = ++_shared._seen;
     _http.group().set_cancel_token(_shared._quit);
     _http.group().set_behind(true);
     if (_fills_window) leave_fullscreen();
@@ -10275,6 +10278,7 @@ bool Page::delete_selection_in_host(Node* host) {
 
 bool Page::handle_contenteditable_text_input(NodeRef host, std::string_view text, std::string_view input_type) {
     if (!host || !_doc || text.empty()) return false;
+    _typed = true;
     DomInputEvent bi{std::string(text), std::string(input_type)};
     if (!_js.dispatch_input_event(host, "beforeinput", bi) || !host) return false;
 
@@ -11557,6 +11561,7 @@ void Page::drag_in_field(float x, float y) {
 
 // Replaces a part of a field's value; false if the page does not want it
 bool Page::edit_field(NodeRef field, size_t from, size_t to, std::string_view text, const char* input_type) {
+    _typed = true;
     const DomInputEvent event{std::string(text), input_type};
     if (!_js.dispatch_input_event(field, "beforeinput", event) || !field) return false;
     std::string value = field->get_control_value();
@@ -13667,6 +13672,8 @@ void Browser::show(int index) {
     nav.request.policy = now->history_policy(kept->history_idx);
     nav.push = false;
     nav.kind = "back_forward";
+    nav.zoom = kept->zoom;
+    nav.discarded = true;
     if (now->in_history(kept->history_idx)) {
         SessionEntry& entry = now->_history[static_cast<size_t>(kept->history_idx)];
         now->name_entry(entry);
@@ -13728,8 +13735,49 @@ void Browser::cycle_tab(bool backwards) {
     switch_tab(next);
 }
 
+bool Page::may_be_given_up() {
+    return _doc && !_document_request && !_load_event_pending && !_typed && !is_audible() && !_unloading && !has_any_pending_navigation() && may_leave(nullptr, false);
+}
+
+// What is needed to load it again
+std::unique_ptr<KeptPage> Page::give_up() {
+    auto kept = std::make_unique<KeptPage>();
+    kept->url = _current_url;
+    kept->title = _doc->title();
+    leave_document(nullptr);
+    if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
+    kept->history = std::move(_history);
+    kept->history_idx = _history_idx;
+    if (std::fabs(_zoom - _base_zoom) > 0.04f) kept->zoom = _zoom;
+    return kept;
+}
+
+// When memory runs short the page that was seen longest ago goes, one at a time
+void Browser::save_memory(float dt_sec) {
+    if (_shared._tabs.size() < 2 || (_memory_sec += dt_sec) < 1.0f) return;
+    _memory_sec = 0.0f;
+    const MemoryState now = _memory_check();
+    if (now.available >= now.total / 10) return;
+    std::vector<Page*> pages;
+    for (const TabState& t : _shared._tabs) if (t.page && t.page.get() != _page) pages.push_back(t.page.get());
+    std::sort(pages.begin(), pages.end(), [](const Page* a, const Page* b) { return a->_seen < b->_seen; });
+    for (Page* p : pages) {
+        if (!p->may_be_given_up()) continue;
+        const auto tab = std::find_if(_shared._tabs.begin(), _shared._tabs.end(), [&](const TabState& t) { return t.page.get() == p; });
+        if (tab == _shared._tabs.end() || p == _page) return; // by a handler
+        tab->kept = p->give_up();
+        p->_closed = true;
+        _closed_pages.push_back(std::move(tab->page));
+        return;
+    }
+}
+
 bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
-    _closed_pages.clear();
+    if (!_closed_pages.empty()) {
+        _closed_pages.clear();
+        return_free_memory();
+    }
+    save_memory(dt_sec);
     Page* const front = _page;
     bool changed = front->tick_frame(allow_idle_prerender, dt_sec);
     std::vector<Page*> behind;

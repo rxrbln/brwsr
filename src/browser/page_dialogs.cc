@@ -81,7 +81,7 @@ JsEngine::DialogResult Page::script_dialog(const JsEngine::DialogCall& call) {
 }
 
 // HTML "fire beforeunload" for all documents in it; one question at most, and only if the user was active there
-bool Page::may_leave(Node* frame) {
+bool Page::may_leave(Node* frame, bool asks) {
     const std::shared_ptr<Document> inner = frame ? frame->iframe_doc : nullptr;
     const Document* doc = frame ? inner.get() : _doc.get();
     if (!doc || !doc->root || !_js.available() || _unloading) return true;
@@ -97,7 +97,8 @@ bool Page::may_leave(Node* frame) {
             const Counted unloading(_unloading);
             wants = _js.before_unload(in);
         }
-        if (!wants || asked || !_dialogs || _page_dialogs.blocked || !frame_allows(in, "allow-modals") || !_js.was_activated(in ? *shown : *_doc)) return;
+        if (!asks) stay = stay || (wants && _js.was_activated(in ? *shown : *_doc));
+        if (!wants || !asks || asked || !_dialogs || _page_dialogs.blocked || !frame_allows(in, "allow-modals") || !_js.was_activated(in ? *shown : *_doc)) return;
         asked = true;
         Dialog d;
         d.kind = Dialog::Kind::Leave;

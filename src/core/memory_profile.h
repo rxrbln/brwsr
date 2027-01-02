@@ -39,7 +39,6 @@ struct MemoryProfile {
     size_t     video_window_frames  = 8;
     size_t     video_window_bytes   = 32u * 1024u * 1024u;
     size_t     glyph_cache_max      = 4096;
-    size_t     tab_session_limit    = 6;
 
     static MemoryProfile for_tier(DeviceTier t, uint32_t hw_threads = 0) {
         MemoryProfile p;
@@ -67,7 +66,6 @@ struct MemoryProfile {
             p.video_window_frames   = 3;
             p.video_window_bytes    = 6u * 1024u * 1024u;
             p.glyph_cache_max       = 1024;
-            p.tab_session_limit     = 2;
             break;
         case DeviceTier::Mobile:
             p.worker_threads        = std::clamp<uint32_t>(hw_threads, 2u, 4u);
@@ -83,7 +81,6 @@ struct MemoryProfile {
             p.video_window_frames   = 5;
             p.video_window_bytes    = 16u * 1024u * 1024u;
             p.glyph_cache_max       = 2048;
-            p.tab_session_limit     = 3;
             break;
         case DeviceTier::Desktop:
         default:
@@ -100,7 +97,6 @@ struct MemoryProfile {
             p.video_window_frames   = 8;
             p.video_window_bytes    = 32u * 1024u * 1024u;
             p.glyph_cache_max       = 4096;
-            p.tab_session_limit     = 6;
             break;
         }
         return p;
@@ -132,7 +128,6 @@ struct MemoryProfile {
             if (t == DeviceTier::Desktop && ram >= 16ull * 1024ull * 1024ull * 1024ull) {
                 p.image_cache_bytes     = 512u * 1024u * 1024u;
                 p.tile_cache_max_bytes  = 128u * 1024u * 1024u;
-                p.tab_session_limit     = 10;
             }
         }
         return p;
@@ -144,6 +139,13 @@ inline std::atomic<uint8_t> g_active_device_tier{static_cast<uint8_t>(DeviceTier
 inline void set_active_device_tier(DeviceTier tier) {
     g_active_device_tier.store(static_cast<uint8_t>(tier), std::memory_order_relaxed);
 }
+
+// Of the whole system, in bytes; 0 and 0 if nobody tells
+struct MemoryState {
+    uint64_t total = 0, available = 0;
+};
+MemoryState memory_state();
+void return_free_memory(); // what the allocator still holds, to the system
 
 inline MemoryProfile active_memory_profile() {
     auto t = static_cast<DeviceTier>(g_active_device_tier.load(std::memory_order_relaxed));

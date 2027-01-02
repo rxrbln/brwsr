@@ -636,7 +636,7 @@ struct EngineState {
     double fetch_patience_ms = std::numeric_limits<double>::infinity();
     uint32_t font_page = 0; // FontEngine::new_page()
     bool hidden = false; // HTML 6.2: nobody sees the page; its frames are not drawn then
-    bool audible = false;
+    bool audible = false, discarded = false;
     double hidden_since_ms = 0.0; // in the time of the page
     uint64_t layout_serial = 1; // raised by each layout and scrolling
     FrameRouter<RuntimeState> runtimes;
@@ -13444,7 +13444,7 @@ R"JS(
       compatMode: _docConstant('compatMode', (d) => _H.__brwsr_doc_quirks(d) ? 'BackCompat' : 'CSS1Compat'),
       contentType: _docConstant('contentType', (d) => d instanceof HTMLDocument ? 'text/html' : 'application/xml'),
       prerendering: { get() { return false; }, enumerable: true, configurable: true },
-      wasDiscarded: { get() { return false; }, enumerable: true, configurable: true },
+      wasDiscarded: { get() { return _H.__brwsr_was_discarded(); }, enumerable: true, configurable: true },
       webkitHidden: { get() { return this.hidden; }, enumerable: true, configurable: true },
       webkitVisibilityState: { get() { return this.visibilityState; }, enumerable: true, configurable: true }
     });
@@ -25444,6 +25444,10 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_STR, r->newString(encoding_name(loaded ? n->owner_doc->encoding : Encoding::Utf8)));
     }, "__brwsr_doc_encoding"));
 
+    set_hook(b, rt, "__brwsr_was_discarded", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        const DomBridge* const br = get_bridge(r);
+        return br && br->engine && br->engine->discarded ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_was_discarded"));
     set_hook(b, rt, "__brwsr_doc_quirks", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
         return n && n->owner_doc && n == n->owner_doc->root.get() && n->owner_doc->quirks ? JS_TRUE : JS_FALSE;
@@ -29177,6 +29181,7 @@ void JsEngine::set_hidden(bool hidden) {
     _impl->state.hidden = hidden;
     _impl->state.hidden_since_ms = page_time_ms();
 }
+void JsEngine::set_discarded(bool discarded) { _impl->state.discarded = discarded; }
 void JsEngine::set_audible(bool audible) { _impl->state.audible = audible; }
 
 double JsEngine::page_time_ms() const {
@@ -29734,6 +29739,7 @@ void JsEngine::set_fetch_patience(double) {}
 void JsEngine::set_font_page(uint32_t) {}
 void JsEngine::set_hidden(bool) {}
 void JsEngine::set_audible(bool) {}
+void JsEngine::set_discarded(bool) {}
 void JsEngine::tree_changed_by_host() {}
 void JsEngine::run_animation_frame() {}
 double JsEngine::next_wakeup_ms() const { return -1.0; }
