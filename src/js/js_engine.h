@@ -174,6 +174,20 @@ public:
     };
     using EvalPolicy = std::function<bool(const JsHttpRequest& client, bool wasm)>; // whether its document or Worker may make code from strings, or from bytes
     using FrameFragmentHandler = std::function<void(Node& frame, const std::string& fragment)>; // a script moved it inside of its document
+    // alert(), confirm() and prompt(): returns once the user has answered, or when nobody can be asked
+    struct DialogCall {
+        uint32_t document = 0; // 0 the page, else the root node of the document
+        std::string_view kind; // "alert", "confirm", "prompt"
+        std::string message, text;
+    };
+    struct DialogResult {
+        bool accepted = false;
+        std::string text;
+    };
+    struct DialogHandlers {
+        std::function<DialogResult(const DialogCall& call)> ask;
+        std::function<void(uint32_t document)> print;
+    };
     struct HistoryHandlers {
         std::function<void(int delta)> go; // later, not in the call
         std::function<int()> length;
@@ -313,6 +327,8 @@ public:
     void set_navigate_handler(NavigateHandler fn);
     void set_url_handler(UrlHandler fn);
     void set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url, WindowTargetHandler target);
+    void set_dialog_handlers(DialogHandlers fns);
+    bool before_unload(Node* frame); // fires beforeunload in the page or frame; true if it wants the user to be asked
     void set_history_handlers(HistoryHandlers fns);
     void set_activation_handlers(ActivationHandlers handlers);
     void set_eval_policy(EvalPolicy fn);
@@ -382,6 +398,7 @@ public:
     uint32_t responsible_document_id(const Document& doc) const;
     // HTML 6.4: before an event by which the user acts in the document; and when that was used up, as by a new tab
     void note_user_activation(const Document& doc);
+    bool was_activated(const Document& doc) const; // ever: HTML "sticky activation"
     void consume_user_activation();
     // Document whose origin about:blank and srcdoc have in this frame
     uint32_t blank_frame_owner(const Node& iframe) const;

@@ -62,8 +62,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 
 ### Scripts and DOM
 - [ ] [checked] `window.open()` returns `null`: no new windows, no sign-in in popups. Only frames and windows that exist are reached.
-- [ ] [checked] `alert()`, `confirm()`, `prompt()` and `print()` do nothing.
-- [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
+- [ ] `print()` sends its events and says that there is no printer: pages are not laid out for paper, and nothing writes a PDF.
+- [ ] Requests that a page starts when the window closes (`sendBeacon()` in `pagehide`) may not be sent any more.
 - [ ] [checked] `Selection.modify()` is missing; setting a selection inside of editable text does not give it the focus.
 - [ ] [checked] The XML parser drops processing instructions and makes text of CDATA sections; `createCDATASection()` and `createProcessingInstruction()` are missing.
 - [ ] [checked] SVG: animations (`<animate>`, `SVGAnimateElement` and others) are missing, and `calc()` in lengths that scripts read.

@@ -407,6 +407,7 @@ struct DomBridge {
     JsEngine::FrameFragmentHandler* frame_fragment_handler = nullptr;
     bool placing_frame = false; // the browser sets the address of a frame
     JsEngine::HistoryHandlers* history = nullptr;
+    JsEngine::DialogHandlers* dialogs = nullptr;
     JsEngine::ScrollHandlers* scrolling = nullptr;
     JsEngine::AnimationHandlers* animations = nullptr;
     JsEngine::FontHandler* font_handler = nullptr;
@@ -773,11 +774,18 @@ inline DomBridge* get_bridge(JSRuntime* rt);
 double task_limit(JSRuntime& rt);
 double task_patience(JSRuntime& rt);
 
+// The time that dialogs took; no script pays for it
+double& dialogs_held_ms() {
+    static thread_local double ms = 0.0;
+    return ms;
+}
+
 // One task of a script; within another one it shares the time of that
 struct ScopedExecDeadline {
     JSRuntime& rt;
     double prev_deadline;
     bool prev_timed_out;
+    double held = dialogs_held_ms();
     // Only restores at its end; an error that leaves a frame with longjmp() skips the guards inside
     explicit ScopedExecDeadline(JSRuntime& r) : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {
         const double now = vmNowMs();
@@ -788,7 +796,7 @@ struct ScopedExecDeadline {
         rt.execTimedOut = false;
     }
     void restore() const {
-        rt.execDeadlineMs = prev_deadline;
+        rt.execDeadlineMs = prev_deadline > 0.0 ? prev_deadline + (dialogs_held_ms() - held) : prev_deadline;
         rt.execTimedOut = prev_timed_out;
     }
     ~ScopedExecDeadline() { restore(); }
@@ -4736,6 +4744,13 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                     if (ret == (is_report ? JS_TRUE : JS_FALSE) && !passive && (is_report || nid != kWinNodeId || ev_type != "error") && ev_type != "beforeunload" &&
                         isTruthy(rt->getObjProp(ev, b->pid_ev_cancelable)))
                         rt->setObjProp(ev, b->pid_ev_defaultPrevented, JS_TRUE);
+                    if (nid == kWinNodeId && ev_type == "beforeunload" && instance_of_event(*b, ev, "BeforeUnloadEvent")) {
+                        JSVal args[3] = {roots[0], ret, get_hook(b, rt, "__brwsr_unload_answer")};
+                        GcFrame gf{rt->gcTop, args, 3};
+                        rt->gcTop = &gf;
+                        if (is_callable(args[2])) rt->call(args[2], rt->globalThisVal, args, 2);
+                        rt->gcTop = gf.prev;
+                    }
                     handled = true;
                 }
                 if (rt->callDepth == 0 && !b->detached) rt->drainMicrotasks();
@@ -10009,9 +10024,11 @@ R"JS(
     for (const name of Object.getOwnPropertyNames(Window.prototype)) add(name);
     for (const [name, v] of _windowMembers) add(name, v);
     add('constructor', Window);
-    const made = ['navigator', 'Navigator', ...Object.keys(_navigatorInterfaces)];
-    for (const name of [..._intrinsics, 'console', ...made]) Object.defineProperty(base, name, {
-      get() { const own = this._brwsr_own; if (own) (made.includes(name) ? _enterNavigator : _enterRealm)(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
+    const enter = new Map([..._intrinsics, 'console'].map((name) => [name, _enterRealm]));
+    for (const name of ['navigator', 'Navigator', ...Object.keys(_navigatorInterfaces)]) enter.set(name, _enterNavigator);
+    for (const name of ['alert', 'confirm', 'prompt', 'print']) enter.set(name, _enterDialogs);
+    for (const [name, make] of enter) Object.defineProperty(base, name, {
+      get() { const own = this._brwsr_own; if (own) make(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
       set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: false, configurable: true });
     for (const [name, value] of [['Infinity', 1 / 0], ['NaN', 0 / 0], ['undefined', undefined]]) Object.defineProperty(base, name, { value });
     Object.defineProperty(base, Symbol.toStringTag, { value: 'Window', configurable: true });
@@ -10182,7 +10199,11 @@ R"JS(
           if (typeof onProp === 'function') {
             _evSet(ev, 'inPassive', _iPassive(k));
             const report = k === 'error' && ev instanceof G.ErrorEvent;
-            try { if ((report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev)) === report) ev.preventDefault(); } catch (e) { _H.__brwsr_report(e); }
+            try {
+              const ret = report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev);
+              if (k === 'beforeunload') { if (ev instanceof _events.BeforeUnloadEvent) _H.__brwsr_unload_answer(ev, ret); }
+              else if (ret === report) ev.preventDefault();
+            } catch (e) { _H.__brwsr_report(e); }
           }
           const arr = iListeners.get(k);
           if (arr) {
@@ -10329,8 +10350,9 @@ R"JS(
   G.scrollBy = function scrollBy(x, y) { _H.__brwsr_scroll_call(G.document, arguments, true); };
   G.open = _openWindow; G.close = function() {};
   G.focus = function() {}; G.blur = function() {};
-  G.alert = function() {}; G.confirm = function() { return false; };
-  G.prompt = function() { return null; }; G.print = function() {};
+)JS"
+#include "dialogs.js.h"
+R"JS(
   function _camelToKebab(k) {
     return String(k).replace(/^webkit(?=[A-Z])/, '-webkit').replace(/[A-Z]/g, m => '-' + m.toLowerCase());
   }
@@ -20983,6 +21005,7 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 #include "frame_windows.h"
 #include "worker_scope.h"
 #include "navigator.h"
+#include "dialogs.h"
 
 #include "modules.h"
 
@@ -25463,6 +25486,7 @@ void init_dom_bindings(DomBridge* b) {
 
     init_worker_hooks(b);
     init_navigator(b);
+    init_dialogs(b);
 
 #ifndef RIVR_JS_WASM
     // --- Fallback WebAssembly 1.0 interpreter hooks (superseded by rivr Wasm 2.0 JIT when RIVR_JS_WASM is enabled) ---
@@ -26134,6 +26158,7 @@ struct JsEngine::Impl {
     JsEngine::EvalPolicy eval_policy;
     JsEngine::FrameFragmentHandler frame_fragment_handler;
     JsEngine::HistoryHandlers history;
+    JsEngine::DialogHandlers dialogs;
     JsEngine::ScrollHandlers scrolling;
     JsEngine::AnimationHandlers animations;
     JsEngine::FontHandler font_handler;
@@ -26461,6 +26486,10 @@ uint32_t JsEngine::running_document_id() const {
 }
 
 void JsEngine::note_user_activation(const Document& doc) { note_activation(_impl->state, doc); }
+bool JsEngine::was_activated(const Document& doc) const {
+    const EngineState& e = _impl->state;
+    return e.page && doc.root && e.activated.count(shown_document_id(e, doc));
+}
 
 void JsEngine::consume_user_activation() {
     for (auto& [document, when] : _impl->state.activated) when = -std::numeric_limits<double>::infinity();
@@ -26557,6 +26586,8 @@ void JsEngine::set_animation_handlers(AnimationHandlers handlers) {
 }
 
 void JsEngine::set_font_handler(FontHandler fn) { _impl->font_handler = std::move(fn); }
+
+void JsEngine::set_dialog_handlers(DialogHandlers fns) { _impl->dialogs = std::move(fns); }
 
 void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
@@ -26858,6 +26889,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.eval_policy = &eval_policy;
     st->bridge.frame_fragment_handler = &frame_fragment_handler;
     st->bridge.history = &history;
+    st->bridge.dialogs = &dialogs;
     st->bridge.scrolling = &scrolling;
     st->bridge.animations = &animations;
     st->bridge.font_handler = &font_handler;
@@ -28289,6 +28321,22 @@ void JsEngine::page_step(std::string_view step, Node* iframe) {
     });
 }
 
+bool JsEngine::before_unload(Node* iframe) {
+    if (iframe && !iframe->iframe_doc) return false;
+    const auto state = iframe ? _impl->of(iframe->iframe_doc->root.get()) : _impl->runtimes.page();
+    if (iframe && state && state->bridge.doc == iframe->iframe_doc.get()) iframe = nullptr; // the page of its own runtime
+    return host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_before_unload"), JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 2};
+        rt.gcTop = &gf;
+        if (iframe) roots[1] = wrap_node(&br, iframe);
+        const bool wants = isTag(roots[0], TAG_FUNC) && rt.call(roots[0], rt.globalThisVal, &roots[1], 1) == JS_TRUE;
+        if (!br.detached && rt.callDepth == 0) rt.drainMicrotasks();
+        rt.gcTop = gf.prev;
+        return wants;
+    });
+}
+
 bool JsEngine::dispatch_window_event(std::string_view event_type) {
     return event_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
         return fire_window_event(br, rt, event_type);
@@ -29115,6 +29163,7 @@ uint32_t JsEngine::running_document_id() const { return 0; }
 uint32_t JsEngine::blank_frame_owner(const Node&) const { return 0; }
 Node* JsEngine::frame_element(const Document&) const { return nullptr; }
 void JsEngine::note_user_activation(const Document&) {}
+bool JsEngine::was_activated(const Document&) const { return false; }
 void JsEngine::consume_user_activation() {}
 uint32_t JsEngine::responsible_document_id(const Document& doc) const { return doc.root ? static_cast<uint32_t>(doc.root->id) : 0u; }
 void JsEngine::detach() {}
@@ -29144,6 +29193,8 @@ bool JsEngine::runtimes_are_separate() { return true; }
 JsEngine::Census JsEngine::census() const { return {}; }
 void JsEngine::set_ready_state(Node*, std::string_view) {}
 void JsEngine::set_url_handler(UrlHandler) {}
+void JsEngine::set_dialog_handlers(DialogHandlers) {}
+bool JsEngine::before_unload(Node*) { return false; }
 void JsEngine::set_history_handlers(HistoryHandlers) {}
 void JsEngine::set_scroll_handlers(ScrollHandlers) {}
 void JsEngine::set_animation_handlers(AnimationHandlers) {}

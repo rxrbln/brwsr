@@ -5,6 +5,7 @@
 #pragma once
 
 #include "browser/address_bar.h"
+#include "browser/dialog.h"
 
 #include "core/defaults.h"
 #include "core/url.h"
@@ -189,7 +190,8 @@ public:
     void note_glyph_units();
 
     // The default policy is a navigation by the browser UI; pages navigate with navigation_policy().
-    bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {});
+    // ask: a beforeunload handler may hold the page
+    bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {}, bool ask = true);
     bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {},
                    ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin,
                    Encoding encoding = Encoding::Utf8, // what the bytes had, `html` is UTF-8
@@ -245,6 +247,10 @@ public:
     // Ends a script that keeps the user from another tab; the load of the page goes on
     void set_leave_check(CancelCheck cb) { _page_is_left = std::move(cb); }
     void set_async_wakeup_callback(AsyncWakeupCallback cb);
+    // Without one nobody can be asked: confirm() is false, prompt() null, and a page is left without a question
+    void set_dialog_handler(DialogHandler cb) { _dialogs = std::move(cb); }
+    bool may_leave(Node* frame = nullptr); // asks the documents in the page or frame; false if the user wants to stay
+    bool close_page();                       // with the window: false if the user wants to stay
     // One that leaves the document; history.back() to another entry of it does not, and scripts go on
     bool has_pending_navigation() const;
     bool has_any_pending_navigation() const { return _pending_nav.kind != PendingNavigation::Kind::None; }
@@ -1038,6 +1044,18 @@ private:
     void show_in_frame(Node& frame, const std::string& fragment); // a place in its document, at the next layout
     void navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document);
     bool _user_activation = false; // while a click runs
+    DialogHandler _dialogs;
+    struct PageDialogs {
+        int shown = 0;
+        bool blocked = false;             // by the user
+        std::vector<uint32_t> print_when_loaded; // documents
+    } _page_dialogs;
+    int _unloading = 0; // beforeunload, pagehide or unload run: no dialogs
+    JsEngine::DialogResult script_dialog(const JsEngine::DialogCall& call);
+    DialogAnswer ask(Dialog d);
+    Node* frame_of_document(uint32_t document_id) const; // null for the page and unknown ones
+    void print(uint32_t document_id);
+    void print_loaded(uint32_t document_id); // that waited for the load event
     using FetchedMap = std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>; // by URL
     FetchedMap fetch_resources(const std::vector<HttpRequest>& reqs, int max_concurrent);
     std::unordered_map<uint32_t, IframeState> _iframes;
@@ -1308,6 +1326,7 @@ private:
     std::shared_ptr<DocumentParser> _parser; // while the page's markup is read
     Url _meta_refresh;
     bool _parsing = false;            // scripts of the markup without defer are still due
+    bool _loaded = false;             // after its load event
     bool _load_event_pending = false; // the document is parsed, its load event is still due
     struct PendingNavigation {
         enum class Kind { None, Get, PostForm, Reload, Traverse };

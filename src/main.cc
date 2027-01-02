@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        if (!running) break;
+        if (!running || host.closed()) break;
 
         auto now = std::chrono::steady_clock::now();
         float dt_sec = woke_from_wait
