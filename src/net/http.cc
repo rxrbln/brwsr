@@ -1778,12 +1778,6 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
 #endif
 }
 
-#ifdef MSG_NOSIGNAL
-constexpr int kSendFlags = MSG_NOSIGNAL;
-#else
-constexpr int kSendFlags = 0;
-#endif
-
 ssize_t sock_read_cancelable(int fd, TlsStream* tls, uint8_t* buf, size_t len,
                              const CancelToken& cancel, int timeout_ms,
                              bool* out_cancelled, bool* out_timed_out) {
@@ -1855,7 +1849,7 @@ ssize_t sock_write_cancelable(int fd, TlsStream* tls, const uint8_t* buf, size_t
     }
 #ifdef BRWSR_KRNL
     (void)timeout_ms;
-    return sockets::send(fd, buf, len, kSendFlags);
+    return sockets::send(fd, buf, len, 0);
 #else
     const int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
     for (;;) {
@@ -1872,7 +1866,7 @@ ssize_t sock_write_cancelable(int fd, TlsStream* tls, const uint8_t* buf, size_t
         auto pfd = sockets::poll_fd(fd, POLLOUT);
         int pr = sockets::poll(&pfd, 1, slice);
         if (pr > 0) {
-            ssize_t w = sockets::send(fd, buf, len, kSendFlags);
+            ssize_t w = sockets::send(fd, buf, len, 0);
             if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             return w;
         }

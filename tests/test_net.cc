@@ -5585,6 +5585,17 @@ void test_p384_ecdsa() {
 #endif
 }
 
+
+// To write to a peer that closed is an error, not the end of the browser
+void test_closed_peer() {
+    const auto before = std::signal(SIGPIPE, SIG_DFL);
+    int ends[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0);
+    ::close(ends[1]);
+    CHECK(sockets::send(ends[0], "x", 1, 0) == -1 && errno == EPIPE);
+    ::close(ends[0]);
+    std::signal(SIGPIPE, before);
+}
 } // namespace
 
 void set_up_net_tests() {
@@ -5656,6 +5667,7 @@ void test_silent_servers() {
 }
 
 void run_net_tests() {
+    test_closed_peer();
     test_p384_ecdsa();
     test_public_suffixes();
     test_cookie_domains();

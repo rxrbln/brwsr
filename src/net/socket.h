@@ -147,10 +147,18 @@ inline bool connect_timeout(int fd, const addrinfo& addr, int timeout_ms) {
 
 #else
 
-using ::socket;
+// A peer that closed is an error of the call, no signal that ends the process
+inline int socket(int domain, int type, int protocol) {
+    const int fd = ::socket(domain, type, protocol);
+#ifdef SO_NOSIGPIPE
+    const int on = 1;
+    if (fd >= 0) ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
+    return fd;
+}
+inline ssize_t send(int fd, const void* data, size_t size, int flags) { return ::send(fd, data, size, flags | MSG_NOSIGNAL); }
 inline int accept(int listener) { return ::accept(listener, nullptr, nullptr); }
 using ::close;
-using ::send;
 using ::recv;
 using ::poll;
 inline constexpr int kNonblocking = O_NONBLOCK;
