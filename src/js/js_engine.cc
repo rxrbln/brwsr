@@ -28514,6 +28514,7 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     for (size_t i = 0; i < br.frame_running.size() && !br.detached; ++i) {
         JSVal v[3] = { br.frame_running[i].fn, fromNum(ts), rt.alsContext };
         if (!is_callable(v[0])) continue; // cancelled by an earlier callback
+        if (const uint32_t window = br.frame_running[i].window; window && !window_open(*br.engine, window)) continue;
         GcFrame gf{rt.gcTop, v, 3};
         rt.gcTop = &gf;
         ScopedExecDeadline guard(rt);
@@ -28937,6 +28938,12 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 advance_clock(rt, br, wait);
                 remaining -= wait;
                 --fired; // moving the clock is not a callback
+                continue;
+            }
+            // Its frame was removed since the tick began
+            if (const auto own = br.frame_timers.find(tm.id); own != br.frame_timers.end() && !window_open(*br.engine, own->second)) {
+                br.frame_timers.erase(own);
+                rt.cancelledTimers.erase(tm.id);
                 continue;
             }
 
