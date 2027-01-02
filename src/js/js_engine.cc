@@ -2986,11 +2986,13 @@ void define_style_members(JSRuntime* rt, JSObject* proto) {
 }
 
 uint32_t window_scope(DomBridge* b, const Node* n);
+uint32_t wrapper_scope(DomBridge* b, const Node* n);
 JSObject* proto_in(JSRuntime* rt, uint32_t scope, JSObject* proto);
 
 JSVal make_style_proxy(DomBridge* b, uint32_t nid, DomBridge::Bound kind = DomBridge::Bound::Style, const char* pseudo = "") {
     JSRuntime* rt = b->rt;
-    JSObject* target = rt->newObject(0, b->style_proto ? proto_in(rt, window_scope(b, find_node(b, nid)), b->style_proto) : rt->objProto);
+    const uint32_t scope = kind == DomBridge::Bound::Style ? wrapper_scope(b, find_node(b, nid)) : rt->curRealm ? rt->activeScope() : 0;
+    JSObject* target = rt->newObject(0, b->style_proto ? proto_in(rt, scope, b->style_proto) : rt->objProto);
     JSVal roots[2] = {fromPtr(TAG_OBJ, target), fromPtr(TAG_OBJ, b->style_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
@@ -3002,7 +3004,7 @@ JSVal make_style_proxy(DomBridge* b, uint32_t nid, DomBridge::Bound kind = DomBr
 
 JSVal make_dataset_proxy(DomBridge* b, uint32_t nid) {
     JSRuntime* rt = b->rt;
-    JSObject* target = rt->newObject(0, b->dataset_proto ? proto_in(rt, window_scope(b, find_node(b, nid)), b->dataset_proto) : rt->objProto);
+    JSObject* target = rt->newObject(0, b->dataset_proto ? proto_in(rt, wrapper_scope(b, find_node(b, nid)), b->dataset_proto) : rt->objProto);
     JSVal roots[2] = {fromPtr(TAG_OBJ, target), fromPtr(TAG_OBJ, b->dataset_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
@@ -3015,7 +3017,7 @@ JSVal make_dataset_proxy(DomBridge* b, uint32_t nid) {
 
 JSVal make_token_list(DomBridge* b, uint32_t nid, const char* attr) {
     JSRuntime* rt = b->rt;
-    JSObject* cl = rt->newObject(0, b->dom_token_list_proto ? proto_in(rt, window_scope(b, find_node(b, nid)), b->dom_token_list_proto) : rt->objProto);
+    JSObject* cl = rt->newObject(0, b->dom_token_list_proto ? proto_in(rt, wrapper_scope(b, find_node(b, nid)), b->dom_token_list_proto) : rt->objProto);
     JSVal roots[2] = {fromPtr(TAG_OBJ, cl), fromPtr(TAG_OBJ, b->classlist_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
@@ -3452,7 +3454,7 @@ JSVal wrap_list(DomBridge* b, const std::vector<Node*>& nodes, JSObject* proto, 
     JSVal arr_val = fromPtr(TAG_ARR, arr);
     GcFrame gf{rt->gcTop, &arr_val, 1};
     rt->gcTop = &gf;
-    rt->arrSetHostList(arr, proto_in(rt, of ? window_scope(b, of) : rt->curRealm ? rt->activeScope() : 0, proto));
+    rt->arrSetHostList(arr, proto_in(rt, of ? wrapper_scope(b, of) : rt->curRealm ? rt->activeScope() : 0, proto));
     for (size_t i = 0; i < nodes.size(); ++i)
         arr->data[i] = wrap_node(b, nodes[i]);
     rt->gcTop = gf.prev;
@@ -3758,7 +3760,7 @@ JSVal live_list(DomBridge* b, Node* root, LiveList::Kind kind, std::string arg =
         l->lower = ascii_lower(l->arg);
         l->ns = std::move(ns);
         l->arr = rt->newArray(0);
-        rt->arrSetHostList(l->arr, proto_in(rt, window_scope(b, root), l->named() ? b->html_collection_proto : b->node_list_proto));
+        rt->arrSetHostList(l->arr, proto_in(rt, wrapper_scope(b, root), l->named() ? b->html_collection_proto : b->node_list_proto));
     }
     JSVal v = fromPtr(TAG_ARR, l->arr);
     GcFrame gf{rt->gcTop, &v, 1};
@@ -3791,6 +3793,29 @@ uint32_t window_scope(DomBridge* b, const Document* doc) {
     return made != b->frame_scopes.end() && rt->realmOfScope(made->second) ? made->second : 0;
 }
 uint32_t window_scope(DomBridge* b, const Node* n) { return n ? window_scope(b, static_cast<const Document*>(n->owner_doc)) : 0; }
+
+// Web IDL 3.7: what an object gives is of the window of the object, which stays when its node goes into another document
+uint32_t wrapper_scope(DomBridge* b, const Node* n) {
+    JSRuntime* rt = b->rt;
+    const uint32_t scope = window_scope(b, n);
+    const auto wrapper = n ? b->node_wrappers.find(n->id) : b->node_wrappers.end();
+    if (rt->hostOrigins.empty() || wrapper == b->node_wrappers.end()) return scope;
+    for (JSObject* p = wrapper->second->proto; p; p = p->proto) {
+        const JSVal proto = fromPtr(TAG_OBJ, p), origin = rt->hostOrigin(proto);
+        if (origin == proto) continue;
+        const auto made_in = [&](uint32_t at) {
+            const uint32_t realm = rt->realmOfScope(at);
+            if (!realm) return false;
+            const auto& copies = rt->realms[realm]->copies;
+            const auto it = copies.find(origin);
+            return it != copies.end() && it->second == proto;
+        };
+        if (made_in(scope)) return scope;
+        for (const auto& [root, other] : b->frame_scopes) if (other && made_in(other)) return other;
+        return scope;
+    }
+    return 0;
+}
 
 // What the prototype of the page is in the window of that scope
 JSObject* proto_in(JSRuntime* rt, uint32_t scope, JSObject* proto) {
@@ -14307,7 +14332,6 @@ R"JS(    // --- Picture-in-Picture API on Document ---
   _H.__brwsr_give_members = () => {
     for (const [name, v] of _windowMembers) if (v !== undefined) _H.__brwsr_add_member(name, v);
     for (const name of ['CSS', 'NodeFilter', 'crypto', 'screen']) _H.__brwsr_add_member(name, G[name]);
-    _H.__brwsr_host_kind(_ComputedStyleProto);
   };
   if (_H.__brwsr_worker_port) _enterWorkerScope();
 

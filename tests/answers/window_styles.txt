@@ -1,0 +1,91 @@
+CSSStyleDeclaration function,true,true,true,true
+StyleSheet function,true,true,true,true
+CSSStyleSheet function,true,true,false,false
+StyleSheetList function,true,true,true,true
+CSSRuleList function,true,true,true,true
+MediaList function,true,true,true,true
+CSSRule function,true,true,true,true
+CSSStyleRule function,true,true,false,false
+CSSMediaRule function,true,true,false,false
+CSSFontFaceRule function,true,true,false,false
+CSSKeyframesRule function,true,true,false,false
+CSSKeyframeRule function,true,true,false,false
+CSSPropertyRule function,true,true,false,false
+CSSLayerBlockRule function,true,true,false,false
+CSSSupportsRule function,true,true,false,false
+CSSGroupingRule function,true,true,false,false
+CSSConditionRule function,true,true,false,false
+page style 10 [object CSSStyleDeclaration] page
+page computed 10 [object CSSStyleDeclaration] page
+page sheets 10 [object StyleSheetList] page
+page sheet 10 [object CSSStyleSheet] page
+page rules 10 [object CSSRuleList] page
+page media 10 [object MediaList] page
+page CSSFontFaceRule 10 [object CSSFontFaceRule] page
+page CSSMediaRule 10 [object CSSMediaRule] page
+page inner rules 10 [object CSSRuleList] page
+page inner 10 [object CSSStyleRule] page
+page CSSStyleRule 10 [object CSSStyleRule] page
+page CSSKeyframesRule 10 [object CSSKeyframesRule] page
+page inner rules 10 [object CSSRuleList] page
+page inner 10 [object CSSKeyframeRule] page
+page CSSPropertyRule 10 [object CSSPropertyRule] page
+page CSSLayerBlockRule 10 [object CSSLayerBlockRule] page
+page inner rules 10 [object CSSRuleList] page
+page inner 10 [object CSSStyleRule] page
+page CSSSupportsRule 10 [object CSSSupportsRule] page
+page inner rules 10 [object CSSRuleList] page
+page inner 10 [object CSSStyleRule] page
+page rule style 10 [object CSSStyleDeclaration] page
+page descriptors 10 [object CSSStyleDeclaration] page
+page keyframe style 10 [object CSSStyleDeclaration] page
+page parents true,true,true,true
+frame style 01 [object CSSStyleDeclaration] frame
+frame computed 01 [object CSSStyleDeclaration] frame
+frame sheets 01 [object StyleSheetList] frame
+frame sheet 01 [object CSSStyleSheet] frame
+frame rules 01 [object CSSRuleList] frame
+frame media 01 [object MediaList] frame
+frame CSSFontFaceRule 01 [object CSSFontFaceRule] frame
+frame CSSMediaRule 01 [object CSSMediaRule] frame
+frame inner rules 01 [object CSSRuleList] frame
+frame inner 01 [object CSSStyleRule] frame
+frame CSSStyleRule 01 [object CSSStyleRule] frame
+frame CSSKeyframesRule 01 [object CSSKeyframesRule] frame
+frame inner rules 01 [object CSSRuleList] frame
+frame inner 01 [object CSSKeyframeRule] frame
+frame CSSPropertyRule 01 [object CSSPropertyRule] frame
+frame CSSLayerBlockRule 01 [object CSSLayerBlockRule] frame
+frame inner rules 01 [object CSSRuleList] frame
+frame inner 01 [object CSSStyleRule] frame
+frame CSSSupportsRule 01 [object CSSSupportsRule] frame
+frame inner rules 01 [object CSSRuleList] frame
+frame inner 01 [object CSSStyleRule] frame
+frame rule style 01 [object CSSStyleDeclaration] frame
+frame descriptors 01 [object CSSStyleDeclaration] frame
+frame keyframe style 01 [object CSSStyleDeclaration] frame
+frame parents true,true,true,true
+computed by the other 10 [object CSSStyleDeclaration] page
+computed by the frame 01 [object CSSStyleDeclaration] frame
+made 01 [object CSSStyleSheet] frame
+made rules 01 [object CSSRuleList] frame
+made rule 01 [object CSSStyleRule] frame
+made style 01 [object CSSStyleDeclaration] frame
+moved, kept 01 [object CSSStyleDeclaration] frame
+moved same true
+moved, new 01 [object CSSStyleDeclaration] frame
+of a moved one frame,frame,frame,frame,frame,frame,frame,frame,frame,frame
+no argument TypeError frame no
+illegal TypeError frame no
+value true
+page on frame no error
+computed is read-only NoModificationAllowedError page page
+new TypeError frame no
+insertRule SyntaxError frame frame
+of a rule IndexSizeError frame frame
+functions true,true,true,true,true
+own member 1,,1,1
+marked rule 2,
+works color: red; top: 1px; 2 top color,top
+rule works p { color: blue; } 1px
+end
