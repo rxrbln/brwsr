@@ -180,6 +180,42 @@ struct CompletedFetch {
     }
 };
 
+class HttpClient;
+
+// Requests that belong together, as those of a page: who ends them, and the answers that nobody took yet
+class HttpGroup {
+public:
+    HttpGroup();
+    HttpGroup(const HttpGroup&) = delete;
+    HttpGroup& operator=(const HttpGroup&) = delete;
+
+    void set_cancel_token(CancelToken token); // for all calls that bring none of their own
+    CancelToken effective_cancel(const CancelToken& per_call) const;
+    void set_complete_callback(std::function<void()> cb); // on the thread of the request
+    void set_behind(bool behind) { _behind.store(behind, std::memory_order_relaxed); } // the next ones let others go first, but not for ever
+    size_t poll_completed(std::vector<CompletedFetch>& out);
+    bool has_pending() const;
+    bool has_completed() const; // poll_completed() has something
+
+private:
+    friend class HttpClient;
+    std::atomic<uint64_t>& cancel_gen(AsyncCancelGroup group) { return group == AsyncCancelGroup::Download ? _download_gen : _navigation_gen; }
+    std::function<void()> deliver(CompletedFetch* answer); // what is to be called then
+
+    const uint64_t _id;
+    std::vector<CompletedFetch> _done;
+    std::function<void()> _on_complete;
+    CancelToken _cancel;
+    std::atomic<uint64_t> _navigation_gen{0}, _download_gen{0};
+    std::atomic<size_t> _under_way{0};
+    std::atomic<bool> _behind{false};
+#ifndef BRWSR_KRNL
+    mutable std::mutex _mu;
+#endif
+};
+using HttpGroupRef = std::shared_ptr<HttpGroup>;
+
+// Each request in the background belongs to a group, without one to that of the client itself
 class HttpClient {
 public:
     HttpClient();
@@ -187,9 +223,9 @@ public:
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
 
-    // Optional client-level cancellation token (checked alongside any per-call CancelToken).
-    void set_cancel_token(CancelToken token);
-    void clear_cancel_token();
+    // For calls that bring no CancelToken of their own
+    void set_cancel_token(CancelToken token) { _own->set_cancel_token(token); }
+    void clear_cancel_token() { _own->set_cancel_token({}); }
 
     HttpResponse fetch(const Url& url, int max_redirects = 8, bool xhr = false, CancelToken cancel = {});
     HttpResponse fetch(std::string_view url_str, int max_redirects = 8, CancelToken cancel = {});
@@ -243,7 +279,7 @@ public:
     // Non-blocking background fetch queue (thread-pool on Linux, immediate fallback on krnl).
     uint64_t enqueue_async(const HttpRequest& req, int max_redirects = 8,
                            AsyncCancelGroup group = AsyncCancelGroup::Navigation,
-                           bool shared_only = false);
+                           bool shared_only = false, HttpGroupRef of = nullptr);
     uint64_t fetch_async(const HttpRequest& req, int max_redirects = 8,
                          AsyncCancelGroup group = AsyncCancelGroup::Navigation) {
         return enqueue_async(req, max_redirects, group, false);
@@ -257,17 +293,18 @@ public:
         return enqueue_async(req, max_redirects, group, true);
     }
     uint64_t fetch_download_async(const Url& url, int max_redirects = 8);
-    size_t poll_completed(std::vector<CompletedFetch>& out);
-    bool has_pending_async() const;
-    bool has_completed() const; // poll_completed() has something
-    void cancel_pending_async();
-    void cancel_pending_downloads();
+    size_t poll_completed(std::vector<CompletedFetch>& out) { return _own->poll_completed(out); }
+    bool has_pending_async() const { return _own->has_pending(); }
+    bool has_completed() const { return _own->has_completed(); }
+    void cancel_pending_async() { cancel_pending(*_own, AsyncCancelGroup::Navigation); }
+    void cancel_pending_downloads() { cancel_pending(*_own, AsyncCancelGroup::Download); }
+    void cancel_pending(HttpGroup& of, AsyncCancelGroup group); // also what nobody took yet
 
     // Speculative resource hints & zero-latency async completion wakeup callback.
     void prefetch_dns(const std::string& host);
-    void preconnect(const std::string& url);
-    std::shared_ptr<const std::atomic<bool>> prefetch(HttpRequest req); // true once the answer is there or will not come
-    void set_async_complete_callback(std::function<void()> cb);
+    void preconnect(const std::string& url, HttpGroupRef of = nullptr);
+    std::shared_ptr<const std::atomic<bool>> prefetch(HttpRequest req, HttpGroupRef of = nullptr); // true once the answer is there or will not come
+    void set_async_complete_callback(std::function<void()> cb) { _own->set_complete_callback(std::move(cb)); }
 
     // For tests: called between the look at an idle HTTP/1 connection and its use; set before the first request
     void set_reuse_hook(std::function<void()> hook) { _on_reuse = std::move(hook); }
@@ -305,7 +342,7 @@ public:
         RequestDestination destination = RequestDestination::Document;
         const char* fetch_site = "none"; // Sec-Fetch-Site
         HttpPriority priority = HttpPriority::Normal;
-        bool prefetch = false; // its response is for the next request like it
+        uint64_t prefetch = 0; // the HttpGroup, if its response is for the next request like it
         int idle_limit_ms = kIdleLimitMs;
         const PartsTaker* parts = nullptr;
     };
@@ -367,6 +404,7 @@ private:
         std::string cache_key;
         Hop hop; // Revalidate only
         std::shared_ptr<std::atomic<bool>> done; // Prefetch only
+        HttpGroupRef of;
     };
     struct CacheEntry {
         std::shared_ptr<const HttpResponse> response;
@@ -387,7 +425,7 @@ private:
         bool done = false;
         bool cancelled = false;
         bool joined = false;     // by a request that gets the response; under _inflight_mu
-        bool prefetched = false; // stays for one request (HTML "consume a preloaded resource"); under _inflight_mu
+        uint64_t prefetched = 0; // by this HttpGroup: stays for one request (HTML "consume a preloaded resource"); under _inflight_mu
         std::shared_ptr<const HttpResponse> response;
     };
     struct DiskWriteJob {
@@ -417,7 +455,7 @@ private:
         mutable uint64_t last_access = 0; // of the last store or send
     };
 
-    CancelToken effective_cancel(const CancelToken& per_call) const;
+    CancelToken effective_cancel(const CancelToken& per_call) const { return _own->effective_cancel(per_call); }
     void store_set_cookie_impl(const Url& url, std::string_view set_cookie_header, bool from_js, bool cross_site);
     void cookies_changed_locked();
     std::vector<const StoredCookie*> cookies_for_locked(const Url& url, bool for_js) const;
@@ -447,7 +485,6 @@ private:
     HttpResponse finish_response(const Hop& hop, int status, const HttpHeaderList& fields,
                                  std::vector<uint8_t> body, std::string error);
     HttpResponse finish_h2_response(const Hop& hop, H2ExchangeResult& x);
-    void drop_pending(AsyncCancelGroup group);
     HttpResponse fetch_file(const Url& url);
     HttpResponse fetch_data(const Url& url);
     HttpResponse fetch_about(const Url& url);
@@ -481,29 +518,22 @@ private:
     mutable int64_t _last_cookie_flush_ms = 0;
     CorsPreflightCache _cors_preflight_cache;
     HstsStore _hsts;
-    CancelToken _client_cancel;
     std::unique_ptr<ConnPool> _pool;
     std::function<void()> _on_reuse;
 
-    std::vector<CompletedFetch> _async_done;
-    std::function<void()> _async_complete_cb;
+    const HttpGroupRef _own = std::make_shared<HttpGroup>();
 #ifndef BRWSR_KRNL
     mutable std::mutex _cache_mu;
     mutable std::mutex _cookie_mu;
     mutable std::mutex _cors_mu;
     mutable std::mutex _hsts_mu;
-    mutable std::mutex _cancel_mu;
     mutable std::mutex _ua_mu;
-    mutable std::mutex _async_mu;
     mutable std::mutex _inflight_mu;
     std::unordered_map<std::string, std::shared_ptr<InflightFetch>> _inflight_fetches;
     std::mutex _swr_mu;
     std::unordered_set<std::string> _swr_inflight;
-    bool _async_stop = false;
+    std::atomic<uint64_t> _stop_gen{0}; // raised at the end
     std::atomic<uint64_t> _next_async_id{1};
-    std::atomic<uint64_t> _async_cancel_gen{0};
-    std::atomic<uint64_t> _download_cancel_gen{0};
-    std::atomic<size_t> _async_inflight{0};
     std::atomic<bool> _enable_h3_probe{false};
     mutable std::mutex _disk_index_mu;
     mutable std::unordered_set<std::string> _disk_cache_keys;
@@ -522,6 +552,42 @@ private:
     uint64_t _next_async_id = 1;
     bool _enable_h3_probe = false;
 #endif
+};
+
+// The client as a page sees it: its cache, cookies and connections are those of all, the requests its own
+class PageHttp {
+public:
+    explicit PageHttp(HttpClient& all) : _all(all) {}
+    ~PageHttp() { cancel_pending_async(); }
+    PageHttp(const PageHttp&) = delete;
+    PageHttp& operator=(const PageHttp&) = delete;
+
+    HttpClient& all() { return _all; }
+    HttpGroup& group() { return *_group; }
+
+    std::shared_ptr<const HttpResponse> fetch_shared(const HttpRequest& req, int max_redirects = 8, CancelToken cancel = {}) { return _all.fetch_shared(req, max_redirects, token(cancel)); }
+    std::shared_ptr<const HttpResponse> fetch_shared(const Url& url, int max_redirects = 8, bool xhr = false, CancelToken cancel = {}) { return _all.fetch_shared(url, max_redirects, xhr, token(cancel)); }
+    HttpResponse fetch_for_page(const HttpRequest& req, int max_redirects = 20, CancelToken cancel = {}, const HttpBodySink* sink = nullptr) { return _all.fetch_for_page(req, max_redirects, token(cancel), sink); }
+    HttpResponse send(const HttpRequest& req, int max_redirects = 8, CancelToken cancel = {}) { return _all.send(req, max_redirects, token(cancel)); }
+    std::vector<std::shared_ptr<const HttpResponse>> fetch_batch_shared(const std::vector<HttpRequest>& reqs, int max_concurrent = 6, CancelToken cancel = {}, int max_total_ms = 8000) {
+        return _all.fetch_batch_shared(reqs, max_concurrent, token(cancel), max_total_ms);
+    }
+    HttpStreamResult fetch_stream(const HttpRequest& req, const HttpHeadersCallback& on_headers, const HttpChunkCallback& on_chunk) {
+        return _all.fetch_stream(req, on_headers, on_chunk, 8, token({}));
+    }
+    uint64_t fetch_async_shared(const HttpRequest& req, int max_redirects = 8, AsyncCancelGroup group = AsyncCancelGroup::Navigation) { return _all.enqueue_async(req, max_redirects, group, true, _group); }
+    void preconnect(const std::string& url) { _all.preconnect(url, _group); }
+    std::shared_ptr<const std::atomic<bool>> prefetch(HttpRequest req) { return _all.prefetch(std::move(req), _group); }
+    size_t poll_completed(std::vector<CompletedFetch>& out) { return _group->poll_completed(out); }
+    bool has_pending_async() const { return _group->has_pending(); }
+    bool has_completed() const { return _group->has_completed(); }
+    void cancel_pending_async() { _all.cancel_pending(*_group, AsyncCancelGroup::Navigation); }
+
+private:
+    CancelToken token(const CancelToken& per_call) const { return _group->effective_cancel(per_call); }
+
+    HttpClient& _all;
+    const HttpGroupRef _group = std::make_shared<HttpGroup>();
 };
 
 } // namespace brwsr

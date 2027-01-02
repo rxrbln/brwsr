@@ -7,6 +7,7 @@
 #include "core/url.h"
 
 #include <algorithm>
+#include <compare>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -38,13 +39,15 @@ public:
     RequestPool(const RequestPool&) = delete;
     RequestPool& operator=(const RequestPool&) = delete;
 
-    // They start in order, those that are not urgent after all others. False once it was stopped.
-    bool add(const Url& url, Job job, bool urgent = true) {
+    // They start in order, those that are not urgent after all others. So many of those that come `later` may go first.
+    // False once it was stopped.
+    bool add(const Url& url, Job job, bool urgent = true, uint64_t later = 0) {
         const std::lock_guard<std::mutex> lk(_mu);
         if (_stop) return false;
         Server& server = _servers[url.host + ':' + std::to_string(url.effective_port())];
         if (!server.url.valid) server.url = url;
-        server.waiting.emplace(Place{!urgent, _next++}, std::move(job));
+        server.waiting.emplace(Place{!urgent, _next + later, _next}, std::move(job));
+        ++_next;
         schedule();
         return true;
     }
@@ -74,7 +77,11 @@ public:
     }
 
 private:
-    using Place = std::pair<bool, uint64_t>;
+    struct Place {
+        bool idle = false;
+        uint64_t turn = 0, number = 0;
+        auto operator<=>(const Place&) const = default;
+    };
     struct Server {
         Url url;
         std::map<Place, Job> waiting;

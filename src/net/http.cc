@@ -2451,19 +2451,61 @@ void HttpClient::set_cache_dir(std::string dir) {
 #endif
 }
 
-void HttpClient::set_cancel_token(CancelToken token) {
-#ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_cancel_mu);
-#endif
-    _client_cancel = token;
+static uint64_t next_group() {
+    static std::atomic<uint64_t> last{0};
+    return ++last;
 }
 
-void HttpClient::clear_cancel_token() {
+HttpGroup::HttpGroup() : _id(next_group()) {}
+
+void HttpGroup::set_cancel_token(CancelToken token) {
 #ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_cancel_mu);
+    std::lock_guard<std::mutex> lk(_mu);
 #endif
-    _client_cancel = CancelToken{};
+    _cancel = token;
 }
+
+CancelToken HttpGroup::effective_cancel(const CancelToken& per_call) const {
+    if (per_call.gen != nullptr) return per_call;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_mu);
+#endif
+    return _cancel;
+}
+
+void HttpGroup::set_complete_callback(std::function<void()> cb) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_mu);
+#endif
+    _on_complete = std::move(cb);
+}
+
+std::function<void()> HttpGroup::deliver(CompletedFetch* answer) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_mu);
+#endif
+    if (answer) _done.push_back(std::move(*answer));
+    return _on_complete;
+}
+
+size_t HttpGroup::poll_completed(std::vector<CompletedFetch>& out) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_mu);
+#endif
+    const size_t n = _done.size();
+    out.insert(out.end(), std::make_move_iterator(_done.begin()), std::make_move_iterator(_done.end()));
+    _done.clear();
+    return n;
+}
+
+bool HttpGroup::has_completed() const {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_mu);
+#endif
+    return !_done.empty();
+}
+
+bool HttpGroup::has_pending() const { return _under_way.load(std::memory_order_acquire) > 0 || has_completed(); }
 
 void HttpClient::set_user_agent(std::string ua) {
 #ifndef BRWSR_KRNL
@@ -2477,14 +2519,6 @@ std::string HttpClient::user_agent() const {
     std::lock_guard<std::mutex> lk(_ua_mu);
 #endif
     return _user_agent;
-}
-
-CancelToken HttpClient::effective_cancel(const CancelToken& per_call) const {
-    if (per_call.gen != nullptr) return per_call;
-#ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_cancel_mu);
-#endif
-    return _client_cancel;
 }
 
 void HttpClient::cache_put_locked(const std::string& key, CacheEntry entry) {
@@ -3256,12 +3290,8 @@ HttpClient::HttpClient() : _pool(std::make_unique<ConnPool>()) {
 
 HttpClient::~HttpClient() {
 #ifndef BRWSR_KRNL
-    _async_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
-    _download_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
-    {
-        std::lock_guard<std::mutex> lk(_async_mu);
-        _async_stop = true;
-    }
+    _stop_gen.fetch_add(1, std::memory_order_acq_rel);
+    for (const auto group : {AsyncCancelGroup::Navigation, AsyncCancelGroup::Download}) _own->cancel_gen(group).fetch_add(1, std::memory_order_acq_rel);
     _async_pool.stop();
 
     // Drain and cleanly join the background disk-cache writer thread.
@@ -3354,11 +3384,9 @@ void HttpClient::trigger_swr_revalidate(const Hop& hop, const std::string& key) 
         std::lock_guard<std::mutex> lk(_swr_mu);
         if (!_swr_inflight.insert(key).second) return; // Already revalidating
     }
-    PendingAsync job;
-    job.cancel_gen = _async_cancel_gen.load(std::memory_order_acquire);
+    PendingAsync job; // it belongs to no page, the answer is for the cache
     job.hop = hop;
     job.hop.priority = HttpPriority::Idle;
-    job.group = AsyncCancelGroup::Navigation;
     job.kind = AsyncJobKind::Revalidate;
     job.cache_key = key;
     if (_async_pool.add(hop.url, std::move(job), false)) return;
@@ -3368,9 +3396,7 @@ void HttpClient::trigger_swr_revalidate(const Hop& hop, const std::string& key) 
 
 // No limit for a server that keeps silent, as in other browsers: TCP keep-alive and HTTP/2 PING find those that are gone
 void HttpClient::run_async(PendingAsync& job) {
-    const std::atomic<uint64_t>& gen_atom =
-        (job.group == AsyncCancelGroup::Download) ? _download_cancel_gen : _async_cancel_gen;
-    CancelToken tok{&gen_atom, job.cancel_gen};
+    const CancelToken tok = job.of ? CancelToken{&job.of->cancel_gen(job.group), job.cancel_gen} : CancelToken{&_stop_gen, 0};
     job.req.idle_limit_ms = job.hop.idle_limit_ms = kNoIdleLimit;
 
     if (job.kind == AsyncJobKind::Preconnect) {
@@ -3380,14 +3406,11 @@ void HttpClient::run_async(PendingAsync& job) {
     if (job.kind == AsyncJobKind::Prefetch) {
         if (!tok.is_cancelled()) {
             FetchState st(job.req, job.max_redirects, this);
-            st.hop.prefetch = true;
+            st.hop.prefetch = job.of->_id;
             (void)run_request(st, tok);
         }
         job.done->store(true, std::memory_order_release);
-        std::unique_lock<std::mutex> lk(_async_mu);
-        const auto cb = _async_stop || tok.is_cancelled() ? nullptr : _async_complete_cb;
-        lk.unlock();
-        if (cb) cb();
+        if (const auto cb = tok.is_cancelled() ? nullptr : job.of->deliver(nullptr)) cb();
         return;
     }
     if (job.kind == AsyncJobKind::Revalidate) {
@@ -3428,32 +3451,21 @@ void HttpClient::run_async(PendingAsync& job) {
         sp = fetch_shared(job.req, job.max_redirects, tok);
     }
     std::function<void()> cb;
-    {
-        std::lock_guard<std::mutex> lk(_async_mu);
-        if (!_async_stop && !tok.is_cancelled()) {
-            CompletedFetch cf;
-            cf.id = job.id;
-            cf.request = std::move(job.req);
-            cf.shared_response = sp;
-            if (!job.shared_only && sp) {
-                cf.response = *sp;
-            }
-            cf.group = job.group;
-            _async_done.push_back(std::move(cf));
-            cb = _async_complete_cb;
+    if (!tok.is_cancelled()) {
+        CompletedFetch cf;
+        cf.id = job.id;
+        cf.request = std::move(job.req);
+        cf.shared_response = sp;
+        if (!job.shared_only && sp) {
+            cf.response = *sp;
         }
+        cf.group = job.group;
+        cb = job.of->deliver(&cf);
     }
-    _async_inflight.fetch_sub(1, std::memory_order_release);
+    job.of->_under_way.fetch_sub(1, std::memory_order_release);
     if (cb) cb();
 }
 #endif
-
-void HttpClient::set_async_complete_callback(std::function<void()> cb) {
-#ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_async_mu);
-#endif
-    _async_complete_cb = std::move(cb);
-}
 
 void HttpClient::prefetch_dns(const std::string& host) {
 #ifndef BRWSR_KRNL
@@ -3525,22 +3537,23 @@ void HttpClient::prefetch_dns(const std::string& host) {
 #endif
 }
 
-void HttpClient::preconnect(const std::string& url) {
+void HttpClient::preconnect(const std::string& url, HttpGroupRef of) {
 #ifndef BRWSR_KRNL
     Url u = Url::parse(url);
     if (!u.valid || (u.scheme != "http" && u.scheme != "https")) return;
     PendingAsync job;
-    job.cancel_gen = _async_cancel_gen.load(std::memory_order_acquire);
+    job.of = of ? std::move(of) : _own;
+    job.cancel_gen = job.of->_navigation_gen.load(std::memory_order_acquire);
     job.req.url = u;
-    job.group = AsyncCancelGroup::Navigation;
     job.kind = AsyncJobKind::Preconnect;
     _async_pool.add(u, std::move(job));
 #else
     (void)url;
+    (void)of;
 #endif
 }
 
-std::shared_ptr<const std::atomic<bool>> HttpClient::prefetch(HttpRequest req) {
+std::shared_ptr<const std::atomic<bool>> HttpClient::prefetch(HttpRequest req, HttpGroupRef of) {
     auto done = std::make_shared<std::atomic<bool>>(true);
     req.report = {}; // the one that uses it tells
 #ifndef BRWSR_KRNL
@@ -3549,36 +3562,37 @@ std::shared_ptr<const std::atomic<bool>> HttpClient::prefetch(HttpRequest req) {
     const Url url = req.url;
     PendingAsync job;
     job.done = done;
-    job.cancel_gen = _async_cancel_gen.load(std::memory_order_acquire);
+    job.of = of ? std::move(of) : _own;
+    job.cancel_gen = job.of->_navigation_gen.load(std::memory_order_acquire);
     job.req = std::move(req);
     job.req.priority = HttpPriority::Idle;
     job.max_redirects = 6;
-    job.group = AsyncCancelGroup::Navigation;
     job.kind = AsyncJobKind::Prefetch;
     if (!_async_pool.add(url, std::move(job), false)) done->store(true, std::memory_order_relaxed);
 #else
-    (void)req;
+    (void)of;
 #endif
     return done;
 }
 
 uint64_t HttpClient::enqueue_async(const HttpRequest& req, int max_redirects,
-                                   AsyncCancelGroup group, bool shared_only) {
+                                   AsyncCancelGroup group, bool shared_only, HttpGroupRef of) {
+    if (!of) of = _own;
 #ifndef BRWSR_KRNL
+    constexpr uint64_t kGoFirst = 64; // of the requests that come after one of a page behind
     const uint64_t id = _next_async_id.fetch_add(1, std::memory_order_relaxed);
-    const uint64_t gen = (group == AsyncCancelGroup::Download)
-                             ? _download_cancel_gen.load(std::memory_order_acquire)
-                             : _async_cancel_gen.load(std::memory_order_acquire);
-    _async_inflight.fetch_add(1, std::memory_order_acq_rel);
+    of->_under_way.fetch_add(1, std::memory_order_acq_rel);
+    const uint64_t later = of->_behind.load(std::memory_order_relaxed) ? kGoFirst : 0;
     PendingAsync job;
     job.id = id;
-    job.cancel_gen = gen;
+    job.cancel_gen = of->cancel_gen(group).load(std::memory_order_acquire);
+    job.of = std::move(of);
     job.req = req;
     job.max_redirects = max_redirects;
     job.group = group;
     job.shared_only = shared_only;
     job.kind = AsyncJobKind::Normal;
-    _async_pool.add(req.url, std::move(job));
+    _async_pool.add(req.url, std::move(job), true, later);
     return id;
 #else
     const uint64_t id = _next_async_id++;
@@ -3589,8 +3603,7 @@ uint64_t HttpClient::enqueue_async(const HttpRequest& req, int max_redirects,
     cf.shared_response = sp;
     if (!shared_only && sp) cf.response = *sp;
     cf.group = group;
-    _async_done.push_back(std::move(cf));
-    if (_async_complete_cb) _async_complete_cb();
+    if (const auto cb = of->deliver(&cf)) cb();
     return id;
 #endif
 }
@@ -3619,73 +3632,22 @@ uint64_t HttpClient::fetch_download_async(const Url& url, int max_redirects) {
     return enqueue_async(req, max_redirects, AsyncCancelGroup::Download, false);
 }
 
-size_t HttpClient::poll_completed(std::vector<CompletedFetch>& out) {
+void HttpClient::cancel_pending(HttpGroup& of, AsyncCancelGroup group) {
+    of.cancel_gen(group).fetch_add(1, std::memory_order_acq_rel);
 #ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_async_mu);
-#endif
-    const size_t n = _async_done.size();
-    if (n == 0) return 0;
-    out.reserve(out.size() + n);
-    for (auto& item : _async_done) out.push_back(std::move(item));
-    _async_done.clear();
-    return n;
-}
-
-bool HttpClient::has_completed() const {
-#ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> lk(_async_mu);
-#endif
-    return !_async_done.empty();
-}
-
-bool HttpClient::has_pending_async() const {
-#ifndef BRWSR_KRNL
-    if (_async_inflight.load(std::memory_order_acquire) > 0) return true;
-    std::lock_guard<std::mutex> lk(_async_mu);
-    return !_async_done.empty();
-#else
-    return !_async_done.empty();
-#endif
-}
-
-// What has not started, and what nobody took yet
-void HttpClient::drop_pending(AsyncCancelGroup group) {
-#ifndef BRWSR_KRNL
-    size_t dropped = 0;
-    std::vector<std::string> revalidations;
     _async_pool.drop_if([&](PendingAsync& job) {
-        if (job.group != group) return false;
-        if (job.kind == AsyncJobKind::Normal) ++dropped;
-        else if (job.kind == AsyncJobKind::Revalidate) revalidations.push_back(std::move(job.cache_key));
+        if (job.of.get() != &of || job.group != group) return false;
+        if (job.kind == AsyncJobKind::Normal) of._under_way.fetch_sub(1, std::memory_order_acq_rel);
+        if (job.done) job.done->store(true, std::memory_order_release);
         return true;
     });
-    _async_inflight.fetch_sub(dropped, std::memory_order_acq_rel);
-    if (!revalidations.empty()) {
-        std::lock_guard<std::mutex> lk(_swr_mu);
-        for (const auto& k : revalidations) _swr_inflight.erase(k);
+    if (group == AsyncCancelGroup::Navigation) {
+        std::lock_guard<std::mutex> lk(_inflight_mu);
+        std::erase_if(_inflight_fetches, [&](const auto& f) { return f.second->prefetched == of._id; });
     }
-    std::lock_guard<std::mutex> lk(_async_mu);
+    std::lock_guard<std::mutex> lk(of._mu);
 #endif
-    std::erase_if(_async_done, [&](const CompletedFetch& cf) { return cf.group == group; });
-}
-
-void HttpClient::cancel_pending_async() {
-#ifndef BRWSR_KRNL
-    // Increment Navigation cancel generation ONLY (never cancels background Download jobs!).
-    _async_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
-#endif
-    drop_pending(AsyncCancelGroup::Navigation);
-#ifndef BRWSR_KRNL
-    std::lock_guard<std::mutex> ilk(_inflight_mu);
-    std::erase_if(_inflight_fetches, [](const auto& f) { return f.second->prefetched; });
-#endif
-}
-
-void HttpClient::cancel_pending_downloads() {
-#ifndef BRWSR_KRNL
-    _download_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
-#endif
-    drop_pending(AsyncCancelGroup::Download);
+    std::erase_if(of._done, [&](const CompletedFetch& cf) { return cf.group == group; });
 }
 
 // ---------------------------------------------------------------------------
@@ -3840,7 +3802,7 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
             std::shared_ptr<InflightFetch> inf;
             std::shared_ptr<const HttpResponse> result;
             bool cancelled = false;
-            bool prefetch = false;
+            uint64_t prefetch = 0;
             ~InflightGuard() { settle(); }
             void settle() {
                 if (!inf) return;
@@ -3854,7 +3816,7 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
                     std::lock_guard<std::mutex> lk(self->_inflight_mu);
                     auto it = self->_inflight_fetches.find(key);
                     if (it != self->_inflight_fetches.end() && it->second == inf) {
-                        if (prefetch && !cancelled && !inf->joined && result && result->ok()) inf->prefetched = true;
+                        if (prefetch && !cancelled && !inf->joined && result && result->ok()) inf->prefetched = prefetch;
                         else self->_inflight_fetches.erase(it);
                     }
                 }

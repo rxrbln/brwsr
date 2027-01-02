@@ -1018,7 +1018,7 @@ private:
     decltype(BrowserShared::_headless)& _headless = _shared._headless;
     decltype(BrowserShared::_profile)& _profile = _shared._profile;
     decltype(BrowserShared::_dpr)& _dpr = _shared._dpr;
-    decltype(BrowserShared::_http)& _http = _shared._http;
+    PageHttp _http{_shared._http};
     decltype(BrowserShared::_fonts_holder)& _fonts_holder = _shared._fonts_holder;
     decltype(BrowserShared::_sw)& _sw = _shared._sw;
     decltype(BrowserShared::_tiles)& _tiles = _shared._tiles;
