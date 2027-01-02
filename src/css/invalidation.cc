@@ -290,11 +290,17 @@ void SelectorDeps::spread(Node& n, Reach reach) {
         doc->mark_style_dirty(p && p->shadow_host ? p->shadow_host : p, false);
         return;
     }
-    if (reach.flags & (Reach::Self | Reach::Subtree)) doc->mark_style_dirty(&n, false);
+    // Pictures of SVG take styles over in their own way
+    const bool svg = namespace_of(&n) == Node::Ns::Svg;
+    const auto mark = [&](Node* at, uint16_t below) {
+        if ((reach.flags & below) || svg || at == doc->root.get()) doc->mark_style_dirty(at, false);
+        else doc->mark_own_style_dirty(at);
+    };
+    if (reach.flags & (Reach::Self | Reach::Subtree)) mark(&n, Reach::Subtree);
     if (reach.flags & Reach::Siblings) {
         uint32_t left = reach.next;
         for (Node* s = n.next_element_sibling(); s && left > 0; s = s->next_element_sibling()) {
-            doc->mark_style_dirty(s, false);
+            mark(s, Reach::SiblingTrees);
             if (left != Reach::kAll) --left;
         }
     }
@@ -465,8 +471,12 @@ bool mark_changed_rules(Document& doc, const std::vector<Stylesheet>& was, const
         if (!n->is_element()) return true;
         const uint64_t bits = node_bloom_bits(n);
         if (std::none_of(keys.begin(), keys.end(), [&](const Key& k) { return (k.bloom & ~bits) == 0 && (k.attr.empty() || n->has_attr_lower(k.attr)); })) return true;
-        doc.mark_style_dirty(n, false);
-        return false; // everything below is styled again as well
+        if (namespace_of(n) == Node::Ns::Svg) {
+            doc.mark_style_dirty(n, false);
+            return false; // everything below is styled again as well
+        }
+        doc.mark_own_style_dirty(n);
+        return true;
     });
     return true;
 }

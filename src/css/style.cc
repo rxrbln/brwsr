@@ -3524,6 +3524,25 @@ bool parse_border_spacing(std::string_view val, float& x, float& y, float fp, fl
     return true;
 }
 
+// Those that matter here: for the others the styles are compared in whole
+bool is_inherited(PropId pid) {
+    using P = PropId;
+    switch (pid) {
+    case P::Color: case P::Font: case P::FontFamily: case P::FontSize: case P::FontStyle: case P::FontWeight: case P::LineHeight: case P::LetterSpacing:
+    case P::WordSpacing: case P::TextAlign: case P::TextTransform: case P::TextIndent: case P::WhiteSpace: case P::WordBreak: case P::OverflowWrap:
+    case P::Visibility: case P::PointerEvents: case P::ListStyle: case P::ListStyleType: case P::ListStylePosition: case P::ListStyleImage: case P::Direction:
+    case P::BorderCollapse: case P::BorderSpacing: case P::Quotes: return true;
+    default: return false;
+    }
+}
+
+const Node* style_parent(const Node* n);
+
+// The style of this element depends on all of that of the one around it
+void note_inherit(const Node* n) {
+    if (const Node* p = style_parent(n)) p->gives_all = true;
+}
+
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
                 ExpansionBudget* budget = nullptr) {
@@ -3552,6 +3571,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
 
     // CSS Cascade L4 §7.3: CSS-wide keywords apply uniformly to every standard property.
     if (ascii_ieq(val, "inherit")) {
+        if (g_container_units && !is_inherited(pid)) note_inherit(g_container_units->node);
         apply_css_wide_keyword(st, parent, pid, CssWideKw::Inherit);
         if (pid == PropId::Content && out_content_expr) out_content_expr->clear();
         return;
@@ -5915,6 +5935,8 @@ struct StyleWalker {
     bool counters_touched = false; // counters of an element (or its old style) reach past its subtree
     bool sprites = false;          // styles only what <use> may refer to
     bool hidden_too = false;       // goes on below display: none
+    bool self_only = false;        // the next node alone is dirty; then whether it went on below it
+    bool went_below = false;
     bool boxless_too = false;      // ::before and ::after have a style also if they make no box
     std::deque<ComputedStyle> sprite_styles = {};
     std::unordered_map<const Node*, TreeRules> tree_rules = {}; // by host, null is the document
@@ -6125,6 +6147,32 @@ std::unique_ptr<ComputedStyle> enter_zoom(ComputedStyle& st, const ComputedStyle
     return seen;
 }
 
+bool same_custom_props(const CustomPropMap* a, const CustomPropMap* b) {
+    for (; a != b; a = a->parent.get(), b = b->parent.get()) {
+        if (!a || !b || a->non_inheriting_defaults != b->non_inheriting_defaults || a->depth != b->depth || a->has_non_inheriting_local != b->has_non_inheriting_local ||
+            !a->large != !b->large || a->local.size() != b->local.size() || (a->large && a->large->size() != b->large->size())) return false;
+        const auto same = [b](const CustomPropMap::Entry& e) {
+            const CustomPropMap::Entry* o = b->find_local(e.kv.first);
+            return o && o->removed == e.removed && o->kv.second == e.kv.second;
+        };
+        if (!std::all_of(a->local.begin(), a->local.end(), same)) return false;
+        if (a->large && !std::all_of(a->large->begin(), a->large->end(), [&](const auto& kv) { return same(kv.second); })) return false;
+    }
+    return true;
+}
+
+// Whether the elements inside see that the style changed; `all`: also what is not inherited by itself
+bool gives_else(const ComputedStyle& was, const ComputedStyle& now, bool all) {
+    if (was.display != now.display || was.in_svg != now.in_svg || was.zoom != now.zoom || was.own_zoom != now.own_zoom || was.container_type != now.container_type ||
+        !was.container_names != !now.container_names || (was.container_names && *was.container_names != *now.container_names) ||
+        !same_custom_props(was.custom_props.get(), now.custom_props.get())) return true;
+    if (all) return was.scroll != now.scroll || !(was.transition == now.transition) || !(was.animation == now.animation) || compare_styles(was, now) != StyleChange::None;
+    ComputedStyle a, b;
+    inherit_style(a, was);
+    inherit_style(b, now);
+    return compare_styles(a, b) != StyleChange::None;
+}
+
 void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
                              std::vector<CounterSave>& parent_saves, const AncestorFilterPtr& above,
                              const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info) {
@@ -6132,7 +6180,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     const auto& sheets = *rules.sheets;
     const auto& rule_index = *rules.index;
     const Node* const shadow_host = rules.shadow_host;
-    if (node->dirty_style_subtree) const_cast<Node*>(node)->dirty_style_subtree = false;
+    const bool alone = std::exchange(self_only, false);
+    if (node->owner_doc && node->owner_doc->awaits_style(node)) const_cast<Node*>(node)->dirty_style_subtree = const_cast<Node*>(node)->dirty_style_self = false;
     // Skip Text & Comment nodes in StyleMap (40-50% RAM reduction; layout reads parent style for text)
     if (!node->is_element() && !node->is_document()) return;
 
@@ -6405,6 +6454,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         const std::string_view all_reset = undo_reverted(matched);
         begin_borders(st);
         start_over(st, parent, all_reset);
+        if (ascii_ieq(all_reset, "inherit")) note_inherit(node);
         const bool hints = all_reset.empty();
 
         const auto animated_of = [&](size_t part) -> const Document::CustomValues* {
@@ -6999,8 +7049,13 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
     const ComputedStyle* self_st = &out.set(node, std::move(st));
     node->not_shown = self_st->display == Display::None;
+    went_below = !alone || fresh || gives_else(*old_style, *self_st, node->gives_all);
     if (self_st->display == Display::None && !hidden_too) { // nothing below gets a style
         style_sprites(node, root_font, rules);
+        return;
+    }
+    if (!went_below) {
+        counters.quotes = quotes_after;
         return;
     }
     const size_t outer_frames = stack.size();
@@ -7074,6 +7129,7 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
                       const AncestorFilterPtr& above, const SiblingInfo* sib_info) {
     std::vector<CounterSave> root_saves;
     style_node(root, parent, root_font, rules, root_saves, above, nullptr, sib_info);
+    const bool below = went_below;
     while (!stack.empty()) {
         WalkFrame& f = stack.back();
         if (f.next == f.list->size()) {
@@ -7127,6 +7183,7 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
                    slot_chain.empty() ? nullptr : &slot_chain, sinfo.node ? &sinfo : nullptr);
         stack[self].saves = std::move(saves);
     }
+    went_below = below;
 }
 
 // CSS Values 4 6.1.3: 1lh of the element, wherever its line height is declared
@@ -7507,7 +7564,7 @@ std::shared_ptr<const CompiledRuleSet> get_or_build_compiled(const std::vector<c
 }
 
 void clear_dirty_subtree_flags(Node* root) {
-    walk_nodes(root, true, [](Node* n) { n->dirty_style_subtree = false; });
+    walk_nodes(root, true, [](Node* n) { n->dirty_style_subtree = n->dirty_style_self = false; });
 }
 
 } // namespace
@@ -7877,7 +7934,17 @@ std::vector<Node*> collect_restyle_roots(Document& doc) {
             doc.note_dirty_subtree(host);
             widened = true;
         }
-        if (!widened) return roots;
+        if (widened) continue;
+        // Outer ones first: what they give on decides about the inner ones
+        std::vector<std::pair<size_t, Node*>> by_depth;
+        for (Node* n : roots) {
+            size_t depth = 0;
+            for (const Node* p = n; p; p = p->parent ? p->parent : p->shadow_host) ++depth;
+            by_depth.emplace_back(depth, n);
+        }
+        std::stable_sort(by_depth.begin(), by_depth.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::transform(by_depth.begin(), by_depth.end(), roots.begin(), [](const auto& r) { return r.second; });
+        return roots;
     }
 }
 
@@ -7897,10 +7964,10 @@ TreeRules rules_at(StyleWalker& walker, const Document& doc, const Node* root, c
 
 // Restyles the given subtrees; false when that takes a restyle of the whole document.
 bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, const std::vector<Stylesheet>& author_sheets,
-                      const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache, const StyleObserver* before_replace) {
+                      const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache, const StyleObserver* before_replace, std::vector<Restyled>& restyled) {
     if (styles.empty()) return false;
     for (const Node* r : roots)
-        if (r == doc.root.get() || r->is_root_element()) return false;
+        if (r == doc.root.get() || (r->is_root_element() && r->dirty_style_subtree)) return false;
     if (page_wants_dark(doc) != doc.page_dark) return false;
 
     std::vector<const Stylesheet*> all;
@@ -7920,8 +7987,9 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
     StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, target,
                        sync_selector_deps(doc, all, compiled, false), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}, before_replace};
     for (Node* root : roots) {
+        if (!doc.awaits_style(root)) continue; // one around it did that
         if (!root->is_element() && !root->is_document()) {
-            root->dirty_style_subtree = false;
+            root->dirty_style_subtree = root->dirty_style_self = false;
             continue;
         }
         const Node* parent = style_parent(root);
@@ -7938,12 +8006,16 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
         AncestorFilterPtr above;
         const TreeRules rules = rules_at(walker, doc, root, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
         if (hidden) {
-            clear_dirty_subtree_flags(root);
+            if (root->dirty_style_subtree) clear_dirty_subtree_flags(root);
+            root->dirty_style_self = false;
             walker.style_sprites(root, root_font, rules);
             continue;
         }
+        walker.self_only = !root->dirty_style_subtree;
         walker.run(root, &pit->second, root_font, rules, above, nullptr);
         if (walker.counters_touched || walker.counters.asked) return false;
+        if (root->is_root_element() && styles.at(root).root_size() != root_font) return false; // for rem
+        restyled.push_back({root, walker.went_below});
     }
     return true;
 }
@@ -8003,29 +8075,32 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
                             const MediaEnv& env, StyleMap& styles,
                             StyleRuleCache* cache) {
     if (!doc.root) return;
-    if (!subtree_root || !restyle_subtrees(doc, {const_cast<Node*>(subtree_root)}, author_sheets, env, styles, cache, nullptr))
+    std::vector<Restyled> restyled;
+    if (subtree_root) const_cast<Node*>(subtree_root)->dirty_style_subtree = true;
+    if (!subtree_root || !restyle_subtrees(doc, {const_cast<Node*>(subtree_root)}, author_sheets, env, styles, cache, nullptr, restyled))
         styles = compute_styles(doc, author_sheets, env, cache);
 }
 
 void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
                    const MediaEnv& env, StyleMap& styles, StyleRuleCache* cache,
-                   std::vector<Node*>* out_dirty_roots, const StyleObserver& before_replace) {
-    if (out_dirty_roots) out_dirty_roots->clear();
+                   std::vector<Restyled>* out_restyled, const StyleObserver& before_replace) {
+    if (out_restyled) out_restyled->clear();
     if (!doc.root) return;
     if (!doc.needs_style_recompute() && !styles.empty()) return;
     std::vector<Node*> roots;
+    std::vector<Restyled> restyled;
     if (!doc.dirty_style) roots = collect_restyle_roots(doc);
-    if (doc.dirty_style || !restyle_subtrees(doc, roots, author_sheets, env, styles, cache, &before_replace)) {
+    if (doc.dirty_style || !restyle_subtrees(doc, roots, author_sheets, env, styles, cache, &before_replace, restyled)) {
         if (before_replace)
             for (const auto& [n, st] : styles) before_replace(n, &st, nullptr);
         styles = compute_styles(doc, author_sheets, env, cache);
         clear_dirty_subtree_flags(doc.root.get());
-        roots.assign(1, doc.root.get());
+        restyled.assign(1, {doc.root.get(), true});
     }
     doc.forget_dirty_subtrees();
     doc.dirty_style = false;
     doc.has_subtree_dirty_style = false;
-    if (out_dirty_roots) *out_dirty_roots = std::move(roots);
+    if (out_restyled) *out_restyled = std::move(restyled);
 }
 
 void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float size, float gap, size_t needed,

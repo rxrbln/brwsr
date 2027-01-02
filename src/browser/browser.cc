@@ -7022,7 +7022,7 @@ void Page::recompute_styles() {
         _doc->mark_layout_dirty(n, true);
         moves = true;
     };
-    std::vector<Node*> dirty_roots;
+    std::vector<Restyled> restyled;
     std::vector<const Node*> repaint; // changed, but not in a way that moves anything
     std::vector<BoxMove> placed;      // changed in nothing but their place
 
@@ -7048,17 +7048,17 @@ void Page::recompute_styles() {
         if (old_style && (fades || _transitions.count(n))) snap(n, *old_style);
     };
     if (subtrees) {
-        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &dirty_roots, observe);
+        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &restyled, observe);
     } else {
         for (const auto& [n, ps] : _styles) if (ps.transition || _transitions.count(n)) snap(n, ps);
         _styles.clear();
         _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
         _doc->resources_dirty = true;
-        dirty_roots.push_back(_doc->root.get());
+        restyled.push_back({_doc->root.get(), true});
     }
 
     Recolored recolored;
-    if (settle_animations(style_scope(_doc.get()), before, shown_before, dirty_roots, !subtrees, recolored)) need_layout = true;
+    if (settle_animations(style_scope(_doc.get()), before, shown_before, restyled, !subtrees, recolored)) need_layout = true;
     for (const auto& [n, old_style] : shown_before) {
         if (need_layout) break;
         const auto it = _styles.find(n);

@@ -222,7 +222,9 @@ struct Node {
     bool fullscreen : 1;
     bool custom_defined : 1;
     bool dirty_style_subtree : 1;
+    bool dirty_style_self : 1;   // what is below it only if it inherits something else now
     bool dirty_style_listed : 1; // in the list of its document
+    mutable bool gives_all : 1;  // something below has `inherit` for a property that is not inherited by itself
     bool connected : 1;
     mutable bool near_view : 1; // content-visibility: auto was near the window once, so its contents are laid out
     mutable bool asked_view : 1; // see LayoutCtx::lays_out_far()
@@ -312,7 +314,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false), fullscreen(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_self(false), dirty_style_listed(false), gives_all(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -658,7 +660,10 @@ struct Document {
 
     void mark_dirty();
     void mark_style_dirty(Node* subtree = nullptr, bool mark_layout = true);
+    void mark_own_style_dirty(Node* n);
     void note_dirty_subtree(Node* n); // only its style; mark_style_dirty() also has it painted
+    void note_dirty_self(Node* n);
+    bool awaits_style(const Node* n) const { return n->dirty_style_subtree || n->dirty_style_self; }
     // The nodes of mark_style_dirty() in the order of the calls, without those below another one
     std::vector<Node*> dirty_subtrees() const;
     void forget_dirty_subtrees();
@@ -688,6 +693,7 @@ private:
     std::vector<NodeRef> _focus_hosts; // shadow hosts around the focused element
     std::vector<NodeRef> _focus_path; // where focus_within is set
     std::vector<NodeRef> _dirty_subtrees;
+    void list_dirty(Node* n);
 };
 
 // The node and its ancestors; they may be destroyed while the path is kept.

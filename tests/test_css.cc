@@ -1083,7 +1083,7 @@ void test_has() {
 std::string style_text(const StyleMap& styles, const Node* n, size_t n_props) {
     const auto it = styles.find(n);
     if (it == styles.end()) return "none";
-    std::string out = std::to_string(it->second.color.r) + "/" + std::to_string(it->second.width.value);
+    std::string out = std::to_string(it->second.color.r) + "/" + std::to_string(it->second.width.value) + "/" + std::to_string(it->second.font_size) + "/" + std::to_string(static_cast<int>(it->second.display)) + "/";
     for (size_t k = 0; k < n_props; ++k) {
         const std::string* v = it->second.custom_props ? it->second.custom_props->lookup("--m" + std::to_string(k)) : nullptr;
         out += v ? "1" : "0";
@@ -1131,7 +1131,11 @@ void test_invalidation_against_full_restyle() {
         // One rule at a time: another one would mark more and hide a missing dependency
         const std::vector<std::string> sels{round % 6 ? fixed[round / 6] : gen.chain(0).text};
         std::string css;
-        for (size_t k = 0; k < sels.size(); ++k) css += sels[k] + " { --m" + std::to_string(k) + ": 1 }\n";
+        // What is inherited, what is not, and what an element inside asks for
+        const char* const sets[] = {"", "color: red", "width: 7px", "width: 7px; display: flex", "color: red; width: 7px", "font-size: 20px"};
+        const char* const set = sets[round % 6 ? gen.pick(6) : 0];
+        for (size_t k = 0; k < sels.size(); ++k) css += sels[k] + " { " + (*set ? std::string(set) : "--m" + std::to_string(k) + ": 1") + " }\n";
+        if (gen.pick(3) == 0) css += ".d { width: inherit } #k { all: inherit }\n";
         p.sheets = {parse_css(css)};
         p.doc->dirty_style = true;
         update_styles(*p.doc, p.sheets, MediaEnv{}, p.styles);
@@ -1191,6 +1195,33 @@ void test_invalidation_against_full_restyle() {
         }
     }
     CHECK(wrong == 0);
+}
+
+// Nobody is styled again whom a change does not reach
+void test_restyle_reach() {
+    Styled p("html:has(.open) { overflow: hidden } .wide { width: 9px } .red { color: red } li:last-child { width: 1px } #t > * + * { height: 3px } .c { --a: 1 } .d { width: inherit }",
+             "<div id=app>" + repeat("<div><p><b></b></p></div>", 500) + "<ul id=l><li id=l1><i></i></li><li id=l2><i></i></li></ul><div id=t><p><i></i></p><p id=t2><i></i></p></div>"
+             "<div id=v><div class=d id=d><i></i></div></div></div>");
+    Document& d = *p.doc;
+    update_styles(d, p.sheets, MediaEnv{}, p.styles);
+    d.dirty_style = false;
+    const auto restyled = [&](const auto& change) {
+        int n = 0;
+        change();
+        CHECK(!d.dirty_style);
+        update_styles(d, p.sheets, MediaEnv{}, p.styles, nullptr, nullptr, [&](const Node*, const ComputedStyle*, const ComputedStyle*) { ++n; });
+        CHECK(stale_after_update(p, 0) == 0);
+        return n;
+    };
+    const auto node = [&](const char* id) { return d.get_element_by_id(id); };
+    const auto set = [&](const char* id, const char* name, const char* value) {
+        return [&d, n = node(id), name, value] { n->set_attr(name, value); mark_attr_mutated(&d, n, name); };
+    };
+    CHECK(restyled(set("app", "class", "wide")) == 1 && p["app"].width.value == 9.0f);
+    CHECK(restyled(set("app", "style", "position: relative")) == 1);
+    CHECK(restyled(set("app", "class", "red")) > 1000);   // the color goes on to all
+    CHECK(restyled(set("v", "class", "wide")) == 3 && p["d"].width.value == 9.0f); // width: inherit
+    CHECK(restyled(set("l2", "class", "open")) <= 2);     // with <html>
 }
 
 // Changes that only one kind of dependency covers; #x is red after some of them only
@@ -1326,7 +1357,7 @@ void test_invalidation_scope() {
 
     node("p")->set_attr("class", "p on");
     mark_attr_mutated(&d, node("p"), "class");
-    CHECK(!d.dirty_style && node("q")->dirty_style_subtree && !node("q2")->dirty_style_subtree);
+    CHECK(!d.dirty_style && d.awaits_style(node("q")) && !d.awaits_style(node("q2")));
     clean();
     CHECK(p["q"].width.value == 111.0f && p["w"].width.value == 222.0f && p["q2"].width.is_auto());
     node("c")->set_checked(true);
@@ -1336,9 +1367,9 @@ void test_invalidation_scope() {
     // Changes below display:none wait for the element to be shown
     node("nu")->set_attr("class", "f");
     mark_attr_mutated(&d, node("nu"), "class");
-    std::vector<Node*> roots;
+    std::vector<Restyled> roots;
     update_styles(d, p.sheets, MediaEnv{}, p.styles, nullptr, &roots);
-    CHECK(roots.size() == 1 && roots[0] == node("nu"));
+    CHECK(!d.dirty_style && roots.empty()); // none was styled
     node("n")->remove_attr("style");
     mark_attr_mutated(&d, node("n"), "style");
     clean();
@@ -12615,6 +12646,7 @@ void run_css_tests() {
     test_has();
     test_invalidation_against_full_restyle();
     test_invalidation_cases();
+    test_restyle_reach();
     test_state_invalidation();
     test_invalidation_scope();
     test_invalidation_in_shadow_trees();

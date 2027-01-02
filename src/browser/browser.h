@@ -626,7 +626,7 @@ private:
     using OldStyles = std::unordered_map<const Node*, ComputedStyle>;
     using Recolored = std::unordered_map<const Node*, std::pair<Color, Color>>; // from, to
     // After a restyle: starts and ends animations and transitions; true if children got other values from them
-    bool settle_animations(const StyleScope& at, const OldStyles& before, OldStyles& shown_before, std::vector<Node*>& roots, bool all, Recolored& recolored);
+    bool settle_animations(const StyleScope& at, const OldStyles& before, OldStyles& shown_before, std::vector<Restyled>& roots, bool all, Recolored& recolored);
     // Lays out; what is in query containers gets the styles for their new sizes (CSS Containment 3)
     std::unique_ptr<LayoutBox> make_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox> last = nullptr);
     void layout_page();
@@ -777,7 +777,7 @@ private:
     void note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r);
     bool update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored, const StyleScope& at);
     // `again`: elements that need another style themselves, since a custom property has another value
-    std::vector<Node*> update_animations(const std::vector<Node*>& roots, Recolored& recolored, const StyleScope& at, std::vector<Node*>& again);
+    std::vector<Node*> update_animations(const std::vector<Restyled>& roots, Recolored& recolored, const StyleScope& at, std::vector<Node*>& again);
     bool note_custom_values(const Node* n, size_t part_index, AnimatedPart& part, const StyleScope& at, float root_font);
     // What a step of the time changes in one document
     struct AnimationTick {

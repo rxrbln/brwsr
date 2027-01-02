@@ -1271,11 +1271,16 @@ inline constexpr BorderSide kBorderSides[4] = {
 
 // Smart incremental style update: handles full dirty (`doc.dirty_style` or empty `styles`)
 // or subtree-only dirty (`doc.has_subtree_dirty_style`) automatically and clears dirty flags.
-// If `out_dirty_roots` is non-null, populates it with the restyled subtree roots (or `{doc.root.get()}` on full restyle).
+struct Restyled {
+    Node* node;
+    bool  below; // with what is in it
+    bool operator==(const Restyled&) const = default;
+};
+// If `out_restyled` is non-null, it gets what was styled again (or `{doc.root.get(), true}` on full restyle).
 void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
                    const MediaEnv& env, StyleMap& styles,
                    StyleRuleCache* cache = nullptr,
-                   std::vector<Node*>* out_dirty_roots = nullptr,
+                   std::vector<Restyled>* out_restyled = nullptr,
                    const StyleObserver& before_replace = {});
 
 } // namespace brwsr

@@ -519,12 +519,12 @@ bool Page::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTre
 }
 
 // Brings the animations in line with the new styles of the given subtrees. Lists the elements whose children have to be styled again.
-std::vector<Node*> Page::update_animations(const std::vector<Node*>& roots, Recolored& recolored, const StyleScope& at, std::vector<Node*>& own) {
+std::vector<Node*> Page::update_animations(const std::vector<Restyled>& roots, Recolored& recolored, const StyleScope& at, std::vector<Node*>& own) {
     KeyframesOfTrees keyframes;
     std::vector<Node*> again;
-    for (Node* root : roots) {
-        walk_nodes(root, true, [&](Node* n) {
-            if (!n->is_element()) return;
+    for (const Restyled& root : roots) {
+        walk_nodes(root.node, true, [&](Node* n) {
+            if (!n->is_element()) return root.below;
             const auto it = at.styles->find(n);
             if (it == at.styles->end() || it->second.display == Display::None) stop_animations(n);
             else if (is_animated(n, &it->second)) {
@@ -535,6 +535,7 @@ std::vector<Node*> Page::update_animations(const std::vector<Node*>& roots, Reco
                     if (AnimatedPart* part = e->second.parts[i].get()) other |= note_custom_values(n, i, *part, at, root_font_size(at));
                 if (other) own.push_back(n);
             }
+            return root.below;
         });
     }
     _animated_nodes.clear();
@@ -1066,9 +1067,9 @@ void Page::steer_style_animation(uint64_t number, const JsEngine::AnimationClock
 }
 
 // Starts and ends transitions and animations after a restyle, and styles again what inherits their values
-bool Page::settle_animations(const StyleScope& at, const OldStyles& before, OldStyles& shown_before, std::vector<Node*>& roots, bool all, Recolored& recolored) {
+bool Page::settle_animations(const StyleScope& at, const OldStyles& before, OldStyles& shown_before, std::vector<Restyled>& roots, bool all, Recolored& recolored) {
     bool again = false;
-    const auto restyle = [&](const auto& parents, std::vector<Node*>& restyled) {
+    const auto restyle = [&](const auto& parents, std::vector<Restyled>& restyled) {
         at.doc->dirty_style = false;
         for (const Node* n : parents) restyle_children(n);
         update_styles(*at.doc, *at.sheets, at.env, *at.styles, at.rules, &restyled);
@@ -1077,19 +1078,19 @@ bool Page::settle_animations(const StyleScope& at, const OldStyles& before, OldS
     std::vector<const Node*> inheriting; // parents whose children have to follow
     for (const auto& [n, old_style] : before) update_transitions_of(n, old_style, shown_before, recolored, inheriting, at);
     if (!inheriting.empty()) {
-        std::vector<Node*> more;
+        std::vector<Restyled> more;
         restyle(inheriting, more);
         roots.insert(roots.end(), more.begin(), more.end());
     }
     // Animations; what children inherit from them takes another pass over the children
-    std::vector<Node*> restyled = roots;
+    std::vector<Restyled> restyled = roots;
     while (!restyled.empty()) {
         std::vector<Node*> own;
         const std::vector<Node*> parents = update_animations(restyled, recolored, at, own);
         if ((parents.empty() && own.empty()) || (all && restyled != roots)) break;
         for (Node* n : own) at.doc->note_dirty_subtree(n);
         restyle(parents, restyled);
-        all = !restyled.empty() && restyled.front() == at.doc->root.get();
+        all = !restyled.empty() && restyled.front().node == at.doc->root.get();
     }
     const auto here = [&](const Node* n) { return n->owner_doc == at.doc; };
     for (const Node* n : std::vector<const Node*>(_svg_shown.begin(), _svg_shown.end())) if (here(n)) note_svg_values(n, *at.styles);
@@ -1102,7 +1103,7 @@ bool Page::settle_animations(const StyleScope& at, const OldStyles& before, OldS
 void Page::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bool fresh) {
     OldStyles before, shown_before;
     const auto snap = [&](const Node* n, const ComputedStyle& shown) { before.emplace(n, unanimated_style(n, shown)); };
-    std::vector<Node*> roots;
+    std::vector<Restyled> roots;
     const bool sheets_came = std::exchange(st.sheets_came, false);
     doc.dirty_style.sheets_done();
     if (!st.styles.empty() && !doc.needs_style_recompute()) return;
@@ -1117,10 +1118,10 @@ void Page::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bo
         for (const auto& [n, ps] : st.styles) if (ps.transition || _transitions.count(n)) snap(n, ps);
         st.styles = compute_styles(doc, st.sheets, env, &st.rule_cache);
         doc.resources_dirty = true;
-        roots.push_back(doc.root.get());
+        roots.push_back({doc.root.get(), true});
     }
     Recolored recolored; // the layout that follows takes the colors from the styles
-    settle_animations(style_scope(&doc), before, shown_before, roots, roots.size() == 1 && roots[0] == doc.root.get(), recolored);
+    settle_animations(style_scope(&doc), before, shown_before, roots, roots.size() == 1 && roots[0].node == doc.root.get(), recolored);
     doc.dirty_style = doc.has_subtree_dirty_style = false;
 }
 
