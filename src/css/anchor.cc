@@ -160,7 +160,7 @@ AlignItems flipped_self(AlignItems v) {
     constexpr std::pair<A, A> kPairs[] = {{A::Start, A::End}, {A::FlexStart, A::FlexEnd}, {A::SelfStart, A::SelfEnd}, {A::Left, A::Right}};
     for (const auto& [a, b] : kPairs) {
         const A to = plain_align(v) == a ? b : plain_align(v) == b ? a : A::Auto;
-        if (to != A::Auto) return is_safe_align(v) ? safe_align(to) : to;
+        if (to != A::Auto) return is_safe_align(v) ? safe_align(to) : is_unsafe_align(v) ? unsafe_align(to) : to;
     }
     return v;
 }

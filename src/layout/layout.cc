@@ -1427,10 +1427,10 @@ struct LayoutCtx {
         const bool row = s.flex_dir == FlexDir::Row || s.flex_dir == FlexDir::RowReverse;
         if (apply && !grow_box_h(b, dh, false)) return false;
         if (!apply) {
-            if (b.has_abs_children || has_scroll_overflow(s) || has_pct_height_descendant(b) ||
+            if (b.has_abs_children || has_scroll_overflow(s) || aligns_content(s) || has_pct_height_descendant(b) ||
                 s.display == Display::Grid || s.display == Display::InlineGrid) return false;
             if (flex && row && s.flex_wrap != FlexWrap::NoWrap) return false;
-            if (flex && !row && (s.flex_dir != FlexDir::Column || s.row_gap.unit != Length::Unit::Px || is_safe_align(s.justify_content) || s.justify_content == JustifyContent::SpaceBetween ||
+            if (flex && !row && (s.flex_dir != FlexDir::Column || s.row_gap.unit != Length::Unit::Px || is_safe_align(s.justify_content) || is_unsafe_align(s.justify_content) || s.justify_content == JustifyContent::SpaceBetween ||
                                  s.justify_content == JustifyContent::SpaceAround || s.justify_content == JustifyContent::SpaceEvenly)) return false;
         }
         for (auto& ch : b.children) {
@@ -1442,7 +1442,7 @@ struct LayoutCtx {
             const AlignItems al = (!text && cs.align_self != AlignItems::Auto) ? cs.align_self : s.align_items;
             float dy = 0.0f;
             if (!row) dy = s.justify_content == JustifyContent::Center ? dh * 0.5f : s.justify_content == JustifyContent::FlexEnd || s.justify_content == JustifyContent::End ? dh : 0.0f;
-            else if (is_safe_align(al)) return false;
+            else if (is_safe_align(al) || is_unsafe_align(al)) return false;
             else if (al == AlignItems::Center) dy = dh * 0.5f;
             else if (used_align(al, 0.0f) == AlignItems::FlexEnd) dy = dh;
             else if (al == AlignItems::Stretch && !text && cs.height.is_auto() &&
@@ -5358,11 +5358,22 @@ struct LayoutCtx {
                         st.font_size, root_font, vw, vh, &g.row_lines);
     }
 
+    static bool aligns_content(const ComputedStyle& st) { return st.align_content != JustifyContent::Stretch || (st.align_words & kAlignContentWord); }
+    static bool on_row_baseline(const ComputedStyle& cell) {
+        return aligns_content(cell) ? plain_align(cell.align_content) == JustifyContent::Baseline : cell.vertical_align == VerticalAlign::Baseline;
+    }
+    // CSS Align 5.1.1: how far down the content of a block or cell goes, with `room` beside it
+    static float content_shift(JustifyContent val, float room) {
+        if (room < 0.0f && !is_unsafe_align(val)) return 0.0f;
+        const JustifyContent how = used_content(val, room, 1, false, false);
+        return how == JustifyContent::FlexEnd ? room : how == JustifyContent::Center || how == JustifyContent::SpaceAround || how == JustifyContent::SpaceEvenly ? room * 0.5f : 0.0f;
+    }
+
     // CSS 2.1 9.4.1: boxes that contain their floats and keep the margins of their children
     static bool is_bfc_root(const Node* n, const ComputedStyle& st) {
         return (st.display != Display::Block && st.display != Display::ListItem && st.display != Display::Inline) || st.flow_root || st.contain_layout || st.container_type != ContainerType::Normal || has_scroll_overflow(st) ||
                st.column_count > 0 || !st.column_width.is_auto() || st.float_mode != FloatMode::None || st.position == Position::Absolute ||
-               st.position == Position::Fixed || n->is_root_element() || n->tag == "fieldset" || fits_content(n) || replaced(n);
+               st.position == Position::Fixed || aligns_content(st) || n->is_root_element() || n->tag == "fieldset" || fits_content(n) || replaced(n);
     }
 
     static bool has_forced_width(const Node* n, const ComputedStyle& st) { return !st.width.is_auto() || replaced(n) || fits_content(n); }
@@ -5398,8 +5409,10 @@ struct LayoutCtx {
         JustifyContent how = plain_align(val);
         if (how == JustifyContent::Left || how == JustifyContent::Right)
             how = across && (how == JustifyContent::Right) != rtl ? JustifyContent::End : JustifyContent::Start;
-        if (space < 0.0f && (is_safe_align(val) || how == JustifyContent::SpaceAround || how == JustifyContent::SpaceEvenly)) how = JustifyContent::Start;
+        if (space < 0.0f && (is_safe_align(val) || how == JustifyContent::SpaceAround || how == JustifyContent::SpaceEvenly || how == JustifyContent::LastBaseline)) how = JustifyContent::Start;
         if (how == JustifyContent::Stretch || (how == JustifyContent::SpaceBetween && (space < 0.0f || n < 2))) return JustifyContent::FlexStart;
+        if (how == JustifyContent::Baseline) return JustifyContent::FlexStart; // no lines or tracks share a baseline with others
+        if (how == JustifyContent::LastBaseline) how = JustifyContent::End;
         if (how == JustifyContent::Start || how == JustifyContent::End)
             return (how == JustifyContent::End) != turned ? JustifyContent::FlexEnd : JustifyContent::FlexStart;
         return how;
@@ -6768,11 +6781,11 @@ struct LayoutCtx {
                 return;
             }
             l.box = layout_item(g.cells[i].nodes[0], {l.w, -1.0f, false, l.w, h}, l.abs, l.fixed, std::move(l.box));
-            if (l.box && l.box->style->vertical_align == VerticalAlign::Baseline) l.base = natural_baseline(*l.box);
+            if (l.box && on_row_baseline(l.box->style)) l.base = natural_baseline(*l.box);
         };
         std::vector<size_t> tall;
         std::vector<float> base(nrows, 0.0f); // the common baseline of the cells of a row
-        auto by_line = [&](size_t i) { return g.cells[i].is_explicit && laid[i].box && laid[i].box->style->vertical_align == VerticalAlign::Baseline; };
+        auto by_line = [&](size_t i) { return g.cells[i].is_explicit && laid[i].box && on_row_baseline(laid[i].box->style); };
         for (size_t i = 0; i < g.cells.size(); ++i) {
             const TableCell& c = g.cells[i];
             for (size_t k = 0; k < c.colspan; ++k) laid[i].w += col_w[c.col + k] + (k ? t.gap_x[c.col + k] : 0.0f);
@@ -6923,7 +6936,8 @@ struct LayoutCtx {
                     if (!c.is_explicit || !l.box) return 0.0f;
                     const VerticalAlign va = l.box->style->vertical_align;
                     const float room = l.box->content_box.h - l.box->flow_h;
-                    return std::max(0.0f, va == VerticalAlign::Middle ? room * 0.5f : va == VerticalAlign::Bottom ? room : by_line(cell) ? base[r] - l.base : 0.0f);
+                    if (aligns_content(l.box->style) && !by_line(cell)) return content_shift(l.box->style->align_content, room);
+                    return std::max(0.0f, by_line(cell) ? base[r] - l.base : va == VerticalAlign::Middle ? room * 0.5f : va == VerticalAlign::Bottom ? room : 0.0f);
                 };
                 float dy = fit();
                 const auto kept = [&] { return l.box->item && l.box->item->kept; };
@@ -6935,11 +6949,14 @@ struct LayoutCtx {
                 if (c.is_explicit) {
                     l.box->item->settled = true;
                     l.box->item->fitted = dy;
-                    if (dy > 0.0f && !kept()) {
+                    if (dy != 0.0f && !kept()) {
                         for (auto& run : l.box->inline_runs) run.rect.y += dy;
                         l.box->baselines.move(dy);
+                        move_marks(*l.box, 0.0f, dy);
                         for (auto& ch : l.box->children)
-                            if (!is_out_of_flow(ch->style)) offset_tree(*ch, 0.0f, dy);
+                            if (!is_out_of_flow(ch->style) || (ch->style->top.is_auto() && ch->style->bottom.is_auto() && !ch->style->anchor)) offset_tree(*ch, 0.0f, dy);
+                        move_static(l.abs, 0, *l.box, 0.0f, dy);
+                        move_static(l.fixed, 0, *l.box, 0.0f, dy);
                     }
                 }
                 place_item(l.box, rtl ? row_x + x - col_x[c.col] - l.w : col_x[c.col], row_y[r], l.abs, l.fixed);
@@ -6995,12 +7012,25 @@ struct LayoutCtx {
     __attribute__((noinline)) void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
         if ((is_inline_content(pst) && !is_table_part(pst->display)) || is_oof_content(pst)) batch.push_back({node, pst.get()});
     }
-    // A control has its content in the middle of its height; one that is higher goes from the top of a button on, and over both edges of a text field
-    __attribute__((noinline)) void center_content(LayoutBox& box, float natural_h, std::vector<DeferredOof>& deferred) const {
+    // Where align-content wants it. A control has its content in the middle of its height; one that is higher goes from the top of a button on, and over both edges of a text field
+    __attribute__((noinline)) void place_content(LayoutBox& box, float natural_h, std::vector<DeferredOof>& deferred, const std::array<size_t, 2>& first) const {
         const bool field = box.node->tag == "input" && !is_input_button(box.node);
-        const float free_h = box.content_box.h - natural_h, dy = (field ? free_h : std::max(0.0f, free_h)) * 0.5f;
+        const JustifyContent how = !is_control(box.node) ? box.style->align_content : field ? unsafe_align(JustifyContent::Center) : JustifyContent::Center;
+        const float dy = content_shift(how, box.content_box.h - natural_h);
+        if (dy == 0.0f) return;
         shift_content(box, dy);
+        if (box.frame_gap_w > 0.0f) offset_tree(*box.children[0], 0.0f, -dy); // the legend
         for (auto& oof : deferred) oof.static_dy += dy;
+        move_static(box, first, 0.0f, dy);
+    }
+    std::array<size_t, 2> waiting_boxes() const { return {cur_pending_abs ? cur_pending_abs->size() : 0, cur_pending_fixed ? cur_pending_fixed->size() : 0}; }
+    // Absolute boxes that wait since `first` with their static position in this box go along with its content
+    void move_static(const LayoutBox& box, const std::array<size_t, 2>& first, float dx, float dy) const {
+        if (cur_pending_abs) move_static(*cur_pending_abs, first[0], box, dx, dy);
+        if (cur_pending_fixed && cur_pending_fixed != cur_pending_abs) move_static(*cur_pending_fixed, first[1], box, dx, dy);
+    }
+    static void move_static(std::vector<PendingOof>& list, size_t from, const LayoutBox& box, float dx, float dy) {
+        for (size_t i = from; i < list.size(); ++i) if (list[i].parent_box == &box) list[i].static_dx += dx, list[i].static_dy += dy;
     }
     __attribute__((noinline)) float table_min_width(const Node* table, const ComputedStyle& st, float avail) {
         return measure_table(build_table(table), st, avail).min_sum;
@@ -8383,6 +8413,7 @@ struct LayoutCtx {
         if (is_abs_cb) cur_pending_abs = &local_pending_abs;
         std::vector<PendingOof>* saved_pending_fixed = cur_pending_fixed;
         if (is_fixed_cb) cur_pending_fixed = &local_pending_abs;
+        const std::array<size_t, 2> first_waiting = waiting_boxes();
 
         std::vector<DeferredOof> deferred_out_of_flow;
         bool pseudos_placed = false; // those out of flow
@@ -8613,6 +8644,12 @@ struct LayoutCtx {
                     }
                 }
             }
+            if (const float dx = aligns_content(st) ? content_shift(st.align_content, box->content_box.w - total_used_w) * (is_rl ? -1.0f : 1.0f) : 0.0f; dx != 0.0f) {
+                for (auto& r : box->inline_runs) r.rect.x += dx;
+                for (auto& ch : box->children) offset_tree(*ch, dx, 0.0f);
+                for (auto& oof : deferred_out_of_flow) oof.static_dx += dx;
+                move_static(*box, first_waiting, dx, 0.0f);
+            }
             }();
         } else {
             // CSS 2.1 9.4.1, 9.5: blocks without a context of their own share the floats
@@ -8664,9 +8701,9 @@ struct LayoutCtx {
         const float natural_h = box->content_box.h;
         finish_height(*box, containing_h, forced_border_h, fills ? child_ch : 0.0f);
         if (lines_h > 0.0f) box->flow_h = lines_h;
-        if (is_control(node) && !is_checkbox(node) && !is_file_field(node) && !is_flex_or_grid(st.display) && box->content_box.h != natural_h) {
-            center_content(*box, natural_h, deferred_out_of_flow);
-        }
+        const float placed_h = box->content_box.h;
+        if (placed_h != natural_h && (st.writing_mode == WritingMode::HorizontalTb || is_control(node)) && !is_flex_or_grid(st.display) && !is_table_part(st.display) && st.display != Display::Table && !replaced(node) &&
+            (is_control(node) ? !is_checkbox(node) && !is_file_field(node) : aligns_content(st))) place_content(*box, natural_h, deferred_out_of_flow, first_waiting);
 
         // Enqueue direct out-of-flow children and ::before/::after pseudo-elements into their
         // true containing block's pending list (this box if positioned, else nearest positioned ancestor).

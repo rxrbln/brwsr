@@ -8309,7 +8309,7 @@ void test_alignment_without_room() {
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
-// CSS Align 4: which values there are
+// CSS Align 4: which values there are; Chromium lacks `last baseline` of align-content (CSS Align 3, 5.1)
 void test_alignment_values() {
     Browser b(1280, 744, true);
     b.load_html(R"_(<!DOCTYPE html><div></div>)_", Url::parse("https://avals.test/"));
@@ -8320,7 +8320,7 @@ void test_alignment_values() {
 justify-content:right true normal,right,auto
 justify-content:first baseline false normal,normal,auto
 justify-content:center center false normal,normal,auto
-align-content:last baseline false normal,normal,auto
+align-content:last baseline true last baseline,normal,auto
 align-content:left false normal,normal,auto
 align-items:left false normal,normal,auto
 align-items:unsafe end true normal,normal,auto

@@ -625,7 +625,6 @@ std::string shorthand_text(const Shorthand& s, const std::vector<std::string_vie
     switch (s.kind) {
     case Kind::Sides: return sides_text(Values(v.begin(), v.end()));
     case Kind::Pair:
-        if (s.name == "place-content" && v[0].ends_with("baseline")) return v[1] == "start" ? std::string(v[0]) : std::string(v[0]) + ' ' + std::string(v[1]);
         return v[0] == v[1] ? std::string(v[0]) : std::string(v[0]) + ' ' + std::string(v[1]);
     case Kind::Line: {
         const bool border = s.name == "border";

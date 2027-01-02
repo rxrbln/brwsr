@@ -1,0 +1,374 @@
+align-content normal/normal | baseline/baseline | baseline/baseline | stretch/stretch | start/start | end/end | center/center | flex-start/flex-start | flex-end/flex-end | safe end/safe end | unsafe end/unsafe end | safe center/safe center | space-between/space-between | space-around/space-around | space-evenly/space-evenly | /normal | /normal | /normal | /normal | /normal | /normal
+justify-content normal/normal | /normal | /normal | stretch/stretch | start/start | end/end | center/center | flex-start/flex-start | flex-end/flex-end | safe end/safe end | unsafe end/unsafe end | safe center/safe center | space-between/space-between | space-around/space-around | space-evenly/space-evenly | /normal | /normal | /normal | /normal | /normal | left/left
+place-content normal/normal | baseline start/baseline start | baseline start/baseline start | stretch/stretch | start/start | end/end | center/center | flex-start/flex-start | flex-end/flex-end | safe end/safe end | unsafe end/unsafe end | safe center/safe center | space-between/space-between | space-around/space-around | space-evenly/space-evenly | /normal | /normal | /normal | baseline center/baseline center | /normal | /normal
+align-self normal/normal | baseline/baseline | baseline/baseline | stretch/stretch | start/start | end/end | center/center | flex-start/flex-start | flex-end/flex-end | safe end/safe end | unsafe end/unsafe end | safe center/safe center | /auto | /auto | /auto | /auto | /auto | /auto | /auto | /auto | /auto
+justify-items normal/normal | baseline/baseline | baseline/baseline | stretch/stretch | start/start | end/end | center/center | flex-start/flex-start | flex-end/flex-end | safe end/safe end | unsafe end/unsafe end | safe center/safe center | /normal | /normal | /normal | /normal | /normal | /normal | /normal | /normal | left/left
+block normal: 0,20
+block baseline: 0,20
+block first baseline: 0,20
+block stretch: 0,20
+block start: 0,20
+block end: 60,80
+block center: 30,50
+block flex-start: 0,20
+block flex-end: 60,80
+block safe end: 60,80
+block unsafe end: 60,80
+block safe center: 30,50
+block space-between: 0,20
+block space-around: 30,50
+block space-evenly: 30,50
+block low normal: 0,20
+block low baseline: 0,20
+block low first baseline: 0,20
+block low stretch: 0,20
+block low start: 0,20
+block low end: 0,20
+block low center: 0,20
+block low flex-start: 0,20
+block low flex-end: 0,20
+block low safe end: 0,20
+block low unsafe end: -10,10
+block low safe center: 0,20
+block low space-between: 0,20
+block low space-around: 0,20
+block low space-evenly: 0,20
+block min normal: 0,20
+block min baseline: 0,20
+block min first baseline: 0,20
+block min stretch: 0,20
+block min start: 0,20
+block min end: 60,80
+block min center: 30,50
+block min flex-start: 0,20
+block min flex-end: 60,80
+block min safe end: 60,80
+block min unsafe end: 60,80
+block min safe center: 30,50
+block min space-between: 0,20
+block min space-around: 30,50
+block min space-evenly: 30,50
+block auto normal: 0,20
+block auto baseline: 0,20
+block auto first baseline: 0,20
+block auto stretch: 0,20
+block auto start: 0,20
+block auto end: 0,20
+block auto center: 0,20
+block auto flex-start: 0,20
+block auto flex-end: 0,20
+block auto safe end: 0,20
+block auto unsafe end: 0,20
+block auto safe center: 0,20
+block auto space-between: 0,20
+block auto space-around: 0,20
+block auto space-evenly: 0,20
+block border box normal: 11,31
+block border box baseline: 11,31
+block border box first baseline: 11,31
+block border box stretch: 11,31
+block border box start: 11,31
+block border box end: 39,59
+block border box center: 25,45
+block border box flex-start: 11,31
+block border box flex-end: 39,59
+block border box safe end: 39,59
+block border box unsafe end: 39,59
+block border box safe center: 25,45
+block border box space-between: 11,31
+block border box space-around: 25,45
+block border box space-evenly: 25,45
+inline-block normal: 0,20
+inline-block baseline: 0,20
+inline-block first baseline: 0,20
+inline-block stretch: 0,20
+inline-block start: 0,20
+inline-block end: 60,80
+inline-block center: 30,50
+inline-block flex-start: 0,20
+inline-block flex-end: 60,80
+inline-block safe end: 60,80
+inline-block unsafe end: 60,80
+inline-block safe center: 30,50
+inline-block space-between: 0,20
+inline-block space-around: 30,50
+inline-block space-evenly: 30,50
+flow-root normal: 0,20
+flow-root baseline: 0,20
+flow-root first baseline: 0,20
+flow-root stretch: 0,20
+flow-root start: 0,20
+flow-root end: 60,80
+flow-root center: 30,50
+flow-root flex-start: 0,20
+flow-root flex-end: 60,80
+flow-root safe end: 60,80
+flow-root unsafe end: 60,80
+flow-root safe center: 30,50
+flow-root space-between: 0,20
+flow-root space-around: 30,50
+flow-root space-evenly: 30,50
+list normal: 0,20
+list baseline: 0,20
+list first baseline: 0,20
+list stretch: 0,20
+list start: 0,20
+list end: 60,80
+list center: 30,50
+list flex-start: 0,20
+list flex-end: 60,80
+list safe end: 60,80
+list unsafe end: 60,80
+list safe center: 30,50
+list space-between: 0,20
+list space-around: 30,50
+list space-evenly: 30,50
+absolute normal: 0,20
+absolute baseline: 0,20
+absolute first baseline: 0,20
+absolute stretch: 0,20
+absolute start: 0,20
+absolute end: 60,80
+absolute center: 30,50
+absolute flex-start: 0,20
+absolute flex-end: 60,80
+absolute safe end: 60,80
+absolute unsafe end: 60,80
+absolute safe center: 30,50
+absolute space-between: 0,20
+absolute space-around: 30,50
+absolute space-evenly: 30,50
+scrolls normal: 0,20
+scrolls baseline: 0,20
+scrolls first baseline: 0,20
+scrolls stretch: 0,20
+scrolls start: 0,20
+scrolls end: 0,20
+scrolls center: 0,20
+scrolls flex-start: 0,20
+scrolls flex-end: 0,20
+scrolls safe end: 0,20
+scrolls unsafe end: -10,10
+scrolls safe center: 0,20
+scrolls space-between: 0,20
+scrolls space-around: 0,20
+scrolls space-evenly: 0,20
+columns normal: 0,0
+columns baseline: 0,0
+columns first baseline: 0,0
+columns stretch: 0,0
+columns start: 0,0
+columns end: 80,80
+columns center: 40,40
+columns flex-start: 0,0
+columns flex-end: 80,80
+columns safe end: 80,80
+columns unsafe end: 80,80
+columns safe center: 40,40
+columns space-between: 0,0
+columns space-around: 40,40
+columns space-evenly: 40,40
+row wrap normal: 0,50
+row wrap baseline: 0,20
+row wrap first baseline: 0,20
+row wrap stretch: 0,50
+row wrap start: 0,20
+row wrap end: 60,80
+row wrap center: 30,50
+row wrap flex-start: 0,20
+row wrap flex-end: 60,80
+row wrap safe end: 60,80
+row wrap unsafe end: 60,80
+row wrap safe center: 30,50
+row wrap space-between: 0,80
+row wrap space-around: 15,65
+row wrap space-evenly: 20,60
+row wrap low normal: 0,20
+row wrap low baseline: 0,20
+row wrap low first baseline: 0,20
+row wrap low stretch: 0,20
+row wrap low start: 0,20
+row wrap low end: -10,10
+row wrap low center: -5,15
+row wrap low flex-start: 0,20
+row wrap low flex-end: -10,10
+row wrap low safe end: 0,20
+row wrap low unsafe end: -10,10
+row wrap low safe center: 0,20
+row wrap low space-between: 0,20
+row wrap low space-around: 0,20
+row wrap low space-evenly: 0,20
+row wrap back normal: 80,30
+row wrap back baseline: 80,60
+row wrap back first baseline: 80,60
+row wrap back stretch: 80,30
+row wrap back start: 20,0
+row wrap back end: 80,60
+row wrap back center: 50,30
+row wrap back flex-start: 80,60
+row wrap back flex-end: 20,0
+row wrap back safe end: 80,60
+row wrap back unsafe end: 80,60
+row wrap back safe center: 50,30
+row wrap back space-between: 80,0
+row wrap back space-around: 65,15
+row wrap back space-evenly: 60,20
+row normal: 0,0
+row baseline: 0,0
+row first baseline: 0,0
+row stretch: 0,0
+row start: 0,0
+row end: 0,0
+row center: 0,0
+row flex-start: 0,0
+row flex-end: 0,0
+row safe end: 0,0
+row unsafe end: 0,0
+row safe center: 0,0
+row space-between: 0,0
+row space-around: 0,0
+row space-evenly: 0,0
+grid normal: 0,20
+grid baseline: 0,20
+grid first baseline: 0,20
+grid stretch: 0,20
+grid start: 0,20
+grid end: 60,80
+grid center: 30,50
+grid flex-start: 0,20
+grid flex-end: 60,80
+grid safe end: 60,80
+grid unsafe end: 60,80
+grid safe center: 30,50
+grid space-between: 0,80
+grid space-around: 15,65
+grid space-evenly: 20,60
+grid low normal: 0,20
+grid low baseline: 0,20
+grid low first baseline: 0,20
+grid low stretch: 0,20
+grid low start: 0,20
+grid low end: -10,10
+grid low center: -5,15
+grid low flex-start: 0,20
+grid low flex-end: -10,10
+grid low safe end: 0,20
+grid low unsafe end: -10,10
+grid low safe center: 0,20
+grid low space-between: 0,20
+grid low space-around: 0,20
+grid low space-evenly: 0,20
+cell baseline normal: 0
+cell baseline baseline: 0
+cell baseline first baseline: 0
+cell baseline stretch: 0
+cell baseline start: 0
+cell baseline end: 80
+cell baseline center: 40
+cell baseline flex-start: 0
+cell baseline flex-end: 80
+cell baseline safe end: 80
+cell baseline unsafe end: 80
+cell baseline safe center: 40
+cell baseline space-between: 0
+cell baseline space-around: 40
+cell baseline space-evenly: 40
+cell top normal: 0
+cell top baseline: 0
+cell top first baseline: 0
+cell top stretch: 0
+cell top start: 0
+cell top end: 80
+cell top center: 40
+cell top flex-start: 0
+cell top flex-end: 80
+cell top safe end: 80
+cell top unsafe end: 80
+cell top safe center: 40
+cell top space-between: 0
+cell top space-around: 40
+cell top space-evenly: 40
+cell middle normal: 40
+cell middle baseline: 0
+cell middle first baseline: 0
+cell middle stretch: 0
+cell middle start: 0
+cell middle end: 80
+cell middle center: 40
+cell middle flex-start: 0
+cell middle flex-end: 80
+cell middle safe end: 80
+cell middle unsafe end: 80
+cell middle safe center: 40
+cell middle space-between: 0
+cell middle space-around: 40
+cell middle space-evenly: 40
+cell bottom normal: 80
+cell bottom baseline: 0
+cell bottom first baseline: 0
+cell bottom stretch: 0
+cell bottom start: 0
+cell bottom end: 80
+cell bottom center: 40
+cell bottom flex-start: 0
+cell bottom flex-end: 80
+cell bottom safe end: 80
+cell bottom unsafe end: 80
+cell bottom safe center: 40
+cell bottom space-between: 0
+cell bottom space-around: 40
+cell bottom space-evenly: 40
+floats and margins normal: 0 0
+absolute children normal: 0,3,0,20
+scrolled normal: 0,40,10,0
+margins through normal: 5 0
+floats and margins start: 15 0
+absolute children start: 0,3,0,20
+scrolled start: 0,40,10,0
+margins through start: 29 0
+floats and margins center: 40 0
+absolute children center: 40,3,40,60
+scrolled center: 0,40,10,0
+margins through center: 29 0
+floats and margins end: 65 0
+absolute children end: 80,3,80,100
+scrolled end: 0,40,10,0
+margins through end: 29 0
+floats and margins baseline: 15 0
+absolute children baseline: 0,3,0,20
+scrolled baseline: 0,40,10,0
+margins through baseline: 29 0
+other boxes normal: 40,10,39,0,0,0
+vertical normal: 0,70
+other boxes start: 40,10,39,0,0,0
+vertical start: 0,70
+other boxes center: 40,45,114,40,40,40
+vertical center: 35,35
+other boxes end: 40,80,189,80,80,80
+vertical end: 70,0
+other boxes baseline: 40,10,69,0,0,0
+vertical baseline: 0,70
+other boxes unsafe end: 40,80,189,80,80,80
+vertical unsafe end: 70,0
+changes 30,50 | 10,30 | 20,40 | 0,20 | 40,60 | 0,20 | 40,60 | 20,60 | 40
+static places center: 40,40,60 | 20 | 40,60,-8 | 40,60,-8 | 40,40,60 | 20 | 40,60,0 | 40,60,0
+static places end: 80,80,100 | 20 | 80,100,-8 | 80,100,-8 | 80,80,100 | 20 | 80,100,0 | 80,100,0
+static places unsafe end: 80,80,100 | 10 | 80,100,-8 | 80,100,-8 | 80,80,100 | 10 | 80,100,0 | 80,100,0
+block last baseline: 60,80
+block low last baseline: 0,20
+block min last baseline: 60,80
+block auto last baseline: 0,20
+block border box last baseline: 39,59
+inline-block last baseline: 60,80
+flow-root last baseline: 60,80
+list last baseline: 60,80
+absolute last baseline: 60,80
+scrolls last baseline: 0,20
+columns last baseline: 80,80
+row wrap last baseline: 60,80
+row wrap low last baseline: 0,20
+row wrap back last baseline: 80,60
+row last baseline: 0,0
+grid last baseline: 60,80
+grid low last baseline: 0,20
+end

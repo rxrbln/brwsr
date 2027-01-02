@@ -2353,8 +2353,10 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             case JustifyContent::SpaceBetween: out = "space-between"; break;
             case JustifyContent::SpaceAround:  out = "space-around"; break;
             case JustifyContent::SpaceEvenly:  out = "space-evenly"; break;
+            case JustifyContent::Baseline:     out = "baseline"; break;
+            case JustifyContent::LastBaseline: out = "last baseline"; break;
             }
-            if (is_safe_align(v)) out = "safe " + out;
+            if (is_safe_align(v) || is_unsafe_align(v)) out = (is_safe_align(v) ? "safe " : "unsafe ") + out;
             return true;
         }
         if (prop == "align-items" || prop == "align-self" || prop == "justify-items" || prop == "justify-self") {
@@ -2377,7 +2379,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             case AlignItems::LastBaseline: out = "last baseline"; break;
             case AlignItems::Auto:         out = item && !word ? "auto" : "normal"; break;
             }
-            if (is_safe_align(v)) out = "safe " + out;
+            if (is_safe_align(v) || is_unsafe_align(v)) out = (is_safe_align(v) ? "safe " : "unsafe ") + out;
             return true;
         }
         if (prop == "text-align") {

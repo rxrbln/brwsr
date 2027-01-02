@@ -1637,7 +1637,7 @@ bool parse_alignment(std::string_view val, AlignItems other, bool inline_axis, A
     else if (is(n, "stretch")) out = AlignItems::Stretch;
     else if (is(n, "normal") || is(n, other == AlignItems::Auto ? "auto" : inline_axis ? "legacy" : "normal")) out = other;
     else return false;
-    if (safe) out = safe_align(out);
+    if (n) out = safe ? safe_align(out) : is(0, "unsafe") ? unsafe_align(out) : out;
     return true;
 }
 
@@ -1647,6 +1647,11 @@ bool parse_distribution(std::string_view val, bool inline_axis, JustifyContent& 
     if (toks.empty() || toks.size() > 2) return false;
     const auto is = [&](size_t i, const char* word) { return ascii_ieq(toks[i], word); };
     const size_t n = toks.size() - 1;
+    if (!inline_axis && is(n, "baseline")) {
+        if (n && !is(0, "first") && !is(0, "last")) return false;
+        out = n && is(0, "last") ? JustifyContent::LastBaseline : JustifyContent::Baseline;
+        return true;
+    }
     const bool safe = n && is(0, "safe");
     if (n && !safe && !is(0, "unsafe")) return false;
     if (is(n, "center")) out = JustifyContent::Center;
@@ -1662,7 +1667,7 @@ bool parse_distribution(std::string_view val, bool inline_axis, JustifyContent& 
     else if (is(n, "space-evenly")) out = JustifyContent::SpaceEvenly;
     else if (is(n, "normal") || is(n, "stretch")) out = JustifyContent::Stretch;
     else return false;
-    if (safe) out = safe_align(out);
+    if (n) out = safe ? safe_align(out) : is(0, "unsafe") ? unsafe_align(out) : out;
     return true;
 }
 
@@ -1699,7 +1704,9 @@ bool apply_alignment(PropId pid, std::string_view val, ComputedStyle& st) {
     case PropId::JustifySelf: return one(kJustifySelfWord, parse_alignment(val, AlignItems::Auto, true, st.justify_self));
     case PropId::PlaceContent: {
         JustifyContent ac = st.align_content, jc = st.justify_content;
-        if (!parse_distribution(a, false, ac) || !parse_distribution(j, true, jc)) return false;
+        if (!parse_distribution(a, false, ac)) return false;
+        if (a.data() == j.data() && plain_align(ac) >= JustifyContent::Baseline) jc = JustifyContent::Start; // CSS Align 5.1: one value
+        else if (!parse_distribution(j, true, jc)) return false;
         st.align_content = ac;
         st.justify_content = jc;
         said(kAlignContentWord, a);
