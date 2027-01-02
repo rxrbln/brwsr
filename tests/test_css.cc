@@ -7290,6 +7290,58 @@ void test_line_before_float() {
 3: 0,0,200,26.3 0,0,60,16.3 0,16.3,50,10)_");
 }
 
+// CSS 2.1 10.3.7: where absolute boxes in a line would be: what Chromium 140 makes of these
+void test_absolute_in_lines() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:40px;position:relative;display:flow-root}</style>
+<section><div style="display:inline-block"></div><div style="position:absolute">a</div></section>
+<section><div style="display:inline-block"></div><span style="position:absolute">a</span></section>
+<section><span style="position:absolute">a</span><div style="position:absolute">a</div>bb</section>
+<section><span style="position:absolute">a</span><div style="position:absolute">a</div></section>
+<section>aa<div style="position:absolute">a</div>bb</section>
+<section><div style="width:10px;">aa <span style="position:absolute">a</span></div></section>
+<section><div style="width:10px;">aa<span style="position:absolute">a</span></div></section>
+<section><div style="width:12px;">aa <span style="position:absolute">a</span></div></section>
+<section><div style="width:13px;">aa <span style="position:absolute">a</span></div></section>
+<section><div style="width:20px;">aa <span style="position:absolute">a</span></div></section>
+<section><div style="width:20px;"><div style="display:inline-block;width:30px;height:12px;vertical-align:top"></div><span style="position:absolute">a</span></div></section>
+<section><div style="width:30px;"><div style="display:inline-block;width:30px;height:12px;vertical-align:top"></div><span style="position:absolute">a</span></div></section>
+<section><div style="width:31px;"><div style="display:inline-block;width:30px;height:12px;vertical-align:top"></div><span style="position:absolute">a</span></div></section>
+<section><div style="width:20px;"><div style="display:inline-block;width:30px;height:12px;vertical-align:top"></div><span style="position:absolute">a</span>cc</div></section>
+<section><div style="width:10px;">aa <span style="position:absolute">a</span>bb</div></section>
+<section><div style="width:13px;">aa <span style="position:absolute">a</span>bb</div></section>
+<section><div style="width:18px;">aa <span style="position:absolute">a</span>bbb</div></section>
+<section><div style="width:12px;">aa<span style="position:absolute">a</span> bb</div></section>
+<section><div style="width:12px;text-align:center">aa <span style="position:absolute">a</span>bb</div></section>
+<section><div style="width:10px;white-space:nowrap">aa <span style="position:absolute">a</span>bb</div></section>
+<section><div style="direction:rtl">aa<div style="position:absolute">a</div><span style="position:absolute">a</span>bb</div></section>
+<section><div style="width:10px;direction:rtl">aa <span style="position:absolute">a</span></div></section>
+<section><div style="width:20px;"><div style="display:inline-block;width:30px;height:12px;vertical-align:top"></div><div style="position:absolute">a</div>cc</div></section>
+<section><div style="width:10px;">aa <span style="position:absolute">a</span><div style="position:absolute">a</div></div></section>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,12 0,9,0,0 0,12,6,12
+1: 0,0,200,12 0,9,0,0
+2: 0,0,200,12 0,0,6,12
+3: 0,0,200,0 0,0,6,12
+4: 0,0,200,12 0,12,6,12
+5: 0,0,200,12 0,0,10,12
+6: 0,0,200,12 0,0,10,12
+7: 0,0,200,12 0,0,12,12
+8: 0,0,200,12 0,0,13,12
+9: 0,0,200,12 0,0,20,12
+10: 0,0,200,12 0,0,20,12 0,0,30,12
+11: 0,0,200,12 0,0,30,12 0,0,30,12
+12: 0,0,200,12 0,0,31,12 0,0,30,12
+13: 0,0,200,24 0,0,20,24 0,0,30,12
+14: 0,0,200,24 0,0,10,24
+15: 0,0,200,24 0,0,13,24
+16: 0,0,200,24 0,0,18,24
+17: 0,0,200,24 0,0,12,24
+18: 0,0,200,24 0,0,12,24
+19: 0,0,200,12 0,0,10,12
+20: 0,0,200,12 0,0,200,12 194,12,6,12
+21: 0,0,200,12 0,0,10,12
+22: 0,0,200,24 0,0,20,24 0,0,30,12 0,12,6,12
+23: 0,0,200,12 0,0,10,12 0,12,6,12)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13525,6 +13577,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_absolute_in_lines();
     test_line_before_float();
     test_beside_floats();
     test_picture_items();

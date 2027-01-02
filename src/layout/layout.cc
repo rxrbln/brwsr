@@ -2437,6 +2437,7 @@ struct LayoutCtx {
         size_t seq = 0;       // its place in the text of the line, if that has an order
         size_t added = 0;     // bytes of a hyphen or an ellipsis, which are not in the text
         bool cut = false;     // those of an ellipsis
+        bool behind = false;  // an absolute box after content of its line
         bool is_text() const { return kind == InlinePiece::Kind::Text; }
         bool is_content() const { return kind == InlinePiece::Kind::Text || kind == InlinePiece::Kind::Box; }
     };
@@ -3218,7 +3219,7 @@ struct LayoutCtx {
                     continue;
                 }
                 if (p.kind != Kind::Text) {
-                    place(p, t.w);
+                    place(p, t.w).behind = content;
                     continue;
                 }
                 const ComputedStyle& st = *p.style;
@@ -3475,7 +3476,7 @@ struct LayoutCtx {
                     if (p.style->position == Position::Absolute)
                         for (size_t i = open.size(); i-- > 0;) if (open[i].piece->pending) { list = open[i].piece->pending.get(); break; }
                     // A block starts below the line that it interrupts
-                    const bool block = is_block_level(p.style->display), below = block && bl.has_content() && line_w > 0.0f;
+                    const bool block = is_block_level(p.style->display), below = block && it.behind;
                     const ComputedStyle& around = block ? ps : p.pseudo || !p.node->parent ? style_of(p.node) : style_of(p.node->parent);
                     const bool right = around.direction == Direction::Rtl;
                     if (list) list->push_back({&into, p.pseudo ? stand_in_for(p.node, *p.pseudo, p.after, false) : p.node,
