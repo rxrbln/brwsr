@@ -637,6 +637,7 @@ void Page::close_document() {
     _dnd = {};
     _transitions.clear();
     _svg_shown.clear();
+    _svg_hits.clear();
     _marked_svgs.clear();
     _svg_users = nullptr;
     ++_page_number;
@@ -2013,7 +2014,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         }
         if (!layout) return;
         std::vector<const Node*> hits;
-        if (const Node* top = layout->hit_test(x + sx, y + sy, sx, sy, all ? &hits : nullptr)) hits.push_back(top);
+        if (const Node* top = layout->hit_test(x + sx, y + sy, sx, sy, all ? &hits : nullptr, &_inside_svg)) hits.push_back(top);
         for (const Node* n : hits) out.push_back(const_cast<Node*>(n));
     });
     _js.set_text_rects_query([this](Node* n, size_t from, size_t to, std::vector<Rect>& out) {
@@ -3564,11 +3565,11 @@ void Page::report_truncated_layout(const LayoutBox* root) {
 
 Node* Page::hit_node(float doc_x, float doc_y) {
     if (layout_has_dead_nodes()) flush_layout();
-    const Node* hit = _layout ? _layout->hit_test(doc_x, doc_y, _scroll_x, _scroll_y) : nullptr;
+    const Node* hit = _layout ? _layout->hit_test(doc_x, doc_y, _scroll_x, _scroll_y, nullptr, &_inside_svg) : nullptr;
     if (hit && !hit->connected) {
         // Removed since the last layout, but still alive
         flush_layout();
-        hit = _layout ? _layout->hit_test(doc_x, doc_y, _scroll_x, _scroll_y) : nullptr;
+        hit = _layout ? _layout->hit_test(doc_x, doc_y, _scroll_x, _scroll_y, nullptr, &_inside_svg) : nullptr;
     }
     return const_cast<Node*>(hit);
 }
@@ -12293,7 +12294,7 @@ Node* Page::hit_test_page(float dx, float dy) {
         if (!box || !box->content_box.contains(dx, dy) || fr == _iframes.end() || !fr->second.layout || root->owner_doc->dirty_layout) return hit;
         dx = (dx - box->content_box.x) / box->style->zoom;
         dy = (dy - box->content_box.y) / box->style->zoom + fr->second.scroll_y;
-        const Node* inner = fr->second.layout->hit_test(dx, dy);
+        const Node* inner = fr->second.layout->hit_test(dx, dy, 0.0f, 0.0f, nullptr, &_inside_svg);
         if (!inner || !inner->connected) return hit;
         hit = const_cast<Node*>(inner);
     }

@@ -8,6 +8,7 @@
 #include "gfx/display_list.h"
 #include "gfx/font.h"
 #include "gfx/image.h"
+#include "gfx/path_raster.h"
 #include "html/dom.h"
 
 #include <string_view>
@@ -46,6 +47,7 @@ struct SvgView {
     const Node* svg = nullptr; // the outermost one, or the element itself
     float w = 0.0f, h = 0.0f;
     bool shown = false; // it has a box
+    bool visible = true, no_pointer = false; // as its box inherits them
     SvgColors colors{};
     std::shared_ptr<const CustomPropMap> vars{};
 };
@@ -63,6 +65,35 @@ inline bool is_svg_box_property(std::string_view name) {
     return name == "opacity" || name == "display" || name == "visibility" || name == "clip-path" || name.find("mask") != std::string_view::npos;
 }
 std::vector<SvgForeign> svg_foreign_objects(const SvgView& in, FontEngine* fonts);
+
+// Which elements of an <svg> take the pointer, and where (SVG 2, 15.6)
+class SvgHits {
+public:
+    SvgHits(const SvgView& in, FontEngine* fonts);
+    // The topmost one at a place in the content box. With `all`, it gets these from the top down, and the result is null.
+    const Node* at(float x, float y, std::vector<const Node*>* all = nullptr) const;
+
+    // In pixels of the content box
+    struct Area {
+        std::vector<Subpath> edge;
+        Rect bounds;
+        bool even_odd = false;
+    };
+    struct Part {
+        NodeRef node;
+        std::vector<Area> areas;
+        size_t clip = 0; // in `clips`, which starts with one that lets all through
+    };
+    struct Clip {
+        size_t outer = 0;
+        std::vector<Part> parts; // one of these has to be there
+    };
+
+private:
+    bool inside(const Part& p, float x, float y) const;
+    std::vector<Part> _parts; // in the order of painting
+    std::vector<Clip> _clips;
+};
 
 // Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,

@@ -18,6 +18,7 @@
 #include "gfx/gl_renderer.h"
 #include "gfx/glyph_units.h"
 #include "gfx/image.h"
+#include "gfx/svg.h"
 #include "gfx/sw_raster.h"
 #include "gfx/tile_cache.h"
 #include "html/dom.h"
@@ -486,6 +487,7 @@ private:
     };
     uint64_t script_font(Document& doc, JsEngine::FontQuery& q);
     bool svg_query(Node& n, int what, float at, std::vector<float>& out);
+    const Node* hit_svg(const LayoutBox& box, float x, float y, std::vector<const Node*>* all);
 
     // --- fullscreen.cc ---
     using FullscreenAsk = JsEngine::FullscreenAsk;
@@ -1219,6 +1221,14 @@ private:
     uint64_t _script_animation_id = 0;
     std::vector<AnimationEvent> _animation_events;
     std::unordered_map<const Node*, ElementTransitions> _transitions;
+    struct KeptSvgHits {
+        NodeRef node;
+        uint64_t svg_gen = 0, names_gen = 0, fonts_gen = 0;
+        SvgView view;
+        std::unique_ptr<SvgHits> hits;
+    };
+    std::unordered_map<uint32_t, KeptSvgHits> _svg_hits; // of those that the pointer was over
+    const LayoutBox::InsideSvg _inside_svg = [this](const LayoutBox& box, float x, float y, std::vector<const Node*>* all) { return hit_svg(box, x, y, all); };
     std::unordered_set<const Node*> _svg_shown;   // those with Node::svg_shown
     std::unordered_set<const Node*> _marked_svgs; // whose picture is not up to date
     std::unique_ptr<SvgUsers> _svg_users;         // of the current layout

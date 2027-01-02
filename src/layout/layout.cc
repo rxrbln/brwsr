@@ -8622,7 +8622,7 @@ struct LayoutCtx {
         if (box.node && box.node->is_element() && box.node->tag == "svg" && box.children.empty()) {
             const Rect& in = box.content_box;
             const ComputedStyle& st = box.style;
-            for (const SvgForeign& f : svg_foreign_objects({box.node, in.w, in.h, true, svg_colors(st), st.custom_props}, &fonts)) {
+            for (const SvgForeign& f : svg_foreign_objects({box.node, in.w, in.h, true, true, false, svg_colors(st), st.custom_props}, &fonts)) {
                 std::vector<PendingOof> pending;
                 auto* const abs = std::exchange(cur_pending_abs, &pending);
                 auto* const fixed = std::exchange(cur_pending_fixed, &pending);
@@ -8974,23 +8974,31 @@ const Node* take_hit(const Node* n, HitList* all) {
     return nullptr;
 }
 
-const Node* hit_test_self_runs(const LayoutBox& box, float px, float py, HitList* all) {
+struct HitAsk {
+    HitList* all;
+    const LayoutBox::InsideSvg* svg;
+};
+
+const Node* hit_test_self_runs(const LayoutBox& box, float px, float py, const HitAsk& ask) {
     if (!box.style->visible || box.style->pointer_events_none) return nullptr;
     for (size_t i = box.inline_runs.size(); i-- > 0;) {
         if (!box.inline_runs[i].text_rect().contains(px, py)) continue;
-        if (!all) return box.inline_runs[i].node;
-        for (const Node* n = box.inline_runs[i].node; n && n != box.node; n = n->parent) take_hit(n, all);
+        if (!ask.all) return box.inline_runs[i].node;
+        for (const Node* n = box.inline_runs[i].node; n && n != box.node; n = n->parent) take_hit(n, ask.all);
     }
     return nullptr;
 }
 
-const Node* hit_test_self_box(const LayoutBox& box, float px, float py, HitList* all) {
+const Node* hit_test_self_box(const LayoutBox& box, float px, float py, const HitAsk& ask) {
+    if (ask.svg && box.node && box.node->tag == "svg" && !box.style->visually_hidden &&
+        ((box.style->overflow_x == Overflow::Visible && box.style->overflow_y == Overflow::Visible) || (box.content_box.contains(px, py) && !outside_corners(box, px, py))))
+        if (const Node* hit = (*ask.svg)(box, px - box.content_box.x, py - box.content_box.y, ask.all)) return hit;
     if (!box.style->visible || box.style->pointer_events_none) return nullptr;
-    if (box.border_box.contains(px, py) && !outside_corners(box, px, py)) return take_hit(box.node, all);
+    if (box.border_box.contains(px, py) && !outside_corners(box, px, py)) return take_hit(box.node, ask.all);
     return nullptr;
 }
 
-const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, float py, HitList* all) {
+const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, float py, const HitAsk& ask) {
     if (stack_low()) return nullptr;
     const bool pfg = hit_is_flex_or_grid(parent);
     const Node* found = nullptr;
@@ -9003,16 +9011,16 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
         HitClip hc{};
         if (hit_box_clip(*ch, hc, false) && hit_clipped_by(hc, px, py)) return false;
 
-        if (const Node* hit = hit_test_normal_flow_children(*ch, px, py, all)) { found = hit; return true; }
-        if (const Node* hit = hit_test_self_runs(*ch, px, py, all)) { found = hit; return true; }
-        if (const Node* hit = hit_test_self_box(*ch, px, py, all)) { found = hit; return true; }
+        if (const Node* hit = hit_test_normal_flow_children(*ch, px, py, ask)) { found = hit; return true; }
+        if (const Node* hit = hit_test_self_runs(*ch, px, py, ask)) { found = hit; return true; }
+        if (const Node* hit = hit_test_self_box(*ch, px, py, ask)) { found = hit; return true; }
         return false;
     });
     return found;
 }
 
 const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, float sy,
-                        bool in_fixed, bool holds_fixed, bool is_root, HitList* all, PlanePart part = PlanePart::None) {
+                        bool in_fixed, bool holds_fixed, bool is_root, const HitAsk& ask, PlanePart part = PlanePart::None) {
     const bool as_plane = part != PlanePart::None;
     if (box.style->visually_hidden || stack_low()) return nullptr;
     const bool enter_fixed = (!in_fixed && is_root && box.style->position == Position::Fixed);
@@ -9028,7 +9036,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             Planar back;
             float x = px, y = py;
             if (!Planar(planes[i].m).invert(back) || !back.map(x, y)) continue;
-            if (const Node* hit = hit_test_sc(*planes[i].box, x, y, sx, sy, in_fixed, holds_fixed, is_root && planes[i].box == &box, all, planes[i].part)) return hit;
+            if (const Node* hit = hit_test_sc(*planes[i].box, x, y, sx, sy, in_fixed, holds_fixed, is_root && planes[i].box == &box, ask, planes[i].part)) return hit;
         }
         return nullptr;
     }
@@ -9052,7 +9060,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
     if (self_clipped && is_fixed_cb) return nullptr;
     holds_fixed |= is_fixed_cb;
 
-    if (part == PlanePart::Background) return self_clipped ? nullptr : hit_test_self_box(box, px, py, all);
+    if (part == PlanePart::Background) return self_clipped ? nullptr : hit_test_self_box(box, px, py, ask);
     if (!box.children.empty()) {
         std::vector<HitClip> active_clips;
         if (has_self_clip) active_clips.push_back(self_clip);
@@ -9073,15 +9081,15 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             const float ly = l.enter_fixed ? (py - sy) : py;
             const bool lfixed = in_fixed || l.enter_fixed;
             if (l.is_sc) {
-                return hit_test_sc(*l.box, lx, ly, sx, sy, lfixed, holds_fixed, false, all);
+                return hit_test_sc(*l.box, lx, ly, sx, sy, lfixed, holds_fixed, false, ask);
             }
             // Non-stacking-context positioned element (e.g. position: relative/absolute; z-index: auto):
             // its stacking-context descendants were already hoisted into this SC; test normal flow + self.
             HitClip lc{};
             if (hit_box_clip(*l.box, lc, true) && hit_clipped_by(lc, lx, ly)) return nullptr;
-            if (const Node* hit = hit_test_normal_flow_children(*l.box, lx, ly, all)) return hit;
-            if (const Node* hit = hit_test_self_runs(*l.box, lx, ly, all)) return hit;
-            return hit_test_self_box(*l.box, lx, ly, all);
+            if (const Node* hit = hit_test_normal_flow_children(*l.box, lx, ly, ask)) return hit;
+            if (const Node* hit = hit_test_self_runs(*l.box, lx, ly, ask)) return hit;
+            return hit_test_self_box(*l.box, lx, ly, ask);
         };
 
         // 1. Positive z-index stacking contexts (highest z, latest paint order first)
@@ -9095,8 +9103,8 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
         }
         // 3. Normal-flow descendants & own inline runs (skipped if self overflow clips point)
         if (!self_clipped) {
-            if (const Node* hit = hit_test_normal_flow_children(box, px, py, all)) return hit;
-            if (const Node* hit = hit_test_self_runs(box, px, py, all)) return hit;
+            if (const Node* hit = hit_test_normal_flow_children(box, px, py, ask)) return hit;
+            if (const Node* hit = hit_test_self_runs(box, px, py, ask)) return hit;
         }
         // 4. Negative z-index stacking contexts (highest z e.g. -1 before -2, latest paint order first)
         if (neg_sc.size() > 1) std::stable_sort(neg_sc.begin(), neg_sc.end(), by_z_desc);
@@ -9104,11 +9112,11 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             if (const Node* hit = test_layer(l)) return hit;
         }
     } else if (!self_clipped) {
-        if (const Node* hit = hit_test_self_runs(box, px, py, all)) return hit;
+        if (const Node* hit = hit_test_self_runs(box, px, py, ask)) return hit;
     }
 
     // 5. Own border box (background/border sits behind negative-z children in Appendix E)
-    if (!self_clipped && part != PlanePart::Content) return hit_test_self_box(box, px, py, all);
+    if (!self_clipped && part != PlanePart::Content) return hit_test_self_box(box, px, py, ask);
     return nullptr;
 }
 
@@ -9121,7 +9129,8 @@ std::vector<const LayoutBox*> LayoutBox::top_layer_boxes() const {
     return out;
 }
 
-const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll_y, std::vector<const Node*>* all) const {
+const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll_y, std::vector<const Node*>* all, const InsideSvg* svg) const {
+    const HitAsk ask{all, svg};
     const std::vector<const LayoutBox*> top = top_layer_boxes();
     // HTML 6.3.1: a modal dialog makes everything else inert
     const Node* modal = nullptr;
@@ -9133,10 +9142,10 @@ const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll
     for (size_t i = top.size(); i-- > 0;) {
         if (modal && !inside(top[i]->node)) continue;
         const bool fixed = top[i]->style->position == Position::Fixed;
-        if (const Node* hit = hit_test_sc(*top[i], fixed ? px - scroll_x : px, fixed ? py - scroll_y : py, scroll_x, scroll_y, true, false, false, all)) return hit;
+        if (const Node* hit = hit_test_sc(*top[i], fixed ? px - scroll_x : px, fixed ? py - scroll_y : py, scroll_x, scroll_y, true, false, false, ask)) return hit;
     }
     if (modal) return take_hit(node, all);
-    return hit_test_sc(*this, px, py, scroll_x, scroll_y, false, false, true, all);
+    return hit_test_sc(*this, px, py, scroll_x, scroll_y, false, false, true, ask);
 }
 
 // An inline element that shows or contains more than its text gets a box on each of its lines
@@ -10105,6 +10114,10 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                     }
                     return use;
                 };
+                const auto masks_as = [&](std::string_view id, std::string_view tag) {
+                    const Node* const n = b.node->owner_doc->get_element_by_id(id);
+                    return n && n->tag == tag ? n : nullptr;
+                };
                 const size_t masks = b.style->mask.refers() ? b.mask_images.size() : 0;
                 b.mask_areas.assign(masks, {});
                 for (size_t i = 0; i < masks; ++i) {
@@ -10114,10 +10127,6 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                     use.mode = FillStyle::at(b.style->mask->modes, i, MaskMode::MatchSource);
                     b.mask_images[i] = draw_svg_mask_cached(use, fonts, b.mask_areas[i]);
                 }
-                const auto masks_as = [&](std::string_view id, std::string_view tag) {
-                    const Node* const n = b.node->owner_doc->get_element_by_id(id);
-                    return n && n->tag == tag ? n : nullptr;
-                };
                 b.clip_mask = nullptr;
                 const std::string_view id = b.style->clip_path->kind == ClipPath::Kind::Url ? std::string_view(b.style->clip_path->path) : "";
                 const Node* const clip = id.empty() ? nullptr : masks_as(id.substr(id.starts_with("#") ? 1 : 0), "clippath");

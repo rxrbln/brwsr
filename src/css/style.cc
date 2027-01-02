@@ -1015,7 +1015,7 @@ bool substitute_vars(std::string_view val, const CustomPropMap* props, std::stri
 
 bool draws_svg(PropId id) {
     return id == PropId::Fill || id == PropId::Color || id == PropId::Opacity || id == PropId::Display || id == PropId::Visibility ||
-           id == PropId::ClipPath || id == PropId::Filter || id == PropId::Custom || id == PropId::SvgStyle || id == PropId::Overflow;
+           id == PropId::ClipPath || id == PropId::Filter || id == PropId::Custom || id == PropId::SvgStyle || id == PropId::Overflow || id == PropId::PointerEvents;
 }
 
 namespace {

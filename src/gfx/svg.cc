@@ -124,6 +124,14 @@ struct ResolvedGradient {
     }
 };
 
+// pointer-events (SVG 2, 15.6)
+enum class PointerEvents : uint8_t { VisiblePainted, VisibleFill, VisibleStroke, Visible, Painted, Fill, Stroke, All, BoundingBox, None };
+constexpr std::pair<std::string_view, PointerEvents> kPointerEvents[] = {
+    {"auto", PointerEvents::VisiblePainted}, {"visiblePainted", PointerEvents::VisiblePainted}, {"visibleFill", PointerEvents::VisibleFill},
+    {"visibleStroke", PointerEvents::VisibleStroke}, {"visible", PointerEvents::Visible}, {"painted", PointerEvents::Painted},
+    {"fill", PointerEvents::Fill}, {"stroke", PointerEvents::Stroke}, {"all", PointerEvents::All}, {"bounding-box", PointerEvents::BoundingBox},
+    {"none", PointerEvents::None}, {"initial", PointerEvents::VisiblePainted}};
+
 struct SvgStyle {
     Color current_color = Color::black();
     Color fill = Color::black();
@@ -142,6 +150,7 @@ struct SvgStyle {
     StrokeStyle line{1.0f, LineCap::Butt, LineJoin::Miter, 4.0f, {}, 0.0f}; // the width is stroke_w
     float opacity = 1.0f;
     bool  visible = true;
+    PointerEvents pointer = PointerEvents::VisiblePainted;
     const Node* markers[3] = {}; // start, mid, end
     SvgFont font;
     std::string anchor, baseline; // text-anchor and dominant-baseline
@@ -1056,6 +1065,8 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         } else if (ascii_ieq(k, "visibility")) {
             if (ascii_ieq(v, "hidden") || ascii_ieq(v, "collapse")) st.visible = false;
             else if (ascii_ieq(v, "visible")) st.visible = true;
+        } else if (ascii_ieq(k, "pointer-events")) {
+            for (const auto& [name, value] : kPointerEvents) if (ascii_ieq(v, name)) st.pointer = value;
         } else if ((ascii_ieq(k, "text-anchor") || ascii_ieq(k, "dominant-baseline") || ascii_ieq(k, "alignment-baseline")) && !ascii_ieq(v, "inherit")) {
             (ascii_ieq(k, "text-anchor") ? st.anchor : st.baseline) = ascii_lower(v);
         }
@@ -3023,6 +3034,189 @@ std::vector<SvgForeign> svg_foreign_objects(const SvgView& in, FontEngine* fonts
         return !place.shown || !place.drawn || !(f.at.w > 0.0f) || !(f.at.h > 0.0f);
     });
     return out;
+}
+
+namespace {
+
+Rect area_bounds(const std::vector<Subpath>& edge) {
+    Bounds b;
+    for (const Subpath& sp : edge) for (const auto& [x, y] : sp.pts) b.add(Bounds{x, y, x, y});
+    return b.empty() ? Rect{} : Rect{b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0};
+}
+
+// Collects where the elements of a picture take the pointer, as render_svg_rec() would paint them
+class HitCollector {
+public:
+    HitCollector(SvgContext& ctx, std::vector<SvgHits::Clip>& clips) : _ctx(ctx), _clips(clips) {}
+
+    // All below a <use> is that <use> for the page: `as`
+    void add(const Node* n, const Mat2D& xf, SvgStyle st, size_t clip, const Node* as, bool is_ref_root, std::vector<SvgHits::Part>& to) {
+        if (!n->is_element() || stack_low() || (!_ctx.active.empty() && !_ctx.may_repeat(n))) return;
+        if (!is_ref_root) for (const char* tag : {"defs", "symbol", "clippath", "mask", "pattern", "marker", "filter", "lineargradient", "radialgradient"}) if (n->tag == tag) return;
+        const SvgStyle outer = st;
+        SvgEffects fx;
+        apply_svg_style(n, st, _ctx, fx);
+        if (fx.display_none) return;
+        Mat2D m = xf.mul(own_transform(n, _ctx));
+        if (n != _ctx.svg_root) clip = clipped(n, m, outer, st, fx, clip, is_ref_root); // the box of the root is clipped by the layout
+        if (clip == kNothing) return;
+
+        SvgViewport viewport(_ctx);
+        if (n->tag == "use") return add_use(n, m, st, clip, as ? as : n, to);
+        if (n->tag == "svg" && n != _ctx.svg_root && !is_ref_root) {
+            m = m.mul(Mat2D{1, 0, 0, 1, svg_length(n, "x", _ctx), svg_length(n, "y", _ctx)});
+            const Mat2D at = m;
+            m = m.mul(viewport.enter(n, nullptr));
+            if (!fx.open) clip = cut(n, rect_poly(viewport.port, at), false, clip);
+        }
+        SvgHits::Part part{as ? as : n, {}, clip};
+        if (n->tag == "text") {
+            if (!_ctx.fonts) return;
+            for (const SvgTextRun& run : SvgTextLayout(_ctx, m.scale_factor()).runs(n, st)) {
+                if (!takes(run.st, true) && !takes(run.st, false)) continue;
+                const FontMetrics fm = run.metrics(_ctx);
+                SvgHits::Part piece{as ? as : run.of ? run.of : n, {}, clip};
+                take(piece, rect_poly({run.x, run.y - fm.ascent / run.px, run.w, (fm.ascent + fm.descent) / run.px}, m.mul(run.turn())), false);
+                to.push_back(std::move(piece));
+            }
+            return;
+        }
+        if (n->tag == "image" || n->tag == "foreignobject") {
+            SvgStyle painted = st;
+            painted.has_fill = true;
+            if (takes(painted, true)) take(part, rect_poly({svg_length(n, "x", _ctx), svg_length(n, "y", _ctx), svg_length(n, "width", _ctx), svg_length(n, "height", _ctx)}, m), false);
+            if (!part.areas.empty()) to.push_back(std::move(part));
+            return;
+        }
+        if (st.pointer == PointerEvents::BoundingBox && !st.clip && n != _ctx.svg_root) {
+            if (const Rect box = object_bbox(n, m, _ctx); !box.empty()) take(part, rect_poly(box, m), false);
+        } else {
+            add_shape(n, m, st, part);
+        }
+        if (!part.areas.empty()) to.push_back(std::move(part));
+        for (const auto& ch : n->children) if (!st.clip || clips(*ch)) add(ch.get(), m, st, clip, as, false, to);
+    }
+
+private:
+    static constexpr size_t kNothing = static_cast<size_t>(-1);
+
+    static bool takes(const SvgStyle& st, bool fill) {
+        const bool painted = fill ? st.has_fill : st.has_stroke;
+        if (st.clip) return fill && st.visible;
+        switch (st.pointer) {
+        case PointerEvents::VisiblePainted: return st.visible && painted;
+        case PointerEvents::VisibleFill:    return st.visible && fill;
+        case PointerEvents::VisibleStroke:  return st.visible && !fill;
+        case PointerEvents::Visible:        return st.visible;
+        case PointerEvents::Painted:        return painted;
+        case PointerEvents::Fill:           return fill;
+        case PointerEvents::Stroke:         return !fill;
+        case PointerEvents::All:
+        case PointerEvents::BoundingBox:    return true;
+        case PointerEvents::None:           return false;
+        }
+        return false;
+    }
+
+    static void take(SvgHits::Part& part, std::vector<Subpath> edge, bool even_odd) {
+        const Rect bounds = area_bounds(edge);
+        if (!edge.empty()) part.areas.push_back({std::move(edge), bounds, even_odd});
+    }
+
+    void add_shape(const Node* n, const Mat2D& m, SvgStyle& st, SvgHits::Part& part) {
+        const bool fill = takes(st, true) && n->tag != "line", stroke = takes(st, false) && st.stroke_w > 0.0f;
+        if (!fill && !stroke) return;
+        std::vector<Subpath> polys = shape_outline(n, m.scale_factor(), _ctx);
+        if (polys.empty()) return;
+        if (stroke) {
+            constexpr int kFar = 1 << 20;
+            StrokeStyle line = st.line;
+            line.width = st.stroke_w;
+            if (float all = 0.0f; !line.dash.empty() && parse_float(n->attr("pathlength"), all) && all > 0.0f) {
+                const float k = PathTrack(polys).length() / all;
+                for (float& d : line.dash) d *= k;
+                line.dash_offset *= k;
+            }
+            take(part, stroke_outline(polys, line, m, {-kFar, -kFar, kFar, kFar}), false);
+        }
+        if (!fill) return;
+        for (Subpath& sp : polys) for (auto& pt : sp.pts) pt = m.apply(pt.first, pt.second);
+        take(part, std::move(polys), st.evenodd);
+    }
+
+    void add_use(const Node* n, Mat2D m, const SvgStyle& st, size_t clip, const Node* as, std::vector<SvgHits::Part>& to) {
+        const Node* ref = _ctx.find_by_id(extract_ref_id(n->has_attr("href") ? n->attr("href") : n->attr("xlink:href")));
+        const ActiveRef followed(_ctx, ref, n);
+        if (!ref || !followed.ok || (st.clip && (!clips(*ref) || ref->tag == "use"))) return;
+        m = m.mul(Mat2D{1, 0, 0, 1, svg_length(n, "x", _ctx), svg_length(n, "y", _ctx)});
+        if (ref->tag == "svg") m = m.mul(Mat2D{1, 0, 0, 1, svg_length(ref, "x", _ctx), svg_length(ref, "y", _ctx)});
+        SvgViewport viewport(_ctx);
+        if (ref->tag == "symbol" || ref->tag == "svg") {
+            const Mat2D at = m;
+            m = m.mul(viewport.enter(ref, n));
+            SvgEffects of;
+            SvgStyle own = st;
+            apply_svg_style(ref, own, _ctx, of);
+            if (!of.open) clip = cut(n, rect_poly(viewport.port, at), false, clip);
+        }
+        add(ref, m, st, clip, as, true, to);
+    }
+
+    size_t cut(const Node* n, std::vector<Subpath> edge, bool even_odd, size_t outer) {
+        SvgHits::Part part{n, {}, 0};
+        take(part, std::move(edge), even_odd);
+        if (part.areas.empty()) return kNothing;
+        SvgHits::Clip c{outer, {}};
+        c.parts.push_back(std::move(part));
+        _clips.push_back(std::move(c));
+        return _clips.size() - 1;
+    }
+
+    size_t clipped(const Node* n, const Mat2D& m, const SvgStyle& outer, const SvgStyle& st, const SvgEffects& fx, size_t clip, bool is_ref_root) {
+        if (fx.clip_shape) return cut(n, clip_shape_edge(n, *fx.clip_shape, m, outer, st, _ctx, is_ref_root), fx.clip_shape->even_odd, clip);
+        const Node* cp = fx.clip_path.empty() ? nullptr : _ctx.find_by_id(fx.clip_path);
+        SvgStyle inner;
+        if (!cp || cp->tag != "clippath" || !inherit_in_place(cp, inner, _ctx)) return clip;
+        inner.clip = true;
+        const ActiveRef ref(_ctx, cp, n);
+        if (!ref.ok) return kNothing;
+        const bool of_box = ascii_ieq(trim_view(cp->attr("clippathunits")), "objectBoundingBox");
+        SvgHits::Clip c{clip, {}};
+        add(cp, of_box ? m.mul(box_units(object_bbox(n, m, _ctx))) : m, inner, 0, nullptr, true, c.parts);
+        if (c.parts.empty()) return kNothing;
+        _clips.push_back(std::move(c));
+        return _clips.size() - 1;
+    }
+
+    SvgContext& _ctx;
+    std::vector<SvgHits::Clip>& _clips;
+};
+
+} // namespace
+
+SvgHits::SvgHits(const SvgView& in, FontEngine* fonts) : _clips(1) {
+    SvgPicture p;
+    if (!p.set_up(in.svg, static_cast<int>(std::lround(std::min(in.w, 1e6f))), static_cast<int>(std::lround(std::min(in.h, 1e6f))), in.colors, fonts, in.vars, false, false)) return;
+    p.style.visible = in.visible;
+    if (in.no_pointer) p.style.pointer = PointerEvents::None;
+    HitCollector(p.ctx, _clips).add(in.svg, p.exact(in), p.style, 0, nullptr, false, _parts);
+}
+
+bool SvgHits::inside(const Part& p, float x, float y) const {
+    if (std::none_of(p.areas.begin(), p.areas.end(), [&](const Area& a) { return a.bounds.contains(x, y) && point_in_path(a.edge, a.even_odd, x, y); })) return false;
+    for (size_t c = p.clip; c; c = _clips[c].outer)
+        if (std::none_of(_clips[c].parts.begin(), _clips[c].parts.end(), [&](const Part& q) { return inside(q, x, y); })) return false;
+    return true;
+}
+
+const Node* SvgHits::at(float x, float y, std::vector<const Node*>* all) const {
+    for (size_t i = _parts.size(); i-- > 0;) {
+        const Node* n = _parts[i].node;
+        if (!n || !inside(_parts[i], x, y)) continue;
+        if (!all) return n;
+        if (std::find(all->begin(), all->end(), n) == all->end()) all->push_back(n);
+    }
+    return nullptr;
 }
 
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,

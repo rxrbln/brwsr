@@ -1085,6 +1085,33 @@ void test_svg_filter_functions() {
 }
 
 // clip-path: url(#id) on boxes, drawn and hit as by Chromium
+// SVG 2, 15.6; the answers are those of Chromium 140
+void test_svg_hits() {
+    Page p(R"_(<style>body{margin:0}svg{display:block;position:absolute}#css *{pointer-events:stroke}</style>
+<svg width=0 height=0><defs><clipPath id=c><circle cx=50 cy=50 r=30 /></clipPath><clipPath id=cb clipPathUnits=objectBoundingBox><rect width=.5 height=1 /></clipPath><symbol id=sy viewBox="0 0 10 10"><rect id=in width=20 height=5 /></symbol><g id=gg><rect width=40 height=40 /></g></defs></svg>
+<svg id=s1 width=200 height=100 viewBox="0 0 100 50"><rect id=a width=50 height=50 /><path id=b d="M10 10h30v30h-30z M20 20h10v10h-10z" fill-rule=evenodd fill=red /><circle id=ci cx=75 cy=25 r=20 fill=none stroke=red stroke-width=6 /></svg>
+<svg id=s2 style="left:200px" width=200 height=100><g id=g2 clip-path="url(#c)"><rect id=c1 width=100 height=100 /></g><rect id=c2 x=100 width=100 height=100 clip-path="url(#cb)" /></svg>
+<svg id=s3 style="left:400px" width=200 height=100><use id=u1 href="#sy" width=100 height=100 /><use id=u2 href="#gg" x=110 y=10 /><line id=l x1=150 y1=90 x2=200 y2=90 stroke=red stroke-width=10 /></svg>
+<svg id=s4 style="left:600px" width=200 height=100><rect id=n1 width=40 height=40 pointer-events=none /><rect id=n2 x=50 width=40 height=40 visibility=hidden /><rect id=n3 x=100 width=40 height=40 visibility=hidden pointer-events=all /><rect id=n4 x=150 width=40 height=40 fill=none pointer-events=all /><g id=n5 pointer-events=bounding-box><rect id=n6 y=50 width=20 height=20 /><rect id=n7 x=60 y=80 width=20 height=20 /></g><rect id=n8 x=100 y=50 width=40 height=40 fill=none /><rect id=n9 x=150 y=50 width=40 height=40 fill=transparent /></svg>
+<svg id=s5 style="left:800px;pointer-events:none" width=200 height=100><rect id=p1 width=50 height=50 /><rect id=p2 x=50 width=50 height=50 pointer-events=auto /></svg>
+<svg id=s6 style="left:0;top:100px" width=200 height=100><text id=t x=10 y=50 font-size=40 font-family=monospace>A<tspan id=ts>BC</tspan></text><svg id=ne x=100 y=0 width=50 height=50><rect id=ner width=100 height=100 /></svg><rect id=op x=150 y=50 width=50 height=50 opacity=0 /><rect id=sh x=150 y=0 width=40 height=40 style="clip-path:inset(0 20px 0 0)" /></svg>
+<svg id=s7 style="left:200px;top:100px;overflow:visible" width=100 height=100><rect id=o1 x=80 width=60 height=40 /><g transform="rotate(45 50 50)"><rect id=ro x=30 y=30 width=40 height=40 /></g></svg>
+<svg id=css style="left:400px;top:100px" width=100 height=100><rect id=q1 width=50 height=50 stroke=red stroke-width=10 /><rect id=q2 x=50 y=50 width=50 height=50 display=none /></svg>
+<svg id=s8 style="left:600px;top:100px;width:100px;height:100px;transform:scale(2);transform-origin:0 0" viewBox="0 0 10 10"><path id=tr d="M0 0L10 0L0 10z" /></svg>
+<a id=lk href="#x" style="position:absolute;left:900px;top:100px"><svg id=s9 width=50 height=50 style="position:static"><path id=pa d="M0 0h25v50h-25z"/></svg></a>
+)_", 1280, 400);
+    p.b.js_engine().eval(R"_(document.getElementById('out').textContent=(()=>{const P=[[10,10],[30,30],[50,50],[120,50],[150,50],[199,2],[210,10],[250,50],[310,50],[370,50],[420,20],[420,70],[520,30],[570,90],[570,80],[610,10],[660,10],[710,10],[760,10],[605,55],[650,60],[665,90],[710,60],[760,60],[810,10],[860,10],[950,10],[20,140],[45,140],[130,120],[130,160],[160,160],[160,120],[180,120],[310,120],[330,120],[345,120],[250,125],[222,122],[420,120],[402,120],[453,120],[480,180],[650,120],[780,280],[905,110],[940,110]];
+return P.map(([x,y])=>{const e=document.elementFromPoint(x,y);return x+','+y+':'+(e.id||e.tagName)}).join(' ')+'\n'+[[60,60],[250,50],[520,30],[45,140],[650,60]].map(([x,y])=>document.elementsFromPoint(x,y).map(e=>e.id||e.tagName).join('>')).join(' | ')})())_");
+    CHECK(p.out() ==
+          "10,10:a 30,30:b 50,50:a 120,50:s1 150,50:s1 199,2:s1 210,10:s2 250,50:c1 310,50:c2 370,50:s2 420,20:u1 420,70:s3 520,30:u2 570,90:l 570,80:s3 610,10:s4 660,10:s4 710,10:n3 "
+          "760,10:n4 605,55:n6 650,60:n5 665,90:n7 710,60:s4 760,60:n9 810,10:HTML 860,10:p2 950,10:HTML 20,140:t 45,140:ts 130,120:ner 130,160:s6 160,160:op 160,120:sh 180,120:s6 "
+          "310,120:o1 330,120:o1 345,120:HTML 250,125:ro 222,122:s7 420,120:css 402,120:q1 453,120:q1 480,180:css 650,120:tr 780,280:s8 905,110:pa 940,110:s9\n"
+          "b>a>s1>HTML | c1>s2>HTML | u2>s3>HTML | ts>s6>HTML | n5>s4>HTML");
+    // What is hit follows a change of the picture
+    p.b.js_engine().eval("document.getElementById('a').setAttribute('width',5);const e=document.elementFromPoint(50,50);document.getElementById('out').textContent=e.id");
+    CHECK(p.out() == "s1");
+}
+
 void test_clip_path_references() {
     Page p(R"_(<style>body{margin:0;position:relative}div.b{position:absolute;width:80px;height:80px;background:blue}div.b i{display:block;width:120px;height:20px;background:red}</style>
 <svg width=0 height=0 style="position:absolute"><defs>
@@ -3990,6 +4017,7 @@ void run_gfx_tests() {
     test_svg_filter_image();
     test_svg_filter();
     test_svg_filter_functions();
+    test_svg_hits();
     test_clip_path_references();
     test_svg_gradient_masks();
     test_svg_default_fill();
