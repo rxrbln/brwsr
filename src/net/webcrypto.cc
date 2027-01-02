@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net/webcrypto.h"
+#include "net/public_key.h"
 
 #include "abi/endian.h"
 #include "core/str.h"
@@ -279,12 +280,43 @@ bool CryptoWork::run() {
     if (op == "wrap") return webcrypto_aes_wrap(k, kn, d, dn, out);
     if (op == "unwrap") return webcrypto_aes_unwrap(k, kn, d, dn, out);
     if (op == "hkdf") return webcrypto_hkdf(hash, k, kn, p, pn, extra.data(), extra.size(), length, out);
-    return op == "pbkdf2" && webcrypto_pbkdf2(hash, k, kn, p, pn, number, length, out);
+    if (op != "pbkdf2") return run_public_key();
+    return webcrypto_pbkdf2(hash, k, kn, p, pn, number, length, out);
+}
+
+// Operations on curves have the name of the curve behind them
+bool CryptoWork::run_public_key() {
+    const size_t space = op.find(' ');
+    const std::string_view what = std::string_view(op).substr(0, space), curve = space == std::string::npos ? std::string_view() : std::string_view(op).substr(space + 1);
+    const auto answer = [&](bool yes) { return out.assign(1, yes), true; };
+    const auto bits = [&](size_t n) { return n && (out = {static_cast<uint8_t>(n >> 8), static_cast<uint8_t>(n)}, true); };
+    std::vector<uint8_t> digest;
+    if (what == "ec-public") return ec_public(curve, key, out);
+    if (what == "ec-expand") return ec_expand(curve, key, out);
+    if (what == "ec-is-point") return ec_is_point(curve, key) && answer(true);
+    if (what == "ec-generate") return ec_generate(curve, out), !out.empty();
+    if (what == "ec-shared") return ec_shared(curve, key, param, out);
+    if (what == "ec-sign") return webcrypto_digest(hash, data.data(), data.size(), digest) && ecdsa_sign(curve, key, digest, out);
+    if (what == "ec-verify") return webcrypto_digest(hash, data.data(), data.size(), digest) && answer(ecdsa_verify(curve, key, digest, param));
+    if (what == "ed-public") return ed25519_public(key, out);
+    if (what == "ed-sign") return ed25519_sign(key, data, out);
+    if (what == "ed-verify") return answer(ed25519_verify(key, data, param));
+    if (what == "x-public") return x25519_public(key, out);
+    if (what == "x-shared") return x25519_shared(key, param, out);
+    if (what == "rsa-generate") return rsa_generate(number, static_cast<uint32_t>(length), out);
+    if (what == "rsa-bits") return bits(rsa_bits(key, false));
+    if (what == "rsa-check") return rsa_is_consistent(key) && bits(rsa_bits(key, true));
+    if (what == "rsa-sign" || what == "pss-sign") return rsa_sign(key, hash, what == "pss-sign", length, data, out);
+    if (what == "rsa-verify" || what == "pss-verify") return answer(rsa_verify(key, hash, what == "pss-verify", length, data, param));
+    if (what == "oaep") return rsa_oaep_encrypt(key, hash, extra, data, out);
+    return what == "unoaep" && rsa_oaep_decrypt(key, hash, extra, data, out);
 }
 
 // Worth a thread of its own: some milliseconds and more
 bool CryptoWork::is_long() const {
     constexpr size_t kBytes = 1u << 20, kRounds = 4096;
+    constexpr size_t kRsaKey = 1024; // with a private key of 2048 bits or so
+    if (op == "rsa-generate" || (key.size() >= kRsaKey && (op == "rsa-check" || op == "rsa-sign" || op == "pss-sign" || op == "unoaep"))) return true;
     return data.size() + extra.size() >= kBytes || (op == "pbkdf2" && (length / 20.0 + 1) * number >= kRounds);
 }
 

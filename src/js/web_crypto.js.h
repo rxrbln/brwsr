@@ -15,7 +15,8 @@ R"JS(
     constructor(make, own) {
       _noKey(make);
       this._own = own; this._type = own.type; this._extractable = own.extractable;
-      this._algorithm = { ...own.algorithm, ...(own.algorithm.hash && { hash: { ...own.algorithm.hash } }) };
+      const { hash, publicExponent } = own.algorithm;
+      this._algorithm = { ...own.algorithm, ...(publicExponent && { publicExponent: new Uint8Array(publicExponent) }), ...(hash && { hash: { ...hash } }) };
       this._usages = [...own.usages];
     }
   }
@@ -76,12 +77,34 @@ R"JS(
   const _hashed = { hash: _hashMember, '?length': _long };
   const _gcm = { '?additionalData': _bufferMember, iv: _bufferMember, '?tagLength': _octet };
   const _ctr = { counter: _bufferMember, length: _octet }, _cbc = { iv: _bufferMember };
+  const _bigIntegerMember = (v, where) => {
+    if (!ArrayBuffer.isView(v) || _viewKind.call(v) !== 'Uint8Array') throw new TypeError(where + 'Not a Uint8Array');
+    return _sourceBytes(v, where);
+  };
+  const _curveMember = (v, where) => {
+    v = `${v}`;
+    if (!_curveSizes[v]) throw _cryptoError(where + 'Unrecognized namedCurve', 'NotSupportedError');
+    return v;
+  };
+  const _keyMember = (v, where) => {
+    if (!v || typeof v !== 'object' || !v._own || !v._own.raw) throw new TypeError(where + 'Must be a CryptoKey');
+    return v._own;
+  };
   const _derived = (params) => ({ importKey: {}, keyLength: {}, deriveBits: { hash: _hashMember, ...params } });
+  const _curveSizes = { __proto__: null, 'P-256': 32, 'P-384': 48, 'P-521': 66 }, _curve = { namedCurve: _curveMember };
   const _cryptoAlgorithms = {
     'SHA-1': { digest: {} }, 'SHA-256': { digest: {} }, 'SHA-384': { digest: {} }, 'SHA-512': { digest: {} },
     'AES-CBC': _aes({ encrypt: _cbc, decrypt: _cbc }), 'AES-CTR': _aes({ encrypt: _ctr, decrypt: _ctr }), 'AES-GCM': _aes({ encrypt: _gcm, decrypt: _gcm }),
     'AES-KW': _aes({ wrapKey: {}, unwrapKey: {} }),
     HMAC: { sign: {}, verify: {}, generateKey: _hashed, importKey: _hashed, keyLength: _hashed },
+    ...Object.fromEntries(['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'].map((name) => {
+      const salt = { saltLength: _long }, label = { '?label': _bufferMember };
+      return [name, { generateKey: { hash: _hashMember, modulusLength: _long, publicExponent: _bigIntegerMember }, importKey: { hash: _hashMember },
+        ...(name === 'RSA-OAEP' ? { encrypt: label, decrypt: label } : name === 'RSA-PSS' ? { sign: salt, verify: salt } : { sign: {}, verify: {} }) }];
+    })),
+    ECDSA: { generateKey: _curve, importKey: _curve, sign: { hash: _hashMember }, verify: { hash: _hashMember } },
+    ECDH: { generateKey: _curve, importKey: _curve, deriveBits: { public: _keyMember } },
+    Ed25519: { generateKey: {}, importKey: {}, sign: {}, verify: {} }, X25519: { generateKey: {}, importKey: {}, deriveBits: { public: _keyMember } },
     HKDF: _derived({ info: _bufferMember, salt: _bufferMember }), PBKDF2: _derived({ iterations: _long, salt: _bufferMember }),
   };
   const _cryptoNames = new Map(Object.keys(_cryptoAlgorithms).map((name) => [name.toLowerCase(), name]));
@@ -123,6 +146,10 @@ R"JS(
   // (algorithm, own key, 'encrypt' or 'decrypt', bytes)
   const _cipher = (a, key, op, data) => {
     const un = op === 'decrypt' ? 'un' : '', raw = key.raw;
+    if (a.name === 'RSA-OAEP') {
+      _mustHaveType(key, un ? 'private' : 'public');
+      return _cryptoRun(un + 'oaep', { hash: key.algorithm.hash.name, key: raw, extra: a.label, data });
+    }
     if (a.name === 'AES-CBC') {
       if (a.iv.length !== 16) throw _operation('The "iv" has an unexpected length -- must be 16 bytes');
       return _cryptoRun(un + 'cbc', { key: raw, param: a.iv, data });
@@ -142,7 +169,32 @@ R"JS(
     if (a.name !== key.algorithm.name) throw _cryptoError('key.algorithm does not match that of operation', 'InvalidAccessError');
     if (!key.usages.includes(usage)) throw _cryptoError('key.usages does not permit this operation', 'InvalidAccessError');
   };
+  const _mustHaveType = (key, type) => {
+    if (key.type !== type) throw _cryptoError('key.type does not permit this operation', 'InvalidAccessError');
+  };
+  // ECDH and X25519
+  const _agree = async (a, key, length) => {
+    _mustHaveType(key, 'private');
+    const other = a.public, curve = key.algorithm.namedCurve;
+    if (other.type !== 'public') throw _cryptoError("The public parameter for ECDH key derivation is not a public EC key", 'InvalidAccessError');
+    if (other.algorithm.name !== a.name) throw _cryptoError('The public parameter for ECDH key derivation must be for ECDH', 'InvalidAccessError');
+    if (other.algorithm.namedCurve !== curve) throw _cryptoError('The public parameter for ECDH key derivation is for a different named curve', 'InvalidAccessError');
+    const all = curve ? _curveSizes[curve] * 8 : 256;
+    if (length === null) length = all;
+    if (length > all) throw _operation('Length specified for ECDH key derivation is too large. Maximum allowed is ' + all + ' bits');
+    const secret = new Uint8Array(await _cryptoRun(curve ? 'ec-shared ' + curve : 'x-shared', { key: key.raw, param: other.raw }));
+    return _cutKey(secret.slice(0, Math.ceil(length / 8)), length).buffer;
+  };
+  // (operation, algorithm, own key, signature, data)
+  const _signature = (op, a, key, param, data) => {
+    _mustHaveType(key, a.name === 'HMAC' ? 'secret' : op === 'sign' ? 'private' : 'public');
+    const given = { hash: a.hash || (key.algorithm.hash || {}).name, key: key.raw, param, data, length: a.saltLength };
+    if (a.name === 'HMAC') return _cryptoRun(op === 'sign' ? 'hmac' : 'verify', given);
+    if (a.name === 'Ed25519') return _cryptoRun('ed-' + op, op === 'sign' ? { key: key.raw, data } : given);
+    return _cryptoRun(a.name === 'ECDSA' ? 'ec-' + op + ' ' + key.algorithm.namedCurve : (a.name === 'RSA-PSS' ? 'pss-' : 'rsa-') + op, given);
+  };
   const _derive = (a, key, length) => {
+    if (a.public) return _agree(a, key, length);
     if (length === null) throw _operation('No length was specified for the ' + a.name + ' Derive Bits operation.');
     if (length % 8) throw _operation(a.name === 'HKDF' ? 'The length provided for HKDF is not a multiple of 8 bits.' : 'Length for PBKDF2 key derivation must be a multiple of 8 bits.');
     if (a.name === 'HKDF') {
@@ -154,7 +206,13 @@ R"JS(
   };
 
   // --- Keys ---
-  const _keyUsages = (name) => name === 'HMAC' ? ['sign', 'verify'] : name === 'AES-KW' ? ['wrapKey', 'unwrapKey'] :
+  // What the public and the private key may be used for
+  const _signing = [['verify'], ['sign']], _agreeing = [[], ['deriveKey', 'deriveBits']];
+  const _pairUsages = {
+    __proto__: null, ECDSA: _signing, Ed25519: _signing, 'RSASSA-PKCS1-v1_5': _signing, 'RSA-PSS': _signing, ECDH: _agreeing, X25519: _agreeing,
+    'RSA-OAEP': [['encrypt', 'wrapKey'], ['decrypt', 'unwrapKey']],
+  };
+  const _keyUsages = (name) => _pairUsages[name] ? _pairUsages[name].flat() : name === 'HMAC' ? ['sign', 'verify'] : name === 'AES-KW' ? ['wrapKey', 'unwrapKey'] :
     name.startsWith('AES') ? ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'] : ['deriveKey', 'deriveBits'];
   const _checkUsages = (name, usages) => {
     const may = _keyUsages(name);
@@ -185,24 +243,35 @@ R"JS(
     }
     return out;
   };
-  const _webKeyBytes = (jwk, a, extractable, usages) => {
-    const unlike = (name, more = '') => _dataError('The JWK "' + name + '" member was inconsistent with that specified by the Web Crypto call' + more);
+  const _unlike = (name, more = '') => _dataError('The JWK "' + name + '" member was inconsistent with that specified by the Web Crypto call' + more);
+  const _webMember = (jwk, name) => {
+    if (jwk[name] === undefined) throw _dataError('The required JWK member "' + name + '" was missing');
+    return jwk[name];
+  };
+  const _webBytes = (jwk, name) => {
+    const text = _webMember(jwk, name);
+    if (!/^[\w-]*$/.test(text) || text.length % 4 === 1) throw _dataError('The JWK member "' + name + '" could not be base64url decoded or contained padding');
+    return _fromBase64Url(text);
+  };
+  const _webKind = (jwk, kind) => {
+    if (_webMember(jwk, 'kty') !== kind) throw _dataError('The JWK "kty" member was not "' + kind + '"');
+  };
+  const _webUse = (jwk, use, extractable, usages) => {
     const usageText = '. The JWK usage must be a superset of those requested';
-    for (const name of ['kty', 'k']) {
-      if (jwk[name] === undefined) throw _dataError('The required JWK member "' + name + '" was missing');
-      if (name === 'kty' && jwk.kty !== 'oct') throw _dataError('The JWK "kty" member was not "oct"');
-    }
-    if (!/^[\w-]*$/.test(jwk.k) || jwk.k.length % 4 === 1) throw _dataError('The JWK member "k" could not be base64url decoded or contained padding');
-    const raw = _fromBase64Url(jwk.k);
     if (jwk.ext === false && extractable) throw _dataError('The "ext" member of the JWK dictionary is inconsistent what that specified by the Web Crypto call');
-    if (jwk.use !== undefined && jwk.use !== (a.name === 'HMAC' ? 'sig' : 'enc')) throw unlike('use', usageText);
+    if (jwk.use !== undefined && jwk.use !== use) throw _unlike('use', usageText);
     if (jwk.key_ops) {
       if (new Set(jwk.key_ops).size !== jwk.key_ops.length) throw _dataError('The "key_ops" member of the JWK dictionary contains duplicate usages.');
-      if (!usages.every((u) => jwk.key_ops.includes(u))) throw unlike('key_ops', usageText);
+      if (!usages.every((u) => jwk.key_ops.includes(u))) throw _unlike('key_ops', usageText);
     }
+  };
+  const _webKeyBytes = (jwk, a, extractable, usages) => {
+    _webKind(jwk, 'oct');
+    const raw = _webBytes(jwk, 'k');
+    _webUse(jwk, a.name === 'HMAC' ? 'sig' : 'enc', extractable, usages);
     if (jwk.alg !== undefined) {
       const length = a.name === 'HMAC' ? 0 : [128, 192, 256].find((n) => jwk.alg === _jwkAlgorithm({ name: a.name, length: n }));
-      if (length === undefined || (!length && jwk.alg !== _jwkAlgorithm(a))) throw unlike('alg');
+      if (length === undefined || (!length && jwk.alg !== _jwkAlgorithm(a))) throw _unlike('alg');
       if (length && length !== raw.length * 8) throw _dataError('The JWK "k" member did not include the right length of key data for the given algorithm.');
     }
     return raw;
@@ -222,8 +291,216 @@ R"JS(
     }
     return out;
   };
+  // --- Key pairs: `raw` of a key is the secret number or the point, of RSA the RSAPrivateKey or RSAPublicKey in DER ---
+  const _der = (tag, ...parts) => {
+    let length = 0, size = [];
+    for (const p of parts) length += p.length;
+    if (length < 128) size = [length];
+    else {
+      for (let n = length; n; n >>>= 8) size.unshift(n & 255);
+      size.unshift(128 | size.length);
+    }
+    const out = new Uint8Array(1 + size.length + length);
+    out[0] = tag;
+    out.set(size, 1);
+    let at = 1 + size.length;
+    for (const p of parts) {
+      out.set(p, at);
+      at += p.length;
+    }
+    return out;
+  };
+  const _badKey = () => _dataError('');
+  // Gives the contents of one element after the other
+  const _derReader = (bytes) => {
+    let at = 0;
+    const next = (tag) => {
+      if (bytes[at] !== tag || at + 2 > bytes.length) throw _badKey();
+      let n = bytes[at + 1];
+      at += 2;
+      if (n > 127) {
+        const count = n & 127, from = at;
+        if (!count || count > 3 || at + count > bytes.length) throw _badKey();
+        for (n = 0; at < from + count;) n = n << 8 | bytes[at++];
+        if (n < 128 || !bytes[from]) throw _badKey();
+      }
+      if (at + n > bytes.length) throw _badKey();
+      return bytes.subarray(at, at += n);
+    };
+    const reader = { next, peek: () => bytes[at], end: () => { if (at !== bytes.length) throw _badKey(); } };
+    reader.has = (tag, want) => {
+      const got = next(tag);
+      if (got.length !== want.length || want.some((b, i) => b !== got[i])) throw _badKey();
+    };
+    return reader;
+  };
+  const _derNumber = (bytes) => {
+    let at = 0;
+    while (at < bytes.length - 1 && !bytes[at]) ++at;
+    return bytes[at] > 127 ? _der(2, [0], bytes.subarray(at)) : _der(2, bytes.subarray(at));
+  };
+  const _curveIds = { 'P-256': [0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7], 'P-384': [0x2B, 0x81, 4, 0, 0x22], 'P-521': [0x2B, 0x81, 4, 0, 0x23] };
+  const _isRsa = (name) => name.startsWith('RSA');
+  const _keyId = (a) => _isRsa(a.name) ? _der(0x30, _der(6, [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 1, 1, 1]), _der(5)) :
+    a.namedCurve ? _der(0x30, _der(6, [0x2A, 0x86, 0x48, 0xCE, 0x3D, 2, 1]), _der(6, _curveIds[a.namedCurve])) : _der(0x30, _der(6, [0x2B, 0x65, a.name === 'Ed25519' ? 0x70 : 0x6E]));
+  const _pointSize = (a) => a.namedCurve ? 1 + 2 * _curveSizes[a.namedCurve] : 32;
+  // The public half of a secret; no answer: it is no key
+  const _pointOf = (a, secret) => _cryptoRun(a.namedCurve ? 'ec-public ' + a.namedCurve : a.name === 'Ed25519' ? 'ed-public' : 'x-public', { key: secret })
+    .then((out) => new Uint8Array(out), () => { throw _badKey(); });
+  const _sameBytes = (x, y) => x.length === y.length && x.every((b, i) => b === y[i]);
+  const _rsaNames = ['n', 'e', 'd', 'p', 'q', 'dp', 'dq', 'qi'];
+  // The numbers of a key without zeros in front
+  const _rsaNumbers = (key) => {
+    const r = _derReader(_derReader(key.raw).next(0x30));
+    if (key.type === 'private') r.next(2);
+    return (key.type === 'private' ? _rsaNames : ['n', 'e']).map((name) => {
+      const n = r.next(2);
+      return n[0] ? n : n.subarray(1);
+    });
+  };
+  // `a` as _normalize() gives it
+  const _pairKey = async (a, type, raw, point, extractable, usages) => {
+    const may = _pairUsages[a.name][type === 'private' ? 1 : 0];
+    if (!usages.every((u) => may.includes(u))) throw _cryptoError('Cannot create a key using the specified key usages.', 'SyntaxError');
+    if (type === 'private' && !usages.length) throw _cryptoError('Usages cannot be empty when creating a key.', 'SyntaxError');
+    const algorithm = { name: a.name };
+    if (a.namedCurve) algorithm.namedCurve = a.namedCurve;
+    if (_isRsa(a.name)) {
+      const bits = new Uint8Array(await _cryptoRun(type === 'private' ? 'rsa-check' : 'rsa-bits', { key: raw }).catch(() => { throw _badKey(); }));
+      Object.assign(algorithm, { modulusLength: bits[0] << 8 | bits[1], publicExponent: new Uint8Array(_rsaNumbers({ type, raw })[1]), hash: { name: a.hash } });
+    }
+    return new CryptoKey(_make, { type, extractable, algorithm, usages, raw, point });
+  };
+  const _pairUse = (a) => _pairUsages[a.name] === _signing ? 'sig' : 'enc';
+  const _pairWebAlgorithm = (a) => {
+    const bits = _isRsa(a.name) && Number((a.hash.name || a.hash).slice(4));
+    return a.name === 'ECDSA' ? { 'P-256': 'ES256', 'P-384': 'ES384', 'P-521': 'ES512' }[a.namedCurve] : a.name === 'RSA-OAEP' ? 'RSA-OAEP' + (bits === 1 ? '' : '-' + bits) :
+      bits ? (a.name === 'RSA-PSS' ? 'PS' : 'RS') + bits : a.name === 'Ed25519' ? 'Ed25519' : undefined;
+  };
+  const _secretKey = async (a, secret, point, extractable, usages) => {
+    if (secret.length !== (a.namedCurve ? _curveSizes[a.namedCurve] : 32)) throw _badKey();
+    const own = await _pointOf(a, secret);
+    if (point && !_sameBytes(own, point)) throw _badKey();
+    return _pairKey(a, 'private', secret, own, extractable, usages);
+  };
+  const _pointKey = async (a, point, extractable, usages) => {
+    if (a.namedCurve && point.length === 1 + _curveSizes[a.namedCurve])
+      point = new Uint8Array(await _cryptoRun('ec-expand ' + a.namedCurve, { key: point }).catch(() => { throw _badKey(); }));
+    if (point.length !== _pointSize(a)) throw _badKey();
+    if (a.namedCurve) await _cryptoRun('ec-is-point ' + a.namedCurve, { key: point }).catch(() => { throw _badKey(); });
+    return _pairKey(a, 'public', new Uint8Array(point), undefined, extractable, usages);
+  };
+  const _importWebPair = (jwk, a, extractable, usages) => {
+    const rsa = _isRsa(a.name), isSecret = jwk.d !== undefined, known = _pairWebAlgorithm(a);
+    _webKind(jwk, rsa ? 'RSA' : a.namedCurve ? 'EC' : 'OKP');
+    _webUse(jwk, _pairUse(a), extractable, usages);
+    if (jwk.alg !== undefined && known && jwk.alg !== known && !(a.name === 'Ed25519' && jwk.alg === 'EdDSA')) throw _unlike('alg');
+    if (rsa) {
+      const numbers = (isSecret ? _rsaNames : ['n', 'e']).map((name) => {
+        const n = _webBytes(jwk, name);
+        if (!n.length || !n[0]) throw _dataError('The JWK "' + name + '" member ' + (n.length ? 'contained a leading zero.' : 'was empty.'));
+        return _derNumber(n);
+      });
+      return _pairKey(a, isSecret ? 'private' : 'public', _der(0x30, ...(isSecret ? [_der(2, [0])] : []), ...numbers), undefined, extractable, usages);
+    }
+    if (_webMember(jwk, 'crv') !== (a.namedCurve || a.name)) throw _unlike('crv');
+    const sized = (name) => {
+      const n = _webBytes(jwk, name), want = a.namedCurve ? _curveSizes[a.namedCurve] : 32;
+      if (n.length !== want) throw _dataError('The JWK\'s "' + name + '" member defines an octet string of length ' + n.length + ' bytes but should be ' + want);
+      return n;
+    };
+    const x = sized('x');
+    let point = x;
+    if (a.namedCurve) {
+      point = new Uint8Array(_pointSize(a));
+      point[0] = 4;
+      point.set(x, 1);
+      point.set(sized('y'), 1 + x.length);
+    }
+    return isSecret ? _secretKey(a, sized('d'), point, extractable, usages) : _pointKey(a, point, extractable, usages);
+  };
+  const _importPair = (format, data, a, extractable, usages) => {
+    const rsa = _isRsa(a.name);
+    if (format === 'jwk') return _importWebPair(data, a, extractable, usages);
+    if (format === 'raw') {
+      if (rsa) throw _cryptoError('Unsupported import key format for algorithm', 'NotSupportedError');
+      return _pointKey(a, data, extractable, usages);
+    }
+    const all = _derReader(data), r = _derReader(all.next(0x30)), id = _derReader(_keyId(a)).next(0x30);
+    all.end();
+    if (format === 'spki') {
+      r.has(0x30, id);
+      const key = r.next(3);
+      r.end();
+      if (key[0] !== 0) throw _badKey();
+      const raw = new Uint8Array(key.subarray(1));
+      return rsa ? _pairKey(a, 'public', raw, undefined, extractable, usages) : _pointKey(a, raw, extractable, usages);
+    }
+    r.has(2, [0]);
+    r.has(0x30, id);
+    const key = r.next(4);
+    if (r.peek() === 0xA0) r.next(0xA0); // attributes
+    r.end();
+    if (rsa) return _pairKey(a, 'private', new Uint8Array(key), undefined, extractable, usages);
+    const inner = _derReader(key);
+    if (!a.namedCurve) {
+      const secret = inner.next(4);
+      inner.end();
+      return _secretKey(a, new Uint8Array(secret), undefined, extractable, usages);
+    }
+    const whole = _derReader(inner.next(0x30));
+    inner.end();
+    whole.has(2, [1]);
+    const secret = whole.next(4);
+    if (whole.peek() === 0xA0) _derReader(whole.next(0xA0)).has(6, _curveIds[a.namedCurve]);
+    const point = whole.peek() === 0xA1 ? _derReader(whole.next(0xA1)).next(3) : null;
+    whole.end();
+    if (point && point[0] !== 0) throw _badKey();
+    return _secretKey(a, new Uint8Array(secret), point && point.subarray(1), extractable, usages);
+  };
+  const _exportPair = (format, key) => {
+    const a = key.algorithm, rsa = _isRsa(a.name), secret = key.type === 'private';
+    if (format === 'jwk') {
+      const out = { key_ops: [...key.usages], ext: key.extractable, kty: rsa ? 'RSA' : a.namedCurve ? 'EC' : 'OKP' }, alg = a.name !== 'ECDSA' && _pairWebAlgorithm(a);
+      if (alg) out.alg = alg;
+      if (rsa) _rsaNumbers(key).forEach((n, i) => { out[_rsaNames[i]] = _toBase64Url(n); });
+      else {
+        const point = secret ? key.point : key.raw, size = a.namedCurve && _curveSizes[a.namedCurve];
+        out.crv = a.namedCurve || a.name;
+        if (secret) out.d = _toBase64Url(key.raw);
+        out.x = _toBase64Url(size ? point.subarray(1, 1 + size) : point);
+        if (size) out.y = _toBase64Url(point.subarray(1 + size));
+      }
+      return Object.fromEntries(Object.keys(out).sort().map((name) => [name, out[name]]));
+    }
+    if ((format === 'raw' && rsa)) throw _cryptoError('Unsupported export key format for algorithm', 'NotSupportedError');
+    if (secret !== (format === 'pkcs8')) throw _cryptoError('Key is not of the expected type', 'InvalidAccessError');
+    if (format === 'raw') return _copyBytes(key.raw);
+    if (format === 'spki') return _der(0x30, _keyId(a), _der(3, [0], key.raw));
+    return _der(0x30, _der(2, [0]), _keyId(a), _der(4, rsa ? key.raw : a.namedCurve ? _der(0x30, _der(2, [1]), _der(4, key.raw), _der(0xA1, _der(3, [0], key.point))) : _der(4, key.raw)));
+  };
+  const _generatePair = async (a, extractable, usages) => {
+    const may = _pairUsages[a.name], [open, secret] = may.map((part) => usages.filter((u) => part.includes(u)));
+    if (!secret.length) throw _cryptoError('Usages cannot be empty when creating a key.', 'SyntaxError');
+    let privateKey, raw;
+    if (_isRsa(a.name)) {
+      const e = a.publicExponent.reduce((n, b) => n * 256 + b, 0);
+      if (e !== 3 && e !== 65537) throw _operation();
+      if (a.modulusLength < 256 || a.modulusLength > 16384 || a.modulusLength % 8) throw _operation();
+      raw = new Uint8Array(await _cryptoRun('rsa-generate', { number: a.modulusLength, length: e }));
+      privateKey = await _pairKey(a, 'private', raw, undefined, extractable, secret);
+      raw = _der(0x30, ..._rsaNumbers(privateKey._own).slice(0, 2).map(_derNumber));
+    } else {
+      if (a.namedCurve) raw = new Uint8Array(await _cryptoRun('ec-generate ' + a.namedCurve, {}));
+      else _H.__brwsr_crypto_random(raw = new Uint8Array(32));
+      privateKey = await _secretKey(a, raw, undefined, extractable, secret);
+      raw = privateKey._own.point;
+    }
+    return { publicKey: await _pairKey(a, 'public', raw, undefined, true, open), privateKey };
+  };
   // `data` are bytes, or a JsonWebKey as _webKey() gives it
   const _import = (format, data, a, extractable, usages) => {
+    if (_pairUsages[a.name]) return _importPair(format, data, a, extractable, usages);
     const derives = a.name === 'HKDF' || a.name === 'PBKDF2';
     if (format !== 'raw' && (format !== 'jwk' || derives)) throw _cryptoError('Unsupported import key format for algorithm', 'NotSupportedError');
     _checkUsages(a.name, usages);
@@ -243,6 +520,7 @@ R"JS(
   };
   // The bytes of a key, or its JsonWebKey
   const _export = (format, key) => {
+    if (key.type !== 'secret') return _exportPair(format, key);
     if (format !== 'raw' && format !== 'jwk') throw _cryptoError('Unsupported export key format for algorithm', 'NotSupportedError');
     return format === 'raw' ? _copyBytes(key.raw) :
       { alg: _jwkAlgorithm(key.algorithm), ext: key.extractable, k: _toBase64Url(key.raw), key_ops: [...key.usages], kty: 'oct' };
@@ -267,6 +545,7 @@ R"JS(
       usages = _usagesArgument(usages, where);
       const a = _normalize('generateKey', algorithm, where);
       _checkUsages(a.name, usages);
+      if (_pairUsages[a.name]) return _generatePair(a, !!extractable, usages);
       const length = a.name === 'HMAC' ? _hmacBits(a) : _aesBits(a.length), raw = new Uint8Array(Math.ceil(length / 8));
       for (let at = 0; at < raw.length; at += 65536) _H.__brwsr_crypto_random(raw.subarray(at, at + 65536));
       return _newKey(a.name === 'HMAC' ? { name: a.name, hash: { name: a.hash }, length } : { name: a.name, length }, _cutKey(raw, length), !!extractable, usages);
@@ -284,7 +563,7 @@ R"JS(
       key = _keyArgument(key, where, 2);
       if (!key.extractable) throw _cryptoError(where + 'key is not extractable', 'InvalidAccessError');
       const out = _export(format, key);
-      return format === 'raw' ? out.buffer : out;
+      return format === 'jwk' ? out : out.buffer;
     }],
     ...Object.fromEntries(['encrypt', 'decrypt'].map((op) => [op, [3, async (where, algorithm, key, data) => {
       key = _keyArgument(key, where, 2);
@@ -296,15 +575,17 @@ R"JS(
     sign: [3, async (where, algorithm, key, data) => {
       key = _keyArgument(key, where, 2);
       data = _bytesArgument(data, where, 3);
-      _mayUse(_normalize('sign', algorithm, where), key, 'sign');
-      return _cryptoRun('hmac', { hash: key.algorithm.hash.name, key: key.raw, data });
+      const a = _normalize('sign', algorithm, where);
+      _mayUse(a, key, 'sign');
+      return _signature('sign', a, key, undefined, data);
     }],
     verify: [4, async (where, algorithm, key, signature, data) => {
       key = _keyArgument(key, where, 2);
       signature = _bytesArgument(signature, where, 3);
       data = _bytesArgument(data, where, 4);
-      _mayUse(_normalize('verify', algorithm, where), key, 'verify');
-      return new Uint8Array(await _cryptoRun('verify', { hash: key.algorithm.hash.name, key: key.raw, param: signature, data }))[0] === 1;
+      const a = _normalize('verify', algorithm, where);
+      _mayUse(a, key, 'verify');
+      return new Uint8Array(await _signature('verify', a, key, signature, data))[0] === 1;
     }],
     deriveBits: [2, async (where, algorithm, key, length) => {
       key = _keyArgument(key, where, 2);
@@ -328,7 +609,7 @@ R"JS(
       const a = _wrapAlgorithm('wrapKey', 'encrypt', algorithm, where);
       _mayUse(a, wrapping, 'wrapKey');
       if (!key.extractable) throw _cryptoError('key is not extractable', 'InvalidAccessError');
-      const out = _export(format, key), data = format === 'raw' ? out : _utf8Of(_jsonText(out));
+      const out = _export(format, key), data = format === 'jwk' ? _utf8Of(_jsonText(out)) : out;
       if (a.name !== 'AES-KW') return _cipher(a, wrapping, 'encrypt', data);
       if (data.length % 8) throw _operation('The AES-KW input data length is invalid: not a multiple of 8 bytes');
       return _cryptoRun('wrap', { key: wrapping.raw, data });

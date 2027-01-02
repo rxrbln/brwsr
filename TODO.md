@@ -83,7 +83,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] What a module script of the page imports statically is loaded while the page stands still, and 45 s after the start not at all (`kInitialLoadScriptBudgetMs`).
 - [ ] Workers lack `Notification` and `webkitRequestFileSystem`.
 - [ ] [checked] `contentWindow` of a frame is another object after each navigation of the frame. Chromium has one for the life of the frame, so a page that kept it reaches the new document; ours leads to the old one. An agent works on it.
-- [ ] [checked] `crypto.subtle` has no public-key algorithms: ECDSA and ECDH (P-256, P-384, P-521), RSA-OAEP, RSA-PSS, RSASSA-PKCS1-v1_5, Ed25519, X25519, with the formats `spki` and `pkcs8`.
 - [ ] [checked] The block list stops `securepubads.g.doubleclick.net`, which brings the consent dialog of gsmarena.com; cnet.com and techcrunch.com show a notice about ad blockers.
 - [ ] `fetch()` of a `blob:` address ignores the header `Range` (Fetch 4.4: status 206 and a part).
 - [ ] In a frame with a `blob:` address text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.

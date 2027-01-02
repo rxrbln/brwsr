@@ -35,7 +35,7 @@ CORE_SRC := \
 	src/net/http.cc src/net/content_decoder.cc \
 	src/net/fetch_queue.cc \
 	src/net/websocket.cc \
-	src/net/webcrypto.cc \
+	src/net/webcrypto.cc src/net/public_key.cc \
 	src/js/wasm.cc \
 	src/html/dom.cc src/html/form_values.cc src/html/live_point.cc \
 	src/html/parser.cc src/html/tree_builder.cc src/html/xml_entities.cc \

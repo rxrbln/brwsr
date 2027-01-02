@@ -1,0 +1,392 @@
+P-256 pkcs8 = private/true/{"name":"ECDSA","namedCurve":"P-256"}/sign
+P-256 spki = public/false/{"name":"ECDSA","namedCurve":"P-256"}/verify
+P-256 export secret pkcs8 = 308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420d1799ded69bc3f07edad16f4ea898a0f9d1605ecfcc050d79bd8ce3389e3bb52a14403420004d2319b7308a072c15770828740d536801ce45fc9b1c045786971f44f3f26e74354a7ea4ac912b9f40dae44013bfa1c6a56c29457823142192ed0f3570e4b38e1
+P-256 export point pkcs8 ! InvalidAccessError
+P-256 export secret jwk = {"crv":"P-256","d":"0Xmd7Wm8PwftrRb06omKD50WBez8wFDXm9jOM4nju1I","ext":true,"key_ops":["sign"],"kty":"EC","x":"0jGbcwigcsFXcIKHQNU2gBzkX8mxwEV4aXH0Tz8m50M","y":"VKfqSskSufQNrkQBO_ocalbClFeCMUIZLtDzVw5LOOE"}
+P-256 export point jwk ! InvalidAccessError
+P-256 export secret spki ! InvalidAccessError
+P-256 export point spki ! InvalidAccessError
+P-256 export secret raw ! InvalidAccessError
+P-256 export point raw ! InvalidAccessError
+P-256 jwk = private/true/{"name":"ECDSA","namedCurve":"P-256"}/sign
+P-256 jwk point = public/true/{"name":"ECDSA","namedCurve":"P-256"}/verify
+P-256 verify = true
+P-256 verify wrong = false
+P-256 verify short = false
+P-256 verify hash = false
+P-256 sign SHA-1 = [64,true]
+P-256 sign SHA-256 = [64,true]
+P-256 sign SHA-512 = [64,true]
+P-256 sign with point ! InvalidAccessError
+P-256 verify with secret ! InvalidAccessError
+P-256 bits null = ef227409f5cf39b1512ddd2c3eb5562c5a661f0338461a36ec8bc834838a8068
+P-256 bits undefined = ef227409f5cf39b1512ddd2c3eb5562c5a661f0338461a36ec8bc834838a8068
+P-256 bits 0 = 
+P-256 bits 1 = 80
+P-256 bits 8 = ef
+P-256 bits 13 = ef20
+P-256 bits 128 = ef227409f5cf39b1512ddd2c3eb5562c
+P-256 bits 256 = ef227409f5cf39b1512ddd2c3eb5562c5a661f0338461a36ec8bc834838a8068
+P-256 bits 384 ! OperationError
+P-256 bits 528 ! OperationError
+P-256 bits 536 ! OperationError
+P-256 shared = true
+P-256 derive key = ef227409f5cf39b1512ddd2c3eb5562c5a661f0338461a36ec8bc834838a8068
+P-256 derive HKDF = secret/false/{"name":"HKDF"}/deriveBits
+P-256 derive HMAC = ef227409f5cf39b1512ddd2c3eb5562c5a661f0338461a36ec
+P-256 own secret ! InvalidAccessError
+P-256 ECDSA key ! InvalidAccessError
+P-256 compressed = 04189c0e4062fa558fe9939c427cf8c801e4d71a9193e7507c76f06500700040db5ccf7b3f7122c098b99fb3ab8512017b1039f9b531a055da7b051510bc8b1122
+P-256 raw off the curve ! DataError
+P-256 raw short ! DataError
+P-256 raw long ! DataError
+P-256 raw empty ! DataError
+P-256 raw infinity ! DataError
+P-256 point with usage ! SyntaxError
+P-256 secret without ! SyntaxError
+P-256 point without = public/true/{"name":"ECDSA","namedCurve":"P-256"}/
+P-256 generate = publicKey,privateKey public/true/{"name":"ECDSA","namedCurve":"P-256"}/verify private/true/{"name":"ECDSA","namedCurve":"P-256"}/sign
+P-256 generate ECDH = publicKey,privateKey public/true/{"name":"ECDH","namedCurve":"P-256"}/ private/false/{"name":"ECDH","namedCurve":"P-256"}/deriveKey
+P-256 generate verify ! SyntaxError
+P-256 generate none ! SyntaxError
+P-256 generate encrypt ! SyntaxError
+P-256 new pair = true
+P-384 pkcs8 = private/true/{"name":"ECDSA","namedCurve":"P-384"}/sign
+P-384 spki = public/false/{"name":"ECDSA","namedCurve":"P-384"}/verify
+P-384 export secret pkcs8 = 3081b6020100301006072a8648ce3d020106052b8104002204819e30819b02010104305a3e077f1a85d3591e93fc600d8e3d92909539763c3f65c051ce98601978a1d90e9839f0badf4b32591435b8a96ba10ba164036200043056fa449c69179f7cd5b604099a163b4539d0e745f056043ea44bae5f5f73d8a5160e5985cf04c618ab5b258894f8370c8469dbc59880f05ef4774aa34f54ff3e76a5c210bdc2edf4186b429ef4b3db5fc164543aa091794ba6d5ad6407fd95
+P-384 export point pkcs8 ! InvalidAccessError
+P-384 export secret jwk = {"crv":"P-384","d":"Wj4HfxqF01kek_xgDY49kpCVOXY8P2XAUc6YYBl4odkOmDnwut9LMlkUNbipa6EL","ext":true,"key_ops":["sign"],"kty":"EC","x":"MFb6RJxpF5981bYECZoWO0U50OdF8FYEPqRLrl9fc9ilFg5Zhc8ExhirWyWIlPg3","y":"DIRp28WYgPBe9HdKo09U_z52pcIQvcLt9BhrQp70s9tfwWRUOqCReUum1a1kB_2V"}
+P-384 export point jwk ! InvalidAccessError
+P-384 export secret spki ! InvalidAccessError
+P-384 export point spki ! InvalidAccessError
+P-384 export secret raw ! InvalidAccessError
+P-384 export point raw ! InvalidAccessError
+P-384 jwk = private/true/{"name":"ECDSA","namedCurve":"P-384"}/sign
+P-384 jwk point = public/true/{"name":"ECDSA","namedCurve":"P-384"}/verify
+P-384 verify = true
+P-384 verify wrong = false
+P-384 verify short = false
+P-384 verify hash = false
+P-384 sign SHA-1 = [96,true]
+P-384 sign SHA-256 = [96,true]
+P-384 sign SHA-512 = [96,true]
+P-384 sign with point ! InvalidAccessError
+P-384 verify with secret ! InvalidAccessError
+P-384 bits null = c1a8e79338571ec1f65e4479f9feea037ea09180ea501269f5ae67dca6d5c250f90d099446cee08dc0859733ec6ac803
+P-384 bits undefined = c1a8e79338571ec1f65e4479f9feea037ea09180ea501269f5ae67dca6d5c250f90d099446cee08dc0859733ec6ac803
+P-384 bits 0 = 
+P-384 bits 1 = 80
+P-384 bits 8 = c1
+P-384 bits 13 = c1a8
+P-384 bits 128 = c1a8e79338571ec1f65e4479f9feea03
+P-384 bits 256 = c1a8e79338571ec1f65e4479f9feea037ea09180ea501269f5ae67dca6d5c250
+P-384 bits 384 = c1a8e79338571ec1f65e4479f9feea037ea09180ea501269f5ae67dca6d5c250f90d099446cee08dc0859733ec6ac803
+P-384 bits 528 ! OperationError
+P-384 bits 536 ! OperationError
+P-384 shared = true
+P-384 derive key = c1a8e79338571ec1f65e4479f9feea037ea09180ea501269f5ae67dca6d5c250
+P-384 derive HKDF = secret/false/{"name":"HKDF"}/deriveBits
+P-384 derive HMAC = c1a8e79338571ec1f65e4479f9feea037ea09180ea501269f5
+P-384 own secret ! InvalidAccessError
+P-384 ECDSA key ! InvalidAccessError
+P-384 compressed = 043c97ddee86d883768a5fb0b0ea75196760990c000f3252f019a8f98ee468b103afb3543e4f741703c599e4fc7f77e5a1de2243bb9da26091c5ef27ca9f6480ec26a0264f1fb42b347d8a76ff2bc1a710d829ba9eb76987764cc07c9f06295f9a
+P-384 raw off the curve ! DataError
+P-384 raw short ! DataError
+P-384 raw long ! DataError
+P-384 raw empty ! DataError
+P-384 raw infinity ! DataError
+P-384 point with usage ! SyntaxError
+P-384 secret without ! SyntaxError
+P-384 point without = public/true/{"name":"ECDSA","namedCurve":"P-384"}/
+P-384 generate = publicKey,privateKey public/true/{"name":"ECDSA","namedCurve":"P-384"}/verify private/true/{"name":"ECDSA","namedCurve":"P-384"}/sign
+P-384 generate ECDH = publicKey,privateKey public/true/{"name":"ECDH","namedCurve":"P-384"}/ private/false/{"name":"ECDH","namedCurve":"P-384"}/deriveKey
+P-384 generate verify ! SyntaxError
+P-384 generate none ! SyntaxError
+P-384 generate encrypt ! SyntaxError
+P-384 new pair = true
+P-521 pkcs8 = private/true/{"name":"ECDSA","namedCurve":"P-521"}/sign
+P-521 spki = public/false/{"name":"ECDSA","namedCurve":"P-521"}/verify
+P-521 export secret pkcs8 = 3081ee020100301006072a8648ce3d020106052b810400230481d63081d3020101044200156657547111a1c6015a1696f7ba5380b00b56ad9afd02af0efd2c056c5f266c570b2dc754d6df45eb10404a111947ed3310293d78719f40f5c59d34a0f975f303a181890381860004005d46fa25b9005d682c5a70a03f17ad6758c57f181d41cefa3170745e9076e0eac13141294051ae099fadcb2ad5058c188354b3fc907a62d4231ba4d73aeb8d899400fccad65a408dde169b8f6e8a6bc1b5dc4bf9052e62487b87890b16cd8efcc86e6ce08ade0727adfcf8ee9d02f4eaf1c44c76cbda0ba546f6435470307614d60a5b
+P-521 export point pkcs8 ! InvalidAccessError
+P-521 export secret jwk = {"crv":"P-521","d":"ABVmV1RxEaHGAVoWlve6U4CwC1atmv0Crw79LAVsXyZsVwstx1TW30XrEEBKERlH7TMQKT14cZ9A9cWdNKD5dfMD","ext":true,"key_ops":["sign"],"kty":"EC","x":"AF1G-iW5AF1oLFpwoD8XrWdYxX8YHUHO-jFwdF6QduDqwTFBKUBRrgmfrcsq1QWMGINUs_yQemLUIxuk1zrrjYmU","y":"APzK1lpAjd4Wm49uimvBtdxL-QUuYkh7h4kLFs2O_MhubOCK3gcnrfz47p0C9OrxxEx2y9oLpUb2Q1RwMHYU1gpb"}
+P-521 export point jwk ! InvalidAccessError
+P-521 export secret spki ! InvalidAccessError
+P-521 export point spki ! InvalidAccessError
+P-521 export secret raw ! InvalidAccessError
+P-521 export point raw ! InvalidAccessError
+P-521 jwk = private/true/{"name":"ECDSA","namedCurve":"P-521"}/sign
+P-521 jwk point = public/true/{"name":"ECDSA","namedCurve":"P-521"}/verify
+P-521 verify = true
+P-521 verify wrong = false
+P-521 verify short = false
+P-521 verify hash = false
+P-521 sign SHA-1 = [132,true]
+P-521 sign SHA-256 = [132,true]
+P-521 sign SHA-512 = [132,true]
+P-521 sign with point ! InvalidAccessError
+P-521 verify with secret ! InvalidAccessError
+P-521 bits null = 00b7cee68efee1dd2db38cc54bde707fb6a2ed28ca144352625c8af8dc6b8dc3534051fb2012adaebe41b54b7e4ccd3ad75828a85d8736d85dae3d956b03aed9a5ba
+P-521 bits undefined = 00b7cee68efee1dd2db38cc54bde707fb6a2ed28ca144352625c8af8dc6b8dc3534051fb2012adaebe41b54b7e4ccd3ad75828a85d8736d85dae3d956b03aed9a5ba
+P-521 bits 0 = 
+P-521 bits 1 = 00
+P-521 bits 8 = 00
+P-521 bits 13 = 00b0
+P-521 bits 128 = 00b7cee68efee1dd2db38cc54bde707f
+P-521 bits 256 = 00b7cee68efee1dd2db38cc54bde707fb6a2ed28ca144352625c8af8dc6b8dc3
+P-521 bits 384 = 00b7cee68efee1dd2db38cc54bde707fb6a2ed28ca144352625c8af8dc6b8dc3534051fb2012adaebe41b54b7e4ccd3a
+P-521 bits 528 = 00b7cee68efee1dd2db38cc54bde707fb6a2ed28ca144352625c8af8dc6b8dc3534051fb2012adaebe41b54b7e4ccd3ad75828a85d8736d85dae3d956b03aed9a5ba
+P-521 bits 536 ! OperationError
+P-521 shared = true
+P-521 derive key = 00b7cee68efee1dd2db38cc54bde707fb6a2ed28ca144352625c8af8dc6b8dc3
+P-521 derive HKDF = secret/false/{"name":"HKDF"}/deriveBits
+P-521 derive HMAC = 00b7cee68efee1dd2db38cc54bde707fb6a2ed28ca14435262
+P-521 own secret ! InvalidAccessError
+P-521 ECDSA key ! InvalidAccessError
+P-521 compressed = 04001d8bf7511b3b65a21b2a0d66716e6d3b7d3803695d405c0e10da273619980f572fc8fe6edc9287bb9f0d8298d77cf8e87c27eeeb2436b5fd6c0189cf2662d03ddc00948d57839af14d59fe9b7c2745fa7f8346d1f91d8cb3dd0c640f16d70d2421d9c346c15070510c8f43540fdda58950fb1ddf5fa99d8b8e319a396c570d308f2a47
+P-521 raw off the curve ! DataError
+P-521 raw short ! DataError
+P-521 raw long ! DataError
+P-521 raw empty ! DataError
+P-521 raw infinity ! DataError
+P-521 point with usage ! SyntaxError
+P-521 secret without ! SyntaxError
+P-521 point without = public/true/{"name":"ECDSA","namedCurve":"P-521"}/
+P-521 generate = publicKey,privateKey public/true/{"name":"ECDSA","namedCurve":"P-521"}/verify private/true/{"name":"ECDSA","namedCurve":"P-521"}/sign
+P-521 generate ECDH = publicKey,privateKey public/true/{"name":"ECDH","namedCurve":"P-521"}/ private/false/{"name":"ECDH","namedCurve":"P-521"}/deriveKey
+P-521 generate verify ! SyntaxError
+P-521 generate none ! SyntaxError
+P-521 generate encrypt ! SyntaxError
+P-521 new pair = true
+curves differ ! InvalidAccessError
+curve spki ! DataError
+curve pkcs8 ! DataError
+curve unknown ! NotSupportedError
+curve case ! NotSupportedError
+curve none ! TypeError
+spki cut ! DataError
+spki more ! DataError
+spki none ! DataError
+spki wrong ! DataError
+spki usage ! SyntaxError
+spki as other ! SyntaxError
+pkcs8 cut ! DataError
+pkcs8 more ! DataError
+pkcs8 none ! DataError
+pkcs8 wrong ! DataError
+pkcs8 usage ! SyntaxError
+pkcs8 as other ! SyntaxError
+jwk {"kty":"RSA"} ! DataError
+jwk {"crv":"P-384"} ! DataError
+jwk {} ! DataError
+jwk {} ! DataError
+jwk {} ! DataError
+jwk {"x":"AAAA"} ! DataError
+jwk {"d":"AAAA"} ! DataError
+jwk {"d":"x"} ! DataError
+jwk {"y":"x"} ! DataError
+jwk {"alg":"ES256"} = private/true/{"name":"ECDSA","namedCurve":"P-256"}/sign
+jwk {"alg":"ES384"} ! DataError
+jwk {"alg":"x"} ! DataError
+jwk {"use":"sig"} = private/true/{"name":"ECDSA","namedCurve":"P-256"}/sign
+jwk {"use":"enc"} ! DataError
+jwk {"key_ops":["sign"]} = private/true/{"name":"ECDSA","namedCurve":"P-256"}/sign
+jwk {"key_ops":["verify"]} ! DataError
+jwk {"key_ops":[]} ! DataError
+jwk {"ext":false} ! DataError
+jwk {"d":"d="} ! DataError
+jwk ECDH use = private/true/{"name":"ECDH","namedCurve":"P-256"}/deriveBits
+jwk ECDH alg = private/true/{"name":"ECDH","namedCurve":"P-256"}/deriveBits
+jwk ECDH use sig ! DataError
+es = private/true/{"name":"Ed25519"}/sign
+es export pkcs8 = 302e020100300506032b657004220420b4e5a764b19cfc7aaa6989f41891eab3ab4bd7440e584689fe235589a669262e
+es export jwk = {"alg":"Ed25519","crv":"Ed25519","d":"tOWnZLGc_HqqaYn0GJHqs6tL10QOWEaJ_iNViaZpJi4","ext":true,"key_ops":["sign"],"kty":"OKP","x":"klJBhfqvayvWTBVBloP-ZFUYlz7pWTdM39KsRA-dhec"}
+es export spki ! InvalidAccessError
+es export raw ! InvalidAccessError
+ep = public/true/{"name":"Ed25519"}/verify
+ep export pkcs8 ! InvalidAccessError
+ep export jwk = {"alg":"Ed25519","crv":"Ed25519","ext":true,"key_ops":["verify"],"kty":"OKP","x":"klJBhfqvayvWTBVBloP-ZFUYlz7pWTdM39KsRA-dhec"}
+ep export spki = 302a300506032b657003210092524185faaf6b2bd64c15419683fe645518973ee959374cdfd2ac440f9d85e7
+ep export raw = 92524185faaf6b2bd64c15419683fe645518973ee959374cdfd2ac440f9d85e7
+xs = private/true/{"name":"X25519"}/deriveKey,deriveBits
+xs export pkcs8 = 302e020100300506032b656e0422042050334274e2d1fcd85e6a461c33a826994930938dcd15fe96867225bfb2bb144f
+xs export jwk = {"crv":"X25519","d":"UDNCdOLR_NheakYcM6gmmUkwk43NFf6WhnIlv7K7FE8","ext":true,"key_ops":["deriveKey","deriveBits"],"kty":"OKP","x":"tboCd-Adgeo5MQj1Yq1juGhtkODZUd16EK4_yIWBi00"}
+xs export spki ! InvalidAccessError
+xs export raw ! InvalidAccessError
+xp = public/true/{"name":"X25519"}/
+xp export pkcs8 ! InvalidAccessError
+xp export jwk = {"crv":"X25519","ext":true,"key_ops":[],"kty":"OKP","x":"6CSGuGxKWdd-K0leT7BbCBTYLiYzFot9OyNXKMyndlc"}
+xp export spki = 302a300506032b656e032100e82486b86c4a59d77e2b495e4fb05b0814d82e2633168b7d3b235728cca77657
+xp export raw = e82486b86c4a59d77e2b495e4fb05b0814d82e2633168b7d3b235728cca77657
+ed sign = c84b5a6a2be2f504d8ac827bd7f8e2382dee180ec4676908fbe3a638d4a466a187ee9fa409808d756b9e8a4a134c271c6e73f0915cfff866d4bc7d7c3342640a
+ed sign same = true
+ed verify = true
+ed verify wrong = false
+ed verify short = false
+ed sign with point ! InvalidAccessError
+ed small = false
+x bits null = cac750e8d169ab7b303e139f41313b9a37f68f5123cdaa15e89c289baceea20c
+x bits undefined = cac750e8d169ab7b303e139f41313b9a37f68f5123cdaa15e89c289baceea20c
+x bits 0 = 
+x bits 7 = ca
+x bits 8 = ca
+x bits 13 = cac0
+x bits 256 = cac750e8d169ab7b303e139f41313b9a37f68f5123cdaa15e89c289baceea20c
+x bits 264 ! OperationError
+x shared = true
+x zero ! OperationError
+x public missing ! TypeError
+x public {} ! TypeError
+x public ed ! InvalidAccessError
+x derive key = cac750e8d169ab7b303e139f41313b9a
+Ed25519 generate = publicKey,privateKey public/true/{"name":"Ed25519"}/verify private/false/{"name":"Ed25519"}/sign
+Ed25519 generate none ! SyntaxError
+Ed25519 raw 31 ! DataError
+Ed25519 jwk point = public/true/{"name":"Ed25519"}/
+Ed25519 jwk kty ! DataError
+Ed25519 jwk crv ! DataError
+Ed25519 jwk other x ! DataError
+Ed25519 jwk no x ! DataError
+Ed25519 jwk EdDSA = private/true/{"name":"Ed25519"}/sign
+Ed25519 jwk Ed25519 = private/true/{"name":"Ed25519"}/sign
+Ed25519 jwk ES256 ! DataError
+Ed25519 as other ! DataError
+X25519 generate = publicKey,privateKey public/true/{"name":"X25519"}/ private/false/{"name":"X25519"}/deriveBits
+X25519 generate none ! SyntaxError
+X25519 raw 31 ! DataError
+X25519 jwk point = public/true/{"name":"X25519"}/
+X25519 jwk kty ! DataError
+X25519 jwk crv ! DataError
+X25519 jwk other x ! DataError
+X25519 jwk no x ! DataError
+X25519 jwk EdDSA = private/true/{"name":"X25519"}/deriveBits
+X25519 jwk Ed25519 = private/true/{"name":"X25519"}/deriveBits
+X25519 jwk ES256 = private/true/{"name":"X25519"}/deriveBits
+X25519 as other ! DataError
+RSASSA-PKCS1-v1_5 secret = private/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/sign
+RSASSA-PKCS1-v1_5 public = public/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/verify
+RSASSA-PKCS1-v1_5 secret pkcs8 = 308204bd020100300d06092a864886f70d0101010500048204a7308204a30201000282010100a0f4f68168cf33a4d954cc51242f1bd87b81146a4f5a46205c82042ba5b48bb54dcc8877a70616a81af30eafade687a1e6471bfeef7dfe3f221bc85b21ad9256db7bac8f8e326b03b97c15361596e9dc46bd72cc9e00f8a292a7b2bdcabcfe78765dbedf099b238f112e3d6af89916ba4ebdf8871874951c89ee022f59ec4029eab6b4b6a829bca96f14801eda1f75c5a3d364f1b40c096a7b140533248f9443b5825c4f447e02e0f81a86186c65fb9334faf24c9472946781ecd33e5f01c318d54d941158a243579ed9f27ad9ee38ffc8e7bebcb4e1c4aafc9ff77db9c9389817bb6a6c8497f2022baa6ef654d1bbc8ca4dd406ca5625584b868ab805225759020301000102820100009841cc42f3b7b84d6348fea86dbccd1a7bba1f15c6fac9062926d475caca7f5e2d0f78b30c7735f77a31723312cdd52a7c2b1d7b3611ce9aea2908892c7d2f714fd8d88e491fbdc6482fede0bb8b86adae3d3286079be3973b79121c21d6fb8bf86c604cf149502f30916287f8f782b3101ef9cf7c7d76905de99d27831378f2adb2dc8ab00f76909e0f4c60bdc944ff8334370d34b4b30b620313a3dff381866cea2118cfe4d96b47c9008f6b894fe4a8fc9ebdd9aeec20457f86bc537f925cf3677f00427746eca926f6bc97e23fdf3cf6d484061d410a619f4a7d5d25edce0a3cdb2835a61b9b35953c3bfee18e72701b6d47910f76a951d2e3c3d8460102818100d135a5cc96100b68a0c4cb81baa9c18970dc1b73be50d7606b4fe2d7b74912d3655b92808ecfbbe954bff0f6ad9571912ed088cad2171a852a59bc8696441fb1006cd2a585366cf9c5b24c4c85913140dc1db3604051e445463bb1778a269dbef0f952851c39c355d62adb212f4862be28978aea5b83e45ee470d943d39367d902818100c4f498432b5d03395224ce0cf5b4c47f073bef8ae7b76b634d321e24dc2d42bdbb564d0e05db08cb7445ab7ead9f504afeb76b06fcee4ddcd9ff7b3ff4e481e67c806ff256b734eb37558098285d8c7f28837f5046cac8189355a4dee8a984dfe11e867c0a501aaba576a6867fcc6b8bf585189a69e18cda4545bf475ecc3b8102818100c27a36681a4f4bebb5177b7e5b0116f226c1d59b209d91b905c8bb3c801b23aef397ce76474b808904c970bc3edc9f37b0e71562452e48eee55189d92ab2a52b2b13fe34f3c2864721a9ff175b4a7f18a605ce0b797f26cde6ddf2b906e9a2d62eb7f627daf72f4809d0c8e6ee4741d33774b823e77291c64c6142f6b42560f10281801c99dc669cac742465ce5c71bb5895d4508b9e9c904bad778d2543055d47e152461b2133711c3ea9b4e7cd20a73be4600f9f391699b24d724de1f0d6f7cc1b250a5d68644bbd6d1cdf3b366262323b8dd7a748dcb27b0e15ab879b5a9774ce8be85813757dd5e61998fca2f0132cef4d32c9322a7247c3b98aa7b74038fef58102818018ab6a4eaf92a89756e43dbabb31720735a8e2e073a560a5e2d42922d81ece5b95cc1db02ce92887aae15f32f02be5abf627d24dc8bf0cc0fba73c1443053d78f4b040e00757eb9c8ac044ea867f3364e7893faffca9aa60396510e487869eea15a9040da690a8c950fb406f3aea8d12799e45343244c67f43f6ef22fd1aae39
+RSASSA-PKCS1-v1_5 public pkcs8 ! InvalidAccessError
+RSASSA-PKCS1-v1_5 secret jwk = {"alg":"RS256","d":"mEHMQvO3uE1jSP6obbzNGnu6HxXG-skGKSbUdcrKf14tD3izDHc193oxcjMSzdUqfCsdezYRzprqKQiJLH0vcU_Y2I5JH73GSC_t4LuLhq2uPTKGB5vjlzt5Ehwh1vuL-GxgTPFJUC8wkWKH-PeCsxAe-c98fXaQXemdJ4MTePKtstyKsA92kJ4PTGC9yUT_gzQ3DTS0swtiAxOj3_OBhmzqIRjP5NlrR8kAj2uJT-So_J692a7sIEV_hrxTf5Jc82d_AEJ3RuypJva8l-I_3zz21IQGHUEKYZ9KfV0l7c4KPNsoNaYbmzWVPDv-4Y5ycBttR5EPdqlR0uPD2EYB","dp":"wno2aBpPS-u1F3t-WwEW8ibB1ZsgnZG5Bci7PIAbI67zl852R0uAiQTJcLw-3J83sOcVYkUuSO7lUYnZKrKlKysT_jTzwoZHIan_F1tKfximBc4LeX8mzebd8rkG6aLWLrf2J9r3L0gJ0Mjm7kdB0zd0uCPncpHGTGFC9rQlYPE","dq":"HJncZpysdCRlzlxxu1iV1FCLnpyQS613jSVDBV1H4VJGGyEzcRw-qbTnzSCnO-RgD585FpmyTXJN4fDW98wbJQpdaGRLvW0c3zs2YmIyO43Xp0jcsnsOFauHm1qXdM6L6FgTdX3V5hmY_KLwEyzvTTLJMipyR8O5iqe3QDj-9YE","e":"AQAB","ext":true,"key_ops":["sign"],"kty":"RSA","n":"oPT2gWjPM6TZVMxRJC8b2HuBFGpPWkYgXIIEK6W0i7VNzIh3pwYWqBrzDq-t5oeh5kcb_u99_j8iG8hbIa2SVtt7rI-OMmsDuXwVNhWW6dxGvXLMngD4opKnsr3KvP54dl2-3wmbI48RLj1q-JkWuk69-IcYdJUcie4CL1nsQCnqtrS2qCm8qW8UgB7aH3XFo9Nk8bQMCWp7FAUzJI-UQ7WCXE9EfgLg-BqGGGxl-5M0-vJMlHKUZ4Hs0z5fAcMY1U2UEViiQ1ee2fJ62e44_8jnvry04cSq_J_3fbnJOJgXu2pshJfyAiuqbvZU0bvIyk3UBspWJVhLhoq4BSJXWQ","p":"0TWlzJYQC2igxMuBuqnBiXDcG3O-UNdga0_i17dJEtNlW5KAjs-76VS_8PatlXGRLtCIytIXGoUqWbyGlkQfsQBs0qWFNmz5xbJMTIWRMUDcHbNgQFHkRUY7sXeKJp2-8PlShRw5w1XWKtshL0hiviiXiupbg-Re5HDZQ9OTZ9k","q":"xPSYQytdAzlSJM4M9bTEfwc774rnt2tjTTIeJNwtQr27Vk0OBdsIy3RFq36tn1BK_rdrBvzuTdzZ_3s_9OSB5nyAb_JWtzTrN1WAmChdjH8og39QRsrIGJNVpN7oqYTf4R6GfApQGquldqaGf8xri_WFGJpp4YzaRUW_R17MO4E","qi":"GKtqTq-SqJdW5D26uzFyBzWo4uBzpWCl4tQpItgezluVzB2wLOkoh6rhXzLwK-Wr9ifSTci_DMD7pzwUQwU9ePSwQOAHV-ucisBE6oZ_M2TniT-v_KmqYDllEOSHhp7qFakEDaaQqMlQ-0BvOuqNEnmeRTQyRMZ_Q_bvIv0arjk"}
+RSASSA-PKCS1-v1_5 public jwk = {"alg":"RS256","e":"AQAB","ext":true,"key_ops":["verify"],"kty":"RSA","n":"oPT2gWjPM6TZVMxRJC8b2HuBFGpPWkYgXIIEK6W0i7VNzIh3pwYWqBrzDq-t5oeh5kcb_u99_j8iG8hbIa2SVtt7rI-OMmsDuXwVNhWW6dxGvXLMngD4opKnsr3KvP54dl2-3wmbI48RLj1q-JkWuk69-IcYdJUcie4CL1nsQCnqtrS2qCm8qW8UgB7aH3XFo9Nk8bQMCWp7FAUzJI-UQ7WCXE9EfgLg-BqGGGxl-5M0-vJMlHKUZ4Hs0z5fAcMY1U2UEViiQ1ee2fJ62e44_8jnvry04cSq_J_3fbnJOJgXu2pshJfyAiuqbvZU0bvIyk3UBspWJVhLhoq4BSJXWQ"}
+RSASSA-PKCS1-v1_5 secret spki ! InvalidAccessError
+RSASSA-PKCS1-v1_5 public spki = 30820122300d06092a864886f70d01010105000382010f003082010a0282010100a0f4f68168cf33a4d954cc51242f1bd87b81146a4f5a46205c82042ba5b48bb54dcc8877a70616a81af30eafade687a1e6471bfeef7dfe3f221bc85b21ad9256db7bac8f8e326b03b97c15361596e9dc46bd72cc9e00f8a292a7b2bdcabcfe78765dbedf099b238f112e3d6af89916ba4ebdf8871874951c89ee022f59ec4029eab6b4b6a829bca96f14801eda1f75c5a3d364f1b40c096a7b140533248f9443b5825c4f447e02e0f81a86186c65fb9334faf24c9472946781ecd33e5f01c318d54d941158a243579ed9f27ad9ee38ffc8e7bebcb4e1c4aafc9ff77db9c9389817bb6a6c8497f2022baa6ef654d1bbc8ca4dd406ca5625584b868ab8052257590203010001
+RSASSA-PKCS1-v1_5 secret raw ! NotSupportedError
+RSASSA-PKCS1-v1_5 public raw ! NotSupportedError
+RSASSA-PKCS1-v1_5 jwk = private/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/sign
+RSASSA-PKCS1-v1_5 jwk same = true
+RSASSA-PKCS1-v1_5 jwk public = public/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/verify
+RSASSA-PKCS1-v1_5 alg SHA-1 = "RS1"
+RSASSA-PKCS1-v1_5 alg SHA-384 = "RS384"
+RSASSA-PKCS1-v1_5 alg SHA-512 = "RS512"
+RSASSA-PKCS1-v1_5 jwk RS256 = true
+RSASSA-PKCS1-v1_5 jwk PS256 ! DataError
+RSASSA-PKCS1-v1_5 jwk RSA-OAEP-256 ! DataError
+RSASSA-PKCS1-v1_5 jwk RSA-OAEP ! DataError
+RSASSA-PKCS1-v1_5 jwk x ! DataError
+RSASSA-PKCS1-v1_5 no usages ! SyntaxError
+RSASSA-PKCS1-v1_5 no hash ! TypeError
+RSASSA-PKCS1-v1_5 swapped ! SyntaxError
+RSASSA-PKCS1-v1_5 raw ! NotSupportedError
+RSASSA-PKCS1-v1_5 generate = publicKey,privateKey public/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/verify private/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/sign
+RSA-PSS secret = private/true/{"name":"RSA-PSS","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/sign
+RSA-PSS public = public/true/{"name":"RSA-PSS","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/verify
+RSA-PSS secret pkcs8 = 308204bd020100300d06092a864886f70d0101010500048204a7308204a30201000282010100a0f4f68168cf33a4d954cc51242f1bd87b81146a4f5a46205c82042ba5b48bb54dcc8877a70616a81af30eafade687a1e6471bfeef7dfe3f221bc85b21ad9256db7bac8f8e326b03b97c15361596e9dc46bd72cc9e00f8a292a7b2bdcabcfe78765dbedf099b238f112e3d6af89916ba4ebdf8871874951c89ee022f59ec4029eab6b4b6a829bca96f14801eda1f75c5a3d364f1b40c096a7b140533248f9443b5825c4f447e02e0f81a86186c65fb9334faf24c9472946781ecd33e5f01c318d54d941158a243579ed9f27ad9ee38ffc8e7bebcb4e1c4aafc9ff77db9c9389817bb6a6c8497f2022baa6ef654d1bbc8ca4dd406ca5625584b868ab805225759020301000102820100009841cc42f3b7b84d6348fea86dbccd1a7bba1f15c6fac9062926d475caca7f5e2d0f78b30c7735f77a31723312cdd52a7c2b1d7b3611ce9aea2908892c7d2f714fd8d88e491fbdc6482fede0bb8b86adae3d3286079be3973b79121c21d6fb8bf86c604cf149502f30916287f8f782b3101ef9cf7c7d76905de99d27831378f2adb2dc8ab00f76909e0f4c60bdc944ff8334370d34b4b30b620313a3dff381866cea2118cfe4d96b47c9008f6b894fe4a8fc9ebdd9aeec20457f86bc537f925cf3677f00427746eca926f6bc97e23fdf3cf6d484061d410a619f4a7d5d25edce0a3cdb2835a61b9b35953c3bfee18e72701b6d47910f76a951d2e3c3d8460102818100d135a5cc96100b68a0c4cb81baa9c18970dc1b73be50d7606b4fe2d7b74912d3655b92808ecfbbe954bff0f6ad9571912ed088cad2171a852a59bc8696441fb1006cd2a585366cf9c5b24c4c85913140dc1db3604051e445463bb1778a269dbef0f952851c39c355d62adb212f4862be28978aea5b83e45ee470d943d39367d902818100c4f498432b5d03395224ce0cf5b4c47f073bef8ae7b76b634d321e24dc2d42bdbb564d0e05db08cb7445ab7ead9f504afeb76b06fcee4ddcd9ff7b3ff4e481e67c806ff256b734eb37558098285d8c7f28837f5046cac8189355a4dee8a984dfe11e867c0a501aaba576a6867fcc6b8bf585189a69e18cda4545bf475ecc3b8102818100c27a36681a4f4bebb5177b7e5b0116f226c1d59b209d91b905c8bb3c801b23aef397ce76474b808904c970bc3edc9f37b0e71562452e48eee55189d92ab2a52b2b13fe34f3c2864721a9ff175b4a7f18a605ce0b797f26cde6ddf2b906e9a2d62eb7f627daf72f4809d0c8e6ee4741d33774b823e77291c64c6142f6b42560f10281801c99dc669cac742465ce5c71bb5895d4508b9e9c904bad778d2543055d47e152461b2133711c3ea9b4e7cd20a73be4600f9f391699b24d724de1f0d6f7cc1b250a5d68644bbd6d1cdf3b366262323b8dd7a748dcb27b0e15ab879b5a9774ce8be85813757dd5e61998fca2f0132cef4d32c9322a7247c3b98aa7b74038fef58102818018ab6a4eaf92a89756e43dbabb31720735a8e2e073a560a5e2d42922d81ece5b95cc1db02ce92887aae15f32f02be5abf627d24dc8bf0cc0fba73c1443053d78f4b040e00757eb9c8ac044ea867f3364e7893faffca9aa60396510e487869eea15a9040da690a8c950fb406f3aea8d12799e45343244c67f43f6ef22fd1aae39
+RSA-PSS public pkcs8 ! InvalidAccessError
+RSA-PSS secret jwk = {"alg":"PS256","d":"mEHMQvO3uE1jSP6obbzNGnu6HxXG-skGKSbUdcrKf14tD3izDHc193oxcjMSzdUqfCsdezYRzprqKQiJLH0vcU_Y2I5JH73GSC_t4LuLhq2uPTKGB5vjlzt5Ehwh1vuL-GxgTPFJUC8wkWKH-PeCsxAe-c98fXaQXemdJ4MTePKtstyKsA92kJ4PTGC9yUT_gzQ3DTS0swtiAxOj3_OBhmzqIRjP5NlrR8kAj2uJT-So_J692a7sIEV_hrxTf5Jc82d_AEJ3RuypJva8l-I_3zz21IQGHUEKYZ9KfV0l7c4KPNsoNaYbmzWVPDv-4Y5ycBttR5EPdqlR0uPD2EYB","dp":"wno2aBpPS-u1F3t-WwEW8ibB1ZsgnZG5Bci7PIAbI67zl852R0uAiQTJcLw-3J83sOcVYkUuSO7lUYnZKrKlKysT_jTzwoZHIan_F1tKfximBc4LeX8mzebd8rkG6aLWLrf2J9r3L0gJ0Mjm7kdB0zd0uCPncpHGTGFC9rQlYPE","dq":"HJncZpysdCRlzlxxu1iV1FCLnpyQS613jSVDBV1H4VJGGyEzcRw-qbTnzSCnO-RgD585FpmyTXJN4fDW98wbJQpdaGRLvW0c3zs2YmIyO43Xp0jcsnsOFauHm1qXdM6L6FgTdX3V5hmY_KLwEyzvTTLJMipyR8O5iqe3QDj-9YE","e":"AQAB","ext":true,"key_ops":["sign"],"kty":"RSA","n":"oPT2gWjPM6TZVMxRJC8b2HuBFGpPWkYgXIIEK6W0i7VNzIh3pwYWqBrzDq-t5oeh5kcb_u99_j8iG8hbIa2SVtt7rI-OMmsDuXwVNhWW6dxGvXLMngD4opKnsr3KvP54dl2-3wmbI48RLj1q-JkWuk69-IcYdJUcie4CL1nsQCnqtrS2qCm8qW8UgB7aH3XFo9Nk8bQMCWp7FAUzJI-UQ7WCXE9EfgLg-BqGGGxl-5M0-vJMlHKUZ4Hs0z5fAcMY1U2UEViiQ1ee2fJ62e44_8jnvry04cSq_J_3fbnJOJgXu2pshJfyAiuqbvZU0bvIyk3UBspWJVhLhoq4BSJXWQ","p":"0TWlzJYQC2igxMuBuqnBiXDcG3O-UNdga0_i17dJEtNlW5KAjs-76VS_8PatlXGRLtCIytIXGoUqWbyGlkQfsQBs0qWFNmz5xbJMTIWRMUDcHbNgQFHkRUY7sXeKJp2-8PlShRw5w1XWKtshL0hiviiXiupbg-Re5HDZQ9OTZ9k","q":"xPSYQytdAzlSJM4M9bTEfwc774rnt2tjTTIeJNwtQr27Vk0OBdsIy3RFq36tn1BK_rdrBvzuTdzZ_3s_9OSB5nyAb_JWtzTrN1WAmChdjH8og39QRsrIGJNVpN7oqYTf4R6GfApQGquldqaGf8xri_WFGJpp4YzaRUW_R17MO4E","qi":"GKtqTq-SqJdW5D26uzFyBzWo4uBzpWCl4tQpItgezluVzB2wLOkoh6rhXzLwK-Wr9ifSTci_DMD7pzwUQwU9ePSwQOAHV-ucisBE6oZ_M2TniT-v_KmqYDllEOSHhp7qFakEDaaQqMlQ-0BvOuqNEnmeRTQyRMZ_Q_bvIv0arjk"}
+RSA-PSS public jwk = {"alg":"PS256","e":"AQAB","ext":true,"key_ops":["verify"],"kty":"RSA","n":"oPT2gWjPM6TZVMxRJC8b2HuBFGpPWkYgXIIEK6W0i7VNzIh3pwYWqBrzDq-t5oeh5kcb_u99_j8iG8hbIa2SVtt7rI-OMmsDuXwVNhWW6dxGvXLMngD4opKnsr3KvP54dl2-3wmbI48RLj1q-JkWuk69-IcYdJUcie4CL1nsQCnqtrS2qCm8qW8UgB7aH3XFo9Nk8bQMCWp7FAUzJI-UQ7WCXE9EfgLg-BqGGGxl-5M0-vJMlHKUZ4Hs0z5fAcMY1U2UEViiQ1ee2fJ62e44_8jnvry04cSq_J_3fbnJOJgXu2pshJfyAiuqbvZU0bvIyk3UBspWJVhLhoq4BSJXWQ"}
+RSA-PSS secret spki ! InvalidAccessError
+RSA-PSS public spki = 30820122300d06092a864886f70d01010105000382010f003082010a0282010100a0f4f68168cf33a4d954cc51242f1bd87b81146a4f5a46205c82042ba5b48bb54dcc8877a70616a81af30eafade687a1e6471bfeef7dfe3f221bc85b21ad9256db7bac8f8e326b03b97c15361596e9dc46bd72cc9e00f8a292a7b2bdcabcfe78765dbedf099b238f112e3d6af89916ba4ebdf8871874951c89ee022f59ec4029eab6b4b6a829bca96f14801eda1f75c5a3d364f1b40c096a7b140533248f9443b5825c4f447e02e0f81a86186c65fb9334faf24c9472946781ecd33e5f01c318d54d941158a243579ed9f27ad9ee38ffc8e7bebcb4e1c4aafc9ff77db9c9389817bb6a6c8497f2022baa6ef654d1bbc8ca4dd406ca5625584b868ab8052257590203010001
+RSA-PSS secret raw ! NotSupportedError
+RSA-PSS public raw ! NotSupportedError
+RSA-PSS jwk = private/true/{"name":"RSA-PSS","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/sign
+RSA-PSS jwk same = true
+RSA-PSS jwk public = public/true/{"name":"RSA-PSS","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/verify
+RSA-PSS alg SHA-1 = "PS1"
+RSA-PSS alg SHA-384 = "PS384"
+RSA-PSS alg SHA-512 = "PS512"
+RSA-PSS jwk RS256 ! DataError
+RSA-PSS jwk PS256 = true
+RSA-PSS jwk RSA-OAEP-256 ! DataError
+RSA-PSS jwk RSA-OAEP ! DataError
+RSA-PSS jwk x ! DataError
+RSA-PSS no usages ! SyntaxError
+RSA-PSS no hash ! TypeError
+RSA-PSS swapped ! SyntaxError
+RSA-PSS raw ! NotSupportedError
+RSA-PSS generate = publicKey,privateKey public/true/{"name":"RSA-PSS","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/verify private/true/{"name":"RSA-PSS","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/sign
+RSA-OAEP secret = private/true/{"name":"RSA-OAEP","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/decrypt,unwrapKey
+RSA-OAEP public = public/true/{"name":"RSA-OAEP","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/encrypt,wrapKey
+RSA-OAEP secret pkcs8 = 308204bd020100300d06092a864886f70d0101010500048204a7308204a30201000282010100a0f4f68168cf33a4d954cc51242f1bd87b81146a4f5a46205c82042ba5b48bb54dcc8877a70616a81af30eafade687a1e6471bfeef7dfe3f221bc85b21ad9256db7bac8f8e326b03b97c15361596e9dc46bd72cc9e00f8a292a7b2bdcabcfe78765dbedf099b238f112e3d6af89916ba4ebdf8871874951c89ee022f59ec4029eab6b4b6a829bca96f14801eda1f75c5a3d364f1b40c096a7b140533248f9443b5825c4f447e02e0f81a86186c65fb9334faf24c9472946781ecd33e5f01c318d54d941158a243579ed9f27ad9ee38ffc8e7bebcb4e1c4aafc9ff77db9c9389817bb6a6c8497f2022baa6ef654d1bbc8ca4dd406ca5625584b868ab805225759020301000102820100009841cc42f3b7b84d6348fea86dbccd1a7bba1f15c6fac9062926d475caca7f5e2d0f78b30c7735f77a31723312cdd52a7c2b1d7b3611ce9aea2908892c7d2f714fd8d88e491fbdc6482fede0bb8b86adae3d3286079be3973b79121c21d6fb8bf86c604cf149502f30916287f8f782b3101ef9cf7c7d76905de99d27831378f2adb2dc8ab00f76909e0f4c60bdc944ff8334370d34b4b30b620313a3dff381866cea2118cfe4d96b47c9008f6b894fe4a8fc9ebdd9aeec20457f86bc537f925cf3677f00427746eca926f6bc97e23fdf3cf6d484061d410a619f4a7d5d25edce0a3cdb2835a61b9b35953c3bfee18e72701b6d47910f76a951d2e3c3d8460102818100d135a5cc96100b68a0c4cb81baa9c18970dc1b73be50d7606b4fe2d7b74912d3655b92808ecfbbe954bff0f6ad9571912ed088cad2171a852a59bc8696441fb1006cd2a585366cf9c5b24c4c85913140dc1db3604051e445463bb1778a269dbef0f952851c39c355d62adb212f4862be28978aea5b83e45ee470d943d39367d902818100c4f498432b5d03395224ce0cf5b4c47f073bef8ae7b76b634d321e24dc2d42bdbb564d0e05db08cb7445ab7ead9f504afeb76b06fcee4ddcd9ff7b3ff4e481e67c806ff256b734eb37558098285d8c7f28837f5046cac8189355a4dee8a984dfe11e867c0a501aaba576a6867fcc6b8bf585189a69e18cda4545bf475ecc3b8102818100c27a36681a4f4bebb5177b7e5b0116f226c1d59b209d91b905c8bb3c801b23aef397ce76474b808904c970bc3edc9f37b0e71562452e48eee55189d92ab2a52b2b13fe34f3c2864721a9ff175b4a7f18a605ce0b797f26cde6ddf2b906e9a2d62eb7f627daf72f4809d0c8e6ee4741d33774b823e77291c64c6142f6b42560f10281801c99dc669cac742465ce5c71bb5895d4508b9e9c904bad778d2543055d47e152461b2133711c3ea9b4e7cd20a73be4600f9f391699b24d724de1f0d6f7cc1b250a5d68644bbd6d1cdf3b366262323b8dd7a748dcb27b0e15ab879b5a9774ce8be85813757dd5e61998fca2f0132cef4d32c9322a7247c3b98aa7b74038fef58102818018ab6a4eaf92a89756e43dbabb31720735a8e2e073a560a5e2d42922d81ece5b95cc1db02ce92887aae15f32f02be5abf627d24dc8bf0cc0fba73c1443053d78f4b040e00757eb9c8ac044ea867f3364e7893faffca9aa60396510e487869eea15a9040da690a8c950fb406f3aea8d12799e45343244c67f43f6ef22fd1aae39
+RSA-OAEP public pkcs8 ! InvalidAccessError
+RSA-OAEP secret jwk = {"alg":"RSA-OAEP-256","d":"mEHMQvO3uE1jSP6obbzNGnu6HxXG-skGKSbUdcrKf14tD3izDHc193oxcjMSzdUqfCsdezYRzprqKQiJLH0vcU_Y2I5JH73GSC_t4LuLhq2uPTKGB5vjlzt5Ehwh1vuL-GxgTPFJUC8wkWKH-PeCsxAe-c98fXaQXemdJ4MTePKtstyKsA92kJ4PTGC9yUT_gzQ3DTS0swtiAxOj3_OBhmzqIRjP5NlrR8kAj2uJT-So_J692a7sIEV_hrxTf5Jc82d_AEJ3RuypJva8l-I_3zz21IQGHUEKYZ9KfV0l7c4KPNsoNaYbmzWVPDv-4Y5ycBttR5EPdqlR0uPD2EYB","dp":"wno2aBpPS-u1F3t-WwEW8ibB1ZsgnZG5Bci7PIAbI67zl852R0uAiQTJcLw-3J83sOcVYkUuSO7lUYnZKrKlKysT_jTzwoZHIan_F1tKfximBc4LeX8mzebd8rkG6aLWLrf2J9r3L0gJ0Mjm7kdB0zd0uCPncpHGTGFC9rQlYPE","dq":"HJncZpysdCRlzlxxu1iV1FCLnpyQS613jSVDBV1H4VJGGyEzcRw-qbTnzSCnO-RgD585FpmyTXJN4fDW98wbJQpdaGRLvW0c3zs2YmIyO43Xp0jcsnsOFauHm1qXdM6L6FgTdX3V5hmY_KLwEyzvTTLJMipyR8O5iqe3QDj-9YE","e":"AQAB","ext":true,"key_ops":["decrypt","unwrapKey"],"kty":"RSA","n":"oPT2gWjPM6TZVMxRJC8b2HuBFGpPWkYgXIIEK6W0i7VNzIh3pwYWqBrzDq-t5oeh5kcb_u99_j8iG8hbIa2SVtt7rI-OMmsDuXwVNhWW6dxGvXLMngD4opKnsr3KvP54dl2-3wmbI48RLj1q-JkWuk69-IcYdJUcie4CL1nsQCnqtrS2qCm8qW8UgB7aH3XFo9Nk8bQMCWp7FAUzJI-UQ7WCXE9EfgLg-BqGGGxl-5M0-vJMlHKUZ4Hs0z5fAcMY1U2UEViiQ1ee2fJ62e44_8jnvry04cSq_J_3fbnJOJgXu2pshJfyAiuqbvZU0bvIyk3UBspWJVhLhoq4BSJXWQ","p":"0TWlzJYQC2igxMuBuqnBiXDcG3O-UNdga0_i17dJEtNlW5KAjs-76VS_8PatlXGRLtCIytIXGoUqWbyGlkQfsQBs0qWFNmz5xbJMTIWRMUDcHbNgQFHkRUY7sXeKJp2-8PlShRw5w1XWKtshL0hiviiXiupbg-Re5HDZQ9OTZ9k","q":"xPSYQytdAzlSJM4M9bTEfwc774rnt2tjTTIeJNwtQr27Vk0OBdsIy3RFq36tn1BK_rdrBvzuTdzZ_3s_9OSB5nyAb_JWtzTrN1WAmChdjH8og39QRsrIGJNVpN7oqYTf4R6GfApQGquldqaGf8xri_WFGJpp4YzaRUW_R17MO4E","qi":"GKtqTq-SqJdW5D26uzFyBzWo4uBzpWCl4tQpItgezluVzB2wLOkoh6rhXzLwK-Wr9ifSTci_DMD7pzwUQwU9ePSwQOAHV-ucisBE6oZ_M2TniT-v_KmqYDllEOSHhp7qFakEDaaQqMlQ-0BvOuqNEnmeRTQyRMZ_Q_bvIv0arjk"}
+RSA-OAEP public jwk = {"alg":"RSA-OAEP-256","e":"AQAB","ext":true,"key_ops":["encrypt","wrapKey"],"kty":"RSA","n":"oPT2gWjPM6TZVMxRJC8b2HuBFGpPWkYgXIIEK6W0i7VNzIh3pwYWqBrzDq-t5oeh5kcb_u99_j8iG8hbIa2SVtt7rI-OMmsDuXwVNhWW6dxGvXLMngD4opKnsr3KvP54dl2-3wmbI48RLj1q-JkWuk69-IcYdJUcie4CL1nsQCnqtrS2qCm8qW8UgB7aH3XFo9Nk8bQMCWp7FAUzJI-UQ7WCXE9EfgLg-BqGGGxl-5M0-vJMlHKUZ4Hs0z5fAcMY1U2UEViiQ1ee2fJ62e44_8jnvry04cSq_J_3fbnJOJgXu2pshJfyAiuqbvZU0bvIyk3UBspWJVhLhoq4BSJXWQ"}
+RSA-OAEP secret spki ! InvalidAccessError
+RSA-OAEP public spki = 30820122300d06092a864886f70d01010105000382010f003082010a0282010100a0f4f68168cf33a4d954cc51242f1bd87b81146a4f5a46205c82042ba5b48bb54dcc8877a70616a81af30eafade687a1e6471bfeef7dfe3f221bc85b21ad9256db7bac8f8e326b03b97c15361596e9dc46bd72cc9e00f8a292a7b2bdcabcfe78765dbedf099b238f112e3d6af89916ba4ebdf8871874951c89ee022f59ec4029eab6b4b6a829bca96f14801eda1f75c5a3d364f1b40c096a7b140533248f9443b5825c4f447e02e0f81a86186c65fb9334faf24c9472946781ecd33e5f01c318d54d941158a243579ed9f27ad9ee38ffc8e7bebcb4e1c4aafc9ff77db9c9389817bb6a6c8497f2022baa6ef654d1bbc8ca4dd406ca5625584b868ab8052257590203010001
+RSA-OAEP secret raw ! NotSupportedError
+RSA-OAEP public raw ! NotSupportedError
+RSA-OAEP jwk = private/true/{"name":"RSA-OAEP","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/decrypt,unwrapKey
+RSA-OAEP jwk same = true
+RSA-OAEP jwk public = public/true/{"name":"RSA-OAEP","modulusLength":2048,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/encrypt,wrapKey
+RSA-OAEP alg SHA-1 = "RSA-OAEP"
+RSA-OAEP alg SHA-384 = "RSA-OAEP-384"
+RSA-OAEP alg SHA-512 = "RSA-OAEP-512"
+RSA-OAEP jwk RS256 ! DataError
+RSA-OAEP jwk PS256 ! DataError
+RSA-OAEP jwk RSA-OAEP-256 = true
+RSA-OAEP jwk RSA-OAEP ! DataError
+RSA-OAEP jwk x ! DataError
+RSA-OAEP no usages ! SyntaxError
+RSA-OAEP no hash ! TypeError
+RSA-OAEP swapped ! SyntaxError
+RSA-OAEP raw ! NotSupportedError
+RSA-OAEP generate = publicKey,privateKey public/true/{"name":"RSA-OAEP","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/encrypt,wrapKey private/true/{"name":"RSA-OAEP","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/decrypt,unwrapKey
+sign = true
+verify = true
+verify wrong = false
+pss verify = true
+pss other salt = false
+pss no salt ! TypeError
+pss sign 0 = true
+pss sign 32 = true
+pss sign 222 = true
+pss sign 223 ! OperationError
+oaep = 6d657373616765
+oaep other label ! OperationError
+oaep no label ! OperationError
+oaep short ! OperationError
+oaep with public ! InvalidAccessError
+oaep 0 = 0
+oaep 1 = 1
+oaep 190 = 190
+oaep 191 ! OperationError
+wrap raw = "0707070707070707070707070707070707070707070707070707070707070707"
+wrap jwk = "07070707070707070707070707070707"
+wrap pkcs8 = true
+generate 1024 1,0,1 = publicKey,privateKey public/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/verify private/false/{"name":"RSASSA-PKCS1-v1_5","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/sign
+generate 0 1,0,1 ! OperationError
+generate 1000 1,0,1 = publicKey,privateKey public/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":1000,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/verify private/false/{"name":"RSASSA-PKCS1-v1_5","modulusLength":1000,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/sign
+generate 1025 1,0,1 ! OperationError
+generate 2048 3 = publicKey,privateKey public/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":2048,"publicExponent":{"0":3},"hash":{"name":"SHA-256"}}/verify private/false/{"name":"RSASSA-PKCS1-v1_5","modulusLength":2048,"publicExponent":{"0":3},"hash":{"name":"SHA-256"}}/sign
+generate 1024 5 ! OperationError
+generate 1024 0,0,1,0,1 = publicKey,privateKey public/true/{"name":"RSASSA-PKCS1-v1_5","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/verify private/false/{"name":"RSASSA-PKCS1-v1_5","modulusLength":1024,"publicExponent":{"0":1,"1":0,"2":1},"hash":{"name":"SHA-256"}}/sign
+generate 1024  ! OperationError
+generate 1024 1,0,1 ! TypeError
+generate undefined 1,0,1 ! TypeError
+generate 1024 undefined ! TypeError
+rsa jwk n ! DataError
+rsa jwk e ! DataError
+rsa jwk p ! DataError
+rsa jwk dq ! DataError
+rsa jwk ktyoct ! DataError
+rsa jwk oth* = true
+rsa jwk n* ! DataError
+rsa jwk d* ! DataError
+rsa jwk q* ! DataError
+rsa jwk qi* ! DataError
+rsa jwk dp* ! DataError
+rsa jwk eAw ! DataError
+rsa jwk usesig = true
+rsa jwk useenc ! DataError
+exponent is a copy = [true,true,"010001"]
+clone = true
+end

@@ -89,6 +89,9 @@ struct CryptoWork {
     ~CryptoWork();
     bool run();
     bool is_long() const;
+
+private:
+    bool run_public_key();
 };
 
 } // namespace brwsr
