@@ -31,6 +31,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] A frame with a runtime of its own costs 8.5 ms and 6.5 MB (31 December), mostly the JavaScript prelude.
 
 ### rivr
+- [ ] [checked] Distance to V8 (node 26; one run each on a busy machine, 2027-01-02, rivr a5759d6a5), 17 tests of JetStream 3 alone in the engine, geometric mean: 2.8 times slower
+      when the code is hot, 3.6 times in the first run. WebAssembly 1.2 to 2.2 times (hot); most is left for prismjs 5.5, async functions and mobx 5.1, hash-map 4.8, promises 4.7,
+      Basic 3.7; in the first run FlightPlanner 12, Basic 8.6, prismjs 6.9, tsf-wasm 6.3.
 - [ ] WebAssembly: instances share the code of their module within one thread; a Worker compiles its own.
 - [ ] zalando: 61 to 65 G with the JIT, 50.7 G without. Functions are compiled more than once; the thresholds are not the cause.
 - [ ] Compiling takes 44 % of all processor time on kick.com, on four helper threads: optimiser 45 %, registers 21 %, code output 10 %.
