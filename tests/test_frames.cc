@@ -1362,6 +1362,7 @@ void test_shared_frames_are_collected() {
                               "<script>(win => { class Lost extends Error { get of() { return win; } } try { throw new Lost; } catch { } })(window)</script>", // nor the runtime the last error
                               "<script>(win => { console.log = () => win; Math.random = () => win; Object.prototype.own = () => win; Array.prototype.at = () => win; })(window)</script>", // the built-in objects are its own
                               "<script>const s = document.createElement('script'); s.text = 'const hold = window; function late() { return [hold, document]; } late()'; document.head.append(s)</script>", // nor the code that it ran
+                              "<script>(win => { WebAssembly.Memory.prototype.own = () => win; window.memory = new WebAssembly.Memory({ initial: 1 }); memory.buffer; WebAssembly.compile(new Uint8Array(8)).catch(() => win); })(window)</script>",
                               "<iframe srcdoc='<script>window.deep = parent.document</script>'></iframe>"})
         for (const char* use : {"", "f.contentWindow.seen = f", "f.contentDocument.body.append('text')"}) {
             Framed p("<div id=box></div><script>var refs = [], realms = [];</script>");
@@ -1397,7 +1398,7 @@ void test_frame_has_own_intrinsics() {
                                   "Object.prototype.leak = Array.prototype.leak = Function.prototype.leak = 1; Math.leak = JSON.leak = Reflect.leak = 1; console.log = null; Promise.prototype.then.leak = 1;</script>") +
              "<iframe id=blank></iframe>");
     p.eval("var w = document.getElementById('f').contentWindow, blank = document.getElementById('blank').contentWindow; 0");
-    CHECK(p.expect(p.eval("['Object', 'Array', 'Function', 'Promise', 'Error', 'TypeError', 'Map', 'Uint8Array', 'RegExp', 'Date', 'Math', 'JSON', 'Reflect', 'Intl', 'eval', 'parseInt', 'console']"
+    CHECK(p.expect(p.eval("['Object', 'Array', 'Function', 'Promise', 'Error', 'TypeError', 'Map', 'Uint8Array', 'RegExp', 'Date', 'Math', 'JSON', 'Reflect', 'Intl', 'WebAssembly', 'eval', 'parseInt', 'console']"
                           ".filter(n => w[n] === window[n] || blank[n] === window[n] || w[n] === blank[n] || w[n] !== w[n] || typeof w[n] !== typeof window[n]).join()"), ""));
     CHECK(p.expect(p.eval("[{}.leak, [].leak, (() => 1).leak, Math.leak, JSON.leak, Reflect.leak, typeof console.log, Promise.prototype.then.leak, w.Math.leak, blank.Math.leak].join()"), ",,,,,,function,,1,"));
     CHECK(p.expect(p.eval("[w.list instanceof Array, w.list instanceof w.Array, Array.isArray(w.list), w.list.map(x => x * 2) instanceof w.Array, w.list.concat([3]).join('+'), w.made.constructor === w.Object,"
@@ -1410,6 +1411,15 @@ void test_frame_has_own_intrinsics() {
     // What the browser takes and gives works with objects of each window
     CHECK(p.expect(p.eval("[new TextDecoder().decode(w.buffer), new Blob([w.buffer]).size, new Response(w.buffer).body !== null].join()"), "hi,2,true"));
     CHECK(p.expect(p.in_frame("f", "return [new TextDecoder().decode(buffer), new Blob([buffer, 'x']).size, document.querySelectorAll('script').length, getComputedStyle(document.body).display].join()"), "hi,3,1,block"));
+    // A module with a function and a memory: what the API makes is of the frame, sqlite3 asks for it
+    p.eval("w.code = blank.code = window.code = [0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 9, 2, 1, 102, 0, 0, 1, 109, 2, 0, 10, 6, 1, 4, 0, 65, 42, 11];"
+           "window.makes = `(() => { const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(code))).exports; let bad = '?'; try { new WebAssembly.Module(new Uint8Array(3)); } catch (x) { bad = x instanceof WebAssembly.CompileError && x instanceof Error; }"
+           "return [e.f(), e.f instanceof Function, e.m.buffer instanceof ArrayBuffer, e.m instanceof Object, bad, WebAssembly.validate(new Uint8Array(code))].join(); })()`; 0");
+    CHECK(p.expect(p.eval("[w, blank, window].map(v => v.eval(makes)).join(' ')"), "42,true,true,true,true,true 42,true,true,true,true,true 42,true,true,true,true,true"));
+    p.eval("var late = []; const done = r => late.push(r.instance instanceof w.WebAssembly.Instance, r.instance.exports.f instanceof w.Function); w.WebAssembly.instantiate(new Uint8Array(code)).then(done);"
+           "w.WebAssembly.instantiateStreaming(new Response(new Uint8Array(code), { headers: { 'Content-Type': 'application/wasm' } })).then(done); 0");
+    p.settle();
+    CHECK(p.expect(p.eval("late.join()"), "true,true,true,true"));
 }
 
 // What a frame adds to its Array.prototype is not in the arrays of the next frame and of the page

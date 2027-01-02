@@ -9956,10 +9956,10 @@ R"JS(
     'beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow',
     'popstate','rejectionhandled','storage','unhandledrejection','unload']);
   _H.__brwsr_frame_missing = (own, name) => own._missing(name); // value of a name that the global object of a frame does not have
-  // ECMA-262 9.3: what each window has of its own. Made when a script runs in the frame or the page asks for one of them
+  // ECMA-262 9.3 and WebAssembly: what each window has of its own. Made when a script runs in the frame or the page asks for one of them
   const _intrinsics = ('AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array Boolean DataView Date DisposableStack Error EvalError ' +
     'FinalizationRegistry Float16Array Float32Array Float64Array Function Int8Array Int16Array Int32Array Intl Iterator JSON Map Math Number Object Promise Proxy RangeError ' +
-    'ReferenceError Reflect RegExp Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TypeError Uint8Array Uint8ClampedArray Uint16Array Uint32Array URIError WeakMap WeakRef WeakSet ' +
+    'ReferenceError Reflect RegExp Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TypeError Uint8Array Uint8ClampedArray Uint16Array Uint32Array URIError WeakMap WeakRef WeakSet WebAssembly ' +
     'decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval isFinite isNaN parseFloat parseInt unescape').split(' ').filter((name) => name in G);
   const _consoleMembers = Object.getOwnPropertyDescriptors(G.console);
   const _frameContext = new WeakMap(); // global object of a frame -> node id of its document
