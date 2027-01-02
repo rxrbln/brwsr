@@ -134,7 +134,7 @@ std::string repeat(const std::pair<FillRepeat, FillRepeat>& r) {
 }
 
 std::string box(FillBox b) {
-    static constexpr const char* kNames[] = {"border-box", "padding-box", "content-box", "no-clip", "text"};
+    static constexpr const char* kNames[] = {"border-box", "padding-box", "content-box", "no-clip", "text", "fill-box", "stroke-box", "view-box"};
     return kNames[static_cast<size_t>(b)];
 }
 

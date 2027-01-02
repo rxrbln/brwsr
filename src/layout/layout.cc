@@ -8852,6 +8852,10 @@ struct LayoutCtx {
                 offset_tree(*b, in.x + f.at.x - b->border_box.x, in.y + f.at.y - b->border_box.y);
                 ComputedStyle& own = b->style.edit();
                 own.clear_transform();
+                own.opacity = 1.0f; // the <svg> draws these effects
+                own.filters.reset();
+                own.mask = {};
+                own.clip_path = ClipPath{};
                 TransformOp op;
                 op.kind = TransformOp::Kind::Matrix;
                 std::copy(std::begin(f.to), std::end(f.to), op.v);

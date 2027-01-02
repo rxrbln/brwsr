@@ -362,7 +362,7 @@ bool Page::is_svg_part(const Node* n, const StyleMap& styles) {
         const auto it = e ? styles.find(e) : styles.end();
         return it != styles.end() && it->second.in_svg;
     };
-    return inside(n) && inside(n->parent);
+    return (inside(n) || n->tag == "foreignobject") && inside(n->parent);
 }
 
 // Hands the values that animations and transitions give an element to the painting of the picture
@@ -390,6 +390,7 @@ bool Page::mark_svg(const Node* n) {
     if (!_layout || !svg) return false;
     if (!_svg_users) _svg_users = std::make_unique<SvgUsers>(svg_users(*_layout, _fonts));
     if (_svg_users->masks.count(svg)) return false;
+    if (const LayoutBox* box = _layout->find_box(svg); box && !box->children.empty()) return false; // the layout places a <foreignObject>
     _marked_svgs.insert(svg);
     if (const auto it = _svg_users->by_svg.find(svg); it != _svg_users->by_svg.end()) _marked_svgs.insert(it->second.begin(), it->second.end());
     return true;

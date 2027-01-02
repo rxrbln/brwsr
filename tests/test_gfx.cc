@@ -1113,6 +1113,55 @@ void test_svg_mask_pictures() {
         for (int i = 0; i < 24; ++i) CHECK(p.is(i / 4 * 100 + std::array{14, 32, 46, 62}[static_cast<size_t>(i % 4)], row / 2 * 100 + (row % 2 ? 42 : 18), red[row][i], red[row][i], 255));
 }
 
+// The effects of a <foreignObject>, by attributes and by rules, once each. As in Chromium
+void test_foreign_effects() {
+    Page p(R"_(<style>body{margin:0}svg{position:absolute;top:0}p{margin:0;height:40px;background:#00f}</style>
+<svg width=90 height=60 style="left:0"><foreignObject opacity=".5" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:100px"><foreignObject style="opacity:.5" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:200px"><defs><mask id=half><rect width=10 height=40 fill="#fff"/></mask><clipPath id=c><rect width=20 height=40 /></clipPath><filter id=i><feColorMatrix type="saturate" values="0"/></filter></defs><foreignObject clip-path="url(#c)" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:300px"><foreignObject filter="url(#i)" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:400px"><foreignObject style="filter:url(#i)" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:500px"><foreignObject mask="url(#half)" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:600px"><foreignObject display="none" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:700px"><foreignObject visibility="hidden" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:800px"><foreignObject transform="translate(20 10)" width=40 height=40 color="#0a0"><p style="background:currentcolor"></p></foreignObject></svg>
+<svg width=90 height=60 style="left:900px"><foreignObject style="transform:translate(20px,10px)" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:1000px"><foreignObject opacity=".5" width=40 height=40><p></p></foreignObject><rect x=10 y=10 width=10 height=10 /></svg>
+<svg width=90 height=60 style="left:1100px"><foreignObject style="clip-path:url(#c)" width=40 height=40><p></p></foreignObject></svg>
+<style>.o{opacity:.5}.g{filter:url(#i);transform:translate(10px)}@keyframes k{from,to{opacity:.5}}</style>
+<svg width=90 height=60 style="left:0;top:100px"><foreignObject class=o width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:100px;top:100px"><foreignObject class=g width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:300px;top:100px"><foreignObject style="animation:k 100s linear" width=40 height=40><p></p></foreignObject></svg>
+<svg width=90 height=60 style="left:500px;top:100px"><foreignObject style="mix-blend-mode:multiply;mask:linear-gradient(90deg,#000 50%,transparent 50%)" width=40 height=40><p></p></foreignObject></svg>)_", 1265);
+    const struct { int x, y, r, g, b; } is[] = {
+        {20, 20, 127, 127, 255}, {120, 20, 127, 127, 255}, {210, 20, 0, 0, 255}, {230, 20, 255, 255, 255}, {320, 20, 76, 76, 76}, {420, 20, 76, 76, 76},
+        {505, 20, 0, 0, 255}, {520, 20, 255, 255, 255}, {620, 20, 255, 255, 255}, {720, 20, 255, 255, 255}, {810, 20, 255, 255, 255}, {840, 30, 0, 170, 0},
+        {905, 5, 255, 255, 255}, {940, 30, 0, 0, 255}, {1015, 15, 0, 0, 0}, {1030, 30, 127, 127, 255}, {1110, 20, 0, 0, 255}, {1130, 20, 255, 255, 255},
+        {20, 120, 127, 127, 255}, {105, 120, 255, 255, 255}, {130, 120, 76, 76, 76}, {320, 120, 127, 127, 255}, {510, 120, 0, 0, 255}, {530, 120, 255, 255, 255}};
+    for (const auto& c : is) CHECK(p.is(c.x, c.y, c.r, c.g, c.b));
+}
+
+// CSS Masking 1, 4: the reference boxes of masks in an <svg> and elsewhere. As in Chromium
+void test_mask_boxes() {
+    Page p(R"_(<style>svg{position:absolute;top:10px}svg *{mask-image:linear-gradient(#000,#000);mask-size:50% 50%;mask-repeat:no-repeat;stroke:#0a0;stroke-width:10;fill:#00f}</style>
+<svg width=80 height=80 viewBox="0 0 40 40" style="left:10px"><rect x=10 y=10 width=20 height=20 style="mask-origin:fill-box" /></svg>
+<svg width=80 height=80 viewBox="0 0 40 40" style="left:110px"><rect x=10 y=10 width=20 height=20 style="mask-origin:stroke-box" /></svg>
+<svg width=80 height=80 viewBox="0 0 40 40" style="left:210px"><rect x=10 y=10 width=20 height=20 style="mask-origin:view-box" /></svg>
+<svg width=80 height=80 viewBox="0 0 40 40" style="left:310px"><rect x=10 y=10 width=20 height=20 style="mask-origin:content-box" /></svg>
+<svg width=80 height=80 viewBox="0 0 40 40" style="left:410px"><rect x=10 y=10 width=20 height=20 style="mask-size:auto;mask-clip:fill-box" /></svg>
+<svg width=80 height=80 viewBox="0 0 40 40" style="left:510px"><rect x=10 y=10 width=20 height=20 style="mask-size:auto;mask-repeat:repeat;mask-clip:view-box" /></svg>
+<svg width=80 height=80 viewBox="5 5 40 40" style="left:610px"><rect x=10 y=10 width=20 height=20 style="mask-origin:view-box" /></svg>
+<div style="position:absolute;left:710px;top:10px;width:30px;height:30px;padding:10px;border:10px solid #0a0;background:#00f;mask:linear-gradient(#000,#000) fill-box no-repeat"></div>
+<div style="position:absolute;left:810px;top:10px;width:30px;height:30px;padding:10px;border:10px solid #0a0;background:#00f;background-clip:fill-box;mask:linear-gradient(#000,#000) 0 0/50% 50% view-box no-repeat"></div>)_", 1265);
+    const struct { int x, y, r, g, b; } is[] = {
+        {25, 25, 255, 255, 255}, {35, 35, 0, 170, 0}, {45, 45, 0, 0, 255}, {55, 55, 255, 255, 255}, {115, 25, 255, 255, 255}, {125, 25, 0, 170, 0},
+        {145, 45, 0, 0, 255}, {155, 45, 255, 255, 255}, {215, 25, 255, 255, 255}, {245, 45, 0, 0, 255}, {255, 45, 255, 255, 255}, {335, 35, 0, 170, 0},
+        {355, 45, 255, 255, 255}, {425, 50, 255, 255, 255}, {435, 50, 0, 170, 0}, {450, 50, 0, 0, 255}, {475, 50, 255, 255, 255}, {525, 25, 0, 170, 0},
+        {550, 50, 0, 0, 255}, {585, 50, 255, 255, 255}, {605, 15, 255, 255, 255}, {615, 15, 0, 170, 0}, {635, 35, 0, 0, 255}, {645, 35, 255, 255, 255},
+        {720, 30, 255, 255, 255}, {745, 45, 0, 0, 255}, {765, 45, 255, 255, 255}, {815, 15, 0, 170, 0}, {840, 40, 0, 0, 255}, {850, 40, 255, 255, 255}};
+    for (const auto& c : is) CHECK(p.is(c.x, c.y, c.r, c.g, c.b));
+}
+
 // Shapes that come after a <foreignObject> are over its boxes
 void test_foreign_under_shapes() {
     Page p(R"_(<svg width=200 height=100 style="position:absolute;left:0;top:0"><foreignObject x=10 y=10 width=60 height=60><div style="height:60px;background:#0c0"></div></foreignObject>
@@ -4113,6 +4162,8 @@ void run_gfx_tests() {
     test_svg_filter_functions();
     test_filter_references();
     test_foreign_under_shapes();
+    test_mask_boxes();
+    test_foreign_effects();
     test_svg_mask_pictures();
     test_svg_hits();
     test_clip_path_references();

@@ -14,7 +14,7 @@
 namespace brwsr {
 
 enum class FillRepeat : uint8_t { Repeat, NoRepeat, Space, Round };
-enum class FillBox : uint8_t { Border, Padding, Content, None, Text };
+enum class FillBox : uint8_t { Border, Padding, Content, None, Text, Fill, Stroke, View };
 enum class MaskComposite : uint8_t { Add, Subtract, Intersect, Exclude };
 enum class MaskMode : uint8_t { MatchSource, Alpha, Luminance };
 enum class FillAttachment : uint8_t { Scroll, Fixed, Local };

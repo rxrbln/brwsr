@@ -1049,9 +1049,9 @@ bool draws_svg(PropId id) {
 
 namespace {
 
-void note_svg_mask(const Node& node, const ComputedStyle& st) {
+void note_svg_mask(const Node& node, const ComputedStyle& st, bool inside) {
     std::vector<std::string> urls;
-    if (st.in_svg && st.mask) for (const FillImage& i : st.mask->images) urls.push_back(i.url);
+    if (inside && st.mask) for (const FillImage& i : st.mask->images) urls.push_back(i.url);
     if (std::all_of(urls.begin(), urls.end(), [](const std::string& u) { return u.empty(); })) { node.svg_mask.reset(); return; }
     if (node.svg_mask && node.svg_mask->urls == urls) return;
     node.svg_mask = std::make_shared<SvgMaskPictures>();
@@ -2808,7 +2808,7 @@ bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueC
 
 constexpr std::pair<std::string_view, FillBox> kFillBoxes[] = {
     {"border-box", FillBox::Border}, {"padding-box", FillBox::Padding}, {"content-box", FillBox::Content},
-    {"fill-box", FillBox::Content}, {"stroke-box", FillBox::Border}, {"view-box", FillBox::Border}};
+    {"fill-box", FillBox::Fill}, {"stroke-box", FillBox::Stroke}, {"view-box", FillBox::View}};
 // With the names of -webkit-mask-composite
 constexpr std::pair<std::string_view, MaskComposite> kMaskComposites[] = {
     {"add", MaskComposite::Add}, {"subtract", MaskComposite::Subtract}, {"intersect", MaskComposite::Intersect},
@@ -2848,7 +2848,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
             }
             in_size = false;
             Color c;
-            if (parse_keyword(t, kFillBoxes, fb)) boxes.push_back(fb);
+            if (parse_keyword(t, kFillBoxes, fb) && (!color || fb < FillBox::Fill)) boxes.push_back(fb); // those of SVG are for masks
             else if (color && ascii_ieq(t, "text")) boxes.push_back(FillBox::Text);
             else if (color && parse_keyword(t, kFillAttachments, attachment)) continue;
             else if (color && !color->set && parse_color_or_current(t, cx.color, c)) *color = {c, true};
@@ -2932,10 +2932,10 @@ bool parse_background_property(FillStyle& b, std::string_view name, std::string_
         else if (name == "repeat") ok = parse_fill_repeat(toks, n.repeats.emplace_back());
         else if (name.starts_with("position"))
             ok = parse_fill_position(toks, cx, n.pos_x.emplace_back(), n.pos_y.emplace_back(), name.ends_with("-x") ? 1 : name.ends_with("-y") ? 2 : 0);
-        else if (name == "origin") ok = toks.size() == 1 && parse_keyword(toks[0], kFillBoxes, n.origins.emplace_back());
+        else if (name == "origin") ok = toks.size() == 1 && parse_keyword(toks[0], kFillBoxes, n.origins.emplace_back()) && n.origins.back() < FillBox::Fill;
         else if (name == "clip") {
             FillBox& c = n.clips.emplace_back(FillBox::Text);
-            ok = toks.size() == 1 && (ascii_ieq(toks[0], "text") || parse_keyword(toks[0], kFillBoxes, c));
+            ok = toks.size() == 1 && (ascii_ieq(toks[0], "text") || (parse_keyword(toks[0], kFillBoxes, c) && c < FillBox::Fill));
         } else if (name == "attachment") ok = toks.size() == 1 && parse_keyword(toks[0], kFillAttachments, n.attachments.emplace_back());
         else if (name == "blend-mode") {
             const auto* mode = std::find_if(std::begin(kBlendModeNames), std::end(kBlendModeNames), [&](std::string_view m) { return ascii_ieq(m, toks[0]); });
@@ -6380,6 +6380,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     if (parent) inherit_style(st, *parent);
     st.custom_props = inherit_custom_props(parent, root_custom_props);
     st.in_svg = node->tag == "svg" || (parent && parent->in_svg && node->tag != "foreignobject");
+    const bool svg_part = st.in_svg || (parent && parent->in_svg); // also a <foreignObject>, whose content is HTML
     if (node->is_element()) {
         const DirAttr dir = dir_attr(*node);
         if (dir == DirAttr::Auto) note_auto_direction(*node);
@@ -6566,7 +6567,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         for (PartHits& part : parts) emit_hits(part.own, matched, part.tree, part.context);
 
         std::vector<Declaration> attribute_decls;
-        if (st.in_svg) {
+        if (svg_part) {
             for (const auto& kv : node->attrs) {
                 if (!is_presentation_attribute(kv.first)) continue;
                 Declaration& d = attribute_decls.emplace_back();
@@ -6655,7 +6656,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         unit_scope.parent = parent;
         const LengthScale use_zoom(st.zoom);
         float pfont = parent ? parent->font_size : 16.0f * st.zoom;
-        if (st.in_svg) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get(), parent && parent->in_svg);
+        if (svg_part) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get(), parent && parent->in_svg);
         else if (node->svg_css) {
             node->svg_css.reset();
             if (node->owner_doc) ++node->owner_doc->_svg_gen;
@@ -7077,7 +7078,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         set_animation_tree(st, matched);
         if (st.anchor && !st.anchor->tries.empty()) set_position_tries(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
-        if (node->svg_mask || (st.in_svg && st.mask)) note_svg_mask(*node, st);
+        if (node->svg_mask || (svg_part && st.mask)) note_svg_mask(*node, st, svg_part);
         if ((st.display != Display::None || boxless_too) && !sprites) {
             if (rule_index.has_counters || !st.counters->reset.empty() || !st.counters->increment.empty() || !st.counters->set.empty())
                 apply_counters(st, counters, parent_saves);

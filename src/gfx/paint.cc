@@ -413,6 +413,7 @@ struct FillArea {
     CornerRadii radii; // of the border box
     const LayoutBox* sliced = nullptr; // a part of a box
     Rect scrolled; // all that scrolls in it, for background-attachment: local
+    Rect view;     // the viewport around an element of an <svg>, else empty
 
     explicit FillArea(const LayoutBox& box)
         : border(box.border_box), padding(fill_box_rect(box, FillBox::Padding)), content(box.content_box), font_size(box.style->font_size), zoom(box.style->zoom),
@@ -422,7 +423,11 @@ struct FillArea {
     }
     FillArea(const Rect& r, const CornerRadii& corners) : border(r), padding(r), content(r), radii(corners) {}
 
-    const Rect& rect(FillBox which) const { return which == FillBox::Padding ? padding : which == FillBox::Content ? content : border; }
+    const Rect& rect(FillBox which) const { return which == FillBox::Padding ? padding : which == FillBox::Content ? content : which == FillBox::View ? view : border; }
+    // CSS Masking 1, 4: the boxes that only elements of an <svg> have
+    FillBox used(FillBox which) const {
+        return which == FillBox::Fill ? FillBox::Content : which == FillBox::Stroke || (which == FillBox::View && view.empty()) ? FillBox::Border : which;
+    }
     // CSS Fragmentation 3 6.2: images have their place in all parts together
     Rect origin(FillBox which) const {
         Rect r = rect(which);
@@ -448,8 +453,8 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const Fill
                       float op, FillBox default_origin, const Rect* clip_all = nullptr) {
     const FillImage& fi = fs.images[i];
     const bool local = FillStyle::at(fs.attachments, i, FillAttachment::Scroll) == FillAttachment::Local && !clip_all && !box.scrolled.empty();
-    const Rect area = local ? box.scrolled : box.origin(FillStyle::at(fs.origins, i, default_origin));
-    const FillBox clip_set = FillStyle::at(fs.clips, i, FillBox::Border);
+    const Rect area = local ? box.scrolled : box.origin(box.used(FillStyle::at(fs.origins, i, default_origin)));
+    const FillBox clip_set = box.used(FillStyle::at(fs.clips, i, FillBox::Border));
     const FillBox clip_to = local && clip_set == FillBox::Border ? FillBox::Padding : clip_set;
     const Rect clip = clip_all ? *clip_all : box.rect(clip_to);
     const bool gradient = !fi.gradient.stops.empty();
@@ -1748,11 +1753,12 @@ std::shared_ptr<Image> draw_box_picture(const LayoutBox& box, const Rect& area, 
     return canvas.image();
 }
 
-void draw_svg_mask_layers(const FillStyle& m, const std::vector<MaskPicture>& pictures, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, uint8_t* rgba, int w, int h) {
+void draw_svg_mask_layers(const FillStyle& m, const std::vector<MaskPicture>& pictures, const Rect& stroke, const Rect& fill, const Rect& view, const Rect& all, float font_size, const Planar& to_px, uint8_t* rgba, int w, int h) {
     FillArea area(stroke, {});
     area.px_w = std::hypot(to_px.v[0], to_px.v[1]);
     area.px_h = std::hypot(to_px.v[2], to_px.v[3]);
     area.padding = area.content = fill;
+    area.view = view;
     area.font_size = font_size;
     DisplayList dl;
     dl.clear_color = Color::clear();
