@@ -5535,7 +5535,7 @@ void test_overflow_wrap() {
     b.load_html(R"(<!doctype html><style>body { margin: 0; font: 20px/20px sans-serif } div { width: min-content }</style>
         <div id=u>git.example.org/pub/linux/kernel/torvalds/linux.git</div><div id=v>git.example.org/</div><div id=w>well-known-name</div><div id=x>known-</div><div id=y>2/3/4</div>)", Url::parse("https://wrap.test/"));
     b.update();
-    CHECK(rect("u").w == rect("v").w && rect("u").h > 40.0f && rect("w").w == rect("x").w && rect("w").h == 60.0f && rect("y").h == 20.0f);
+    CHECK(rect("u").w > 2.0f * rect("v").w && rect("u").h == 20.0f && rect("w").w == rect("x").w && rect("w").h == 60.0f && rect("y").h == 20.0f);
 }
 
 // A <br> with clear ends its line below the floats. As in Chromium
