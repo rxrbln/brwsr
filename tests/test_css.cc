@@ -7627,6 +7627,62 @@ void test_place_between_directions() {
 8: 54,0)_");
 }
 
+// CSS Flexbox 9.7 to 9.9: a height of 0 is a definite one: what Chromium 140 makes of these
+void test_flex_without_height() {
+    check_lines(R"_(<!DOCTYPE html><style>body{margin:0}section{font:10px/12px monospace;width:200px;height:60px;position:relative}</style>
+<section><div style="display:flex;height:0"><div>aa</div></div></section>
+<section><div style="display:flex;flex-direction:column;height:20px"><div style="display:flex;min-height:0"><div>aa</div></div><div style="flex:none;height:20px"></div></div></section>
+<section><div style="display:flex;flex-direction:column;max-height:20px"><div style="display:flex;min-height:0"><div>aa</div></div><div style="flex:none;height:20px"></div></div></section>
+<section><div style="display:flex;flex-direction:column;max-height:26px"><div style="display:flex;min-height:0"><div>aa</div></div><div style="flex:none;height:20px"></div></div></section>
+<section><div style="display:flex;flex-direction:column;max-height:20px"><div style="display:flex;min-height:0"><div style="display:flex;flex-direction:column">aa</div></div><div style="flex:none;height:20px"></div></div></section>
+<section><div style="display:flex;flex-direction:column;align-items:baseline;max-height:20px"><div style="display:flex;min-height:0"><div style="display:flex;flex-direction:column">aa</div></div><div style="flex:none;height:20px"></div></div></section>
+<section><div style="display:flex;flex-direction:column;max-height:20px"><div style="display:grid;min-height:0"><div>aa</div></div><div style="flex:none;height:20px"></div></div></section>
+<section><div style="display:flex;flex-direction:column;max-height:20px"><div style="min-height:0"><div style="height:50%">aa</div></div><div style="flex:none;height:20px"></div></div></section>
+<section><div style="display:flex;height:0;align-items:center"><div>aa</div></div></section>
+<section><div style="display:flex;height:0;align-items:flex-end"><div>aa<br>b</div></div></section>
+<section><div style="display:flex;height:0;flex-wrap:wrap"><div>aa</div><div style="width:190px">b</div></div></section>
+<section><div style="display:flex;height:0;flex-wrap:wrap;align-content:center"><div>aa</div><div style="width:190px">b</div></div></section>
+<section><div style="display:flex;height:0;flex-direction:column;justify-content:center"><div>aa</div><div>b</div></div></section>
+<section><div style="display:flex;height:0;flex-direction:column;justify-content:flex-end"><div style="flex:1">aa</div><div style="flex:1;min-height:0">b</div></div></section>
+<section><div style="display:flex;height:0;flex-direction:column;flex-wrap:wrap"><div>aa</div><div>b</div></div></section>
+<section><div style="display:flex;height:0;flex-direction:column"><div style="margin-top:auto">aa</div><div style="height:50%">b</div></div></section>
+<section><div style="display:flex;height:0"><div><div style="height:100%">aa</div></div><div style="height:50%">b</div><div style="padding:3px">c</div><div style="min-height:5px">d</div></div></section>
+<section><div style="display:flex;height:0;border:1px solid"><div style="overflow:hidden;border:1px solid">aa</div></div></section>
+<section><div style="display:flex;max-height:0"><div>aa</div></div></section>
+<section><div style="display:flex;max-height:0;flex-direction:column"><div>aa</div><div style="min-height:0">b</div></div></section>
+<section><div style="display:flex;max-height:0;overflow:hidden;align-items:center"><div>aa</div></div></section>
+<section><div style="display:flex;height:0"><div style="aspect-ratio:2"></div><div style="display:grid"><div>aa</div></div></div></section>
+<section><div style="display:grid;height:0"><div>aa</div></div></section>
+<section><div style="display:grid;height:0;grid-template-rows:1fr"><div style="min-height:0">aa</div></div></section>
+<section><div style="display:grid;height:0;align-items:center"><div>aa</div></div></section>
+<section><div style="display:grid;height:0;grid-template-rows:50%"><div>aa</div></div></section>)_", R"_((()=>[...document.querySelectorAll('section')].map((s,i)=>i+': '+[...s.querySelectorAll('div')].map(e=>{const r=e.getBoundingClientRect();return [r.x,Math.round((r.y-s.offsetTop)*10)/10,r.width.toFixed(1),r.height]}).join(' ')).join('\n'))())_", R"_(0: 0,0,200.0,0 0,0,12.0,0
+1: 0,0,200.0,20 0,0,200.0,0 0,0,12.0,0 0,0,200.0,20
+2: 0,0,200.0,20 0,0,200.0,0 0,0,12.0,0 0,0,200.0,20
+3: 0,0,200.0,26 0,0,200.0,6 0,0,12.0,6 0,6,200.0,20
+4: 0,0,200.0,20 0,0,200.0,0 0,0,12.0,0 0,0,200.0,20
+5: 0,0,200.0,20 0,0,12.0,0 0,0,12.0,0 0,0,0.0,20
+6: 0,0,200.0,20 0,0,200.0,0 0,0,200.0,12 0,0,200.0,20
+7: 0,0,200.0,20 0,0,200.0,0 0,0,200.0,12 0,0,200.0,20
+8: 0,0,200.0,0 0,-6,12.0,12
+9: 0,0,200.0,0 0,-24,12.0,24
+10: 0,0,200.0,0 0,0,12.0,12 0,12,190.0,12
+11: 0,0,200.0,0 0,-12,12.0,12 0,0,190.0,12
+12: 0,0,200.0,0 0,-12,200.0,12 0,0,200.0,12
+13: 0,0,200.0,0 0,-12,200.0,12 0,0,200.0,0
+14: 0,0,200.0,0 0,0,103.0,12 103,0,97.0,12
+15: 0,0,200.0,0 0,0,200.0,12 0,12,200.0,0
+16: 0,0,200.0,0 0,0,12.0,0 0,0,12.0,0 12.046875,0,6.0,0 18.078125,0,12.0,6 30.109375,0,6.0,5
+17: 0,0,200.0,2 1,1,14.0,2
+18: 0,0,200.0,0 0,0,12.0,0
+19: 0,0,200.0,0 0,0,200.0,12 0,12,200.0,0
+20: 0,0,200.0,0 0,-6,12.0,12
+21: 0,0,200.0,0 0,0,0.0,0 0,0,12.0,0 0,0,12.0,12
+22: 0,0,200.0,0 0,0,200.0,12
+23: 0,0,200.0,0 0,0,200.0,0
+24: 0,0,200.0,0 0,0,200.0,12
+25: 0,0,200.0,0 0,0,200.0,0)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13862,6 +13918,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_flex_without_height();
     test_place_between_directions();
     test_place_after_long_lines();
     test_foreign_order();

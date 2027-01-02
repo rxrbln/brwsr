@@ -4822,7 +4822,7 @@ struct LayoutCtx {
                 std::vector<PendingOof> pending_fixed;
             };
             // Several lines need a height at which they end
-            float limit_h = content_h > 0.0f ? content_h : -1.0f;
+            float limit_h = content_h >= 0.0f ? content_h : -1.0f;
             if (limit_h < 0.0f && has_definite_h(st.max_height, container_containing_h))
                 limit_h = std::max(0.0f, height_of(box, st.max_height, std::max(0.0f, container_containing_h)) -
                                              (st.box_sizing == BoxSizing::BorderBox ? box.pad_t + box.pad_b + st.border_top + st.border_bottom : 0.0f));
@@ -4892,7 +4892,7 @@ struct LayoutCtx {
                             ? (base_h >= 0.0f ? static_cast<int>(std::round(base_h)) : -2)
                             : -1;
                         const ColNatHKey nat_key{n, static_cast<int>(std::round(content_w)), h_key, ci.shrink_x ? uint8_t(1) : uint8_t(0)};
-                        if (content_h > 0.0f && (ci.grow > 0.0f || ci.shrink > 0.0f))
+                        if (content_h >= 0.0f && (ci.grow > 0.0f || ci.shrink > 0.0f))
                             if (auto nit = col_nat_h_cache.find(nat_key); nit != col_nat_h_cache.end()) return nit->second;
                         ci.laid = layout_item(n, {content_w, base_h, ci.shrink_x, ci.forced_w}, ci.pending_abs, ci.pending_fixed);
                         const float h = ci.laid ? ci.laid->border_box.h : 0.0f;
@@ -4930,7 +4930,7 @@ struct LayoutCtx {
                 // max-height (or min-height) must still clamp its inner main size and resolve flexible
                 // lengths (e.g. shrinking overflow:auto flex items inside a max-height modal dialog).
                 float eff_main_h = main_h;
-                if (eff_main_h <= 0.0f) {
+                if (eff_main_h < 0.0f) {
                     float sum_hypo = total_gap;
                     for (const auto& ci : citems) {
                         float h = std::clamp(ci.raw_basis, ci.min_h, std::max(ci.min_h, ci.max_h));
@@ -4999,7 +4999,7 @@ struct LayoutCtx {
                     if (ci.mar_t_auto) ++auto_margins;
                     if (ci.mar_b_auto) ++auto_margins;
                 }
-                const float rem = (eff_main_h > 0.0f) ? eff_main_h - used_h : 0.0f;
+                const float rem = (eff_main_h >= 0.0f) ? eff_main_h - used_h : 0.0f;
                 const float auto_m_share = (auto_margins > 0) ? std::max(0.0f, rem) / static_cast<float>(auto_margins) : 0.0f;
 
                 float before = 0.0f, extra_gap = 0.0f;
@@ -5066,7 +5066,7 @@ struct LayoutCtx {
             }
             float main_h = content_h, space = content_w - col_gap * static_cast<float>(lines.size() - 1), before = 0.0f, between = 0.0f;
             for (const Line& l : lines) {
-                if (content_h <= 0.0f) main_h = std::max(main_h, l.h);
+                if (content_h < 0.0f) main_h = std::max(main_h, l.h);
                 space -= l.w;
             }
             if (st.align_content == JustifyContent::Stretch) {
@@ -5109,7 +5109,7 @@ struct LayoutCtx {
         // Border box height of an item that is stretched to a height known before, or -1 (CSS Flexbox 9.8)
         auto stretched_h = [&](const ComputedStyle& cst) {
             const AlignItems al = (cst.align_self != AlignItems::Auto) ? cst.align_self : st.align_items;
-            if (content_h <= 0.0f || al != AlignItems::Stretch || st.flex_wrap != FlexWrap::NoWrap ||
+            if (content_h < 0.0f || al != AlignItems::Stretch || st.flex_wrap != FlexWrap::NoWrap ||
                 !cst.height.is_auto() || cst.margin.top.is_auto() || cst.margin.bottom.is_auto()) return -1.0f;
             float h = std::max(0.0f, content_h - len(cst.margin.top, content_w, cst.font_size) - len(cst.margin.bottom, content_w, cst.font_size));
             const float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
@@ -5153,13 +5153,13 @@ struct LayoutCtx {
                     const bool whole = cst.ratio_of_border_box();
                     const float pb = vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                                       std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom;
-                    const float h = base_h > 0.0f && has_definite_h(cst.height, base_h) ? height_of(nullptr, cst, cst.height, base_h, content_w) - (whole || cst.box_sizing != BoxSizing::BorderBox ? 0.0f : pb)
+                    const float h = base_h >= 0.0f && has_definite_h(cst.height, base_h) ? height_of(nullptr, cst, cst.height, base_h, content_w) - (whole || cst.box_sizing != BoxSizing::BorderBox ? 0.0f : pb)
                                   : st.flex_wrap == FlexWrap::NoWrap ? stretched_h(cst) - (whole ? 0.0f : pb) : -1.0f;
                     if (h >= 0.0f) ratio_w = h * cst.aspect_ratio + (whole ? 0.0f : hpb);
                 }
                 if ((is_img(n) || n->tag == "svg") && st.flex_wrap == FlexWrap::NoWrap) {
                     float h = stretched_h(cst);
-                    if (base_h > 0.0f && is_pct_len(cst.height) && cst.width.is_auto())
+                    if (base_h >= 0.0f && is_pct_len(cst.height) && cst.width.is_auto())
                         h = height_of(nullptr, cst, cst.height, base_h, content_w) + (cst.box_sizing == BoxSizing::BorderBox ? 0.0f : std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                             std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom);
                     by_ratio = width_by_ratio(n, cst, h, content_w);
@@ -5263,7 +5263,7 @@ struct LayoutCtx {
         // CSS Flexbox 9.4 step 8 and 9.6: the heights of the lines and where they are
         const float vpb = st.box_sizing == BoxSizing::BorderBox ? box.pad_t + box.pad_b + st.border_top + st.border_bottom : 0.0f;
         const float ch = std::max(0.0f, container_containing_h);
-        const bool known_h = content_h > 0.0f, back = st.flex_wrap == FlexWrap::WrapReverse;
+        const bool known_h = content_h >= 0.0f, back = st.flex_wrap == FlexWrap::WrapReverse;
         float lines_h = row_gap * static_cast<float>(lines.size() - 1);
         if (st.flex_wrap == FlexWrap::NoWrap) {
             float& h = sizes[0].h;
