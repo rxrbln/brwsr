@@ -2934,6 +2934,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     } const patience(_js);
 
     static constexpr double kSettleSteps[] = { 100.0, 200.0, 1050.0 };
+    const auto until = [](int64_t deadline) { return std::max<int64_t>(deadline - mono_ms(), 1); };
     const int64_t settle_deadline = mono_ms() + 6000;
     for (double step_ms : kSettleSteps) {
         if (mono_ms() >= settle_deadline || is_cancelled()) break;
@@ -2941,7 +2942,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             !_doc->needs_style_recompute() && !_doc->dirty_layout) {
             break;
         }
-        pass_load_time(step_ms);
+        pass_load_time(step_ms, until(settle_deadline));
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
         if (mono_ms() < settle_deadline && !is_cancelled()) {
@@ -2965,7 +2966,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     {
         if (_js.has_pending_work() || _http.has_pending_async() ||
             _doc->needs_style_recompute() || _doc->dirty_layout) {
-            pass_load_time(50.0);
+            pass_load_time(50.0, 1000);
             if (try_flush_initial_nav()) return true;
             drain_async_fetches();
             if (initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs + 4000) {
@@ -2996,7 +2997,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             !_doc->needs_style_recompute() && !_doc->dirty_layout && !_doc->dirty_paint) {
             break;
         }
-        pass_load_time(step_ms);
+        pass_load_time(step_ms, until(raf_deadline));
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
         if (mono_ms() < raf_deadline && initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs + 4000) {

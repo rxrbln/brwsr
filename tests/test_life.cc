@@ -2857,9 +2857,20 @@ void test_image_size() {
     CHECK(size("i") == "50x20");
 }
 
+// Frames that take longer than they are apart do not hold up the end of a load, also with a second script engine
+void test_slow_frames_while_loading() {
+    Browser b(400, 300, true);
+    b.load_html("<!doctype html><body><iframe src='data:text/html,<p>x'></iframe><script>var n = 0; const f = () => { const end = performance.now() + 200; while (performance.now() < end); if (++n < 100) requestAnimationFrame(f); };"
+                "requestAnimationFrame(f)</script>", Url::parse("http://life.test/"));
+    std::string n, err;
+    CHECK(b.js_engine().eval("n", &n, &err) && std::atoi(n.c_str()) > 0 && std::atoi(n.c_str()) < 90);
+    if (std::atoi(n.c_str()) >= 90) std::fprintf(stderr, "  %s frames\n", n.c_str());
+}
+
 } // namespace
 
 void run_life_tests() {
+    test_slow_frames_while_loading();
     test_media_leaves_the_page();
     test_media_events();
     test_text_tracks();
