@@ -86,6 +86,7 @@ bool BitmapWork::run() {
     if (flip)
         for (size_t top = 0, bottom = static_cast<size_t>(made->height) - 1; top < bottom; ++top, --bottom)
             std::swap_ranges(&made->rgba[top * stride], &made->rgba[top * stride] + stride, &made->rgba[bottom * stride]);
+    made->origin_clean = source->origin_clean;
     out = std::move(made);
     source.reset();
     return true;

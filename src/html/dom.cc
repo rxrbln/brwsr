@@ -65,6 +65,7 @@ void note_image(Node* n) {
 }
 
 void image_source_changed(Node* n) {
+    if (n->tag != "img") return;
     ++n->img_version;
     n->img_settled = false;
     n->img_announced = 0;
@@ -92,11 +93,25 @@ void picture_changed(Node* n, bool lacked, std::string_view key) {
 
 constexpr std::string_view kPictureAttrs[] = {"src", "srcset", "data-src", "data-srcset"};
 
+// HTML 4.8.4.3.5: another CORS mode asks for the picture again
+void cors_changed(Node* n, ImageCors before) {
+    if (image_cors_of(*n) == before) return;
+    n->img_failed = false;
+    image_source_changed(n);
+    if (n->owner_doc && n->connected) n->owner_doc->resources_dirty = true;
+}
+
 bool is_picture_attr(std::string_view key) {
     return std::any_of(std::begin(kPictureAttrs), std::end(kPictureAttrs), [&](std::string_view a) { return ascii_ieq(a, key); });
 }
 
 } // namespace
+
+ImageCors image_cors_of(const Node& img) {
+    if (img.tag != "img" && img.tag != "a-img" && img.tag != "image" && img.tag != "feimage") return ImageCors::None;
+    const std::string* value = img.find_attr_lower("crossorigin");
+    return !value ? ImageCors::None : ascii_ieq(trim_view(*value), "use-credentials") ? ImageCors::Credentials : ImageCors::Anonymous;
+}
 
 bool Node::lacks_picture() const {
     if (tag != "img") return false;
@@ -455,6 +470,8 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     if (key == "style") style_is_plain = false;
     if (key.starts_with("on") && owner_doc && tag != "script") owner_doc->script_places.erase(id); // that was of another text
     const bool is_picture = tag == "img" && is_picture_attr(key), lacked = is_picture && lacks_picture();
+    const bool is_cors = key == "crossorigin";
+    const ImageCors cors = is_cors ? image_cors_of(*this) : ImageCors::None;
     const bool is_source = tag == "source" && (key == "srcset" || key == "media" || key == "type");
     for (auto& kv : attrs) {
         if (kv.first == key) {
@@ -464,6 +481,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             if (is_id && owner_doc) owner_doc->_on_id_changed(this, old, kv.second);
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, &kv.second);
             if (is_picture) picture_changed(this, lacked, key);
+            if (is_cors) cors_changed(this, cors);
             if (is_source) note_picture(parent);
             if (is_type) type_changed(old_type);
             return;
@@ -476,6 +494,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
     if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, nullptr, &attrs.back().second);
     if (is_picture) picture_changed(this, lacked, key);
+    if (is_cors) cors_changed(this, cors);
     if (is_source) note_picture(parent);
     if (is_type) type_changed(old_type);
 }
@@ -511,6 +530,8 @@ void Node::remove_attr(std::string_view name) {
     if (owner_doc && ascii_ieq(name, "preload") && is_media(this)) owner_doc->inserted_media.emplace_back(this);
     style_bits = 0;
     const bool is_picture = tag == "img" && is_picture_attr(name), lacked = is_picture && lacks_picture();
+    const bool is_cors = ascii_ieq(name, "crossorigin");
+    const ImageCors cors = is_cors ? image_cors_of(*this) : ImageCors::None;
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {
         if (ascii_ieq(it->first, name)) {
             const auto [key, old] = std::move(*it);
@@ -521,6 +542,7 @@ void Node::remove_attr(std::string_view name) {
             if (is_id && owner_doc && !old.empty()) owner_doc->_on_id_changed(this, old, {});
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, nullptr);
             if (is_picture) picture_changed(this, lacked, key);
+            if (is_cors) cors_changed(this, cors);
             if (tag == "source" && (key == "srcset" || key == "media" || key == "type")) note_picture(parent);
             if (is_type) type_changed(old_type);
             return;

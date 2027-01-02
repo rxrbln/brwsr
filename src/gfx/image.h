@@ -114,6 +114,7 @@ struct Image {
     uint64_t gl_mip_version = 0;    // gl_tex_version + 1 for which the mip levels were built
     NaturalSize natural;
     SvgReach svg_reach;
+    bool     origin_clean = true;    // HTML 4.12.5.1.20: scripts may read the pixels
     bool     published = false;      // a display list holds it: a canvas must continue on a copy (page thread only)
     std::atomic<bool> has_deferred_svg{false}; // true while deferred_svg awaits materialization
     std::shared_ptr<const DeferredSvgSpec> deferred_svg; // guarded by pixels_mu when has_deferred_svg is set
@@ -165,6 +166,7 @@ struct Image {
         gl_mip_version = 0;
         natural = o.natural;
         svg_reach = o.svg_reach;
+        origin_clean = o.origin_clean;
         deferred_svg = o.deferred_svg;
         svg_doc = o.svg_doc;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
@@ -199,6 +201,7 @@ struct Image {
         gl_mip_version = 0;
         natural = o.natural;
         svg_reach = o.svg_reach;
+        origin_clean = o.origin_clean;
         deferred_svg = o.deferred_svg;
         svg_doc = o.svg_doc;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
@@ -224,6 +227,7 @@ struct Image {
           gl_mip_version(o.gl_mip_version),
           natural(o.natural),
           svg_reach(o.svg_reach),
+          origin_clean(o.origin_clean),
           has_deferred_svg(o.has_deferred_svg.load(std::memory_order_relaxed)),
           deferred_svg(std::move(o.deferred_svg)),
           svg_doc(std::move(o.svg_doc)) {
@@ -268,6 +272,7 @@ struct Image {
         gl_mip_version = o.gl_mip_version;
         natural = o.natural;
         svg_reach = o.svg_reach;
+        origin_clean = o.origin_clean;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_relaxed), std::memory_order_relaxed);
         deferred_svg = std::move(o.deferred_svg);
         svg_doc = std::move(o.svg_doc);

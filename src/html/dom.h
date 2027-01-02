@@ -206,6 +206,21 @@ struct CustomElementState {
 // For Node::img_announced, never 0
 inline uint32_t image_url_hash(std::string_view url) { return static_cast<uint32_t>(std::hash<std::string_view>{}(url)) | 1u; }
 
+// The "list of available images" of HTML has them by address and CORS mode: one address may be readable in one way only
+enum class ImageCors : char { None = 0, Anonymous = 1, Credentials = 2 };
+inline std::string image_key(std::string_view url, ImageCors cors) {
+    std::string key;
+    if (url.empty()) return key;
+    if (cors != ImageCors::None) key += static_cast<char>(cors);
+    return key += url;
+}
+inline ImageCors cors_of_key(std::string_view key) {
+    return !key.empty() && (key[0] == 1 || key[0] == 2) ? static_cast<ImageCors>(key[0]) : ImageCors::None;
+}
+
+struct Node;
+ImageCors image_cors_of(const Node& img); // by its crossorigin attribute
+
 struct Node {
     NodeId id;
     uint32_t _child_slot = 0; // maintained by ChildList

@@ -674,8 +674,9 @@ private:
     void sheet_cache_put(const std::string& key, Stylesheet sheet);
     void sheet_cache_trim(size_t keep);
     void sheet_cache_clear();
-    std::shared_ptr<Image> cross_nav_img_get(const std::string& abs_url);
-    void cross_nav_img_put(const std::string& abs_url, const std::shared_ptr<Image>& img);
+    // By the origin of the document, too: whether scripts may read a picture depends on that
+    std::shared_ptr<Image> cross_nav_img_get(const ResourceScope& scope, const std::string& key);
+    void cross_nav_img_put(const ResourceScope& scope, const std::string& key, const std::shared_ptr<Image>& img);
     void cross_nav_img_clear();
     void paint_overlays(std::vector<DrawCmd>& dst) const;
     void paint_select_popup(std::vector<DrawCmd>& dst) const;

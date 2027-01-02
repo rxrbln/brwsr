@@ -3338,6 +3338,7 @@ std::shared_ptr<Image> svg_at_size(const std::shared_ptr<Image>& img, float w, f
     for (const auto& s : doc.sizes) if (s.image->width == tw && s.image->height == th && (s.with_text || !text)) return s.image;
     auto out = std::make_shared<Image>();
     if (!decode_svg(doc.xml, tw, th, Color::rgb(17, 24, 39), *out, fonts) || !out->valid()) return img;
+    out->origin_clean = img->origin_clean;
     // Sizes that nothing shows any more go first
     size_t bytes = out->rgba.size();
     for (const auto& s : doc.sizes) bytes += s.image->rgba.size();

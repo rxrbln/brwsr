@@ -85,7 +85,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Workers lack `Notification` and `webkitRequestFileSystem`; `location = 'javascript:…'` is ignored.
 - [ ] [checked] `crypto.subtle` has no public-key algorithms: ECDSA and ECDH (P-256, P-384, P-521), RSA-OAEP, RSA-PSS, RSASSA-PKCS1-v1_5, Ed25519, X25519, with the formats `spki` and `pkcs8`.
 - [ ] [checked] The block list stops `securepubads.g.doubleclick.net`, which brings the consent dialog of gsmarena.com; cnet.com and techcrunch.com show a notice about ad blockers.
-- [ ] [checked] **A canvas does not know whether its pictures may be read** (HTML 4.12.5.1.20, "origin-clean"): `getImageData()`, `toDataURL()`, `toBlob()` and WebGL give the pixels of pictures from other sites that were loaded without CORS. Needed: a mark on each picture by its response, pictures with and without CORS apart in the cache (`ImageCache` has the address as its key), and the mark on canvases, patterns and bitmaps.
 - [ ] `fetch()` of a `blob:` address ignores the header `Range` (Fetch 4.4: status 206 and a part).
 - [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
 - [ ] Without a window a timer of the page that runs during the load still sees the old document of a frame that was navigated.

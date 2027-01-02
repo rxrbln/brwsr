@@ -10085,6 +10085,7 @@ void run_net_tests();
 void set_up_net_tests();
 void run_frame_tests();
 void run_window_tests();
+void run_origin_clean_tests();
 void run_fullscreen_tests();
 void run_web_crypto_tests();
 void run_answer_tests();
@@ -11434,6 +11435,7 @@ int main(int argc, char** argv) {
     part(test_stacking_hit_test_and_flex_modal_regressions);
     part(test_crash_oob_uaf_safety_regressions);
     part(run_window_tests);
+    part(run_origin_clean_tests);
     part(run_fullscreen_tests);
     part(run_web_crypto_tests);
     part(run_answer_tests);

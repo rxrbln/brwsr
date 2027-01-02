@@ -3100,6 +3100,7 @@ bool MediaElementPlayer::present_video_frame(double time_sec, Node* target_node)
 
     // Zero-copy immutable Image pointer swap: when the old media_image refcount hits 0,
     // ~Image() automatically retires its GL texture handle via retire_gl_texture().
+    vf.image->origin_clean = origin_clean;
     target_node->media_image = vf.image;
     video_frames_shown += vf.pts_sec != _last_presented_pts;
     _last_presented_pts = vf.pts_sec;

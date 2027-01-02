@@ -98,6 +98,7 @@ public:
     ~MediaElementPlayer();
 
     bool load_bytes(const uint8_t* data, size_t len, Node* target_node);
+    bool origin_clean = true; // of what it has loaded: scripts may read its pictures
     bool append_bytes(const uint8_t* data, size_t len, Node* target_node, std::string_view mime_hint = {});
     bool remove_buffered_range(double start_sec, double end_sec, std::string_view mime_hint = {});
     void set_mse_mode(bool on);

@@ -761,15 +761,17 @@ void Page::trim_images() {
     }
 }
 
-std::shared_ptr<Image> Page::cross_nav_img_get(const std::string& abs_url) {
+std::shared_ptr<Image> Page::cross_nav_img_get(const ResourceScope& scope, const std::string& key) {
+    const std::string abs_url = client_url(scope.client).origin() + '\n' + key;
     auto it = _cross_nav_images.find(abs_url);
     if (it == _cross_nav_images.end()) return nullptr;
     _cross_nav_img_lru.splice(_cross_nav_img_lru.begin(), _cross_nav_img_lru, it->second.lru_it);
     return it->second.image;
 }
 
-void Page::cross_nav_img_put(const std::string& abs_url, const std::shared_ptr<Image>& img) {
+void Page::cross_nav_img_put(const ResourceScope& scope, const std::string& key, const std::shared_ptr<Image>& img) {
     if (!img || !img->has_content()) return;
+    const std::string abs_url = client_url(scope.client).origin() + '\n' + key;
     if (!ascii_istarts_with(abs_url, "http://") && !ascii_istarts_with(abs_url, "https://")) return;
     size_t approx = static_cast<size_t>(img->width) * static_cast<size_t>(img->height) * 4u;
     for (const auto& f : img->frames) approx += f.rgba.size();
@@ -2834,7 +2836,8 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         out_w = 0; out_h = 0;
         std::string_view trimmed = trim_view(raw_url);
         if (trimmed.empty()) return false;
-        std::string key(trimmed);
+        const ImageCors cors = img_node ? image_cors_of(*img_node) : ImageCors::None;
+        const std::string key = image_key(trimmed, cors);
         const ResourceScope scope = resource_scope(img_node);
         ImageCache& images = *scope.images;
         if (img_node) _image_loads.erase(img_node->id);
@@ -2864,7 +2867,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         if (!image_request(scope, trimmed, img_node, false, img_req)) return false;
         if (!img_node) img_req.report.initiator = "img";
         const Url& u = img_req.url;
-        std::string ukey = u.str();
+        const std::string ukey = image_key(u.str(), cors);
         auto it2 = images.find(ukey);
         if (it2 != images.end() && it2->second && it2->second->has_content()) {
             if (ukey != key) images[key] = it2->second;
@@ -2873,7 +2876,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             out_h = it2->second->height;
             return true;
         }
-        if (auto cached = cross_nav_img_get(ukey)) {
+        if (auto cached = cross_nav_img_get(scope, ukey)) {
             images[key] = cached;
             if (ukey != key) images[ukey] = cached;
             if (img_node) img_node->media_image = cached;
@@ -2916,7 +2919,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         out_h = img->height;
         if (img_node) img_node->media_image = img;
         if (img->is_animated()) _has_animated_images = true;
-        cross_nav_img_put(ukey, img);
+        cross_nav_img_put(scope, ukey, img);
         images[key] = img;
         if (ukey != key) images[ukey] = std::move(img);
         if (_doc) { scope.doc->dirty_layout = _doc->dirty_layout = _doc->dirty_paint = true; }
@@ -4845,7 +4848,7 @@ void Page::attach_images(const ResourceScope& scope) {
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
         if (!node->is_element()) return true;
         if (takes_svg_picture(node) && in_svg(node)) {
-            const auto it = scope.images->find(std::string(svg_href(node)));
+            const auto it = scope.images->find(image_key(svg_href(node), image_cors_of(*node)));
             auto image = it != scope.images->end() && it->second && it->second->has_content() ? it->second : nullptr;
             if (image != node->media_image) scope.doc->dirty_layout = true;
             node->media_image = std::move(image);
@@ -4853,7 +4856,7 @@ void Page::attach_images(const ResourceScope& scope) {
         }
         if (node->tag != "img") return true;
         for (const char* name : {"data-resolved-src", "src", "data-src"}) {
-            const auto it = scope.images->find(std::string(node->attr(name)));
+            const auto it = scope.images->find(image_key(node->attr(name), image_cors_of(*node)));
             if (it == scope.images->end() || !it->second || !it->second->has_content()) continue;
             node->media_image = it->second;
             break;
@@ -5123,18 +5126,20 @@ void Page::collect_images(const ResourceScope& scope) {
     bool any_deferred_lazy = false;
     _last_lazy_check_scroll_y = _scroll_y;
 
-    auto queue_img = [&](const std::string& raw, const Node* img = nullptr, bool mask = false) {
+    auto queue_img = [&](const std::string& url, const Node* img = nullptr, bool mask = false) {
+        const ImageCors cors = img ? image_cors_of(*img) : mask ? ImageCors::Anonymous : ImageCors::None;
+        const std::string raw = image_key(url, cors);
         if (raw.empty() || images.find(raw) != images.end()) return;
         const bool lazy = img && ascii_ieq(img->attr("loading"), "lazy");
         if (!lazy) lazy_keys.erase(raw);
         if (attempted.count(raw) || seen_keys.count(raw)) return;
         HttpRequest req;
-        if (!image_request(scope, raw, img, mask, req)) {
+        if (!image_request(scope, url, img, mask, req)) {
             attempted.insert(raw); // refused: its error event is due
             return;
         }
         const Url& iu = req.url;
-        std::string ukey = iu.str();
+        const std::string ukey = image_key(iu.str(), cors);
         if (!allow_remote_imgs && (iu.scheme == "http" || iu.scheme == "https")) {
             _images_left_out = true;
             return;
@@ -5143,7 +5148,7 @@ void Page::collect_images(const ResourceScope& scope) {
             images[raw] = it->second;
             return;
         }
-        if (auto cached = cross_nav_img_get(ukey)) {
+        if (auto cached = cross_nav_img_get(scope, ukey)) {
             images[raw] = cached;
             if (ukey != raw) images[ukey] = cached;
             if (cached->is_animated()) _has_animated_images = true;
@@ -5180,7 +5185,7 @@ void Page::collect_images(const ResourceScope& scope) {
                 if (!skip_placeholder) {
                     bool lazy = !scope.frame && ascii_ieq(node->attr("loading"), "lazy");
                     if (lazy && !_headless && !pick.url.empty() && !ascii_istarts_with(pick.url, "data:") &&
-                        images.find(pick.url) == images.end()) {
+                        images.find(image_key(pick.url, image_cors_of(*node))) == images.end()) {
                         if (!_layout) {
                             any_deferred_lazy = true;
                         } else if (const LayoutBox* lb = _layout->find_box(node)) {
@@ -5217,8 +5222,8 @@ void Page::collect_images(const ResourceScope& scope) {
         if (!node->is_element()) return true;
         if (node->tag == "noscript" || node->tag == "template") return false;
         if (node->tag != "img" || !(node->img_awaited || _js.awaits_event(node, "load"))) return true;
-        const std::string url = select_source(node, scope.env).url;
-        if (images.count(url) || attempted.count(url) || seen_keys.count(url)) return true;
+        const std::string url = select_source(node, scope.env).url, key = image_key(url, image_cors_of(*node));
+        if (images.count(key) || attempted.count(key) || seen_keys.count(key)) return true;
         if (!scope.frame && ascii_ieq(node->attr("loading"), "lazy") && !_headless) return true;
         queue_img(url, node);
         return true;
@@ -5234,7 +5239,7 @@ void Page::collect_images(const ResourceScope& scope) {
         std::vector<std::pair<std::string, HttpRequest>> sync_reqs;
         for (auto& kv : img_reqs) {
             if (kv.second.url.scheme == "http" || kv.second.url.scheme == "https") {
-                std::string resolved = kv.second.url.str();
+                std::string resolved = image_key(kv.second.url.str(), cors_of_key(kv.first));
                 uint64_t fid = _http.fetch_async_shared(kv.second, 6);
                 _pending_async_images[fid] = PendingImageFetch{kv.first, std::move(resolved), scope.frame, 0, !lazy_keys.count(kv.first), mono_ms()};
             } else {
@@ -5271,7 +5276,7 @@ void Page::collect_images(const ResourceScope& scope) {
                 if (decoded[i]) {
                     scope.doc->dirty_layout = true;
                     if (decoded[i]->is_animated()) _has_animated_images = true;
-                    cross_nav_img_put(sync_reqs[i].second.url.str(), decoded[i]);
+                    cross_nav_img_put(scope, image_key(sync_reqs[i].second.url.str(), cors_of_key(sync_reqs[i].first)), decoded[i]);
                     images[sync_reqs[i].first] = std::move(decoded[i]);
                 }
             }
@@ -5498,6 +5503,7 @@ bool Page::take_arrived_fetches() {
         uint32_t js_node_id = 0;
         uint32_t frame = 0;
         std::string svg_file = {}; // URL of a file for <use>
+        bool origin_clean = true;
     };
     struct PendingFontPrepare {
         std::string url;
@@ -5509,7 +5515,7 @@ bool Page::take_arrived_fetches() {
         PendingMediaFetch meta;
         std::shared_ptr<const HttpResponse> resp;
         std::vector<uint8_t> bytes;
-        bool ok = false;
+        bool ok = false, origin_clean = true;
     };
 
     std::vector<PendingDecode> jobs;
@@ -5546,6 +5552,7 @@ bool Page::take_arrived_fetches() {
             ReadyAsyncMedia rm;
             rm.meta = std::move(pm);
             rm.ok = eff.ok() && !eff.body.empty();
+            rm.origin_clean = cf.type != ResponseType::Opaque;
             if (rm.ok) {
                 if (cf.shared_response) rm.resp = std::move(cf.shared_response);
                 else rm.bytes = std::move(cf.response.body);
@@ -5593,6 +5600,7 @@ bool Page::take_arrived_fetches() {
                 jobs.push_back({std::move(pif.raw_key), std::move(pif.resolved_url), nullptr, std::move(cf.response.body), nullptr, pif.js_node_id, pif.frame});
             }
             jobs.back().svg_file = std::move(file_url);
+            jobs.back().origin_clean = cf.type != ResponseType::Opaque;
         } else {
             if (!pif.resolved_url.empty()) _failed_image_urls.insert(pif.resolved_url);
             _image_events_due = true;
@@ -5627,6 +5635,7 @@ bool Page::take_arrived_fetches() {
             auto img = std::make_shared<Image>();
             if (!decode_image(file->data(), file->size(), *img) || !img->valid()) return;
             keep_file(*img, file);
+            img->origin_clean = jobs[i].origin_clean;
             jobs[i].decoded = std::move(img);
         }, 8);
     }
@@ -5645,13 +5654,13 @@ bool Page::take_arrived_fetches() {
         }
         if (j.decoded && j.frame) {
             if (j.decoded->is_animated()) _has_animated_images = true;
-            cross_nav_img_put(j.resolved_url, j.decoded);
+            cross_nav_img_put(scope, j.resolved_url, j.decoded);
             (*scope.images)[j.resolved_url] = (*scope.images)[j.raw_key] = j.decoded;
             new_in_frames.insert(j.frame);
             if (j.js_node_id != 0) _js.notify_image_loaded(j.js_node_id, std::move(j.decoded), true);
         } else if (j.decoded) {
             if (j.decoded->is_animated()) _has_animated_images = true;
-            cross_nav_img_put(j.resolved_url, j.decoded);
+            cross_nav_img_put(scope, j.resolved_url, j.decoded);
             new_img_keys.insert(j.raw_key);
             if (!j.resolved_url.empty() && j.resolved_url != j.raw_key) {
                 new_img_keys.insert(j.resolved_url);
@@ -5690,6 +5699,7 @@ bool Page::take_arrived_fetches() {
             if (!mp || mp->current_src != rm.meta.url) continue;
             const uint8_t* ptr = rm.resp ? rm.resp->body.data() : rm.bytes.data();
             const size_t sz = rm.resp ? rm.resp->body.size() : rm.bytes.size();
+            mp->origin_clean = rm.origin_clean;
             if (!rm.ok || !mp->load_bytes(ptr, sz, mn)) {
                 mp->network_state = 3;
                 mp->failed_sources.push_back(rm.meta.url);
@@ -5734,12 +5744,13 @@ bool Page::take_arrived_fetches() {
             walk_nodes(_doc->root.get(), true, [&](Node* node) {
                 if (node->is_element()) {
                     if (node->tag == "img") {
-                        std::string_view k1 = node->attr("data-resolved-src");
-                        std::string_view k2 = node->attr("src");
-                        std::string_view k3 = node->attr("data-src");
-                        auto try_attach = [&](std::string_view k) -> bool {
+                        const ImageCors cors = image_cors_of(*node);
+                        const std::string k1 = image_key(node->attr("data-resolved-src"), cors);
+                        const std::string k2 = image_key(node->attr("src"), cors);
+                        const std::string k3 = image_key(node->attr("data-src"), cors);
+                        auto try_attach = [&](const std::string& k) -> bool {
                             if (k.empty()) return false;
-                            auto it = _images.find(std::string(k));
+                            auto it = _images.find(k);
                             if (it != _images.end() && it->second && it->second->has_content()) {
                                 node->media_image = it->second;
                                 return true;
@@ -5751,12 +5762,13 @@ bool Page::take_arrived_fetches() {
                             if (!has_explicit_layout_size(node)) need_relayout = true;
                         }
                     } else if (node->tag == "a-img") {
-                        if (!need_relayout && key_is_new(node->attr("src")) && !has_explicit_layout_size(node)) {
+                        if (!need_relayout && key_is_new(image_key(node->attr("src"), image_cors_of(*node))) && !has_explicit_layout_size(node)) {
                             need_relayout = true;
                         }
                     } else if (takes_svg_picture(node) && in_svg(node)) {
-                        if (!key_is_new(svg_href(node))) return true;
-                        node->media_image = _images[std::string(svg_href(node))];
+                        const std::string key = image_key(svg_href(node), image_cors_of(*node));
+                        if (!key_is_new(key)) return true;
+                        node->media_image = _images[key];
                         need_relayout = true;
                     } else if (node->tag == "video" && node->has_attr("poster")) {
                         if (!need_relayout && key_is_new(node->attr("poster")) && !has_explicit_layout_size(node)) {
@@ -5779,7 +5791,7 @@ bool Page::take_arrived_fetches() {
                                 box->image = box->node->media_image;
                             } else if (box->node->parent && box->node->parent->is_element() &&
                                        box->node->parent->tag == "a-img") {
-                                auto ait = _images.find(std::string(box->node->parent->attr("src")));
+                                auto ait = _images.find(image_key(box->node->parent->attr("src"), image_cors_of(*box->node->parent)));
                                 if (ait != _images.end() && ait->second && ait->second->has_content()) {
                                     box->image = ait->second;
                                 }
@@ -7012,10 +7024,10 @@ bool Page::tick_frame(bool allow_idle_prerender, float dt_sec) {
 bool Page::wants_images(const Node* n, const ComputedStyle* old_style, const ComputedStyle& st, const ImageCache& images, const std::unordered_set<std::string>& tried) {
     if (st.display == Display::None) return false;
     if ((!old_style || old_style->display == Display::None) && (n->tag == "img" || n->tag == "video" || n->tag == "use")) return true;
-    const auto missing = [&](const std::string& url) { return !url.empty() && !images.count(url) && !tried.count(url); };
+    const auto missing = [&](const std::string& url, ImageCors cors = ImageCors::None) { const std::string key = image_key(url, cors); return !key.empty() && !images.count(key) && !tried.count(key); };
     const auto any = [&](const ComputedStyle& s) {
         for (const FillStyleRef* fill : {&s.bg, &s.mask})
-            if (*fill) for (const FillImage& i : (*fill)->images) if (missing(i.url)) return true;
+            if (*fill) for (const FillImage& i : (*fill)->images) if (missing(i.url, fill == &s.mask ? ImageCors::Anonymous : ImageCors::None)) return true;
         if (s.border_image && missing(s.border_image.p->source.url)) return true;
         if (s.list_image && s.display == Display::ListItem && missing(s.list_image->url)) return true;
         return s.content_parts && std::any_of(s.content_parts->begin(), s.content_parts->end(), [&](const auto& p) { return missing(p.url); });
@@ -7055,7 +7067,7 @@ bool Page::can_keep_layout(const Node* n, const ComputedStyle& old_style, const 
     }
     // Images that are not there have to be loaded first
     for (const FillStyleRef* fill : {&new_style.bg, &new_style.mask})
-        if (*fill) for (const FillImage& i : (*fill)->images) if (!i.url.empty() && !_images.count(i.url)) return false;
+        if (*fill) for (const FillImage& i : (*fill)->images) if (!i.url.empty() && !_images.count(image_key(i.url, fill == &new_style.mask ? ImageCors::Anonymous : ImageCors::None))) return false;
     if (new_style.border_image && !new_style.border_image.p->source.url.empty() && !_images.count(new_style.border_image.p->source.url)) return false;
     if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
     if (text && (new_style.before_style || new_style.after_style || new_style.marker_style || n->shadow_root)) return false;
@@ -7410,6 +7422,7 @@ bool Page::fire_image_events(std::optional<uint32_t> only) {
             if (url.empty()) url = trim_view(node->attr("src"));
             const std::string file = node->tag == "use" ? svg_file_key(scope.base, svg_href(node)) : std::string();
             if (node->tag == "use") url = file;
+            const std::string key = image_key(url, image_cors_of(*node));
             const uint32_t hash = image_url_hash(url);
             if (url.empty() && node->tag == "img" && node->has_attr("src") && !(node->img_settled && node->img_announced == hash)) { // HTML 4.8.4.3.5, step 10
                 node->img_announced = hash;
@@ -7417,10 +7430,9 @@ bool Page::fire_image_events(std::optional<uint32_t> only) {
                 return true;
             }
             if (url.empty() || (node->tag == "use" && node->img_announced == hash)) return true;
-            const std::string key(url);
             const auto it = scope.images->find(key);
             const bool loaded = it != scope.images->end() && it->second && it->second->has_content();
-            if (!loaded && (pending.count({scope.frame, url}) || !scope.attempted->count(key))) return true;
+            if (!loaded && (pending.count({scope.frame, key}) || !scope.attempted->count(key))) return true;
             if (node->tag == "img" && node->img_failed == loaded) {
                 if (loaded || !is_tracker_host(Url::resolve(scope.base, url).host)) {
                     scope.doc->set_picture_failed(node, !loaded);
@@ -9061,6 +9073,7 @@ void Page::load_media_element(NodeRef node, std::string_view override_src, bool 
     std::vector<uint8_t> streamed_bytes;
     const uint8_t* media_data = nullptr;
     size_t media_size = 0;
+    ResponseType type = ResponseType::Basic;
     if (is_remote && _headless) {
         // Bound remote <video>/<audio> fetches in headless mode (max 8 MiB / 4 s)
         // so 100+ MB hero background videos never stall page load while still decoding MP4 keyframes.
@@ -9087,17 +9100,18 @@ void Page::load_media_element(NodeRef node, std::string_view override_src, bool 
             },
             6, {}, 3500);
         if (!head_ok || streamed_bytes.empty()) {
-            (void)sr;
             return failed();
         }
+        type = sr.type;
         media_data = streamed_bytes.data();
         media_size = streamed_bytes.size();
     } else {
-        res = _http.fetch_shared(req);
+        res = _http.fetch_shared(req, 8, {}, &type);
         if (!res || !res->ok() || res->body.empty()) return failed();
         media_data = res->body.data();
         media_size = res->body.size();
     }
+    mp->origin_clean = type != ResponseType::Opaque;
     if (!mp->load_bytes(media_data, media_size, node)) return failed();
     if (node->has_attr("autoplay") && !mp->play_waiting) {
         mp->play();

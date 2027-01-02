@@ -158,6 +158,7 @@ struct HttpStreamResult {
     int64_t content_length = -1;
     uint64_t bytes_received = 0;
     std::string error;
+    ResponseType type = ResponseType::Basic;
     bool aborted = false;
 
     bool ok() const { return status >= 200 && status < 300 && error.empty() && !aborted; }
@@ -173,6 +174,7 @@ struct CompletedFetch {
     HttpRequest request;
     HttpResponse response;
     std::shared_ptr<const HttpResponse> shared_response;
+    ResponseType type = ResponseType::Basic; // by all addresses on the way; a shared answer does not know
     AsyncCancelGroup group = AsyncCancelGroup::Navigation;
 
     const HttpResponse& effective_response() const {
@@ -233,7 +235,8 @@ public:
                                                      bool xhr = false, CancelToken cancel = {});
     // Applies req.policy on every hop: CORS checks and preflight, SameSite, redirect mode. Bodiless GET is cached.
     std::shared_ptr<const HttpResponse> fetch_shared(const HttpRequest& req, int max_redirects = 8,
-                                                     CancelToken cancel = {});
+                                                     CancelToken cancel = {},
+                                                     ResponseType* type = nullptr);
     // For fetch() and XMLHttpRequest of scripts: also refuses forbidden methods and headers, and returns only
     // what the script may see. A non-empty `error` is a network error. Safe to call from any thread.
     // The sink gets an answer from the network in parts, then `streamed` is set; one that is there as a whole is returned.
@@ -565,7 +568,7 @@ public:
     HttpClient& all() { return _all; }
     HttpGroup& group() { return *_group; }
 
-    std::shared_ptr<const HttpResponse> fetch_shared(const HttpRequest& req, int max_redirects = 8, CancelToken cancel = {}) { return _all.fetch_shared(req, max_redirects, token(cancel)); }
+    std::shared_ptr<const HttpResponse> fetch_shared(const HttpRequest& req, int max_redirects = 8, CancelToken cancel = {}, ResponseType* type = nullptr) { return _all.fetch_shared(req, max_redirects, token(cancel), type); }
     std::shared_ptr<const HttpResponse> fetch_shared(const Url& url, int max_redirects = 8, bool xhr = false, CancelToken cancel = {}) { return _all.fetch_shared(url, max_redirects, xhr, token(cancel)); }
     HttpResponse fetch_for_page(const HttpRequest& req, int max_redirects = 20, CancelToken cancel = {}, const HttpBodySink* sink = nullptr) { return _all.fetch_for_page(req, max_redirects, token(cancel), sink); }
     HttpResponse send(const HttpRequest& req, int max_redirects = 8, CancelToken cancel = {}) { return _all.send(req, max_redirects, token(cancel)); }

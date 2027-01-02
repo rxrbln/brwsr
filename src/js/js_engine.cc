@@ -7807,12 +7807,18 @@ R"JS(
     }
     return null;
   };
+  const _mayExport = (canvas, what) => {
+    if (!_H.__brwsr_origin_clean(canvas)) throw new G.DOMException("Failed to execute '" + what + "' on 'HTMLCanvasElement': Tainted canvases may not be exported.", 'SecurityError');
+  };
   HTMLCanvasElement.prototype.toDataURL = function() {
+    _mayExport(this, 'toDataURL');
     const u = _H.__brwsr_canvas_op(this, 'toDataURL');
     return typeof u === 'string' ? u : 'data:,';
   };
   HTMLCanvasElement.prototype.toBlob = function(callback) {
+    if (!arguments.length) throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': 1 argument required, but only 0 present.");
     if (typeof callback !== 'function') throw new TypeError("Failed to execute 'toBlob' on 'HTMLCanvasElement': parameter 1 is not of type 'Function'.");
+    _mayExport(this, 'toBlob');
     const url = this.width && this.height ? this.toDataURL() : 'data:,', at = url.indexOf(',');
     const data = at < 0 || at === url.length - 1 ? null : Uint8Array.from(G.atob(url.slice(at + 1)), (c) => c.charCodeAt(0));
     _sys.setTimeout(() => callback(data && new G.Blob([data], { type: url.slice(5, url.indexOf(';')) })), 0);
@@ -7824,7 +7830,7 @@ R"JS(
       get() { return read(this) ?? initial; },
       set(v) {
         write(this, v);
-        if (this._brwsr_ctx2d) this._brwsr_ctx2d.reset(); // also for the same size
+        if (this._brwsr_ctx2d) _H.__brwsr_reset_context(this._brwsr_ctx2d, true); // also for the same size
       }, enumerable: true, configurable: true
     });
     // An image has the size of its box as long as it is shown, and <input type=image> alone has one
@@ -14476,6 +14482,11 @@ constexpr const char* kLazyCanvas2D = R"JS(
     };
   }
   const isRule = (r) => r === 'evenodd';
+  const _resetContext = _H.__brwsr_reset_context = (context, resized) => {
+    context._s = initialState();
+    context._stack = [];
+    context._op('reset', resized);
+  };
   class CanvasRenderingContext2D {
     constructor(canvas) {
       this._canvas = canvas;
@@ -14624,11 +14635,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
       if (this._stack.length) this._s = this._stack.pop();
       this._op('restore');
     }
-    reset() {
-      this._s = initialState();
-      this._stack = [];
-      this._op('reset');
-    }
+    reset() { _resetContext(this, false); }
     translate(x, y) { this._op('translate', +x, +y); }
     scale(x, y) { this._op('scale', +x, +y); }
     rotate(a) { this._op('rotate', +a); }
@@ -14679,6 +14686,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
     }
     createImageData(w, h) { return w && typeof w === 'object' ? new ImageData(w.width, w.height) : new ImageData(Math.abs(w), Math.abs(h)); }
     getImageData(x, y, w, h) { // a negative size reaches to the other side
+      if (!_H.__brwsr_origin_clean(this._canvas)) throw new G.DOMException("Failed to execute 'getImageData' on '" + (this._offscreen ? 'Offscreen' : '') + "CanvasRenderingContext2D': The canvas has been tainted by cross-origin data.", 'SecurityError');
       x = Math.trunc(x) || 0; y = Math.trunc(y) || 0; w = Math.trunc(w) || 0; h = Math.trunc(h) || 0;
       if (!w || !h) throw new G.DOMException("Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source " + (w ? 'height' : 'width') + ' is 0.', 'IndexSizeError');
       if (w < 0) { x += w; w = -w; }
@@ -14743,6 +14751,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
   G.ImageBitmap = ImageBitmap;
   // Copied by its pixels; a bitmap that a script may not read cannot be copied either
   _H.__brwsr_cloneable(ImageBitmap, bitmap => {
+    if (bitmap._brwsr_node && !_H.__brwsr_origin_clean(bitmap._brwsr_node)) throw new G.DOMException('Non-origin-clean ImageBitmap cannot be cloned.', 'DataCloneError');
     const pixels = bitmap._brwsr_node && _H.__brwsr_bitmap_pixels(bitmap._brwsr_node);
     if (!pixels) throw new G.DOMException('The ImageBitmap could not be cloned.', 'DataCloneError');
     return { data: pixels, width: bitmap._width, height: bitmap._height, straight: bitmap._bitmap === 2 };
@@ -14837,13 +14846,13 @@ constexpr const char* kLazyCanvas2D = R"JS(
     set width(v) {
       this._w = Math.max(0, v | 0);
       if (this._brwsr_node) this._brwsr_node.setAttribute('width', String(this._w));
-      if (this._brwsr_ctx2d) this._brwsr_ctx2d.reset();
+      if (this._brwsr_ctx2d) _resetContext(this._brwsr_ctx2d, true);
     }
     get height() { return this._h; }
     set height(v) {
       this._h = Math.max(0, v | 0);
       if (this._brwsr_node) this._brwsr_node.setAttribute('height', String(this._h));
-      if (this._brwsr_ctx2d) this._brwsr_ctx2d.reset();
+      if (this._brwsr_ctx2d) _resetContext(this._brwsr_ctx2d, true);
     }
     getContext(type, attrs) {
       const target = this._brwsr_node || this;
@@ -14875,6 +14884,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
       return null;
     }
     convertToBlob() {
+      if (!_H.__brwsr_origin_clean(this._brwsr_node)) return Promise.reject(new G.DOMException('Failed to execute \'convertToBlob\' on \'OffscreenCanvas\': Tainted "OffscreenCanvas" may not be exported.', 'SecurityError'));
       if (!this._w || !this._h) return Promise.reject(new G.DOMException('The canvas has no size', 'IndexSizeError'));
       return new Promise((resolve) => _H.__brwsr_canvas_blob(this._brwsr_node, true, resolve));
     }
@@ -14891,6 +14901,13 @@ constexpr const char* kLazyCanvas2D = R"JS(
 
 constexpr const char* kLazyWebGL = R"JS(
 (function(G, _H) {
+  const _mayUpload = (gl, what, source, node) => {
+    if (!node || typeof node !== 'object' || _H.__brwsr_origin_clean(node)) return;
+    const why = source instanceof G.ImageBitmap ? 'The ImageBitmap contains cross-origin data, and may not be loaded.' : G.HTMLVideoElement && source instanceof G.HTMLVideoElement
+      ? 'The video element contains cross-origin data, and may not be loaded.' : G.HTMLImageElement && source instanceof G.HTMLImageElement
+      ? 'The image element contains cross-origin data, and may not be loaded.' : 'Tainted canvases may not be loaded.';
+    throw new G.DOMException("Failed to execute '" + what + "' on '" + gl.constructor.name + "': " + why, 'SecurityError');
+  };
   const _bitmapKind = (v) => (v && v._bitmap) | 0; // see ImageBitmap
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   // --- WebGL 1.0 & WebGL 2.0 Rendering Contexts ---
@@ -15229,18 +15246,22 @@ constexpr const char* kLazyWebGL = R"JS(
     texImage2D(target, level, internalformat, a, b, c, d, e, f, g) {
       if (arguments.length === 6) {
         const src = (c && c._brwsr_node) ? c._brwsr_node : c;
+        _mayUpload(this, 'texImage2D', c, src);
         this._op('texImage2DDom', target >>> 0, level | 0, internalformat >>> 0, a >>> 0, b >>> 0, src, _bitmapKind(c));
       } else {
         const src = (f && f._brwsr_node) ? f._brwsr_node : f;
+        _mayUpload(this, 'texImage2D', f, src);
         this._op('texImage2D', target >>> 0, level | 0, internalformat >>> 0, a | 0, b | 0, c | 0, d >>> 0, e >>> 0, src, g !== undefined ? (g >>> 0) : 0, _bitmapKind(f));
       }
     }
     texSubImage2D(target, level, xoff, yoff, a, b, c, d, e, f) {
       if (arguments.length === 7) {
         const src = (c && c._brwsr_node) ? c._brwsr_node : c;
+        _mayUpload(this, 'texSubImage2D', c, src);
         this._op('texSubImage2DDom', target >>> 0, level | 0, xoff | 0, yoff | 0, a >>> 0, b >>> 0, src, _bitmapKind(c));
       } else {
         const src = (e && e._brwsr_node) ? e._brwsr_node : e;
+        _mayUpload(this, 'texSubImage2D', e, src);
         this._op('texSubImage2D', target >>> 0, level | 0, xoff | 0, yoff | 0, a | 0, b | 0, c >>> 0, d >>> 0, src, f !== undefined ? (f >>> 0) : 0, _bitmapKind(e));
       }
     }
@@ -15500,10 +15521,12 @@ constexpr const char* kLazyWebGL = R"JS(
     }
     texImage3D(target, level, internalformat, w, h, depth, border, format, type, src, srcOffset) {
       const s = (src && src._brwsr_node) ? src._brwsr_node : src;
+      _mayUpload(this, 'texImage3D', src, s);
       this._op('texImage3D', target >>> 0, level | 0, internalformat >>> 0, w | 0, h | 0, depth | 0, border | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0, _bitmapKind(src));
     }
     texSubImage3D(target, level, xoff, yoff, zoff, w, h, depth, format, type, src, srcOffset) {
       const s = (src && src._brwsr_node) ? src._brwsr_node : src;
+      _mayUpload(this, 'texSubImage3D', src, s);
       this._op('texSubImage3D', target >>> 0, level | 0, xoff | 0, yoff | 0, zoff | 0, w | 0, h | 0, depth | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0, _bitmapKind(src));
     }
     copyTexSubImage3D(_t, _l, _xo, _yo, _zo, _x, _y, _w, _h) {}
@@ -22528,6 +22551,7 @@ void init_dom_bindings(DomBridge* b) {
                 return JS_UNDEF;
             }
             if (Canvas2D* cur = canvas_now()) {
+                if (sh->image && !sh->image->origin_clean) cur->image()->origin_clean = false;
                 if (is_fill) cur->set_fill_shader(std::move(sh)); else cur->set_stroke_shader(std::move(sh));
             }
             return JS_UNDEF;
@@ -22549,7 +22573,9 @@ void init_dom_bindings(DomBridge* b) {
         if (op == "fillStyle" && argc >= 3) return parse_style(a[2], true);
         else if (op == "strokeStyle" && argc >= 3) return parse_style(a[2], false);
         else if (op == "reset") {
+            const bool clean = c->image()->origin_clean;
             if (!created) c->resize(cw, ch);
+            c->image()->origin_clean = clean || (argc > 2 && isTruthy(a[2])); // another size gives a new bitmap
             n->media_image = c->image();
             mutated = true;
         }
@@ -22731,6 +22757,7 @@ void init_dom_bindings(DomBridge* b) {
                 } else {
                     cur->draw_image(*src_node->media_image, sx, sy, sw, sh, dx, dy, dw, dh);
                 }
+                if (sw != 0.0f && sh != 0.0f && !src_node->media_image->origin_clean) cur->image()->origin_clean = false;
                 mutated = true;
             }
         } else if (op == "getImageData" && argc >= 6) {
@@ -24769,6 +24796,11 @@ void init_dom_bindings(DomBridge* b) {
         br->bitmap_work.erase(it);
         return work->out ? new_bitmap(r, br, std::move(work->out)) : JS_NULL;
     }, "__brwsr_take_image_bitmap"));
+    // Whether scripts may read the pixels of an element, or of the bitmap it stands for
+    set_hook(b, rt, "__brwsr_origin_clean", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return n && n->media_image && !n->media_image->origin_clean ? JS_FALSE : JS_TRUE;
+    }, "__brwsr_origin_clean"));
     // The pixels, without premultiplied alpha
     set_hook(b, rt, "__brwsr_bitmap_pixels", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;

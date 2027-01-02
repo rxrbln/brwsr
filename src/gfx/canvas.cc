@@ -70,6 +70,7 @@ void Canvas2D::resize(int width, int height) {
 #endif
         _img->width = w;
         _img->height = h;
+        _img->origin_clean = true;
         _img->rgba.assign(static_cast<size_t>(w) * h * 4, 0);
         _img->anim_version.fetch_add(1u, std::memory_order_release);
         _img->content_version.fetch_add(1u, std::memory_order_release);

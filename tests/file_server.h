@@ -19,6 +19,7 @@ struct File {
     std::string type, body;
     std::string after = {}; // another path: the answer waits until that was asked for; 404 if it is not within 3 s
     std::string status = "200 OK";
+    std::string to = {};    // it redirects there
 };
 using Files = std::map<std::string, File>;
 
@@ -48,6 +49,10 @@ public:
         ::close(_fd);
     }
     std::string origin;
+    void add(const std::string& path, File file) { // before something asks for it
+        const std::lock_guard<std::mutex> lock(_mu);
+        _files[path] = std::move(file);
+    }
 
 private:
     void run() {
@@ -73,15 +78,16 @@ private:
             req.append(buf, static_cast<size_t>(n));
         }
         const size_t at = req.find(' ') + 1;
-        const auto f = _files.find(req.substr(at, req.find_first_of(" ?", at) - at));
         std::unique_lock<std::mutex> lock(_mu);
+        const auto f = _files.find(req.substr(at, req.find_first_of(" ?", at) - at));
         const File none, request{"text/plain", req}, asked{"text/plain", _asked};
         const File& file = req.starts_with("GET /request ") ? request : req.starts_with("GET /asked?") ? asked : f == _files.end() ? none : f->second;
         if (&file != &asked) _asked += req.substr(at, req.find(' ', at) - at) + '\n';
         _more.notify_all();
         const bool there = &file != &none && (file.after.empty() || _more.wait_for(lock, std::chrono::seconds(3), [&] { return _stop || _asked.find(file.after + '\n') != std::string::npos; }));
         lock.unlock();
-        std::string res = std::string("HTTP/1.1 ") + (there ? file.status : "404 Not Found") + "\r\nConnection: close\r\n";
+        std::string res = std::string("HTTP/1.1 ") + (!file.to.empty() ? "302 Found" : there ? file.status.c_str() : "404 Not Found") + "\r\nConnection: close\r\n";
+        if (!file.to.empty()) res += "Location: " + file.to + "\r\n";
         if (!file.type.empty()) res += "Content-Type: " + file.type + "\r\n";
         res += "Content-Length: " + std::to_string(file.body.size()) + "\r\n\r\n" + file.body;
         for (size_t sent = 0; sent < res.size();) {

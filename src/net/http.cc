@@ -3447,8 +3447,9 @@ void HttpClient::run_async(PendingAsync& job) {
     }
 
     std::shared_ptr<const HttpResponse> sp;
+    ResponseType type = ResponseType::Basic;
     if (!tok.is_cancelled()) {
-        sp = fetch_shared(job.req, job.max_redirects, tok);
+        sp = fetch_shared(job.req, job.max_redirects, tok, &type);
     }
     std::function<void()> cb;
     if (!tok.is_cancelled()) {
@@ -3460,6 +3461,7 @@ void HttpClient::run_async(PendingAsync& job) {
             cf.response = *sp;
         }
         cf.group = job.group;
+        cf.type = type;
         cb = job.of->deliver(&cf);
     }
     job.of->_under_way.fetch_sub(1, std::memory_order_release);
@@ -3596,8 +3598,8 @@ uint64_t HttpClient::enqueue_async(const HttpRequest& req, int max_redirects,
     return id;
 #else
     const uint64_t id = _next_async_id++;
-    std::shared_ptr<const HttpResponse> sp = fetch_shared(req, max_redirects);
     CompletedFetch cf;
+    std::shared_ptr<const HttpResponse> sp = fetch_shared(req, max_redirects, {}, &cf.type);
     cf.id = id;
     cf.request = req;
     cf.shared_response = sp;
@@ -3668,10 +3670,11 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
 }
 
 std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const HttpRequest& req, int max_redirects,
-                                                             CancelToken cancel) {
+                                                             CancelToken cancel, ResponseType* type) {
     FetchState st(req, max_redirects, this);
     const CancelToken token = effective_cancel(cancel);
     auto resp = run_request(st, token);
+    if (type) *type = st.tainting;
     if (!token.is_cancelled()) st.report(req, *resp);
     return resp;
 }
@@ -5729,6 +5732,7 @@ HttpStreamResult HttpClient::fetch_stream(const HttpRequest& req,
             sr.error = "CORS preflight rejected";
         } else {
             sr = fetch_stream_http(st, on_headers, on_chunk, eff_cancel, idle_timeout_ms > 0 ? idle_timeout_ms : 10000, location);
+            sr.type = st.tainting;
             if (location.empty()) return sr;
             if (auto rpit = sr.headers.find("referrer-policy"); rpit != sr.headers.end()) {
                 ReferrerPolicy rp{};

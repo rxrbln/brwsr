@@ -1601,9 +1601,9 @@ struct LayoutCtx {
     }
 
     std::shared_ptr<Image> find_img_for(const Node* node) const {
-        auto try_key = [&](std::string_view key) -> std::shared_ptr<Image> {
-            if (key.empty()) return nullptr;
-            auto it = images.find(std::string(key));
+        auto try_key = [&](std::string_view url, const Node* of = nullptr) -> std::shared_ptr<Image> {
+            if (url.empty()) return nullptr;
+            auto it = images.find(image_key(url, of ? image_cors_of(*of) : ImageCors::None));
             if (it != images.end() && it->second && it->second->has_content()) return it->second;
             return nullptr;
         };
@@ -1615,7 +1615,7 @@ struct LayoutCtx {
         if (node->tag == "img" && node->parent && node->parent->is_element() && node->parent->tag == "a-img") {
             std::string_view own = node->attr("src");
             if (own.empty() || ascii_istarts_with(own, "data:image/svg+xml")) {
-                if (auto p = try_key(node->parent->attr("src"))) return p;
+                if (auto p = try_key(node->parent->attr("src"), node->parent)) return p;
             }
         }
         if (node->tag == "canvas") {
@@ -1627,9 +1627,9 @@ struct LayoutCtx {
             if (auto p = try_key(node->attr("poster"))) return p;
             return nullptr;
         }
-        if (auto p = try_key(node->attr("data-resolved-src"))) return p;
-        if (auto p = try_key(node->attr("src"))) return p;
-        if (auto p = try_key(node->attr("data-src"))) return p;
+        if (auto p = try_key(node->attr("data-resolved-src"), node)) return p;
+        if (auto p = try_key(node->attr("src"), node)) return p;
+        if (auto p = try_key(node->attr("data-src"), node)) return p;
         return nullptr;
     }
 
@@ -10086,18 +10086,18 @@ bool attach_svg_masks(const Document& doc, const ImageCache& images) {
 }
 
 void LayoutBox::attach_fill_images(const ImageCache& images) {
-    auto attach = [&](const FillStyleRef& fill, std::vector<std::shared_ptr<Image>>& to) {
+    auto attach = [&](const FillStyleRef& fill, std::vector<std::shared_ptr<Image>>& to, ImageCors cors) {
         if (!fill) { to.clear(); return; }
         to.resize(fill->images.size());
         for (size_t i = 0; i < to.size(); ++i) {
             if (!fill->images[i].element.empty()) continue; // drawn by the layout
             to[i] = nullptr;
-            const auto it = images.find(fill->images[i].url);
+            const auto it = images.find(image_key(fill->images[i].url, cors));
             if (it != images.end() && it->second && it->second->has_content()) to[i] = it->second;
         }
     };
-    attach(style->bg, bg_images);
-    attach(style->mask, mask_images);
+    attach(style->bg, bg_images, ImageCors::None);
+    attach(style->mask, mask_images, ImageCors::Anonymous);
     border_image = nullptr;
     if (!style->border_image) return;
     const auto it = images.find(style->border_image.p->source.url);
