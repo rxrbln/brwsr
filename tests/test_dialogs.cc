@@ -195,6 +195,7 @@ void test_protocol_handlers() {
         p.turn();
         if (how == "click") p.click();
         else if (how == "address") p.b.navigate("mailto:x");
+        else if (how == "typed") p.b.open_typed("mailto:x");
         else p.eval(how);
         p.turn();
         return p.title() == "got" ? p.b.current_url().str() : std::string("-");
@@ -218,7 +219,8 @@ void test_protocol_handlers() {
     Asked p({{true, false, {}}});
     p.b.set_config_dir(dir.path); // the next start
     CHECK(same(opens(p, "click"), got + "&2") && same(opens(p, "location = 'mailto:x'"), server.origin + "/mail?to=mailto%3Ax&again=%s&2") &&
-          same(opens(p, "address"), server.origin + "/mail?to=mailto%3Ax&again=%s&2") && p.log.empty());
+          same(opens(p, "address"), server.origin + "/mail?to=mailto%3Ax&again=%s&2") &&
+          same(opens(p, "typed"), server.origin + "/mail?to=mailto%3Ax&again=%s&2") && p.log.empty());
     CHECK(same(opens(p, "navigator.unregisterProtocolHandler('mailto', 'mail?to=%s&again=%s&2')"), "-") && same(opens(p, "click"), "-"));
 
     ProtocolHandlers h;

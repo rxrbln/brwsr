@@ -4,6 +4,7 @@
 
 #include "browser/browser.h"
 #include "browser/rendered_text.h"
+#include "browser/typed_address.h"
 #include "layout/field_text.h"
 #include "layout/space3d.h"
 #include "core/bytes.h"
@@ -1299,7 +1300,13 @@ bool Browser::convert_page_response(HttpResponse&& res, JsHttpResponse& out) {
     return true;
 }
 
-bool Browser::navigate(std::string_view url_str, bool push_history, const RequestPolicy& policy, bool ask) {
+bool Browser::open_typed(std::string_view text) {
+    if (!_handlers.page_for(text).empty()) return navigate(text); // mailto: and the like, if a page opens them
+    const TypedAddress to = typed_address(text);
+    return navigate(to.url, true, {}, true, to.search);
+}
+
+bool Browser::navigate(std::string_view url_str, bool push_history, const RequestPolicy& policy, bool ask, std::string_view search) {
     std::string trimmed = trim(url_str);
     if (trimmed.empty()) return false;
     if (is_javascript_url(trimmed)) {
@@ -1332,6 +1339,12 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
     req.policy = policy;
     HttpResponse res = _http.send(req, 8);
     if (_is_cancelled && _is_cancelled()) return false;
+    if (!search.empty() && !res.error.empty() && res.body.empty() && !res.tls_failed) {
+        req.url = Url::parse(search);
+        HttpResponse found = _http.send(req, 8);
+        if (_is_cancelled && _is_cancelled()) return false;
+        if (found.error.empty()) res = std::move(found), u = req.url;
+    }
     if (_on_progress) _on_progress(0.24f, false);
     if (!res.error.empty() && res.body.empty()) {
         std::string err_html =
@@ -3067,7 +3080,11 @@ void Browser::collect_resources(Node* root) {
     }
 }
 
-void Browser::preload_html_subresources(std::string_view html, const Node* frame_root) {
+void Browser::preload_html_subresources(std::string_view html) {
+    preload_html_subresources(html, {_current_url, _current_url, _current_url, csp_of(0u), client_referrer_policy(0u)});
+}
+
+void Browser::preload_html_subresources(std::string_view html, MarkupScope scope) {
     // Speculative HTML preload scanner: extracts <base href>, skips comments and raw-text
     // elements (<script>, <style>, <template>, <noscript>), triggers DNS/preconnect resource
     // hints, and prefetches critical stylesheets, scripts, and above-the-fold images directly
@@ -3078,13 +3095,8 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
     constexpr size_t kMaxDnsPrefetch = 12;
     constexpr size_t kMaxScanBytes = 4u * 1024u * 1024u;
 
-    const uint32_t document = frame_root ? static_cast<uint32_t>(frame_root->id) : 0u;
-    const IframeState* const frame = frame_root ? frame_state(*frame_root->owner_doc) : nullptr;
-    const Url& own = frame ? frame->url : _current_url; // what <base> is relative to
-    const uint32_t client_id = frame ? _js.responsible_document_id(*static_cast<const Document*>(frame_root->owner_doc)) : 0u;
-    const Url& client = frame ? client_url(client_id) : _current_url;
-    DocumentCsp csp = csp_of(document);
-    ReferrerPolicy referrer_policy = client_referrer_policy(client_id);
+    DocumentCsp& csp = scope.csp;
+    ReferrerPolicy referrer_policy = scope.referrer_policy;
 
     const size_t scan_limit = std::min(html.size(), kMaxScanBytes);
 
@@ -3161,7 +3173,7 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
     };
 
     // Pass 0: quick scan inside <head> (first 32 KB) for <base href="..."> so relative URLs resolve accurately.
-    Url scan_base = frame ? frame->base_url : _current_url;
+    Url scan_base = scope.base;
     {
         size_t p = 0;
         const size_t head_limit = std::min<size_t>(scan_limit, 32768u);
@@ -3203,7 +3215,7 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
             if (ascii_ieq(tname, "base")) {
                 std::string_view href = trim_view(extract_attr(inner.substr(ne), "href"));
                 if (!href.empty()) {
-                    Url bu = Url::resolve(own, href);
+                    Url bu = Url::resolve(scope.own, href);
                     if (bu.valid) scan_base = bu;
                 }
                 break;
@@ -3229,7 +3241,7 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
             ascii_istarts_with(raw_url, "javascript:")) return false;
         Url u = Url::resolve(scan_base, raw_url);
         if (!u.valid || (u.scheme != "http" && u.scheme != "https")) return false;
-        if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
+        if (!is_url_allowed_from(scope.client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
         const std::string_view csp_dir = dest == RequestDestination::Script  ? "script-src-elem"
                                          : dest == RequestDestination::Style ? "style-src-elem"
                                          : dest == RequestDestination::Image ? "img-src" : "";
@@ -3237,7 +3249,7 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
         std::string k = u.str();
         if (!seen_res.insert(k).second) return false;
         const RequestMode mode = cors ? RequestMode::Cors : RequestMode::NoCors;
-        HttpRequest req = page_request(u, dest, mode, client, referrer_policy_or(extract_attr(attrs, "referrerpolicy"), referrer_policy), 0u);
+        HttpRequest req = page_request(u, dest, mode, scope.client, referrer_policy_or(extract_attr(attrs, "referrerpolicy"), referrer_policy), 0u);
         req.policy.csp = redirect_csp(csp, dest);
         bool has_crossorigin = false;
         const std::string_view crossorigin = extract_attr(attrs, "crossorigin", &has_crossorigin);
@@ -5993,6 +6005,7 @@ bool Browser::run_opened_document(uint32_t frame_id, int64_t deadline_ms) {
     };
     auto& noted = doc.inserted_scripts;
     const auto blocked = [&] { return std::any_of(noted.begin(), noted.end(), blocks_parser); };
+    if (!blocked() && !parser->done()) read_written(doc, parser); // tick() has run the script that the text waited for
     while (now() && blocked() && mono_ms() < deadline_ms) {
         run(true);
         if (now() && !blocked()) read_written(doc, parser);
@@ -8051,6 +8064,8 @@ struct Browser::PendingFrame {
     std::shared_ptr<const HttpResponse> response;
     std::string script; // of a javascript: address
     std::optional<DocumentCsp> policies; // of the document that it came from
+    std::optional<bool> shows; // read_frame(), once that is done
+    bool preloaded = false;
     void show(const BlobFile* file); // in place of an answer from the network
     void refuse(); // for an address that fails or is refused: an empty document of no origin, which has a load event
 };
@@ -8214,6 +8229,18 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
     };
     if (mono_ms() < deadline) fetch(false, 6);
     if (deadline - mono_ms() >= 1500) fetch(true, 4);
+    // What they need is asked for now, as one starts after the other. Those without a policy of their own have that of their maker
+    for (PendingFrame& item : host.pending) {
+        if (!item.need_fetch || !item.response || !item.node) continue;
+        item.shows = read_frame(item);
+        if (!*item.shows || !item.sandbox.allows("allow-scripts") || (item.url.scheme != "http" && item.url.scheme != "https")) continue;
+        Url from = item.url;
+        from.query_encoding = item.encoding;
+        DocumentCsp csp{nullptr, item.url.origin()};
+        if (!item.csp.empty()) csp.append(item.csp);
+        preload_html_subresources(item.html, {item.url, from, item.sandbox.allows("allow-same-origin") ? item.url : Url{}, std::move(csp), item.referrer_policy});
+        item.preloaded = true;
+    }
 }
 
 std::shared_ptr<const BlobFile> Browser::take_frame_blob(Node& frame, const Url& url) {
@@ -8275,6 +8302,28 @@ bool Browser::start_script_frame(PendingFrame& item, int64_t deadline, bool allo
     return start_frame(item, deadline, allow_remote);
 }
 
+// What came for a frame, as markup. False if there is no document in it
+bool Browser::read_frame(PendingFrame& item) {
+    if (!item.need_fetch && !item.response) return true;
+    const HttpResponse* res = item.response.get();
+    if (!item.node || (res && (res->status == 204 || res->status == 205))) return false;
+    if (res && res->final_url.valid) item.url = res->final_url;
+    if (!res || res->status == 0) {
+        item.refuse();
+    } else if (!is_framing_allowed(res->headers, item.url, frame_ancestors(*item.node))) {
+        log_console("[security] Blocked iframe by X-Frame-Options / CSP frame-ancestors: " + item.url.str());
+        item.refuse();
+    } else {
+        const Document& around = *item.node->owner_doc;
+        const Url& client = client_url(_js.responsible_document_id(around));
+        const bool same_origin = client.valid && item.sandbox.allows("allow-same-origin") && (item.url.scheme == "blob" || item.url.origin() == client.origin());
+        item.html = page_markup(*res, item.url, item.encoding, same_origin ? around.encoding : Encoding::None);
+        if (const auto rit = res->headers.find("referrer-policy"); rit != res->headers.end()) item.referrer_policy = parse_referrer_policy(rit->second);
+        if (const auto cit = res->headers.find("content-security-policy"); cit != res->headers.end()) item.csp = cit->second;
+    }
+    return true;
+}
+
 // Shows the document of a frame and runs its scripts. False if there is none, or its scripts took the frame away
 bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remote) {
     if (item.need_fetch) {
@@ -8284,24 +8333,8 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
         }
         if (item.navigated) item.response = _http.fetch_shared(item.req, 8);
     }
-    if (item.need_fetch || item.response) {
-        const HttpResponse* res = item.response.get();
-        if (!item.node || (res && (res->status == 204 || res->status == 205))) return false;
-        if (res && res->final_url.valid) item.url = res->final_url;
-        if (!res || res->status == 0) {
-            item.refuse();
-        } else if (!is_framing_allowed(res->headers, item.url, frame_ancestors(*item.node))) {
-            log_console("[security] Blocked iframe by X-Frame-Options / CSP frame-ancestors: " + item.url.str());
-            item.refuse();
-        } else {
-            const Document& around = *item.node->owner_doc;
-            const Url& client = client_url(_js.responsible_document_id(around));
-            const bool same_origin = client.valid && item.sandbox.allows("allow-same-origin") && (item.url.scheme == "blob" || item.url.origin() == client.origin());
-            item.html = page_markup(*res, item.url, item.encoding, same_origin ? around.encoding : Encoding::None);
-            if (const auto rit = res->headers.find("referrer-policy"); rit != res->headers.end()) item.referrer_policy = parse_referrer_policy(rit->second);
-            if (const auto cit = res->headers.find("content-security-policy"); cit != res->headers.end()) item.csp = cit->second;
-        }
-    }
+    if (!item.shows) item.shows = read_frame(item);
+    if (!*item.shows) return false;
     if (item.node) leave_document(item.node);
     Node* n = item.node;
     if (!n || !in_page(*n)) return false;
@@ -8354,7 +8387,10 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
     _frame_csps[doc->root->id] = {std::move(csp), {}};
     _frame_referrer_policies[doc->root->id] = inherits ? client_referrer_policy(blank_owner) : item.referrer_policy;
     auto& saved = (_iframes[id] = std::move(st));
-    if (item.sandbox.allows("allow-scripts") && (allow_remote || !item.need_fetch)) preload_html_subresources(item.html, doc->root.get());
+    if (item.sandbox.allows("allow-scripts") && (allow_remote || !item.need_fetch) && !item.preloaded) {
+        const uint32_t client = _js.responsible_document_id(*doc);
+        preload_html_subresources(item.html, {saved.url, saved.base_url, client_url(client), csp_of(static_cast<uint32_t>(doc->root->id)), client_referrer_policy(client)});
+    }
     sync_iframe_stylesheets(n, saved, deadline);
     {
         MediaEnv menv = frame_env(saved, id);
@@ -12693,15 +12729,13 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     ? static_cast<int>(_autocomplete_items.size()) - 1 : (_autocomplete_idx - 1);
                 _dirty_chrome = true;
             } else if (ev.key == KeyCode::Return) {
-                std::string target_url = _address.text();
-                if (_autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size())) {
-                    target_url = _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url;
-                }
+                const bool chosen = _autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size());
+                const std::string target = chosen ? _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url : _address.text();
                 _url_focused = false;
                 _autocomplete_items.clear();
                 _autocomplete_idx = -1;
                 _dirty_chrome = true;
-                navigate(target_url, true);
+                chosen ? navigate(target) : open_typed(target);
             } else if (ev.key == KeyCode::Escape) {
                 _url_focused = false;
                 _autocomplete_items.clear();

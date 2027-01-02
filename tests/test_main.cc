@@ -10078,6 +10078,7 @@ void run_script_tests();
 void run_encoding_tests();
 void run_segment_tests();
 void run_removed_tests();
+void run_typed_address_tests();
 void run_net_tests();
 void run_frame_tests();
 void run_editing_forms_tests();
@@ -11317,6 +11318,7 @@ int main(int argc, char** argv) {
     part(run_life_tests);
     part(run_script_tests);
     part(run_removed_tests);
+    part(run_typed_address_tests);
     part(run_encoding_tests);
     part(run_segment_tests);
     part(run_net_tests);

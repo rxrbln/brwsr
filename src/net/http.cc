@@ -1926,7 +1926,11 @@ struct HttpClient::ConnPool {
     static constexpr int64_t kH3BackoffMs   = 300000; // 5 min back-off on failed UDP/QUIC
 
     std::vector<Entry> conns;
-    std::unordered_map<std::string, int64_t> failed_origins;
+    struct FailedOrigin {
+        int64_t until;
+        bool tls;
+    };
+    std::unordered_map<std::string, FailedOrigin> failed_origins;
     std::unordered_set<std::string> known_good_origins;
     std::unordered_map<std::string, int64_t> h3_backoff_origins;
 #ifndef BRWSR_KRNL
@@ -1971,16 +1975,17 @@ struct HttpClient::ConnPool {
 #endif
     }
 
-    bool is_recently_failed(const std::string& origin) {
+    bool is_recently_failed(const std::string& origin, bool* tls = nullptr) {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(mu);
 #endif
         auto it = failed_origins.find(origin);
         if (it == failed_origins.end()) return false;
-        if (monotonic_ms() >= it->second) {
+        if (monotonic_ms() >= it->second.until) {
             failed_origins.erase(it);
             return false;
         }
+        if (tls) *tls = it->second.tls;
         return true;
     }
 
@@ -1993,14 +1998,14 @@ struct HttpClient::ConnPool {
         known_good_origins.insert(origin);
     }
 
-    void mark_failed(const std::string& origin, std::string_view host) {
+    void mark_failed(const std::string& origin, std::string_view host, bool tls = false) {
         if (is_local_host(host)) return;
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(mu);
 #endif
         if (known_good_origins.count(origin)) return;
         if (failed_origins.size() > 256) failed_origins.clear();
-        failed_origins[origin] = monotonic_ms() + kFailTtlMs;
+        failed_origins[origin] = {monotonic_ms() + kFailTtlMs, tls};
     }
 
     bool is_h3_backed_off(const std::string& origin) {
@@ -2060,7 +2065,7 @@ struct HttpClient::ConnPool {
             else ++it;
         }
         for (auto it = failed_origins.begin(); it != failed_origins.end(); ) {
-            if (now >= it->second) it = failed_origins.erase(it);
+            if (now >= it->second.until) it = failed_origins.erase(it);
             else ++it;
         }
     }
@@ -4335,7 +4340,7 @@ std::vector<std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(
             auto ctls = std::make_unique<TlsStream>();
             note_step(&FetchSteps::secure_start);
             if (!ctls->connect(cfd, sample_u.host, err, true, port, eff_cancel, tls_to)) {
-                if (!eff_cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(os.origin_key, sample_u.host);
+                if (!eff_cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(os.origin_key, sample_u.host, true);
                 ctls->close();
                 sockets::close(cfd);
                 return;
@@ -5536,7 +5541,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                     }
                 }
 
-                if (_pool->is_recently_failed(origin_key)) {
+                if (_pool->is_recently_failed(origin_key, &r.tls_failed)) {
                     r.error = "Origin recently unreachable: " + origin_key;
                     return r;
                 }
@@ -5555,7 +5560,8 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                 auto ctls = std::make_unique<TlsStream>();
                 note_step(&FetchSteps::secure_start);
                 if (!ctls->connect(cfd, url.host, r.error, true, port, cancel, tls_to)) {
-                    if (!cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(origin_key, url.host);
+                    r.tls_failed = true;
+                    if (!cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(origin_key, url.host, true);
                     ctls->close();
                     sockets::close(cfd);
                     return r;
@@ -5610,8 +5616,9 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         close_conn();
         reused_conn = false;
         r.error.clear();
+        r.tls_failed = false;
         if (cancel.is_cancelled()) { r.error = "HTTP request cancelled"; return false; }
-        if (_pool && _pool->is_recently_failed(origin_key)) {
+        if (_pool && _pool->is_recently_failed(origin_key, &r.tls_failed)) {
             r.error = "Origin recently unreachable: " + origin_key;
             return false;
         }
@@ -5643,7 +5650,8 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                         r.error.clear();
                         continue;
                     }
-                    if (_pool && !cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(origin_key, url.host);
+                    r.tls_failed = true;
+                    if (_pool && !cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(origin_key, url.host, true);
                     close_conn();
                     return false;
                 }

@@ -89,7 +89,7 @@ public:
     void set_initial_zoom(float zoom);
     // A pause this long ends a wheel gesture; the longest wait for a script that may stop it or a touch
     void set_input_timing(int64_t gesture_gap_ms, int64_t max_wait_ms) { _wheel_gap_ms = gesture_gap_ms; _input_wait_ms = max_wait_ms; }
-    void navigate(std::string_view url);
+    void navigate(std::string_view url, bool typed = false); // typed: as text of the address bar
     void stop_load();
 
     // Main-thread interactive loop entry points (non-blocking, sub-millisecond).
@@ -166,6 +166,7 @@ private:
         int        w = 0, h = 0;
         float      fx = 0.0f, fy = 0.0f, fz = 1.0f;
         uint64_t   gen = 0;
+        bool       typed = false; // Navigate: text is what stood in the address bar
         InputEvent ev;
         std::shared_ptr<InputTicket> ticket; // Wheel, Touch: null if nobody waits
         bool       scrolled = false;         // Wheel, Touch: the window did it already, only scripts want to know

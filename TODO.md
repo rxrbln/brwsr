@@ -23,7 +23,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Limits that no saved page reached: 64 parsed sheets, 8 compiled rule sets, 24 connections (8 per origin), 128 timers per tick, frames of 16,384 px height, search for early files in the first 512 KB.
 
 ### Loading
-- [ ] **rakuten, 35 s:** 18 s were requests one after the other on the main thread. Scripts put in by scripts load in parallel now (`start_script_fetches()`), not measured again there. Pictures of frames too. Still one frame after the other: the scripts in the markup of frames. 27 % of the computing is layout and style asked for by scripts.
+- [ ] **rakuten, 35 s:** 18 s were requests one after the other on the main thread. Scripts put in by scripts load in parallel now (`start_script_fetches()`), not measured again there. So do pictures of frames and what the markup of frames names; the frames still run one after the other. 27 % of the computing is layout and style asked for by scripts.
 - [ ] kick.com, 21.6 s without a window, 17 s of it computing (compiling scripts and WebAssembly, styles). Not measured with a window.
 - [ ] `ArrayBuffer.prototype.transfer()` of rivr copies the bytes, byte streams call it for each part.
 - [ ] [checked] Requests that are silent for 10 s are ended (`kIdleStallMs`, `http.cc`). Breaks long polling.
@@ -33,8 +33,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ### rivr
 - [ ] [checked] Code in nested `finally` blocks doubles with each level: 18 levels take 113 MB to compile, about 25 take all memory.
 - [ ] WebAssembly: instances share the code of their module within one thread; a Worker compiles its own.
-- [ ] WebAssembly: the optimizer runs on the thread of the page while quick code could go on. Kotlin-compose of JetStream: first round 6.3 s, later ones 1.4 s on average; they were at 1.1 s when all code was optimized at once, with a first round of 16.8 s. [checked]
-- [ ] `FinalizationRegistry.unregister()` goes through all entries: 3 % of the time of Kotlin-compose. `GcHeap::find()` of WebAssembly looks each word up in a hash table: 5 %. [checked]
 - [ ] zalando: 61 to 65 G with the JIT, 50.7 G without. Functions are compiled more than once; the thresholds are not the cause.
 - [ ] Compiling takes 44 % of all processor time on kick.com, on four helper threads: optimiser 45 %, registers 21 %, code output 10 %.
 - [ ] Some programs of the random test reach the time limit, 5 of 600; one cause is known (section 3).
@@ -157,9 +155,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] After the memory ran out and was given up, a script gets less of it: chunks of cells are not returned to the system, so large arrays find no room to grow. With a limit of 700 MB 524,288 objects instead of 995,044.
 - [ ] [checked] A function that stands before a top-level `let`, `const` or `class` of a classic script does not know the declaration: reading it too early gives `undefined`, writing to the `const` is not refused.
 - [ ] [checked] `sort()` ignores elements of the prototype in holes.
+- [ ] [checked] Resizable ArrayBuffers: a typed array without a fixed length does not grow beyond its first length after resize(), and compiled code still stores at an index that is outside since the buffer became smaller.
 - [ ] [checked] Attributes of a single array element have no effect: after `Object.defineProperty(a, 1, {enumerable: false})` or `{writable: false}` it is listed and can be changed as before, and a getter at the end of an array does not count for its length.
 - [ ] [checked] A private name belongs to the text of a class, not to each evaluation of it: a mixin with `#fields` that is applied twice in one prototype chain throws a TypeError.
-- [ ] [checked] In a frame, functions with "use strict" run as sloppy code if the script is 4 KB or larger.
 - [ ] [checked] `queueMicrotask()` refuses a proxy of a function.
 - [ ] Regular expressions in functions that never run are not checked early.
 - [ ] `src/net/content_decoder.cc` has a loop of its own for the blocks of DEFLATE, since it works in parts; rivr/lib/deflate/inflate.h could offer that.

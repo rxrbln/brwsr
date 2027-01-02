@@ -115,6 +115,7 @@ struct HttpResponse {
     std::vector<uint8_t> body;
     std::string content_type;
     std::string error;
+    bool tls_failed = false;                 // with an error: the server is there, but its certificate or TLS is not right
     std::string referrer;                    // what its server was told, for navigations
     ResponseType type = ResponseType::Basic; // set by fetch_for_page()
     bool redirected = false;                 // set by fetch_for_page()

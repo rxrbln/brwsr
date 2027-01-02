@@ -191,8 +191,9 @@ public:
     void note_glyph_units();
 
     // The default policy is a navigation by the browser UI; pages navigate with navigation_policy().
-    // ask: a beforeunload handler may hold the page
-    bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {}, bool ask = true);
+    // ask: a beforeunload handler may hold the page. `search` is loaded in its place when the server can not be reached
+    bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {}, bool ask = true, std::string_view search = {});
+    bool open_typed(std::string_view text); // of the address bar
     bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {},
                    ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin,
                    Encoding encoding = Encoding::Utf8, // what the bytes had, `html` is UTF-8
@@ -406,7 +407,14 @@ private:
     void update_viewport_metrics();
     void sync_js_visual_viewport();
     void screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const;
-    void preload_html_subresources(std::string_view html, const Node* frame_root = nullptr); // of the page or a frame
+    // Who asks for what the markup of a document names
+    struct MarkupScope {
+        Url own, base, client;
+        DocumentCsp csp;
+        ReferrerPolicy referrer_policy = {};
+    };
+    void preload_html_subresources(std::string_view html, MarkupScope scope);
+    void preload_html_subresources(std::string_view html); // of the page
     void rebuild_scrollable_regions();
     struct IframeState;
     MediaEnv frame_env(const IframeState& st, uint32_t frame) const;
@@ -465,6 +473,7 @@ private:
     struct FrameHost;
     void collect_frames(FrameHost& host, int64_t deadline, bool allow_remote);
     bool start_frame(PendingFrame& item, int64_t deadline, bool allow_remote);
+    bool read_frame(PendingFrame& item);
     bool start_script_frame(PendingFrame& item, int64_t deadline, bool allow_remote);
     void become_interactive(uint32_t frame, const Document* doc);
     void dispatch_content_loaded(uint32_t frame, const Document* doc);
