@@ -120,6 +120,7 @@ JsEngine::NavigationHandlers Page::navigation_handlers() {
         }
         return _focus_changes;
     };
+    h.loading = [this] { return !_loaded; };
     h.activation = [this](bool consume) { return _doc && _js.history_activation(*_doc, consume); };
     h.unloading = [this] { return _unloading > 0 || is_leaving(_doc.get()); };
     h.stop = [this](Node* frame) {

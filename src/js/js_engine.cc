@@ -9797,29 +9797,30 @@ R"JS(
     if (_nav && !_nav.before('reload', _loc.href, false, how)) return;
     if (typeof _H.__brwsr_navigate === 'function') _H.__brwsr_navigate(_loc.href, true, true);
   }
+  const _replaces = () => typeof _H.__brwsr_nav_replaces === 'function' && _H.__brwsr_nav_replaces();
   const locationObj = {
     get href() { return _loc.href; },
-    set href(v) { _navTo(v, false); },
+    set href(v) { _navTo(v, _replaces()); },
     get protocol() { return _loc.protocol; },
     get host() { return _loc.host; },
     get hostname() { return _loc.hostname; },
     get port() { return _loc.port; },
     get pathname() { return _loc.pathname; },
     set pathname(v) {
-      _navTo(_urlWith(_loc.href, 'pathname', String(v)), false);
+      _navTo(_urlWith(_loc.href, 'pathname', String(v)), _replaces());
     },
     get search() { return _loc.search; },
     set search(v) {
-      _navTo(_urlWith(_loc.href, 'search', String(v)), false);
+      _navTo(_urlWith(_loc.href, 'search', String(v)), _replaces());
     },
     get hash() { return _loc.hash; },
     set hash(v) {
       const next = parseUrlParts(_urlWith(_loc.href, 'hash', String(v) || '#'));
-      if (next.hash !== _loc.hash) _toPlace(next, 'push'); // the same place: no scrolling
+      if (next.hash !== _loc.hash) _toPlace(next, _replaces() ? 'replace' : 'push'); // the same place: no scrolling
     },
     get origin() { return _loc.origin; },
     get ancestorOrigins() { return _ancestorOrigins(_loc); },
-    assign(u) { _navTo(u, false); },
+    assign(u) { _navTo(u, _replaces()); },
     replace(u) { _navTo(u, true); },
     reload() { _reloadPage(); },
     toString() { return _loc.href; }

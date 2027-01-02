@@ -1350,6 +1350,61 @@ onload = () => setTimeout(() => {
     if (got != want) std::printf("  %s\n", got.c_str());
 }
 
+// Location and forms replace the entry of a page that is not loaded yet, else "back" leads to an address that sends on again (HTML 7.2.4,
+// 4.10.22.3). The lengths are those of Chromium, but for navigation.navigate(): by the standard it adds an entry
+void test_navigation_while_loading() {
+    PageServer server(R"HTML(<!doctype html><body><script>
+var out = JSON.parse(sessionStorage.out || '[]'), step = +(sessionStorage.step || 0);
+const log = (...a) => { out.push(a.join(' ')); sessionStorage.out = JSON.stringify(out); }, next = (f) => { sessionStorage.step = step + 1; f(); };
+const len = () => history.length - (sessionStorage.base || 0);
+if (!step) sessionStorage.base = history.length;
+log(step, 'at', location.search + location.hash, len());
+const go = (n) => 'lr.html?' + n;
+// 0-5: while the page is parsed
+if (step === 0) next(() => { location.href = go(1); });
+if (step === 1) next(() => { location.assign(go(2)); });
+if (step === 2) { location.hash = 'h'; log('hash', len(), location.hash); location.href = '#i'; log('href', len()); history.pushState(1, '', '#p'); log('push', len()); navigation.navigate('#n'); log('nav', len()); const a = document.createElement('a'); a.href = '#l'; document.body.append(a); a.click(); log('link', len(), location.hash); next(() => { const a = document.createElement('a'); a.href = go(3); document.body.append(a); a.click(); }); }
+if (step === 3) next(() => { const f = document.createElement('form'); f.action = 'lr.html'; f.innerHTML = '<input name=4>'; document.body.append(f); f.submit(); });
+if (step === 4) next(() => { window.open(go(5), '_self'); });
+if (step === 5) next(() => { navigation.navigate(go(6)); });
+if (step === 6) document.addEventListener('DOMContentLoaded', () => next(() => { location.href = go(7); }));
+if (step === 7) addEventListener('load', () => next(() => { location.href = go(8); }));
+if (step === 8) addEventListener('pageshow', () => next(() => { location.href = go(9); }));
+if (step === 9) addEventListener('load', () => setTimeout(() => next(() => { location.href = go(10); }), 0));
+if (step === 10) addEventListener('load', () => setTimeout(() => next(() => { location.hash = 'z'; log('late hash', len()); location.href = go(11); }), 300));
+if (step === 11) { log('end'); sessionStorage.done = out.join('\n'); }
+</script></body>)HTML");
+    Browser b(400, 300, true);
+    CHECK(b.navigate("http://127.0.0.1:" + server.port + "/lr.html"));
+    const auto eval = [&](const char* code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (eval("sessionStorage.done ? 'end' : ''") != "end" && std::chrono::steady_clock::now() < end) { b.tick_frame(true, 0.016f); b.update(); }
+    const std::string got = eval("sessionStorage.done || out.join('\\n')"), want = R"LOG(0 at  0
+1 at ?1 0
+2 at ?2 0
+hash 0 #h
+href 0
+push 1
+nav 2
+link 3 #l
+3 at ?3 4
+4 at ?4= 4
+5 at ?5 5
+6 at ?6 6
+7 at ?7 6
+8 at ?8 6
+9 at ?9 6
+10 at ?10 7
+late hash 8
+11 at ?11 9
+end)LOG";
+    CHECK(got == want);
+    if (got != want) std::printf("  %s\n", got.c_str());
+}
+
 // What an entry of the history keeps, when its document is loaded again too. The answers are those of Chromium
 void test_history_entries() {
     PageServer server(R"HTML(<!doctype html><body style="height:5000px"><script>
@@ -2755,6 +2810,7 @@ void run_life_tests() {
     test_history_entries();
     test_place_events();
     test_navigation_documents();
+    test_navigation_while_loading();
 #endif
     test_script_clicks_follow_links();
     test_refused_address_changes();

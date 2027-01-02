@@ -1126,7 +1126,7 @@ bool Page::agreed(const PendingNavigation& nav) {
     JsEngine::NavigationAsk ask;
     const std::string url = nav.url.str();
     ask.url = url;
-    ask.replace = nav.kind == PendingNavigation::Kind::Get && url == _current_url.str();
+    ask.replace = !nav.push_history || (nav.kind == PendingNavigation::Kind::Get && url == _current_url.str());
     ask.source = nav.source;
     ask.user = nav.by_user;
     if (nav.kind == PendingNavigation::Kind::PostForm) ask.form = &nav.entries;
@@ -12734,6 +12734,7 @@ void Page::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool de
     }
     nav.ask = true;
     nav.by_user = _user_activation;
+    nav.push_history = _loaded || form->owner_doc != _doc.get(); // HTML 4.10.22.3: before the page is loaded the entry is replaced
     nav.source = submitter ? submitter : form;
     start_navigation(std::move(nav), *form, submitter && submitter->has_attr("formtarget") ? trim_view(submitter->attr("formtarget"))
                                                                                               : navigation_target(*form));

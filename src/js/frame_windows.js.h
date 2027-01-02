@@ -108,7 +108,10 @@ R"JS(
     const href = String(url) && _navigationUrl(url), name = String(target) || '_blank';
     const own = _H.__brwsr_running_window(), w = _windowOf(own)?.name === name ? own : _H.__brwsr_window_target(name);
     const win = _windowOf(w);
-    if (win && href) win.location = href;
+    if (win && href) {
+      if (w === _ownWindow) _navTo(href, false); // adds an entry also while the page is loading, other than location
+      else win.location = href;
+    }
     return w !== own && /(?:^|[\s,])no(?:opener|referrer)(?!\s*=\s*(?:0|no|false)\s*(?:,|$))/i.test(features) ? null : win;
   }
   if (_ownWindow) { // the document of a frame; its place among the windows never changes

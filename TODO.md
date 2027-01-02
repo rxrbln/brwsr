@@ -62,7 +62,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `target=_blank` on a link of the page opens in the same tab; only Ctrl, Shift and the middle button open another one.
 - [ ] `navigation` exists in the page only: frames have no entries of a joint session history, and the steps of their history send no `navigate` event.
 - [ ] `window.stop()` ends navigations, not the parser and the requests that run.
-- [ ] A new address before the load event is another entry of the history, HTML 7.4.2.2 wants it to replace the one that is shown.
 - [ ] A submit button that is clicked with Ctrl or Shift opens no tab.
 - [ ] `print()` sends its events and says that there is no printer: pages are not laid out for paper, and nothing writes a PDF.
 - [ ] Requests that a page starts when the window closes (`sendBeacon()` in `pagehide`) may not be sent any more.

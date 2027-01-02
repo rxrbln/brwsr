@@ -219,6 +219,7 @@ public:
         std::function<uint64_t(bool reset)> focus;               // sets it back to the start; counts the changes
         std::function<bool(bool consume)> activation;            // history_activation() of the page
         std::function<bool()> unloading;
+        std::function<bool()> loading; // the page is not "completely loaded" yet
         std::function<void(Node* frame)> stop; // what was to be loaded next in the page or frame
     };
     enum class Travel { Stop, Go, Taken };

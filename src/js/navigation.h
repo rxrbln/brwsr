@@ -155,6 +155,14 @@ void init_navigation(DomBridge* b) {
         auto* h = handlers(get_bridge(r));
         return h && h->activation && h->activation(argc && a[0] == JS_TRUE) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_nav_user"));
+    // HTML 7.2.4: Location replaces the entry until the page is loaded, unless the user acts in the document of the script
+    set_hook(b, rt, "__brwsr_nav_replaces", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        auto* h = handlers(br);
+        if (!h || !h->loading || !h->loading()) return JS_FALSE;
+        const auto it = br->engine->activated.find(context_document_id(r, br));
+        return it == br->engine->activated.end() || vmNowMs() - it->second >= kTransientActivationMs ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_nav_replaces"));
     set_hook(b, rt, "__brwsr_nav_busy", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* h = handlers(get_bridge(r));
         return !h || (h->unloading && h->unloading()) ? JS_TRUE : JS_FALSE;
