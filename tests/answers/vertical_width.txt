@@ -1,0 +1,18 @@
+auto 0px 0px
+height 0px 10px
+min-width 10px 10px
+inline-size 5px 10px
+inner 20px 30px
+inner and min 50px 30px
+max 10px 30px
+float 9px 30px
+border box 30px 30px
+padding 25px 30px
+left to right 20px 30px
+vertical-rl 5,0
+vertical-rl min-width:50px;30,25
+vertical-rl max-width:10px;-10,-15
+vertical-lr 0,20
+vertical-lr min-width:50px;0,20
+vertical-lr max-width:10px;0,20
+end

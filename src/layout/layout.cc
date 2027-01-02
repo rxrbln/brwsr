@@ -8365,6 +8365,9 @@ struct LayoutCtx {
 
         const bool is_replaced = node->is_element() && (is_img(node) || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe" || node->tag == "svg");
         const bool by_height = !is_replaced && has_ratio_width(node, st);
+        // CSS Writing Modes 4, 7.3: vertical lines lie along the width, which is as large as all of them; that of the page itself fills the window
+        const bool by_lines = st.writing_mode != WritingMode::HorizontalTb && (st.display == Display::Block || st.display == Display::ListItem) && st.width.is_auto() &&
+                              !has_forced_w && !by_height && !is_replaced && !is_control(node) && !node->is_root_or_body();
         if (has_forced_w) {
             border_w = forced_width_clamp(node, forced_border_w, st, containing_w, room_w);
         } else if (st.width.is_intrinsic()) {
@@ -8396,7 +8399,7 @@ struct LayoutCtx {
             if (ratio && iw > 0.0f && ih > 0.0f) iw = picture_width(node, st, iw, ih, containing_w, containing_h, horiz_pb, vert_pb);
             border_w = (iw > 0.0f || node->shows_image) ? (iw + horiz_pb)
                                    : (shrink_to_fit ? 0.0f : std::max(0.0f, containing_w - box->mar_l - box->mar_r));
-        } else if (shrink_to_fit || fits_content(node) || st.display == Display::Table) {
+        } else if (shrink_to_fit || by_lines || fits_content(node) || st.display == Display::Table) {
             border_w = fit_content_width(node, std::max(0.0f, room_w - box->mar_l - box->mar_r));
         } else {
             border_w = std::max(0.0f, containing_w - box->mar_l - box->mar_r);
@@ -8692,11 +8695,16 @@ struct LayoutCtx {
                 walk_vert_inline(ch);
             }
             box->content_box.h = max_used_h;
-            if (shrink_to_fit && st.width.is_auto() && !by_height && !has_forced_w && total_used_w > 0.0f) {
-                box->content_box.w = total_used_w;
-                box->border_box.w = total_used_w + horiz_pb;
+            if (by_lines || (shrink_to_fit && st.width.is_auto() && !by_height && !has_forced_w && total_used_w > 0.0f)) {
+                float w = total_used_w;
+                const auto limit = [&](const Length& l) { return width_of(st, l, room_of(l)) - (st.box_sizing == BoxSizing::BorderBox ? horiz_pb : 0.0f); };
+                if (!st.max_width.is_auto() && !st.max_width.is_intrinsic()) w = std::min(w, limit(st.max_width));
+                if (!st.min_width.is_auto() && !st.min_width.is_intrinsic()) w = std::max(w, limit(st.min_width));
+                w = std::max(0.0f, w);
+                box->content_box.w = w;
+                box->border_box.w = w + horiz_pb;
                 if (is_rl) {
-                    float shift_x = content_x - cursor_x;
+                    float shift_x = content_x + w - total_used_w - cursor_x;
                     if (shift_x != 0.0f) {
                         for (auto& r : box->inline_runs) r.rect.x += shift_x;
                         for (auto& ch : box->children) offset_tree(*ch, shift_x, 0.0f);
