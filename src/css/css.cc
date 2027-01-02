@@ -2806,7 +2806,7 @@ std::vector<ComplexSelector> parse_selector_list(std::string_view input) {
 
 static bool is_mask_property(std::string_view p) {
     static constexpr std::string_view kNames[] = {
-        "mask", "mask-image", "mask-size", "mask-repeat", "mask-position", "mask-position-x", "mask-position-y",
+        "mask", "mask-image", "mask-size", "mask-repeat", "mask-position",
         "mask-origin", "mask-clip", "mask-composite", "mask-mode"};
     return std::find(std::begin(kNames), std::end(kNames), p) != std::end(kNames);
 }
@@ -2822,7 +2822,8 @@ static PropId lookup_box_prop_id(std::string_view p);
 // Compatibility Standard 3 and CSS Cascade 2.1: old names of properties of today
 static constexpr std::pair<std::string_view, std::string_view> kRenamed[] = {
     {"word-wrap", "overflow-wrap"}, {"grid-gap", "gap"}, {"grid-row-gap", "row-gap"}, {"grid-column-gap", "column-gap"},
-    {"page-break-after", "break-after"}, {"page-break-before", "break-before"}, {"page-break-inside", "break-inside"}};
+    {"page-break-after", "break-after"}, {"page-break-before", "break-before"}, {"page-break-inside", "break-inside"},
+    {"mask-position-x", "-webkit-mask-position-x"}, {"mask-position-y", "-webkit-mask-position-y"}}; // no standard has these
 static constexpr std::pair<std::string_view, std::string_view> kWebkit[] = {
     {"border-after", "border-block-end"}, {"border-after-color", "border-block-end-color"}, {"border-after-style", "border-block-end-style"}, {"border-after-width", "border-block-end-width"},
     {"border-before", "border-block-start"}, {"border-before-color", "border-block-start-color"}, {"border-before-style", "border-block-start-style"}, {"border-before-width", "border-block-start-width"},
@@ -2842,7 +2843,7 @@ static constexpr std::string_view kSame[] = {
     "text-emphasis", "text-emphasis-color", "text-emphasis-position", "text-emphasis-style", "text-size-adjust", "transform", "transform-origin", "transform-style", "user-select"};
 
 std::string_view standard_name(std::string_view p) {
-    if (p.size() < 8 || (p[0] != '-' && p[0] != 'g' && p[0] != 'p' && p[0] != 'w')) return p;
+    if (p.size() < 8 || (p[0] != '-' && p[0] != 'g' && p[0] != 'p' && p[0] != 'w' && !p.starts_with("mask-position-"))) return p;
     const auto renamed = [&](const auto& names, std::string_view name) {
         const auto it = std::find_if(std::begin(names), std::end(names), [&](const auto& n) { return n.first == name; });
         return it == std::end(names) ? p : it->second;
@@ -2878,7 +2879,7 @@ PropId lookup_prop_id(std::string_view p) {
 }
 
 static constexpr std::pair<std::string_view, PropId> kPropNames[] = {
-    {"-moz-tab-size", PropId::TabSize}, {"-webkit-line-clamp", PropId::WebkitLineClamp}, {"-webkit-text-fill-color", PropId::WebkitTextFillColor},
+    {"-moz-tab-size", PropId::TabSize}, {"-webkit-line-clamp", PropId::WebkitLineClamp}, {"-webkit-mask-position-x", PropId::SvgStyle}, {"-webkit-mask-position-y", PropId::SvgStyle}, {"-webkit-text-fill-color", PropId::WebkitTextFillColor},
     {"-webkit-text-stroke", PropId::WebkitTextStroke}, {"-webkit-text-stroke-color", PropId::WebkitTextStrokeColor},
     {"-webkit-text-stroke-width", PropId::WebkitTextStrokeWidth}, {"align-content", PropId::AlignContent}, {"align-items", PropId::AlignItems},
     {"align-self", PropId::AlignSelf}, {"all", PropId::All}, {"anchor-name", PropId::AnchorName}, {"anchor-scope", PropId::AnchorScope}, {"animation", PropId::Animation},
@@ -2948,7 +2949,7 @@ static constexpr std::pair<std::string_view, PropId> kPropNames[] = {
     {"margin-left", PropId::MarginLeft}, {"margin-right", PropId::MarginRight}, {"margin-top", PropId::MarginTop}, {"marker", PropId::SvgStyle},
     {"marker-end", PropId::SvgStyle}, {"marker-mid", PropId::SvgStyle}, {"marker-start", PropId::SvgStyle}, {"mask", PropId::SvgStyle}, {"mask-clip", PropId::SvgStyle},
     {"mask-composite", PropId::SvgStyle}, {"mask-image", PropId::SvgStyle}, {"mask-mode", PropId::SvgStyle}, {"mask-origin", PropId::SvgStyle},
-    {"mask-position", PropId::SvgStyle}, {"mask-position-x", PropId::SvgStyle}, {"mask-position-y", PropId::SvgStyle}, {"mask-repeat", PropId::SvgStyle},
+    {"mask-position", PropId::SvgStyle}, {"mask-repeat", PropId::SvgStyle},
     {"mask-size", PropId::SvgStyle}, {"mask-type", PropId::SvgStyle}, {"max-block-size", PropId::MaxBlockSize}, {"max-height", PropId::MaxHeight},
     {"max-inline-size", PropId::MaxInlineSize}, {"max-width", PropId::MaxWidth}, {"min-block-size", PropId::MinBlockSize}, {"min-height", PropId::MinHeight},
     {"min-inline-size", PropId::MinInlineSize}, {"min-width", PropId::MinWidth}, {"mix-blend-mode", PropId::MixBlendMode}, {"object-fit", PropId::ObjectFit},

@@ -60,7 +60,8 @@ constexpr Row kRows[] = {
     {"background", Kind::Layers, false, "background-image=none background-position-x=0% background-position-y=0% background-size=auto background-repeat=repeat"
      " background-attachment=scroll background-origin=padding-box background-clip=border-box background-color"},
     {"background-position", Kind::Position, true, "background-position-x background-position-y"},
-    {"mask", Kind::Layers, true, "mask-image=none mask-position=0%_0% mask-size=auto mask-repeat=repeat mask-origin=border-box mask-clip=border-box mask-composite=add mask-mode=match-source"},
+    {"mask-position", Kind::Position, true, "-webkit-mask-position-x -webkit-mask-position-y"},
+    {"mask", Kind::Layers, true, "mask-image=none -webkit-mask-position-x=0% -webkit-mask-position-y=0% mask-size=auto mask-repeat=repeat mask-origin=border-box mask-clip=border-box mask-composite=add mask-mode=match-source"},
     {"font", Kind::Font, true, "font-style=normal font-variant=normal font-kerning=auto font-optical-sizing=auto font-feature-settings=normal font-variation-settings=normal"
      " font-weight=normal font-stretch=normal font-size line-height=normal font-family"},
     {"font-synthesis", Kind::FontSynthesis, true, "font-synthesis-weight font-synthesis-style font-synthesis-small-caps"},
@@ -102,7 +103,7 @@ struct Tables {
                 const size_t eq = word.find('=');
                 const std::string_view value = eq == std::string_view::npos ? std::string_view() : word.substr(eq + 1);
                 s.longhands.push_back(word.substr(0, eq));
-                s.defaults.push_back(value == "0%_0%" ? "0% 0%" : value);
+                s.defaults.push_back(value);
                 by_longhand[s.longhands.back()].push_back(&s);
             }
         }
@@ -206,7 +207,7 @@ void append(std::string& out, std::string_view part, std::string_view between = 
 // A background or a mask
 bool expand_layer(const Shorthand& s, const Words& words, Values& values) {
     const bool mask = s.name == "mask";
-    const size_t size = mask ? 2 : 3, repeat = size + 1, origin = mask ? 4 : 6, clip = origin + 1;
+    const size_t size = 3, repeat = 4, origin = mask ? 5 : 6, clip = origin + 1;
     const auto span = std::span(words);
     for (size_t i = 0; i < words.size();) {
         const size_t rest = words.size() - i;
@@ -228,8 +229,7 @@ bool expand_layer(const Shorthand& s, const Words& words, Values& values) {
             if (!fits("background-position", joined(span.subspan(i, run)))) continue;
             std::string x, y;
             if (!split_position(span.subspan(i, run), x, y)) return false;
-            if (mask) values[1] = position_text(x, y);
-            else values[1] = std::move(x), values[2] = std::move(y);
+            values[1] = std::move(x), values[2] = std::move(y);
             taken = run;
         }
         take(0, 1);
@@ -277,7 +277,7 @@ bool split_lists(const std::vector<std::string_view>& values, size_t count, std:
 
 std::string layers_text(const Shorthand& s, const std::vector<std::string_view>& values) {
     const bool mask = s.name == "mask";
-    const size_t size = mask ? 2 : 3, repeat = size + 1, origin = mask ? 4 : 6, clip = origin + 1, listed = mask ? values.size() : values.size() - 1;
+    const size_t size = 3, repeat = 4, origin = mask ? 5 : 6, clip = origin + 1, listed = mask ? values.size() : values.size() - 1;
     std::vector<Words> lists;
     size_t n = 1;
     if (!split_lists(values, listed, lists, n)) return {};
@@ -288,7 +288,7 @@ std::string layers_text(const Shorthand& s, const std::vector<std::string_view>&
         std::string layer;
         const auto add = [&](std::string_view text) { append(layer, text, " "); };
         if (shown(0)) add(value(0));
-        if (shown(1) || (!mask && shown(2)) || shown(size)) add(mask ? std::string(value(1)) : position_text(value(1), value(2)));
+        if (shown(1) || shown(2) || shown(size)) add(position_text(value(1), value(2)));
         if (shown(size)) (layer += " / ") += value(size);
         if (shown(repeat)) add(value(repeat));
         if (!mask && shown(5)) add(value(5));
