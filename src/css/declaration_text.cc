@@ -4,6 +4,7 @@
 
 #include "core/css_math.h"
 #include "core/str.h"
+#include "css/animation.h"
 #include "css/css.h"
 #include "css/declaration_text.h"
 #include "css/math_text.h"
@@ -223,6 +224,73 @@ std::string block_text(const std::vector<Item>& items) {
     return out;
 }
 
+// Functions by their names, with the unit of a plain 0 in them; that of rotate3d() is for the last one only
+struct FunctionText { std::string_view name, unit{}; size_t from = 0; };
+constexpr FunctionText kFunctions[] = {
+    {"translate", "px"}, {"translateX", "px"}, {"translateY", "px"}, {"translateZ", "px"}, {"translate3d", "px"}, {"perspective", "px"}, {"blur", "px"}, {"drop-shadow", "px"},
+    {"rotate", "deg"}, {"rotateX", "deg"}, {"rotateY", "deg"}, {"rotateZ", "deg"}, {"rotate3d", "deg", 3}, {"skew", "deg"}, {"skewX", "deg"}, {"skewY", "deg"}, {"hue-rotate", "deg"},
+    {"scale"}, {"scaleX"}, {"scaleY"}, {"scaleZ"}, {"scale3d"}, {"matrix"}, {"matrix3d"},
+    {"inset", "px"}, {"xywh", "px"}, {"rect", "px"}, {"circle", "px"}, {"ellipse", "px"}, {"polygon", "px"}, {"minmax", "px"}, {"fit-content", "px"},
+    {"linear-gradient", "px"}, {"repeating-linear-gradient", "px"}, {"radial-gradient", "px"}, {"repeating-radial-gradient", "px"}, {"conic-gradient", "deg"}, {"repeating-conic-gradient", "deg"},
+};
+
+// Whether a plain 0 outside of functions is a length, beside the properties that take no numbers
+bool zero_is_length(PropId id) {
+    using P = PropId;
+    switch (id) {
+    case P::BoxShadow: case P::TextShadow: case P::Translate: case P::Perspective: case P::PerspectiveOrigin: case P::FlexBasis:
+    case P::GridTemplateColumns: case P::GridTemplateRows: case P::GridAutoColumns: case P::GridAutoRows: return true;
+    default: return false;
+    }
+}
+
+// CSS Color 4, 15: percentages and calculations in lab(), oklch(), color() and the like are numbers, angles are in degrees
+std::string color_function_text(std::string_view name, std::string_view args) {
+    struct Space { std::string_view name; double per_cent[3]; double light; };
+    static constexpr Space kSpaces[] = {{"color", {0.01, 0.01, 0.01}, 0.0}, {"lab", {1.0, 1.25, 1.25}, 100.0}, {"lch", {1.0, 1.5, 0.0}, 100.0}, {"oklab", {0.01, 0.004, 0.004}, 1.0}, {"oklch", {0.01, 0.004, 0.0}, 1.0}};
+    const auto* const space = std::find_if(std::begin(kSpaces), std::end(kSpaces), [&](const Space& s) { return ascii_ieq(s.name, name); });
+    if (space == std::end(kSpaces)) return {};
+    const auto halves = split_items(args, '/');
+    if (halves.empty() || halves.size() > 2) return {};
+    std::vector<std::string_view> words = split_items(halves[0], ' ');
+    std::string out = std::string(space->name) + '(';
+    if (space->name == "color" && !words.empty()) {
+        out += ascii_lower(words[0]) + ' ';
+        words.erase(words.begin());
+    }
+    if (words.size() != 3) return {};
+    const auto number = [](std::string_view w, double per_cent, bool hue, double& v) {
+        CssNumber n;
+        if (!parse_css_number(w, n) || n.type == CssNumber::Type::Time || (n.type == CssNumber::Type::Angle && !hue) || (n.type == CssNumber::Type::Percent && hue)) return false;
+        v = n.type == CssNumber::Type::Percent ? n.value * per_cent : n.value;
+        return true;
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        double v = 0.0;
+        if (i) out += ' ';
+        if (ascii_ieq(words[i], "none")) out += "none";
+        else if (!number(words[i], space->per_cent[i], i == 2 && space->per_cent[2] == 0.0, v)) return {};
+        else out += number_text(static_cast<float>(i == 0 && space->light > 0.0 ? std::clamp(v, 0.0, space->light) : i == 1 && space->per_cent[2] == 0.0 ? std::max(v, 0.0) : v));
+    }
+    if (double alpha = 0.0; halves.size() == 2) {
+        if (ascii_ieq(halves[1], "none")) out += " / none";
+        else if (!number(halves[1], 0.01, false, alpha)) return {};
+        else if (alpha < 1.0) out += " / " + number_text(static_cast<float>(std::max(alpha, 0.0)));
+    }
+    return out + ')';
+}
+
+// A shadow has its color first and `inset` last
+std::string shadow_text(std::string_view shadow) {
+    std::string color, lengths, inset;
+    for (std::string_view w : split_items(shadow, ' ')) {
+        if (w == "inset") inset = " inset";
+        else if (is_ascii_digit(w[0]) || w[0] == '-' || w[0] == '.' || is_math_function(w)) lengths += ' ' + std::string(w);
+        else color = ' ' + std::string(w);
+    }
+    return (color + lengths + inset).substr(1);
+}
+
 // What a value says twice or by default is left out of its text, or added where the standard has it
 std::string shortest_text(PropId id, std::string_view prop, std::string text) {
     const size_t space = text.find(' ');
@@ -232,7 +300,68 @@ std::string shortest_text(PropId id, std::string_view prop, std::string text) {
         if (const size_t at = text.starts_with("auto ") ? 5 : 0; text != "auto" && is_ascii_digit(text[at]) && text.find('/') == std::string::npos) text.insert(std::min(text.find(' ', at), text.size()), " / 1");
         return text;
     }
-    if (prop == "mask-position" || id == PropId::ObjectPosition) {
+    if (first == "first" && rest == "baseline" && id != PropId::Unknown && id != PropId::Custom) return std::string(rest);
+    if (const bool inner = id == PropId::Filter || id == PropId::BackdropFilter; inner || ((id == PropId::BoxShadow || id == PropId::TextShadow) && space != std::string::npos)) {
+        std::string out;
+        for (std::string_view one : split_items(text, inner ? ' ' : ',')) {
+            if (!out.empty()) out += inner ? " " : ", ";
+            if (!inner) out += shadow_text(one);
+            else if (one.starts_with("drop-shadow(")) out += "drop-shadow(" + shadow_text(one.substr(12, one.size() - 13)) + ')';
+            else out += one;
+        }
+        return out;
+    }
+    if (space != std::string::npos && (id == PropId::Translate || id == PropId::Scale)) { // CSS Transforms 2, 5
+        const bool scale = id == PropId::Scale;
+        const auto w = split_items(text, ' ');
+        if (w.size() > 3) return text;
+        if (w.size() == 3 && w[2] != (scale ? "1" : "0px")) return text;
+        return w[1] == (scale ? w[0] : std::string_view("0px")) ? std::string(w[0]) : std::string(w[0]) + ' ' + std::string(w[1]);
+    }
+    if (id == PropId::Rotate && space != std::string::npos) {
+        auto w = split_items(text, ' ');
+        if (w.size() == 4 || w.size() == 2) {
+            if (!(is_ascii_digit(w.back()[0]) || w.back()[0] == '-' || w.back()[0] == '.' || is_math_function(w.back()))) std::rotate(w.begin(), w.begin() + 1, w.end());
+            const std::string_view axis = w.size() == 2 ? w[0] : w[0] == "1" && w[1] == "0" && w[2] == "0" ? "x" : w[0] == "0" && w[1] == "1" && w[2] == "0" ? "y" : w[0] == "0" && w[1] == "0" && w[2] == "1" ? "z" : "";
+            if (axis == "z") return std::string(w.back());
+            if (!axis.empty()) return std::string(axis) + ' ' + std::string(w.back());
+            return std::string(w[0]) + ' ' + std::string(w[1]) + ' ' + std::string(w[2]) + ' ' + std::string(w[3]);
+        }
+    }
+    if (id == PropId::PerspectiveOrigin || id == PropId::TransformOrigin) {
+        auto w = split_items(text, ' ');
+        if (w.empty() || w.size() > 3 || is_css_wide(text)) return text;
+        const auto is_y = [](std::string_view one) { return one == "top" || one == "bottom"; };
+        if (w.size() == 1) w.insert(is_y(w[0]) ? w.begin() : w.end(), "center");
+        else if (is_y(w[0]) || w[1] == "left" || w[1] == "right") std::swap(w[0], w[1]);
+        return std::string(w[0]) + ' ' + std::string(w[1]) + (w.size() == 3 ? ' ' + std::string(w[2]) : "");
+    }
+    if (id == PropId::Clip && text.starts_with("rect(") && text.find(',') == std::string::npos) {
+        std::string out;
+        for (const char c : text) out += c == ' ' ? std::string(", ") : std::string(1, c);
+        return out;
+    }
+    if (id == PropId::ClipPath && text.starts_with("inset(") && skip_block(text, 5) == text.size()) { // as few sides and radii as say the same
+        const auto few = [](std::string_view list) {
+            auto w = split_items(list, ' ');
+            if (w.size() == 4 && w[3] == w[1]) w.pop_back();
+            if (w.size() == 3 && w[2] == w[0]) w.pop_back();
+            if (w.size() == 2 && w[1] == w[0]) w.pop_back();
+            std::string out;
+            for (std::string_view one : w) out += (out.empty() ? "" : " ") + std::string(one);
+            return out;
+        };
+        const std::string_view args = std::string_view(text).substr(6, text.size() - 7);
+        const size_t round = args.find(" round ");
+        std::string out = "inset(" + few(args.substr(0, round));
+        if (round != std::string_view::npos) {
+            const auto radii = split_items(args.substr(round + 7), '/');
+            const std::string x = few(radii[0]), y = few(radii.back());
+            if (x != "0px" || y != "0px") out += " round " + x + (x == y ? "" : " / " + y);
+        }
+        return out + ')';
+    }
+    if (id == PropId::ObjectPosition) {
         const Shorthand& position = *find_shorthand("background-position");
         std::vector<std::string> xy;
         return expand_shorthand(position, text, xy) ? shorthand_text(position, {xy[0], xy[1]}) : text;
@@ -250,6 +379,25 @@ std::string shortest_text(PropId id, std::string_view prop, std::string text) {
             at = end + 2;
         }
         return out;
+    }
+    if (prop == "stroke-dasharray" && space != std::string::npos && text.find(',') == std::string::npos) {
+        std::string out;
+        for (std::string_view one : split_items(text, ' ')) out += (out.empty() ? "" : ", ") + std::string(one);
+        return out;
+    }
+    if ((id == PropId::TransitionTimingFunction || id == PropId::AnimationTimingFunction) && text.find("linear(") != std::string::npos) {
+        std::string out;
+        for (std::string_view one : split_items(text, ',')) {
+            TimingFunction f;
+            out += (out.empty() ? "" : ", ") + (one.starts_with("linear(") && parse_timing_function(one, f) ? f.str() : std::string(one));
+        }
+        text = std::move(out);
+    }
+    if (const size_t at = id == PropId::ClipPath ? text.find("(closest-side") : std::string::npos; at != std::string::npos) { // the radius by default
+        size_t end = at + 13;
+        while (text.compare(end, 13, " closest-side") == 0) end += 13;
+        if (text[end] == ')') text.erase(at + 1, end - at - 1);
+        else if (text.compare(end, 4, " at ") == 0) text.erase(at + 1, end - at);
     }
     if (text.find("steps(") != std::string::npos)
         for (std::string_view word : {", end)", ", jump-end)"})
@@ -272,6 +420,15 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
     std::string out;
     int depth = 0; // of functions
     bool space = false;
+    struct Open { const FunctionText* function; size_t args; };
+    std::vector<Open> open; // functions around
+    const auto unit_of_zero = [&]() -> std::string_view {
+        if (open.empty()) return depth == 0 && zero_is_length(id) ? "px" : "";
+        const FunctionText* const f = open.back().function;
+        if (!f || open.back().args < f->from) return "";
+        if (const size_t at = f->name.ends_with("conic-gradient") && open.back().args == 0 ? out.rfind(" at ") : std::string::npos; at != std::string::npos && at > out.rfind('(')) return "px";
+        return f->unit;
+    };
     for (size_t i = 0; i < val.size();) {
         const char c = val[i];
         if (is_ascii_space(c)) {
@@ -284,6 +441,7 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
         if (c == ',') {
             out += ", ";
             ++i;
+            if (!open.empty()) ++open.back().args;
         } else if (c == '/' && depth == 0) {
             if (!out.empty() && out.back() != ' ') out += ' ';
             out += "/ ";
@@ -304,7 +462,9 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
             if (end < val.size() && val[end] == '%') ++end;
             else while (end < val.size() && is_name_char(val[end])) ++end;
             const std::string_view unit = val.substr(i + len, end - i - len);
-            if (id == PropId::Opacity && unit == "%" && depth == 0) out += number_text(v * 0.01f);
+            const bool scale = depth == 0 ? id == PropId::Scale : !open.empty() && open.back().function && open.back().function->name.starts_with("scale");
+            if (unit == "%" && (scale || (id == PropId::Opacity && depth == 0))) out += number_text(v * 0.01f);
+            else if (const std::string_view px = v == 0.0f && unit.empty() ? unit_of_zero() : ""; !px.empty()) out += '0' + std::string(px);
             else out += number_text(val.substr(i, len), v, unit.empty()) + (unit.empty() && length && depth == 0 ? "px" : ascii_lower(unit));
             i = end;
         } else if (is_name_char(c) || c == '\\') {
@@ -335,7 +495,9 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
                     out += text;
                     i = close;
                 } else {
-                    out += name;
+                    const auto* const f = std::find_if(std::begin(kFunctions), std::end(kFunctions), [&](const FunctionText& one) { return ascii_ieq(one.name, name); });
+                    open.push_back({f == std::end(kFunctions) ? nullptr : f, 0});
+                    out += open.back().function ? f->name : name;
                     out += '(';
                     ++depth;
                     i = end + 1;
@@ -345,8 +507,8 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
                 i = end;
             }
         } else {
-            if (c == '(') ++depth;
-            else if (c == ')' && depth > 0) --depth;
+            if (c == '(') ++depth, open.push_back({nullptr, 0});
+            else if (c == ')' && depth > 0) --depth, open.pop_back();
             out += c;
             ++i;
         }
