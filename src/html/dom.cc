@@ -2291,6 +2291,15 @@ std::unique_ptr<Node> Document::create_comment(std::string_view text) {
     return n;
 }
 
+std::unique_ptr<Node> Document::create_instruction(std::string_view target, std::string_view data) {
+    auto n = std::make_unique<Node>();
+    n->type = NodeType::ProcessingInstruction;
+    n->text = std::string(data);
+    n->attrs.emplace_back("target", target);
+    adopt_one(n.get());
+    return n;
+}
+
 std::unique_ptr<Node> Document::create_doctype(std::string_view name, std::string_view public_id,
                                                std::string_view system_id) {
     auto n = std::make_unique<Node>();

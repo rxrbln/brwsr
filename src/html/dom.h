@@ -133,6 +133,7 @@ enum class NodeType : uint8_t {
     Text,
     Comment,
     DocumentType,
+    ProcessingInstruction,
 };
 
 struct StringViewHash {
@@ -343,6 +344,8 @@ struct Node {
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
     std::string_view public_id() const { return attr("public"); }
+    std::string_view instruction_target() const { return attr("target"); }
+    bool is_character_data() const { return type == NodeType::Text || type == NodeType::Comment || type == NodeType::ProcessingInstruction; }
     std::string_view system_id() const { return attr("system"); }
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
@@ -677,6 +680,7 @@ struct Document {
     std::unique_ptr<Node> create_element(std::string_view tag);
     std::unique_ptr<Node> create_text(std::string_view text);
     std::unique_ptr<Node> create_comment(std::string_view text);
+    std::unique_ptr<Node> create_instruction(std::string_view target, std::string_view data);
 
     std::unique_ptr<Node> create_doctype(std::string_view name, std::string_view public_id,
                                          std::string_view system_id);

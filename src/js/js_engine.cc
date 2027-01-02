@@ -291,6 +291,7 @@ struct DomBridge {
     JSObject*   plain_elem_proto = nullptr; // Element itself, for namespaces that are not ours
     JSObject*   text_proto = nullptr;
     JSObject*   comment_proto = nullptr;
+    JSObject*   instruction_proto = nullptr;
     JSObject*   doctype_proto = nullptr;
     JSObject*   node_proto = nullptr;
     JSObject*   fragment_proto = nullptr;
@@ -1781,7 +1782,8 @@ bool same_node_data(const Node* a, const Node* b) {
             break;
         case NodeType::Text:
         case NodeType::Comment:
-            if (a->text != b->text) return false;
+        case NodeType::ProcessingInstruction:
+            if (a->text != b->text || a->instruction_target() != b->instruction_target()) return false;
             break;
         case NodeType::DocumentType:
             if (a->tag != b->tag || a->public_id() != b->public_id() ||
@@ -1979,6 +1981,10 @@ void serialize_html_node(const Node* start, std::string& out, bool start_raw = f
             out += "-->";
             continue;
         }
+        if (n->type == NodeType::ProcessingInstruction) {
+            out.append("<?").append(n->instruction_target()).append(" ").append(n->text).append(">");
+            continue;
+        }
         bool child_raw = false;
         if (n->type != NodeType::Document && !is_fragment(n)) {
             out.append("<").append(markup_name(n));
@@ -2041,6 +2047,7 @@ std::string serialize_xml(const Node* start) {
         }
         if (n->type == NodeType::Text) append_escaped_text(out, n->text);
         if (n->type == NodeType::Comment) out.append("<!--").append(n->text).append("-->");
+        if (n->type == NodeType::ProcessingInstruction) out.append("<?").append(n->instruction_target()).append(" ").append(n->text).append("?>");
         if (n->type == NodeType::DocumentType) {
             out.append("<!DOCTYPE ").append(n->tag);
             if (!n->public_id().empty()) out.append(" PUBLIC \"").append(n->public_id()).append("\"");
@@ -3942,6 +3949,8 @@ JSVal wrap_node(DomBridge* b, Node* n) {
         proto = b->text_proto;
     } else if (n->type == NodeType::Comment && b->comment_proto) {
         proto = b->comment_proto;
+    } else if (n->type == NodeType::ProcessingInstruction && b->instruction_proto) {
+        proto = b->instruction_proto;
     } else if (n->type == NodeType::DocumentType && b->doctype_proto) {
         proto = b->doctype_proto;
     } else if (is_fragment(n)) {
@@ -6345,7 +6354,10 @@ R"JS(
     }
   }
   class CDATASection extends Text { constructor() { throw new TypeError('Illegal constructor'); } }
-  class ProcessingInstruction extends CharacterData {}
+  class ProcessingInstruction extends CharacterData {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get target() { return this.nodeName; }
+  }
   class Comment extends CharacterData {
     constructor(data = '') { super(); return _newNode(_scriptDocument().createComment(String(data)), new.target); }
   }
@@ -8521,9 +8533,11 @@ R"JS(
   // Service Workers & Cache Storage lazy-loaded on first access via kLazyServiceWorker
 
   // --- W3C DOM Range, StaticRange & Selection ---
+  const _holdsData = (n) => n.nodeType === 3 || n.nodeType === 8 || n.nodeType === 7;
+  const _withData = (n, data) => { const part = n.cloneNode(false); part.data = data; return part; };
   function _nodeLength(n) {
     if (!n) return 0;
-    if (n.nodeType === 3 || n.nodeType === 8 || n.nodeType === 7) return (n.nodeValue || '').length;
+    if (_holdsData(n)) return (n.nodeValue || '').length;
     return (n.childNodes && n.childNodes.length) || 0;
   }
   function _nodeIndex(n) {
@@ -8665,10 +8679,10 @@ R"JS(
       if (!sc || !ec || this.collapsed) return frag;
       // Same node fast-paths
       if (sc === ec) {
-        if (sc.nodeType === 3 || sc.nodeType === 8) {
+        if (_holdsData(sc)) {
           const txt = sc.nodeValue || '';
           const sub = txt.slice(so, eo);
-          if (frag && G.document) frag.appendChild(sc.nodeType === 3 ? G.document.createTextNode(sub) : G.document.createComment(sub));
+          if (frag) frag.appendChild(_withData(sc, sub));
           if (doExtract || doDelete) {
             sc.deleteData(so, eo - so);
           }
@@ -8699,10 +8713,10 @@ R"JS(
       }
       const processPartialStart = (node, targetParent) => {
         if (node === sc) {
-          if (sc.nodeType === 3 || sc.nodeType === 8) {
+          if (_holdsData(sc)) {
             const txt = sc.nodeValue || '';
             const sub = txt.slice(so);
-            if (targetParent && G.document) targetParent.appendChild(sc.nodeType === 3 ? G.document.createTextNode(sub) : G.document.createComment(sub));
+            if (targetParent) targetParent.appendChild(_withData(sc, sub));
             if (doExtract || doDelete) sc.deleteData(so, txt.length);
             return;
           }
@@ -8731,10 +8745,10 @@ R"JS(
       };
       const processPartialEnd = (node, targetParent) => {
         if (node === ec) {
-          if (ec.nodeType === 3 || ec.nodeType === 8) {
+          if (_holdsData(ec)) {
             const txt = ec.nodeValue || '';
             const sub = txt.slice(0, eo);
-            if (targetParent && G.document) targetParent.appendChild(ec.nodeType === 3 ? G.document.createTextNode(sub) : G.document.createComment(sub));
+            if (targetParent) targetParent.appendChild(_withData(ec, sub));
             if (doExtract || doDelete) ec.deleteData(0, eo);
             return;
           }
@@ -13782,6 +13796,13 @@ R"JS(
       configurable: true
     });
     for (const name of ['importNode', 'adoptNode']) _docMethod(name, _H['__brwsr_' + name]);
+    const _xmlName = /^[:A-Z_a-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF\u0370-\u037D\u037F-\u1FFF\u200C\u200D\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}][-:.\w\u00B7\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u037D\u037F-\u1FFF\u200C\u200D\u203F\u2040\u2070-\u218F\u2C00-\u2FEF\u3001-\uD7FF\uF900-\uFDCF\uFDF0-\uFFFD\u{10000}-\u{EFFFF}]*$/u;
+    _docMethod('createProcessingInstruction', function createProcessingInstruction(target, data) {
+      if (arguments.length < 2) throw new TypeError("Failed to execute 'createProcessingInstruction' on 'Document': 2 arguments required, but only " + arguments.length + ' present.');
+      const name = `${target}`, text = `${data}`, wrong = !_xmlName.test(name) ? "The target provided ('" + name + "') is not a valid name." : text.includes('?>') ? "The data provided ('" + text + "') contains '?>'." : '';
+      if (wrong) throw new G.DOMException("Failed to execute 'createProcessingInstruction' on 'Document': " + wrong, 'InvalidCharacterError');
+      return _H.__brwsr_create_instruction.call(this, name, text);
+    });
     const _isFrameDocument = (d) => d !== doc && !!d._defaultView;
     Document.prototype.hasFocus = function() { return true; };
     // Storage Access API: documents of other sites have their cookies here, but those without an origin have none
@@ -19760,6 +19781,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             switch (n->type) {
             case NodeType::Text: return fromPtr(TAG_STR, r->newString("#text"));
             case NodeType::Comment: return fromPtr(TAG_STR, r->newString("#comment"));
+            case NodeType::ProcessingInstruction: return fromPtr(TAG_STR, r->newString(n->instruction_target()));
             case NodeType::DocumentType: return fromPtr(TAG_STR, r->newString(n->tag));
             case NodeType::Document: return fromPtr(TAG_STR, r->newString("#document"));
             case NodeType::Element: return fromPtr(TAG_STR, r->newString(shown_name(n)));
@@ -19775,6 +19797,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             switch (n->type) {
             case NodeType::Element: return fromNum(1.0);
             case NodeType::Text: return fromNum(3.0);
+            case NodeType::ProcessingInstruction: return fromNum(7.0);
             case NodeType::Comment: return fromNum(8.0);
             case NodeType::Document: return fromNum(9.0);
             case NodeType::DocumentType: return fromNum(10.0);
@@ -19784,12 +19807,12 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
 
     auto get_node_val = [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         Node* n = unwrap_node(r, th);
-        if (!n || (n->type != NodeType::Text && n->type != NodeType::Comment)) return JS_NULL;
+        if (!n || !n->is_character_data()) return JS_NULL;
         return fromPtr(TAG_STR, r->newString(n->text));
     };
     auto set_node_val = [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         Node* n = unwrap_node(r, th);
-        if (n && argc > 0 && (n->type == NodeType::Text || n->type == NodeType::Comment)) {
+        if (n && argc > 0 && n->is_character_data()) {
             change_character_data(get_bridge(r), n, (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]));
         }
         return JS_UNDEF;
@@ -19880,7 +19903,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
             if (n && (n->type == NodeType::DocumentType || n->is_document() || is_inert_document(get_bridge(r), n))) return JS_NULL;
-            return fromPtr(TAG_STR, n ? r->newString(n->text_content()) : r->emptyStr);
+            return fromPtr(TAG_STR, !n ? r->emptyStr : r->newString(n->is_character_data() ? n->text : n->text_content()));
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             auto* br = get_bridge(r);
@@ -19891,7 +19914,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             leave_frames(br, find_node(br, nid), false);
             Node* n = find_node(br, nid);
             if (!n || !br->doc) return JS_UNDEF;
-            if (n->type == NodeType::Text || n->type == NodeType::Comment)
+            if (n->is_character_data())
                 change_character_data(br, n, std::move(text));
             else
                 replace_children_with_text(br, n, text);
@@ -19913,7 +19936,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             leave_frames(br, find_node(br, nid), false);
             Node* n = find_node(br, nid);
             if (!n || !br->doc) return JS_UNDEF;
-            if (n->type == NodeType::Text || n->type == NodeType::Comment)
+            if (n->is_character_data())
                 change_character_data(br, n, std::move(text));
             else
                 replace_children_with_text(br, n, text, n->tag != "script");
@@ -21664,7 +21687,7 @@ void init_dom_bindings(DomBridge* b) {
     // (text, its new data, first unit that is replaced, at most how many)
     set_hook(b, rt, "__brwsr_replace_data", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         Node* n = argc > 3 ? unwrap_node(r, a[0]) : nullptr;
-        if (!n || (n->type != NodeType::Text && n->type != NodeType::Comment) || !isTag(a[1], TAG_STR)) return JS_UNDEF;
+        if (!n || !n->is_character_data() || !isTag(a[1], TAG_STR)) return JS_UNDEF;
         const auto unit = [&](u32 i) { return isNum(a[i]) && asNum(a[i]) > 0.0 ? static_cast<size_t>(asNum(a[i])) : size_t{0}; };
         std::string next = r->toString(a[1]);
         TextChange change;
@@ -22359,6 +22382,12 @@ void init_dom_bindings(DomBridge* b) {
         auto cn = doc->create_comment(argc > 0 ? r->toString(a[0]) : std::string{});
         return wrap_new_node(r, br, th, std::move(cn));
     }, "createComment"));
+
+    set_hook(b, rt, "__brwsr_create_instruction", make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->doc) return JS_NULL;
+        return wrap_new_node(r, br, th, br->doc->create_instruction(argc > 0 ? r->toString(a[0]) : std::string{}, argc > 1 ? r->toString(a[1]) : std::string{}));
+    }, "__brwsr_create_instruction"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("createDocumentFragment"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
@@ -26444,6 +26473,7 @@ void init_dom_bindings(DomBridge* b) {
     b->plain_elem_proto = el_proto;
     b->text_proto = get_ctor_proto("Text");
     b->comment_proto = get_ctor_proto("Comment");
+    b->instruction_proto = get_ctor_proto("ProcessingInstruction");
     b->doctype_proto = get_ctor_proto("DocumentType");
     b->node_proto = get_ctor_proto("Node");
     b->fragment_proto = get_ctor_proto("DocumentFragment");
@@ -26858,6 +26888,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->plain_elem_proto) rt->markObj(b->plain_elem_proto);
     if (b->text_proto) rt->markObj(b->text_proto);
     if (b->comment_proto) rt->markObj(b->comment_proto);
+    if (b->instruction_proto) rt->markObj(b->instruction_proto);
     if (b->doctype_proto) rt->markObj(b->doctype_proto);
     if (b->node_proto) rt->markObj(b->node_proto);
     if (b->fragment_proto) rt->markObj(b->fragment_proto);
@@ -28022,12 +28053,10 @@ bool is_composed_event(std::string_view type) {
 bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, bool* out_default_prevented,
                 const char* interface = nullptr, const std::function<void(JSObject*)>& extend = {}) {
     const bool scroll = event_type == "scroll" || event_type == "scrollend";
-    bool bubbles = !(event_type == "load" || event_type == "invalid" || event_type == "error" || event_type == "readystatechange" ||
-                     event_type == "focus" || event_type == "blur" || (scroll && target && target->is_element()) ||
-                     event_type == "resize" || event_type == "mouseenter" || event_type == "mouseleave" ||
-                     event_type == "pointerenter" || event_type == "pointerleave");
+    const bool bubbles = interface || event_type == "DOMContentLoaded" || event_type == "change" || event_type == "reset" || (scroll && !(target && target->is_element()));
+    const bool cancelable = interface || event_type == "reset" || event_type == "invalid";
 
-    JSObject* ev = new_event(br, interface ? event_proto(br, interface) : nullptr, event_type, (bubbles ? kEventBubbles : 0) | (scroll ? 0 : kEventCancelable) | (is_composed_event(event_type) ? kEventComposed : 0));
+    JSObject* ev = new_event(br, interface ? event_proto(br, interface) : nullptr, event_type, (bubbles ? kEventBubbles : 0) | (cancelable ? kEventCancelable : 0) | (is_composed_event(event_type) ? kEventComposed : 0));
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;

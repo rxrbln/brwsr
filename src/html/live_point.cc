@@ -14,7 +14,7 @@ namespace brwsr {
 
 namespace {
 
-bool is_data(const Node& n) { return n.type == NodeType::Text || n.type == NodeType::Comment; }
+bool is_data(const Node& n) { return n.is_character_data(); }
 
 // The nodes below `top` at which there are points, with itself if wanted
 std::vector<Node*> with_points(Node& top, bool itself) {

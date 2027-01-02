@@ -1662,9 +1662,30 @@ void test_document_mode_and_pageshow() {
     }
 }
 
+// Answers of Chromium, which also writes the XML declaration
+void test_processing_instructions() {
+    Page p("<body>");
+    CHECK(p.expect(R"JS(var out = []; const t = (f) => { try { out.push(String(f())); } catch (e) { out.push(e.name); } };
+const d = new DOMParser().parseFromString('<?xml version="1.0"?><?xml-stylesheet  href="a" ?><r>a<?go  b c?><?x?><!--k-->z</r><?end?>', 'text/xml'), p = document.createProcessingInstruction('go', 'b c');
+const list = (n) => [...n.childNodes].map((n) => n.nodeType + n.nodeName + '[' + n.nodeValue + ']').join();
+t(() => list(d)); t(() => list(d.documentElement)); t(() => new XMLSerializer().serializeToString(d)); t(() => d.documentElement.textContent);
+t(() => [p, p.target, p.data, p.nodeName, p.nodeType, p.nodeValue, p.textContent, p.length, p.ownerDocument === document, p instanceof CharacterData].join());
+t(() => p.isEqualNode(d.documentElement.childNodes[1])); t(() => p.isEqualNode(document.createProcessingInstruction('og', 'b c')));
+t(() => { const e = document.createElement('div'); e.append('x', p.cloneNode(), 'y'); return e.innerHTML + e.textContent + e.childNodes.length; });
+t(() => { const q = p.cloneNode(); q.appendData('def'); q.deleteData(0, 2); q.textContent += '!'; return q.data; });
+t(() => { const e = document.createElement('div'); e.append(p.cloneNode()); const r = new Range; r.setStart(e.firstChild, 1); r.setEnd(e.firstChild, 2); const f = r.cloneContents(); return f.firstChild.nodeType + f.firstChild.target + f.firstChild.data; });
+for (const a of [['', ''], ['1a', ''], ['a b', ''], ['a', '?>'], ['\xe4', 'x'], ['xml', ''], ['a']]) t(() => document.createProcessingInstruction(...a).target);
+t(() => new ProcessingInstruction); t(() => new Comment('abc').textContent); t(() => document.createTreeWalker(d, NodeFilter.SHOW_PROCESSING_INSTRUCTION).nextNode().target);
+for (const x of ['', '"go"']) t(() => d.evaluate('count(//processing-instruction(' + x + '))', d, null, 1, null).numberValue);
+t(() => new DOMParser().parseFromString('<p>a<?go b?>c', 'text/html').body.innerHTML); out.join('|'))JS",
+        "7xml-stylesheet[href=\"a\" ],1r[null],7end[]|3#text[a],7go[b c],7x[],8#comment[k],3#text[z]|<?xml-stylesheet href=\"a\" ?><r>a<?go b c?><?x ?><!--k-->z</r><?end ?>|az|[object ProcessingInstruction],go,b c,go,7,b c,b c,3,true,true|true|false|"
+        "x<?go b c?>yxy3|cdef!|7go |InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|\xC3\xA4|xml|TypeError|TypeError|abc|xml-stylesheet|4|1|<p>a<!--?go b?-->c</p>"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
+    test_processing_instructions();
     if (!brwsr::JsEngine().available()) return;
     test_console();
     test_timer_arguments();

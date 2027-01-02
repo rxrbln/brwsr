@@ -66,7 +66,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `print()` sends its events and says that there is no printer: pages are not laid out for paper, and nothing writes a PDF.
 - [ ] Requests that a page starts when the window closes (`sendBeacon()` in `pagehide`) may not be sent any more.
 - [ ] [checked] `Selection.modify()` is missing; setting a selection inside of editable text does not give it the focus.
-- [ ] [checked] The XML parser drops processing instructions and makes text of CDATA sections; `createCDATASection()` and `createProcessingInstruction()` are missing.
+- [ ] [checked] The XML parser makes text of CDATA sections; `createCDATASection()` is missing.
 - [ ] [checked] SVG: animations (`<animate>`, `SVGAnimateElement` and others) are missing, and `calc()` in lengths that scripts read.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
 - [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.

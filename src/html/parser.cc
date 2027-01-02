@@ -231,7 +231,7 @@ struct HtmlParser {
                     else if (ascii_ieq(src.substr(pos + 2, 7), "doctype")) parse_doctype();
                     else bogus_comment(2);
                 } else if (pos + 2 <= src.size() && src[pos + 1] == '?') {
-                    if (xml) skip_instruction();
+                    if (xml) parse_instruction();
                     else bogus_comment(1);
                 } else if (pos + 2 <= src.size() && src[pos + 1] == '/') {
                     parse_end_tag();
@@ -309,9 +309,16 @@ struct HtmlParser {
         pos = end == std::string_view::npos ? src.size() : end + 3;
     }
 
-    void skip_instruction() {
+    void parse_instruction() {
         const size_t end = src.find("?>", pos);
+        std::string_view text = src.substr(pos + 2, end == std::string_view::npos ? end : end - pos - 2);
         pos = end == std::string_view::npos ? src.size() : end + 2;
+        const std::string_view target = text.substr(0, std::min(text.size(), text.find_first_of(" \t\r\n")));
+        if (end == std::string_view::npos || target.empty() || ascii_ieq(target, "xml")) return; // the declaration is no node
+        text.remove_prefix(target.size());
+        text.remove_prefix(std::min(text.size(), text.find_first_not_of(" \t\r\n")));
+        std::string lines;
+        open.back()->append_child(doc.create_instruction(target, normalize_lines(text, lines)));
     }
 
     static std::string_view replace_nulls(std::string_view text, std::string& storage) {
