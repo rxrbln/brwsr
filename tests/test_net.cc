@@ -3236,12 +3236,12 @@ void test_render_blocking() {
         const std::string path = req.substr(4, req.find(' ', 4) - 4);
         if (path.ends_with(".css")) return http_ok("a{}", "Content-Type: text/css\r\n");
         if (path.ends_with(".js")) return http_ok(";", "Content-Type: text/javascript\r\n");
-        return html("<!doctype html><link rel=stylesheet href=a.css><script src=b.js></script><script src=c.js async></script><script src=d.js defer></script><script type=module src=e.js></script>"
+        return http_ok("<!doctype html><link rel=stylesheet href=a.css><script src=b.js></script><script src=c.js async></script><script src=d.js defer></script><script type=module src=e.js></script>"
                     "<body><script src=f.js></script><script>onload = async () => { const g = document.createElement('script'); g.src = 'g.js'; await new Promise(f => { g.onload = f; document.head.append(g); });"
                     "const all = performance.getEntriesByType('resource'), e = all[0], n = performance.getEntriesByType('navigation')[0];"
                     "console.log(all.map(r => r.name.split('/').pop() + (r.renderBlockingStatus === 'blocking' ? '+' : '-')).sort().join(' '));"
                     "console.log([n.renderBlockingStatus, e.firstInterimResponseStart, e.finalResponseHeadersStart > 0 && e.finalResponseHeadersStart === e.responseStart, e.workerCacheLookupStart, e.workerFinalSourceType === ''].join());"
-                    "console.log(Object.keys(e.toJSON()).join()); console.log('finished'); }</script>");
+                    "console.log(Object.keys(e.toJSON()).join()); console.log('finished'); }</script>", "Content-Type: text/html\r\n");
     });
     Browser b(800, 600, true);
     if (!b.js_engine().available()) return;

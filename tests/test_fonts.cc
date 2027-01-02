@@ -1515,7 +1515,7 @@ void test_font_capitals() {
         if (!ok) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", out.c_str(), err.c_str(), want.c_str());
         return ok;
     };
-    CHECK(is("[...document.querySelectorAll('p')].map(p => Math.round(p.getBoundingClientRect().width)).join()", "170,200,176,200,146,170,170," "170,195,176,195,146,170,195," "84,169,110"));
+    CHECK(is("[...document.querySelectorAll('p')].map(p => Math.round(p.getBoundingClientRect().width)).join()", "170,200,176,200,146,170,170," "170,195,176,195,146,170,195," "84,164,110"));
     CHECK(is("(() => { const [a, b, c] = [...document.querySelectorAll('i')].map(i => i.getBoundingClientRect().width); return b > a && b === c; })()", "true"));
     CHECK(is("(() => { const out = [], s = getComputedStyle(d); for (const [p, v] of [['font-variant', 'small-caps'], ['font-variant', 'small-caps tabular-nums ruby'], ['font-variant', 'none'], ['font-variant', 'small-caps unicase'],"
              "['font-variant-caps', 'SMALL-CAPS'], ['font-variant-caps', 'x'], ['font', 'small-caps 12px a'], ['font', 'all-small-caps 12px a'], ['font-variant-east-asian', 'ruby jis78 full-width'], ['font-variant-east-asian', 'jis78 jis83'], ['font-variant', 'jis04 no-common-ligatures']]) {"

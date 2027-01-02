@@ -10935,12 +10935,12 @@ R"JS(
     const frame = iframe && _H.__brwsr_shown_state(iframe), line = frame ? _frameLines.get(frame.own) : iframe ? null : _pageLine;
     if (!line) return;
     const at = (t) => t && Math.max(0, t - line.start), [cached, blocks] = rest.splice(-2);
-    const v = { name, entryType: 'resource', startTime: at(start), duration: Math.max(0, end - start), initiatorType, nextHopProtocol, deliveryType: cached ? 'cache' : '', renderBlockingStatus: blocks ? 'blocking' : 'non-blocking', ..._noWorker };
+    const v = { name, entryType: 'resource', startTime: at(start), duration: Math.max(0, end - start), initiatorType, deliveryType: cached ? 'cache' : '', nextHopProtocol, renderBlockingStatus: blocks ? 'blocking' : 'non-blocking', ..._noWorker };
     ['redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'secureConnectionStart', 'connectEnd', 'requestStart', 'responseStart'].forEach((k, i) => { v[k] = at(rest[i]); });
-    ['transferSize', 'encodedBodySize', 'decodedBodySize', 'responseStatus'].forEach((k, i) => { v[k] = rest[10 + i]; });
     v.firstInterimResponseStart = 0; // the client does not say when a 103 came
     v.finalResponseHeadersStart = v.responseStart;
     v.responseEnd = at(end);
+    ['transferSize', 'encodedBodySize', 'decodedBodySize', 'responseStatus'].forEach((k, i) => { v[k] = rest[10 + i]; });
     v.serverTiming = Object.freeze(_serverTimings(timings));
     line.addResource(_newEntry(PerformanceResourceTiming, v));
   };

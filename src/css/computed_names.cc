@@ -361,11 +361,10 @@ private:
         else if (prop == "animation") out = animation();
         else if (prop == "font") out = font();
         else if (prop == "font-variant") {
-            const std::string ligatures = get("font-variant-ligatures");
             out.clear();
-            for (const std::string_view p : {"font-variant-caps", "font-variant-numeric", "font-variant-east-asian"}) if (const std::string v = get(p); v != "normal") add(out, v);
-            if (out.empty()) out = ligatures;
-            else if (ligatures != "normal") out.clear(); // none has no other words beside it
+            for (const std::string_view p : {"font-variant-ligatures", "font-variant-caps", "font-variant-numeric", "font-variant-east-asian"}) if (const std::string v = get(p); v != "normal") add(out, v);
+            if (out.empty()) out = "normal";
+            else if (out.starts_with("none ")) out.clear(); // none has no other words beside it
         }
         else if (prop == "grid-row") out = lines({"grid-row-start", "grid-row-end"});
         else if (prop == "grid-column") out = lines({"grid-column-start", "grid-column-end"});

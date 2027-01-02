@@ -409,13 +409,13 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     if (prop == "line-clamp") return st.line_clamp > 0 ? std::to_string(st.line_clamp) : "none";
     if (prop == "text-fill-color") return css_color_text(st.color);
     if (prop == "list-style-position") return st.list_style_inside ? "inside" : "outside";
-    if (prop == "font-variant-ligatures") return st.no_ligatures & 1 ? "none" : "normal";
     const auto words = [](const auto& names, uint32_t bits) {
         std::string out;
         for (size_t i = 0; i < std::size(names); ++i)
             if (bits >> i & 1u) out += (out.empty() ? "" : " ") + std::string(names[i].name);
         return out.empty() ? "normal" : out;
     };
+    if (prop == "font-variant-ligatures") return st.font_ligatures == kNoLigatures ? "none" : words(kFontLigatures, st.font_ligatures);
     if (prop == "font-variant-numeric") return words(kFontNumeric, st.font_numeric);
     if (prop == "font-variant-east-asian") return words(kFontEastAsian, st.font_east_asian);
     if (prop == "font-variant-caps") return std::string(kFontCapsNames[static_cast<size_t>(st.font_caps)]);

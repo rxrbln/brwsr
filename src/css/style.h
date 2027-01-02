@@ -175,6 +175,12 @@ inline constexpr FontNumeric kFontNumeric[] = {{"lining-nums", "lnum"}, {"oldsty
 // font-variant-east-asian, in the same way
 inline constexpr FontNumeric kFontEastAsian[] = {{"jis78", "jp78"}, {"jis83", "jp83"}, {"jis90", "jp90"}, {"jis04", "jp04"}, {"simplified", "smpl"}, {"traditional", "trad"},
                                                  {"full-width", "fwid"}, {"proportional-width", "pwid"}, {"ruby", "ruby"}};
+
+// font-variant-ligatures
+inline constexpr FontNumeric kFontLigatures[] = {{"common-ligatures", "liga"}, {"no-common-ligatures", "liga"}, {"discretionary-ligatures", "dlig"}, {"no-discretionary-ligatures", "dlig"},
+                                                 {"historical-ligatures", "hlig"}, {"no-historical-ligatures", "hlig"}, {"contextual", "calt"}, {"no-contextual", "calt"}};
+inline constexpr uint8_t kNoCommonLigatures = 2, kNoLigatures = 0b10101010; // none
+
 enum class FontCaps : uint8_t { Normal, Small, AllSmall, Petite, AllPetite, Unicase, Titling };
 inline constexpr std::string_view kFontCapsNames[] = {"normal", "small-caps", "all-small-caps", "petite-caps", "all-petite-caps", "unicase", "titling-caps"};
 
@@ -1054,7 +1060,8 @@ struct ComputedStyle {
     uint16_t      font_east_asian = 0; // kFontEastAsian
     enum class FontKerning : uint8_t { Auto, Normal, None } font_kerning = FontKerning::Auto;
     std::shared_ptr<const FontFeatures> font_features; // of font-feature-settings
-    uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
+    uint8_t       font_ligatures = 0; // kFontLigatures
+    bool          no_ligatures = false; // by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
     OverflowWrap  overflow_wrap = OverflowWrap::Normal;
     Direction     direction = Direction::Ltr;
