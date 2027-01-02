@@ -297,9 +297,37 @@ void test_style_of_the_outer_svg() {
     }
 }
 
+// After a change somewhere in the page all its pictures look as on a page that had it from the start
+void test_pictures_after_changes() {
+    Browser live(400, 200, true), fresh(400, 200, true);
+    live.load_html("<!DOCTYPE html><style>@font-face { font-family: F; src: url(" + std::string(kFont) + R"_() } svg { width: 50px; height: 50px } text { font-family: F } .on rect { fill: lime } .v { --c: blue }</style>
+<svg id=a><rect id=r width=20 height=20 /></svg><svg id=b><g><svg id=n><circle id=c cx=20 cy=20 r=9 /></svg></g></svg><svg id=u><use href="#r"/><use href="#late"/></svg><svg id=p><defs><linearGradient id=g><stop id=st stop-color=red /></linearGradient></defs>
+<rect width=40 height=40 fill="url(#g)"/></svg><div id=d style="font-size:20px"><svg id=t><text y=30>AA</text></svg><svg id=v><rect width=30 height=30 fill="var(--c)"/></svg></div>)_", Url::parse("https://svg.test/"));
+    const auto picture = [](Browser& b) {
+        b.update();
+        b.render_software();
+        const uint8_t* const from = b.software_renderer().pixels();
+        return std::string(from, from + static_cast<size_t>(b.software_renderer().width()) * static_cast<size_t>(b.software_renderer().height()) * 4u);
+    };
+    std::string was = picture(live);
+    for (const char* js : {"r.setAttribute('width', 30)", "c.setAttribute('r', 15)", "c.style.fill = 'red'", "b.classList.add('on'); n.append(r.cloneNode())", "st.setAttribute('stop-color', 'blue')", "d.style.fontSize = '30px'", "d.style.letterSpacing = '5px'",
+                           "d.className = 'v'", "d.style.setProperty('--c', 'red')", "a.classList.add('on')", "a.append(Object.assign(c.cloneNode(), {id: 'late'}))", "late.id = 'other'", "document.getElementById('r').remove()", "window.kept = b; b.remove()", "d.prepend(kept); c.setAttribute('cx', 30)", "g.id = 'h'",
+                           "document.querySelector('style').append('rect { fill: aqua }')", "t.firstChild.textContent = 'A'"}) {
+        std::string html, err;
+        CHECK(live.js_engine().eval(std::string("{") + js + "} '<!DOCTYPE html>' + document.documentElement.outerHTML", &html, &err));
+        const std::string now = picture(live);
+        fresh.load_html(html, Url::parse("https://svg.test/"));
+        const bool same = now == picture(fresh);
+        if (!same || now == was) std::fprintf(stderr, "  %s after: %s %s\n", same ? "as before" : "other picture", js, err.c_str());
+        CHECK(same && now != was);
+        was = now;
+    }
+}
+
 } // namespace
 
 void run_svg_dom_tests() {
+    test_pictures_after_changes();
     test_variables_from_outside();
     test_style_of_the_outer_svg();
     test_geometry();

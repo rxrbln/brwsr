@@ -689,7 +689,7 @@ void Node::set_connected_recursive(bool val) {
                 ++n->owner_doc->_names_gen;
                 n->owner_doc->note_named(*n, val);
             }
-            if (n->owner_doc && n->tag == "svg") ++n->owner_doc->_svg_gen;
+            if (n->owner_doc && n->tag == "svg") n->owner_doc->svg_changed(n);
             if (val && n->owner_doc) {
                 if (is_stylesheet_node(n)) n->owner_doc->stylesheets_dirty = true;
                 if (is_resource_node(n)) n->owner_doc->resources_dirty = true;
@@ -1888,6 +1888,11 @@ std::vector<Node*> Document::dirty_subtrees() const {
     return out;
 }
 
+void Document::svg_changed(const Node* n) {
+    ++_svg_gen;
+    if (!_svg_hashes.of.empty()) for (; n; n = n->parent) _svg_hashes.of.erase(n->id);
+}
+
 void Document::forget_dirty_subtrees() {
     for (const NodeRef& ref : _dirty_subtrees)
         if (Node* n = ref.get(); n && n->owner_doc == this) n->dirty_style_subtree = n->dirty_style_self = n->dirty_style_kids = n->dirty_style_listed = false;
@@ -1988,7 +1993,7 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
         return;
     }
     if (doc->auto_directions) text_direction_changed(*target);
-    if (const Node* e = target->is_element() ? target : target->parent; e && namespace_of(e) == Node::Ns::Svg) ++doc->_svg_gen; // known from the first time on
+    if (const Node* e = target->is_element() ? target : target->parent; e && namespace_of(e) == Node::Ns::Svg) doc->svg_changed(e); // known from the first time on
     if (is_stylesheet_node(target->is_element() ? target : target->parent)) {
         doc->mark_stylesheets_dirty(target);
         return;
@@ -2050,6 +2055,7 @@ void mark_dom_mutated(Document* doc, Node* target, bool affects_style, bool affe
     if (!doc) return;
     if (target) return mark_mutated(doc, target, affects_style, affects_layout, Changed::All);
     ++doc->_svg_gen;
+    doc->_svg_hashes.of.clear();
     if (affects_style) {
         doc->dirty_style = true;
         doc->has_subtree_dirty_style = false;

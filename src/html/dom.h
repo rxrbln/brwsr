@@ -475,12 +475,17 @@ struct Document {
     // Element-id index declared before `root` so `root` tears down first
     uint64_t _names_gen = 1; // raised when an element with an id or a name joins, leaves or changes
     uint64_t _svg_gen = 1;   // raised when something in an <svg> or the rules for it change, or an <svg> joins or leaves
-    // Hashes of what each <svg> draws, by node id, as long as both counts stay
+    // Hashes of what each <svg> draws, by node id. One that refers to something, perhaps elsewhere, holds as long as both counts stay
     struct SvgHashes {
-        uint64_t svg_gen = 0, names_gen = 0, fonts_gen = 0;
-        std::unordered_map<uint32_t, uint64_t> of;
+        struct Hash {
+            uint64_t hash = 0, svg_gen = 0, names_gen = 0;
+            bool refers = false;
+        };
+        uint64_t fonts_gen = 0;
+        std::unordered_map<uint32_t, Hash> of;
     };
     mutable SvgHashes _svg_hashes;
+    void svg_changed(const Node* n); // something that is drawn in the <svg> around it, or of itself
     mutable std::vector<std::weak_ptr<struct SvgMaskPictures>> _svg_masks; // of its nodes, for attach_svg_masks()
     mutable std::unordered_map<std::string, Node*, StringViewHash, StringViewEq> _id_map;
     mutable std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq> _id_counts;

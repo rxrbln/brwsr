@@ -1130,6 +1130,9 @@ struct SvgFont {
     SvgFont() = default;
     explicit SvgFont(const ComputedStyle& st)
         : family(st.font_family), families(st.font_families), size(st.font_size), weight(st.font_weight), italic(st.font_italic), spacing(st.spacing()) {}
+    bool same(const SvgFont& o) const {
+        return family == o.family && size == o.size && weight == o.weight && italic == o.italic && spacing == o.spacing && (families == o.families || (families && o.families && families->key() == o.families->key()));
+    }
 };
 
 // The content is the icon that stands for a missing picture, and perhaps its text

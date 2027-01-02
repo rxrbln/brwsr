@@ -372,12 +372,12 @@ void Page::note_svg_values(const Node* n, const StyleMap& styles) {
     if (const auto it = _transitions.find(n); it != _transitions.end()) for (const auto& t : it->second) fields |= FieldSet::of(t.first);
     const auto sit = styles.find(n);
     if (!fields || sit == styles.end() || !is_svg_part(n, styles)) {
-        if (n->svg_shown && n->owner_doc) ++n->owner_doc->_svg_gen;
+        if (n->svg_shown && n->owner_doc) n->owner_doc->svg_changed(n);
         n->svg_shown.reset();
         _svg_shown.erase(n);
         return;
     }
-    if (n->owner_doc) ++n->owner_doc->_svg_gen;
+    if (n->owner_doc) n->owner_doc->svg_changed(n);
     if (!n->svg_shown) n->svg_shown = std::make_unique<std::vector<std::pair<std::string, std::string>>>();
     n->svg_shown->clear();
     svg_field_values(sit->second, fields, *n->svg_shown);

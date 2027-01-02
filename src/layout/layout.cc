@@ -202,8 +202,9 @@ uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, const FontEngine& 
     if (doc) {
         auto& kept = doc->_svg_hashes;
         const uint64_t fonts_gen = fonts.web_font_generation();
-        if (kept.svg_gen != doc->_svg_gen || kept.names_gen != doc->_names_gen || kept.fonts_gen != fonts_gen) kept = {doc->_svg_gen, doc->_names_gen, fonts_gen, {}};
-        else if (const auto it = kept.of.find(svg->id); it != kept.of.end() && !targets) return it->second;
+        if (kept.fonts_gen != fonts_gen) kept = {fonts_gen, {}};
+        else if (const auto it = kept.of.find(svg->id); it != kept.of.end() && !targets)
+            if (const auto& k = it->second; !k.refers || (k.svg_gen == doc->_svg_gen && k.names_gen == doc->_names_gen)) return k.hash;
     }
     uint64_t h = 14695981039346656037ull;
     std::vector<SvgRef> refs;
@@ -216,7 +217,7 @@ uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, const FontEngine& 
         if (targets && target && !ref.file) targets->insert(target);
         if (target && seen.insert(target).second) keep = hash_svg_tree(target, ref.file, vars, fonts, h, refs, seen) && in_svg(target) && keep;
     }
-    if (doc && keep) doc->_svg_hashes.of.emplace(svg->id, h);
+    if (doc && keep) doc->_svg_hashes.of.insert_or_assign(svg->id, Document::SvgHashes::Hash{h, doc->_svg_gen, doc->_names_gen, !refs.empty()});
     return h;
 }
 

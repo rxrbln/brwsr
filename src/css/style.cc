@@ -1082,7 +1082,7 @@ uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPr
         h = (h ^ std::hash<std::string_view>{}(value)) * 1099511628211ull;
     }
     const auto& now = node->svg_css;
-    if (node->owner_doc && (before && now ? *before != *now : before != now)) ++node->owner_doc->_svg_gen;
+    if (node->owner_doc && (before && now ? *before != *now : before != now)) node->owner_doc->svg_changed(node);
     return h;
 }
 
@@ -6687,7 +6687,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         if (svg_part) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get(), parent && parent->in_svg);
         else if (node->svg_css) {
             node->svg_css.reset();
-            if (node->owner_doc) ++node->owner_doc->_svg_gen;
+            if (node->owner_doc) node->owner_doc->svg_changed(node);
         }
         auto is_pass1 = [](PropId pid) {
             return pid == PropId::FontSize || pid == PropId::Font || pid == PropId::WritingMode || pid == PropId::Direction || pid == PropId::Color;
@@ -7105,7 +7105,12 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_font_list(st, env);
         set_animation_tree(st, matched);
         if (st.anchor && !st.anchor->tries.empty()) set_position_tries(st, matched);
-        if (!starting_out && st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
+        if (!starting_out && st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) {
+            if (const SvgFont font(st); !node->svg_font || !node->svg_font->same(font)) {
+                node->svg_font = std::make_shared<const SvgFont>(font);
+                if (node->owner_doc) node->owner_doc->svg_changed(node);
+            }
+        }
         if (!starting_out && (node->svg_mask || (svg_part && st.mask))) note_svg_mask(*node, st, svg_part);
         if ((st.display != Display::None || boxless_too) && !sprites && !starting_out) {
             if (rule_index.has_counters || !st.counters->reset.empty() || !st.counters->increment.empty() || !st.counters->set.empty())
