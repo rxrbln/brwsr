@@ -1650,6 +1650,14 @@ void test_wheel_waits_for_scripts() {
     };
     const std::string ready = "document.title = 'ready';";
     {
+        // A box behind the hit target must not swallow the wheel.
+        Host p("d.style.cssText='height:100px;overflow:auto;pointer-events:none';"
+               "d.innerHTML='<div style=height:600px></div>';" + ready);
+        CHECK(p.first->scrollable_regions && !p.first->scrollable_regions->empty());
+        p.wheel(50, -1);
+        CHECK(p.wait([&] { return p.h.scroll_y() == 96.0f; }, 2000));
+    }
+    {
         // No listener that may stop it: it scrolls in the next frame, though the engine is busy
         Host p("addEventListener('wheel', function(e) { n += e.deltaY; if (!e.cancelable) document.title = 'got ' + n }); d.onclick = function() { document.title = 'busy'; setTimeout(function() { busy(2000) }, 20) };" + ready);
         InputEvent click{};

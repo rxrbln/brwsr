@@ -506,6 +506,7 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile,
       _fonts_holder(shared_fonts ? std::move(shared_fonts) : std::make_shared<FontEngine>()),
       _fonts(*_fonts_holder) {
     init_rivr_media_jit();
+    _js.set_headless(_headless);
     _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
     _sw.resize(_w, _h);
     _tabs.push_back(TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, 1.0f});
@@ -774,12 +775,14 @@ void Browser::set_dpr(float dpr) {
 
 MediaEnv Browser::media_env() const {
     MediaEnv env{_layout_w, _layout_h, _dpr, is_touch_device()};
+    env.virtual_screen = _headless || is_touch_device();
     env.glyphs = &_glyphs;
     return env;
 }
 
 MediaEnv Browser::frame_env(const IframeState& st, uint32_t frame) const {
     MediaEnv env{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), frame};
+    env.virtual_screen = _headless || is_touch_device();
     env.glyphs = &_glyphs;
     return env;
 }

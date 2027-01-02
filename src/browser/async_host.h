@@ -152,6 +152,7 @@ private:
         std::shared_ptr<InputTicket> ticket;
         InputEvent ev;
         int64_t since_ms = 0;
+        bool cancelable = false;
     };
     struct WaitingTouch {
         std::shared_ptr<InputTicket> ticket;
@@ -170,7 +171,7 @@ private:
         InputEvent ev;
         std::shared_ptr<InputTicket> ticket; // Wheel, Touch: null if nobody waits
         bool       scrolled = false;         // Wheel, Touch: the window did it already, only scripts want to know
-        bool       cancelable = false;       // Touch
+        bool       cancelable = false;       // Wheel, Touch
         bool       tap = false;              // Touch: a click follows, unless a script stops it
     };
     struct ActiveTouch {
@@ -224,7 +225,7 @@ private:
     bool handle_chrome_key(const InputEvent& ev);
     void handle_wheel(const InputEvent& ev);
     void settle_wheels();
-    void send_wheel(const InputEvent& ev, bool scrolled, std::shared_ptr<InputTicket> ticket);
+    void send_wheel(const InputEvent& ev, bool cancelable, std::shared_ptr<InputTicket> ticket);
     bool container_takes_wheel(const InputEvent& ev) const;
     bool container_takes(float x, float y, float dx, float dy) const;
     void send_touch(const InputEvent& ev, bool panning, std::shared_ptr<InputTicket> ticket, bool tap = false);

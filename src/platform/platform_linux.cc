@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "platform/platform.h"
+#include "platform/display_geometry.h"
 #include "core/encoding.h"
 #include "unicode/text.h"
 
@@ -21,6 +22,29 @@
 namespace brwsr {
 
 namespace {
+std::mutex g_display_mu;
+DisplayGeometry g_display;
+
+#ifdef BRWSR_HAS_SDL2
+void update_display_geometry(SDL_Window* window) {
+    if (!window) return;
+    const int display = SDL_GetWindowDisplayIndex(window);
+    SDL_Rect bounds{}, work{};
+    if (display < 0 || SDL_GetDisplayBounds(display, &bounds) != 0) return;
+    if (SDL_GetDisplayUsableBounds(display, &work) != 0 || work.w <= 0 || work.h <= 0)
+        work = bounds;
+
+    int x, y, w, h;
+    SDL_GetWindowPosition(window, &x, &y);
+    SDL_GetWindowSize(window, &w, &h);
+    int top = 0, left = 0, bottom = 0, right = 0;
+    SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right);
+    std::lock_guard lock(g_display_mu);
+    g_display = {bounds.w, bounds.h, work.w, work.h, work.x, work.y,
+                 w + left + right, h + top + bottom, x - left, y - top};
+}
+#endif
+
 std::mutex  g_clipboard_mu;
 std::string g_fallback_clipboard;
 #ifdef BRWSR_HAS_SDL2
@@ -44,6 +68,11 @@ void flush_pending_clipboard_to_sdl_on_main_thread() {
 }
 #endif
 } // namespace
+
+DisplayGeometry display_geometry() {
+    std::lock_guard lock(g_display_mu);
+    return g_display;
+}
 
 struct PlatformWindow::Impl {
     int  w = 1280, h = 800;
@@ -119,6 +148,7 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
         g_sdl_main_thread = std::this_thread::get_id();
         g_has_sdl_main_thread = true;
     }
+    update_display_geometry(_impl->win);
     SDL_StartTextInput();
     return true;
 #else
@@ -143,6 +173,8 @@ void PlatformWindow::destroy() {
     if (_impl->gl_ctx) { SDL_GL_DeleteContext(_impl->gl_ctx); _impl->gl_ctx = nullptr; }
     if (_impl->win) { SDL_DestroyWindow(_impl->win); _impl->win = nullptr; }
     SDL_Quit();
+    std::lock_guard lock(g_display_mu);
+    g_display = {};
 #endif
     _impl->gl_ok = false;
     _impl->vsync_ok = false;
@@ -184,6 +216,7 @@ void PlatformWindow::set_fullscreen(bool fullscreen) {
 #ifdef BRWSR_HAS_SDL2
     if (_impl->win) {
         SDL_SetWindowFullscreen(_impl->win, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+        update_display_geometry(_impl->win);
     }
 #endif
 }
@@ -197,7 +230,7 @@ int  PlatformWindow::height() const { return _impl->h; }
 
 #ifdef BRWSR_HAS_SDL2
 namespace {
-void translate_sdl_event(const SDL_Event& ev, int& win_w, int& win_h, std::vector<InputEvent>& out) {
+void translate_sdl_event(const SDL_Event& ev, SDL_Window* window, int& win_w, int& win_h, std::vector<InputEvent>& out) {
     const uint32_t wake_type = g_wake_event_type.load(std::memory_order_acquire);
     if (wake_type != 0 && ev.type == wake_type) {
         g_wake_pending.store(false, std::memory_order_release);
@@ -209,7 +242,14 @@ void translate_sdl_event(const SDL_Event& ev, int& win_w, int& win_h, std::vecto
         ie.type = EventType::Quit;
         out.push_back(ie);
         break;
+#if SDL_VERSION_ATLEAST(2, 0, 9)
+    case SDL_DISPLAYEVENT:
+        update_display_geometry(window);
+        break;
+#endif
     case SDL_WINDOWEVENT:
+        if (ev.window.event != SDL_WINDOWEVENT_EXPOSED)
+            update_display_geometry(window);
         if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
             win_w = ev.window.data1;
             win_h = ev.window.data2;
@@ -400,7 +440,7 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
     flush_pending_clipboard_to_sdl_on_main_thread();
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
-        translate_sdl_event(ev, _impl->w, _impl->h, out);
+        translate_sdl_event(ev, _impl->win, _impl->w, _impl->h, out);
     }
 #else
     (void)out;
@@ -412,16 +452,16 @@ void PlatformWindow::wait_events(std::vector<InputEvent>& out, int timeout_ms) {
     flush_pending_clipboard_to_sdl_on_main_thread();
     SDL_Event ev;
     if (SDL_PollEvent(&ev)) {
-        translate_sdl_event(ev, _impl->w, _impl->h, out);
+        translate_sdl_event(ev, _impl->win, _impl->w, _impl->h, out);
         while (SDL_PollEvent(&ev)) {
-            translate_sdl_event(ev, _impl->w, _impl->h, out);
+            translate_sdl_event(ev, _impl->win, _impl->w, _impl->h, out);
         }
         return;
     }
     if (SDL_WaitEventTimeout(&ev, std::max(0, timeout_ms))) {
-        translate_sdl_event(ev, _impl->w, _impl->h, out);
+        translate_sdl_event(ev, _impl->win, _impl->w, _impl->h, out);
         while (SDL_PollEvent(&ev)) {
-            translate_sdl_event(ev, _impl->w, _impl->h, out);
+            translate_sdl_event(ev, _impl->win, _impl->w, _impl->h, out);
         }
     }
     flush_pending_clipboard_to_sdl_on_main_thread();
