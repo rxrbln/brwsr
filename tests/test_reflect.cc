@@ -76,7 +76,7 @@ constexpr const char* kAttributes =
 
 // Their function is missing, so they are missing as well and pages keep their own replacement
 constexpr const char* kLeftOut =
-    ".inert .headingOffset .headingReset .writingSuggestions .autocapitalize .autocorrect Link.blocking Style.blocking Script.blocking "
+    ".headingOffset .headingReset .writingSuggestions .autocapitalize .autocorrect Link.blocking Style.blocking Script.blocking "
     "Image.controls Media.loading Input.alpha Input.colorSpace Button.command Button.commandForElement Template.shadowRootMode "
     "Template.shadowRootDelegatesFocus Template.shadowRootSlotAssignment Template.shadowRootClonable Template.shadowRootSerializable "
     "Template.shadowRootCustomElementRegistry .accessKeyLabel Object.contentDocument Object.contentWindow "
