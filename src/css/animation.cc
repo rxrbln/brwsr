@@ -609,6 +609,18 @@ TransformOp matrix3d_op(const Mat4& m) {
     return op;
 }
 
+// A turn in the plane with another angle, around the axis that both were written with
+TransformOp turned(TransformOp op, const TransformOp& other, float angle) {
+    const bool same = op.form == other.form && op.v[1] == other.v[1];
+    if (!same) {
+        op.form = TransformOp::Form::Plain;
+        op.v[1] = 1.0f;
+    }
+    op.v[0] = angle;
+    if (op.v[1] != 0.0f) op.v[2] = op.v[1] < 0.0f ? -angle : angle;
+    return op;
+}
+
 // Turns around one axis are mixed by their angle, others through their matrices
 TransformOp mix_turns(const TransformOp& a, const TransformOp& b, float t, const MixContext& c) {
     auto unit = [](const TransformOp& op) {
@@ -658,6 +670,10 @@ std::vector<TransformOp> mix(const std::vector<TransformOp>& a, const std::vecto
         }
         if (from.kind == TransformOp::Kind::Matrix) {
             out.push_back(mix_matrix(from.v, to.v, t, c));
+            continue;
+        }
+        if (from.kind == K::Rotate) {
+            out.push_back(turned(from, to, mix(from.v[0], to.v[0], t, c)));
             continue;
         }
         TransformOp op = from;
@@ -1002,7 +1018,7 @@ std::string transform_list_text(const std::vector<TransformOp>& ops, float font)
         switch (op.kind) {
         case K::Translate: out += axes_text("translate", op.form, {length_text(op.tx, font), length_text(op.ty, font), number_text(v[2]) + "px"}, "0px"); break;
         case K::Scale: out += axes_text("scale", op.form, {number_text(v[0]), number_text(v[1]), number_text(v[2])}, "1"); break;
-        case K::Rotate: out += op.form == F::Solid ? "rotate3d(0, 0, 1, " + angle_text(v[0]) + ")" : (op.form == F::Z ? "rotateZ(" : "rotate(") + angle_text(v[0]) + ")"; break;
+        case K::Rotate: out += op.form == F::Solid ? "rotate3d(0, 0, " + number_text(v[1]) + ", " + angle_text(v[2]) + ")" : (op.form == F::Z ? "rotateZ(" : "rotate(") + angle_text(v[0]) + ")"; break;
         case K::Skew:
             if (op.form == F::X && v[1] == 0.0f) out += "skewX(" + angle_text(v[0]) + ")";
             else if (op.form == F::Y && v[0] == 0.0f) out += "skewY(" + angle_text(v[1]) + ")";
@@ -1099,6 +1115,10 @@ std::shared_ptr<const FilterList> add(const std::shared_ptr<const FilterList>& a
 bool add_op(TransformOp& to, const TransformOp& b, const MixContext& c) {
     using K = TransformOp::Kind;
     if (to.kind != b.kind || to.kind == K::Matrix || to.kind == K::Matrix3d || to.kind == K::Perspective) return false;
+    if (to.kind == K::Rotate) {
+        to = turned(to, b, to.v[0] + b.v[0]);
+        return true;
+    }
     if (to.kind == K::Rotate3d) {
         if (!std::equal(to.v, to.v + 3, b.v)) return false;
         to.v[3] += b.v[3];

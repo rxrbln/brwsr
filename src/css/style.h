@@ -644,7 +644,7 @@ struct TransformOp {
     enum class Kind : uint8_t {
         Translate,   // tx, ty and v[2] in px
         Scale,       // v[0..2]
-        Rotate,      // v[0] = radians
+        Rotate,      // v[0] = radians; as it was written: v[1] = the length of the axis along z, v[2] = radians
         Skew,        // v[0] = ax radians, v[1] = ay radians
         Matrix,      // v[0..5] = [a, b, c, d, tx, ty]
         Rotate3d,    // v[0..2] = axis, v[3] = radians

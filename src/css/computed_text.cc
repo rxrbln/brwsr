@@ -368,7 +368,10 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
         if (st.own_rotate.empty()) return "none";
         const TransformOp& op = st.own_rotate[0];
         const float* v = op.v;
-        if (op.kind == TransformOp::Kind::Rotate) return number(v[0] * 57.29577951308232f) + "deg";
+        if (op.kind == TransformOp::Kind::Rotate) {
+            const bool turned = op.form == TransformOp::Form::Solid; // an axis that is not the usual one
+            return (turned ? "0 0 " + number(v[1]) + " " : "") + number(v[turned ? 2 : 0] * 57.29577951308232f) + "deg";
+        }
         const std::string angle = number(v[3] * 57.29577951308232f) + "deg";
         if (v[2] == 0.0f && (v[0] == 0.0f || v[1] == 0.0f) && v[0] + v[1] > 0.0f) return (v[0] > 0.0f ? "x " : "y ") + angle;
         return number(v[0]) + " " + number(v[1]) + " " + number(v[2]) + " " + angle;

@@ -2480,6 +2480,9 @@ TransformOp rotation_about(float x, float y, float z, float angle) {
     op.kind = flat ? TransformOp::Kind::Rotate : TransformOp::Kind::Rotate3d;
     if (flat) {
         op.v[0] = z > 0.0f ? angle : z < 0.0f ? -angle : 0.0f;
+        op.v[1] = z;
+        op.v[2] = angle;
+        op.form = z > 0.0f ? TransformOp::Form::Plain : TransformOp::Form::Solid;
         return op;
     }
     const float v[4] = {x, y, z, angle};
