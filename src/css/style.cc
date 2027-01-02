@@ -2590,6 +2590,8 @@ bool parse_transform_list(std::string_view val, const ValueContext& cx, std::vec
         } else {
             return false;
         }
+        using F = TransformOp::Form;
+        op.form = last == 'x' && op.kind != K::Matrix ? F::X : last == 'y' ? F::Y : last == 'z' ? F::Z : last == 'd' ? F::Solid : F::Plain;
         out.push_back(std::move(op));
     }
 }

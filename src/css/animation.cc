@@ -981,19 +981,43 @@ std::string numbers_text(const T* v, size_t n, const char* sep) {
     return out;
 }
 
+// One argument for X, Y and Z where the others are `rest`; two at most if the third is
+std::string axes_text(const char* name, TransformOp::Form form, const std::string (&v)[3], const char* rest) {
+    using F = TransformOp::Form;
+    const bool x = v[0] != rest, y = v[1] != rest, z = v[2] != rest;
+    if (form == F::X && !y && !z) return std::string(name) + "X(" + v[0] + ")";
+    if (form == F::Y && !x && !z) return std::string(name) + "Y(" + v[1] + ")";
+    if (form == F::Z && !x && !y) return std::string(name) + "Z(" + v[2] + ")";
+    if (form != F::Solid && !z) return std::string(name) + "(" + v[0] + (v[1] == (*rest == '1' ? v[0] : rest) ? "" : ", " + v[1]) + ")";
+    return std::string(name) + "3d(" + v[0] + ", " + v[1] + ", " + v[2] + ")";
+}
+
 std::string transform_list_text(const std::vector<TransformOp>& ops, float font) {
     using K = TransformOp::Kind;
+    using F = TransformOp::Form;
     std::string out;
     for (const TransformOp& op : ops) {
         out += out.empty() ? "" : " ";
+        const float* const v = op.v;
         switch (op.kind) {
-        case K::Translate: out += "translate3d(" + length_text(op.tx, font) + ", " + length_text(op.ty, font) + ", " + number_text(op.v[2]) + "px)"; break;
-        case K::Scale: out += "scale3d(" + numbers_text(op.v, 3, ", ") + ")"; break;
-        case K::Rotate: out += "rotate(" + angle_text(op.v[0]) + ")"; break;
-        case K::Skew: out += "skew(" + angle_text(op.v[0]) + ", " + angle_text(op.v[1]) + ")"; break;
-        case K::Matrix: out += "matrix(" + numbers_text(op.v, 6, ", ") + ")"; break;
-        case K::Rotate3d: out += "rotate3d(" + numbers_text(op.v, 3, ", ") + ", " + angle_text(op.v[3]) + ")"; break;
-        case K::Perspective: out += std::isfinite(op.v[0]) ? "perspective(" + number_text(op.v[0]) + "px)" : std::string("perspective(none)"); break;
+        case K::Translate: out += axes_text("translate", op.form, {length_text(op.tx, font), length_text(op.ty, font), number_text(v[2]) + "px"}, "0px"); break;
+        case K::Scale: out += axes_text("scale", op.form, {number_text(v[0]), number_text(v[1]), number_text(v[2])}, "1"); break;
+        case K::Rotate: out += op.form == F::Solid ? "rotate3d(0, 0, 1, " + angle_text(v[0]) + ")" : (op.form == F::Z ? "rotateZ(" : "rotate(") + angle_text(v[0]) + ")"; break;
+        case K::Skew:
+            if (op.form == F::X && v[1] == 0.0f) out += "skewX(" + angle_text(v[0]) + ")";
+            else if (op.form == F::Y && v[0] == 0.0f) out += "skewY(" + angle_text(v[1]) + ")";
+            else out += "skew(" + angle_text(v[0]) + ", " + angle_text(v[1]) + ")";
+            break;
+        case K::Matrix:
+            if (op.form == F::Solid) out += "matrix3d(" + numbers_text(v, 2, ", ") + ", 0, 0, " + numbers_text(v + 2, 2, ", ") + ", 0, 0, 0, 0, 1, 0, " + numbers_text(v + 4, 2, ", ") + ", 0, 1)";
+            else out += "matrix(" + numbers_text(v, 6, ", ") + ")";
+            break;
+        case K::Rotate3d:
+            if (op.form == F::X && v[0] == 1.0f && v[1] == 0.0f && v[2] == 0.0f) out += "rotateX(" + angle_text(v[3]) + ")";
+            else if (op.form == F::Y && v[0] == 0.0f && v[1] == 1.0f && v[2] == 0.0f) out += "rotateY(" + angle_text(v[3]) + ")";
+            else out += "rotate3d(" + numbers_text(v, 3, ", ") + ", " + angle_text(v[3]) + ")";
+            break;
+        case K::Perspective: out += std::isfinite(v[0]) ? "perspective(" + number_text(v[0]) + "px)" : std::string("perspective(none)"); break;
         case K::Matrix3d: {
             double m[16] = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0};
             if (op.m4) for (size_t i = 0; i < 16; ++i) m[i] = op.m4->m[i % 4][i / 4]; // by columns
@@ -1004,18 +1028,6 @@ std::string transform_list_text(const std::vector<TransformOp>& ops, float font)
     }
     return out.empty() ? "none" : out;
 }
-
-std::string translate_text(const std::vector<TransformOp>& ops, float font) {
-    return ops.empty() ? "none" : length_text(ops[0].tx, font) + " " + length_text(ops[0].ty, font) + " " + number_text(ops[0].v[2]) + "px";
-}
-
-std::string rotate_text(const std::vector<TransformOp>& ops) {
-    if (ops.empty()) return "none";
-    const TransformOp& op = ops[0];
-    return op.kind == TransformOp::Kind::Rotate3d ? numbers_text(op.v, 3, " ") + " " + angle_text(op.v[3]) : angle_text(op.v[0]);
-}
-
-std::string scale_text(const std::vector<TransformOp>& ops) { return ops.empty() ? "none" : numbers_text(ops[0].v, 3, " "); }
 
 // The sum of two values, where there is one; otherwise the new value (CSS Values 4, 3)
 template <typename T>
@@ -1538,9 +1550,7 @@ void svg_field_values(const ComputedStyle& st, const FieldSet& fields, std::vect
         case kOpacity: value = number_text(st.opacity); break;
         case kColor: value = css_color_text(st.color); break;
         case kTransform: value = transform_list_text(st.transforms, st.font_size); break;
-        case kTranslate: value = translate_text(st.own_translate, st.font_size); break;
-        case kRotate: value = rotate_text(st.own_rotate); break;
-        case kScale: value = scale_text(st.own_scale); break;
+        case kTranslate: case kRotate: case kScale: painted_property_text(st, field_name(f), nullptr, [](std::string_view url) { return std::string(url); }, value); break;
         case kTransformOrigin: value = length(st.transform_origin_x) + " " + length(st.transform_origin_y); break;
         case kVisibility: value = st.visible ? "visible" : "hidden"; break;
         case kFill:

@@ -651,7 +651,9 @@ struct TransformOp {
         Matrix3d,    // m4
         Perspective, // v[0] = distance in px, infinite for none
     };
+    enum class Form : uint8_t { Plain, X, Y, Z, Solid }; // the name it was written with: translate(), translateX() or translate3d()
     Kind   kind = Kind::Translate;
+    Form   form = Form::Plain; // for its text only
     Length tx = Length::px(0);
     Length ty = Length::px(0);
     float  v[6] = {};
