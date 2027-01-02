@@ -416,6 +416,7 @@ public:
     Node* frame_element(const Document& doc) const;
     // The browser has put a document into the frame. Its first script comes after this.
     void frame_loaded(Node* iframe, std::string_view url, int viewport_w, int viewport_h);
+    void frame_address_changed(const Node& iframe, std::string_view url);
     void start_frame(Node* iframe); // its runtime, if what is parsed so far has scripts
     void frame_resized(const Node& iframe, int viewport_w, int viewport_h); // its scripts hear of it with the next tick
     void page_resized(int viewport_w, int viewport_h); // before the resize event

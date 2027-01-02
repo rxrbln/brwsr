@@ -529,6 +529,9 @@ private:
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only = false);
     void flush_iframe_layout_if_dirty(Node* target_node, bool styles_only = false);
+    void keep_frame_bases(const Document& doc);
+    void frame_url_changed(Node& frame, const Url& url);
+    void run_frame_scripts(int64_t deadline_ms);
     bool adopt_blank_frame(Node* frame);
     void show_blank_frame(Node& frame);
     struct PendingFrame;
@@ -1121,6 +1124,12 @@ private:
         std::shared_ptr<const BlobFile> file; // of a blob: address
     };
     std::unordered_map<uint32_t, FrameNavigation> _frame_navs; // by iframe id
+    struct FrameBase {
+        uint32_t nav_gen = 0;
+        Url url;
+    };
+    std::unordered_map<uint32_t, FrameBase> _frame_bases; // by iframe id: of frames that were to load when the address around them changed
+    Url base_around(const Node& frame) const;
     struct PendingNavigation;
     enum class Navigable { Page, Frame, NewTab, Blocked };
     Node* containing_frame(const Document* doc) const;

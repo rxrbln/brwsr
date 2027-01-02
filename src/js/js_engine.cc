@@ -9671,13 +9671,23 @@ R"JS(
 
   // window.postMessage() of the document that runs. receiver() returns [window, its origin] for the document that is shown now, or null: a message never reaches the next document of a frame
   const _runningWindow = _H.__brwsr_running_window, _originKey = _H.__brwsr_origin_key, _urlOrigin = _H.__brwsr_url_origin;
-  function _postWindowMessage(data, target, transfer, receiver) {
-    if (target === undefined || target === null || typeof target === 'object') {
-      transfer = target ? target.transfer : null;
-      target = target && target.targetOrigin !== undefined ? target.targetOrigin : '/';
+  // Web IDL: a second argument that is no text holds the options, with three it is always the origin. [message, origin, transfer]
+  function _messageArguments(given) {
+    if (!given.length) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.");
+    let [message, origin, transfer] = given;
+    if (given.length < 3 && (origin === undefined || origin === null || typeof origin === 'object' || typeof origin === 'function')) {
+      transfer = origin ? origin.transfer : undefined;
+      origin = origin ? origin.targetOrigin : undefined;
+      if (origin === undefined) origin = '/';
     }
-    const sender = _originKey();
-    let wanted = String(target);
+    if (typeof origin === 'symbol') throw new TypeError("Failed to execute 'postMessage' on 'Window': Cannot convert a Symbol value to a string");
+    if (transfer !== undefined && (transfer === null || (typeof transfer !== 'object' && typeof transfer !== 'function')))
+      throw new TypeError("Failed to execute 'postMessage' on 'Window': The provided value cannot be converted to a sequence.");
+    return [message, `${origin}`, transfer];
+  }
+  function _postWindowMessage(given, receiver) {
+    const [data, target, transfer] = _messageArguments(given), sender = _originKey();
+    let wanted = target;
     if (wanted === '/') wanted = sender;
     else if (wanted !== '*') {
       wanted = _urlOrigin(wanted);
@@ -9694,9 +9704,9 @@ R"JS(
     }, 0);
   }
   const _pageOrigin = _originKey();
-  G.postMessage = function(message, targetOrigin, transfer) {
+  G.postMessage = function postMessage(message) {
     const targetWin = (this && typeof this.dispatchEvent === 'function') ? this : G;
-    _postWindowMessage(message, targetOrigin, transfer, () => [targetWin, _pageOrigin]);
+    _postWindowMessage(arguments, () => [targetWin, _pageOrigin]);
   };
   if (G.Window && G.Window.prototype) {
     G.Window.prototype.postMessage = G.postMessage;
@@ -9737,16 +9747,17 @@ R"JS(
     _histState = undefined;
     _atPlace(_fireWindow, _shownState(), prev.hash === _loc.hash ? href : prev.href, href);
   };
+  // HTML "can have its URL rewritten": the address that a history entry gives to a document at `now`
+  function _rewritten(url, base, now) {
+    if (url === undefined || url === null || (url = String(url)) === '') return now;
+    const next = parseUrlParts(url, base), http = /^https?:$/.test(now.protocol);
+    if (next.protocol !== now.protocol || next.host !== now.host || (!http && (next.pathname !== now.pathname || next.search !== now.search)))
+      throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
+    return next;
+  }
   function _setState(state, url, replace) {
     state = state === undefined ? null : G.structuredClone(state);
-    let next = _loc;
-    if (url !== undefined && url !== null && url !== '') {
-      next = parseUrlParts(String(url), (G.document && G.document.baseURI) || _loc.href);
-      const http = /^https?:$/.test(_loc.protocol);
-      if (next.protocol !== _loc.protocol || next.host !== _loc.host ||
-          (!http && (next.pathname !== _loc.pathname || next.search !== _loc.search)))
-        throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
-    }
+    const next = _rewritten(url, (G.document && G.document.baseURI) || _loc.href, _loc);
     if (!_changeUrl(next, state, replace, false))
       throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
   }
@@ -10100,6 +10111,7 @@ R"JS(
   };
   _H.__brwsr_open_frame = (iframe) => { if (_getOrCreateIframeWin(iframe)) _enterRealm(_iframeState.get(iframe).own); };
   // Handlers on <body> that belong to the window
+  const _framePlaces = new WeakMap(); // document -> what reads the address of its window again
   const _frameListeners = new WeakMap(); // document -> what removes the listeners of its window
   const _bodyWindowEvents = new Set(['blur','error','focus','load','resize','scroll','afterprint','beforeprint',
     'beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow',
@@ -10199,13 +10211,15 @@ R"JS(
       if (urlOverride) existing.place(String(urlOverride));
       return existing.win;
     }
-    const locUrl = String(urlOverride || _H.__brwsr_frame_address(iframe) || (iframe.hasAttribute('srcdoc') ? 'about:srcdoc' : iframe.src || 'about:blank'));
+    const locUrl = String(urlOverride || _H.__brwsr_frame_address(iframe) || 'about:blank');
     let iloc = parseUrlParts(locUrl);
+    _framePlaces.set(d, () => { iloc = parseUrlParts(_H.__brwsr_frame_address(iframe) || iloc.href); });
     // The browser scrolls to a place in the document, for everything else it loads a new one
     const iGo = _forAny((url, replace) => {
       const prev = iloc, next = parseUrlParts(_navigationUrl(url));
       if (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0]) return _navigateWindow(_windowNumber(iframe), next.href, replace);
       iloc = next;
+      iHistState = null;
       if (_H.__brwsr_frame_fragment(iframe, next.hash)) _atPlace((e) => _H.__brwsr_window_send.call(iwinProxy, e), null, prev.href, next.href);
     });
     const makeLocation = _forAny(() => Object.create(Location.prototype, Object.getOwnPropertyDescriptors({
@@ -10233,12 +10247,20 @@ R"JS(
     })));
     let iHistLen = 1, iHistState = null, iManual = false;
     const makeHistory = _forAny(() => _makeHistory(
-      () => iHistLen,
+      () => _H.__brwsr_history_length() + iHistLen - 1, // the entries of the page count, too
       () => iHistState,
-      function pushState(st, _u, url) { iHistState = st === undefined ? null : G.structuredClone(st); iHistLen++; if (url) iloc = parseUrlParts(String(url), iloc.href); },
-      function replaceState(st, _u, url) { iHistState = st === undefined ? null : G.structuredClone(st); if (url) iloc = parseUrlParts(String(url), iloc.href); },
+      function pushState(st, _u, url) { iSetState(st, url); iHistLen++; },
+      function replaceState(st, _u, url) { iSetState(st, url); },
       (manual) => manual === undefined ? iManual : (iManual = manual)
     ));
+    const iSetState = (st, url) => {
+      st = st === undefined ? null : G.structuredClone(st);
+      const next = _rewritten(url, d.baseURI, iloc);
+      iHistState = st;
+      if (next === iloc) return;
+      iloc = next;
+      _H.__brwsr_frame_url(iframe, next.href);
+    };
     const iListeners = new Map();
     _frameListeners.set(d, () => { for (const [type, list] of iListeners) for (const entry of list.slice()) own.removeEventListener(type, entry.fn, entry.capture); });
     const _capture = (opts) => !!(opts && typeof opts === "object" ? opts.capture : opts);
@@ -10381,8 +10403,8 @@ R"JS(
           if (!entry.passive && _iPassive(k)) _H.__brwsr_scroll_listener(docId, k, false);
         },
         dispatchEvent(ev) { return send(ev); },
-        postMessage(data, targetOrigin, transfer) {
-          _postWindowMessage(data, targetOrigin, transfer, () => {
+        postMessage(message) {
+          _postWindowMessage(arguments, () => {
             const cur = _iframeState.get(iframe);
             const origin = cur ? _originKey(iframe, cur.doc) : '';
             return origin ? [cur.win, origin] : null;
@@ -13524,7 +13546,7 @@ R"JS(
       if (_H.__brwsr_write_markup(this, html)) return;
       const cur = _H.__brwsr_current_script(this, true);
       if (cur === false) return;
-      if (_H.__brwsr_open_markup(this)) { _H.__brwsr_write_markup(this, html); return; }
+      if (_openDocument(this)) { _H.__brwsr_write_markup(this, html); return; }
       const frag = _H.__brwsr_parse_fragment(cur && cur.parentNode, html), lastNode = frag.lastChild;
       if (!lastNode) return;
       _H.__brwsr_scripts_run(frag, true);
@@ -13546,10 +13568,18 @@ R"JS(
       args.push('\n');
       return Document.prototype.write.apply(this, args);
     };
+    // HTML "document open steps", with the address of the document that runs
+    const _openDocument = (d) => {
+      if (!_H.__brwsr_open_markup(d)) return false;
+      const moved = _framePlaces.get(d), by = d === doc && _scriptDocument();
+      if (moved) moved();
+      else if (by && by !== doc && /^http/.test(by.URL)) _changeUrl(parseUrlParts(by.URL.split('#')[0]), _histState, true, false);
+      return true;
+    };
     Document.prototype.open = function(url, name, features) {
       if (arguments.length > 2) return (this.defaultView || G).open(url, name, features);
       _takesMarkup(this);
-      _H.__brwsr_open_markup(this);
+      _openDocument(this);
       return this;
     };
     Document.prototype.close = function() { _takesMarkup(this); _H.__brwsr_close_markup(this); };
@@ -21864,6 +21894,13 @@ void init_dom_bindings(DomBridge* b) {
         }
         return JS_TRUE;
     }, "__brwsr_url_changed"));
+    // (iframe, address): the document in it has another one from now on
+    set_hook(b, rt, "__brwsr_frame_url", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* frame = br && argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (frame && br->frame_url_handler && *br->frame_url_handler) (*br->frame_url_handler)(*frame, r->toString(a[1]));
+        return JS_UNDEF;
+    }, "__brwsr_frame_url"));
     set_hook(b, rt, "__brwsr_history_go", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (br && argc > 0 && br->history && br->history->go) br->history->go(static_cast<int>(std::clamp(toNumber(a[0]), -1e9, 1e9)));
@@ -26741,6 +26778,11 @@ void JsEngine::frame_loaded(Node* iframe, std::string_view url, int vw, int vh) 
     w.vh = vh;
 }
 
+void JsEngine::frame_address_changed(const Node& iframe, std::string_view url) {
+    const auto window = _impl->state.window_of.find(static_cast<uint32_t>(iframe.iframe_doc->root->id));
+    if (window != _impl->state.window_of.end()) _impl->state.windows[window->second].url = std::string(url);
+}
+
 void JsEngine::start_frame(Node* iframe) {
     if (!iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return;
     const Document& doc = *iframe->iframe_doc;
@@ -29296,6 +29338,7 @@ uint32_t JsEngine::active_document_id() const { return 0; }
 uint32_t JsEngine::running_document_id() const { return 0; }
 uint32_t JsEngine::blank_frame_owner(const Node&) const { return 0; }
 Node* JsEngine::frame_element(const Document&) const { return nullptr; }
+void JsEngine::frame_address_changed(const Node&, std::string_view) {}
 void JsEngine::note_user_activation(const Document&) {}
 bool JsEngine::was_activated(const Document&) const { return false; }
 bool JsEngine::is_user_active(const Document&) const { return false; }

@@ -82,7 +82,7 @@ R"JS(
       top: { get() { return _windowParent(w) === undefined ? null : _windowOf(0); }, set: undefined },
       opener: { get() { return null; }, set: undefined },
       parent: { get() { return _windowOf(_windowParent(w)); }, set: undefined },
-      postMessage: method(function postMessage(message, targetOrigin, transfer) { _postFar(w, message, targetOrigin, transfer); })
+      postMessage: method(function postMessage(message) { _postFar(w, arguments); })
     }, (prop) => {
       if (typeof prop !== 'string') return null;
       const index = /^(0|[1-9]\d*)$/.test(prop);
@@ -169,12 +169,8 @@ R"JS(
     try { return _H.__brwsr_message_read(); }
     finally { _transferring = prev; }
   }
-  function _postFar(w, message, target, transfer) {
-    if (target === undefined || target === null || typeof target === 'object') {
-      transfer = target ? target.transfer : null;
-      target = target && target.targetOrigin !== undefined ? target.targetOrigin : '/';
-    }
-    const wanted = _wantedOrigin(String(target));
+  function _postFar(w, given) {
+    const [message, target, transfer] = _messageArguments(given), wanted = _wantedOrigin(target);
     _H.__brwsr_message_to_window(w, wanted, _writeMessage(message, transfer));
   }
   // A message whose value cannot be rebuilt here arrives as messageerror

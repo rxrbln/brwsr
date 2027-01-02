@@ -665,6 +665,7 @@ void Page::close_document() {
     _frame_referrer_policies.clear();
     _frame_csps.clear();
     _frame_navs.clear();
+    _frame_bases.clear();
     _doc.reset();
 }
 
@@ -1065,7 +1066,7 @@ Url Page::document_base(const Node& n, bool own) const {
         const Node* frame = containing_frame(doc);
         if (!frame) frame = _js.frame_element(*doc); // a blank document that is not shown yet
         const auto it = frame ? _iframes.find(frame->id) : _iframes.end();
-        around = it != _iframes.end() && it->second.doc_keepalive.get() == doc ? it->second.around_base : frame ? document_base(*frame) : client_url(node_document_id(n));
+        around = it != _iframes.end() && it->second.doc_keepalive.get() == doc ? it->second.around_base : frame ? base_around(*frame) : client_url(node_document_id(n));
     }
     const Node* base = own && doc ? doc->base_element() : nullptr;
     Url u = base ? Url::resolve(around, base->attr("href")) : Url{};
@@ -1819,7 +1820,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         nav.fragment = !reload && nav.url.has_fragment;
         if (nav.url.valid && !is_javascript_url(url)) navigate_frame(frame, nav, client);
     }, [this](Node& frame, std::string_view url) {
-        if (auto it = _iframes.find(frame.id); it != _iframes.end()) it->second.url = Url::parse(url);
+        frame_url_changed(frame, Url::parse(url));
     }, [this](const Node& document, std::string_view target, Node*& frame) {
         const Navigable to = choose_navigable(document, target, frame);
         // A link opens what is new in the page itself; for a script that is no window
@@ -2943,6 +2944,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     for (const int64_t end = mono_ms() + kLoadEventWaitMs;;) {
         drain_async_fetches();
         run_page_scripts(end - mono_ms());
+        run_frame_scripts(end);
         if (try_flush_initial_nav()) return true;
         if (std::exchange(_pending_interactive_iframes, false)) load_iframes(true); // a script has sent a frame elsewhere
         if (try_flush_initial_nav()) return true;
@@ -2974,6 +2976,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         drain_async_fetches();
         if (mono_ms() < settle_deadline && !(_is_cancelled && _is_cancelled())) {
             run_scripts(_doc->root.get());
+            run_frame_scripts(settle_deadline);
             await_fetches(settle_deadline - mono_ms());
         }
         if (try_flush_initial_nav()) return true;
@@ -2997,6 +3000,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             drain_async_fetches();
             if (initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs + 4000) {
                 run_scripts(_doc->root.get());
+                run_frame_scripts(mono_ms() + 1000);
                 await_fetches(1000);
             }
             if (try_flush_initial_nav()) return true;
@@ -6030,6 +6034,15 @@ bool Page::open_markup(Document& doc) {
         state->parser = std::move(parser);
         state->base_url = state->around_base;
         state->load_event = false;
+        // It takes the address of the document whose script opens it
+        if (const uint32_t opener = _js.running_document_id(); opener != static_cast<uint32_t>(doc.root->id)) {
+            const Node* root = opener && opener != _doc->root->id ? _doc->find_by_node_id(opener) : nullptr;
+            const Node* from = root && root->owner_doc ? _js.frame_element(*root->owner_doc) : nullptr;
+            const auto shown = from ? _iframes.find(from->id) : _iframes.end();
+            Url url = shown != _iframes.end() ? shown->second.url : from ? client_url(opener) : _current_url;
+            url.set_fragment({});
+            frame_url_changed(*frame, url);
+        }
     } else {
         _parser = std::move(parser);
         _base_url = _current_url;
@@ -6369,6 +6382,7 @@ void Page::go_to_fragment(const Url& u, bool replace) {
 void Page::document_url_changed(std::string_view url, bool replace, bool fragment, std::string state) {
     Url u = Url::parse(url);
     if (!u.valid || u.origin() != _current_url.origin()) return;
+    if (_doc) keep_frame_bases(*_doc);
     if (_history_idx < 0) {
         _history.assign(1, _current_url);
         _history_idx = 0;
@@ -6830,16 +6844,7 @@ bool Page::tick_frame(bool allow_idle_prerender, float dt_sec) {
             run_page_scripts(_headless ? 4000 : 1500);
         }
         load_inserted_media();
-        if (!_iframes.empty()) {
-            std::vector<uint32_t> active_iframe_ids;
-            active_iframe_ids.reserve(_iframes.size());
-            for (const auto& kv : _iframes) active_iframe_ids.push_back(kv.first);
-            const int64_t ifr_script_dl = mono_ms() + (_headless ? 4000 : 1500);
-            for (uint32_t iid : active_iframe_ids) {
-                if (mono_ms() >= ifr_script_dl || has_pending_navigation()) break;
-                run_iframe_scripts(iid, ifr_script_dl, true);
-            }
-        }
+        run_frame_scripts(mono_ms() + (_headless ? 4000 : 1500));
         await_fetches(4000);
         if (has_any_pending_navigation()) {
             flush_pending_navigation();
@@ -8052,11 +8057,22 @@ size_t Page::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool a
     return total_ran;
 }
 
+// What scripts have put into the frames since these were loaded
+void Page::run_frame_scripts(int64_t deadline_ms) {
+    std::vector<uint32_t> shown;
+    shown.reserve(_iframes.size());
+    for (const auto& [id, _] : _iframes) shown.push_back(id);
+    for (const uint32_t id : shown) {
+        if (mono_ms() >= deadline_ms || has_pending_navigation()) break;
+        run_iframe_scripts(id, deadline_ms, true);
+    }
+}
+
 // HTML 4.8.5: a frame without an address keeps the blank document that it starts with; scripts may fill it
 bool Page::adopt_blank_frame(Node* frame) {
     if (!frame->iframe_doc || !frame->iframe_doc->root || _iframes.count(frame->id) || _frame_navs.count(frame->id) || frame->has_attr("srcdoc")) return false;
     const std::string_view src = trim_view(frame->attr("src"));
-    const Url base = document_base(*frame), address = Url::resolve(base, src);
+    const Url address = Url::resolve(base_around(*frame), src);
     if (!src.empty() && address.scheme != "about") return false;
     show_blank_frame(*frame);
     _iframes[frame->id].load_event = !src.empty();
@@ -8065,7 +8081,7 @@ bool Page::adopt_blank_frame(Node* frame) {
 
 // As if what the element asks for had loaded already
 void Page::show_blank_frame(Node& frame) {
-    const Url base = document_base(frame);
+    const Url base = base_around(frame);
     IframeState st;
     if (frame.has_attr("srcdoc")) st.loaded_key = "srcdoc:" + std::string(frame.attr("srcdoc"));
     else if (const std::string_view src = trim_view(frame.attr("src")); !src.empty()) st.loaded_key = "src:" + Url::resolve(base, src).str();
@@ -8077,6 +8093,42 @@ void Page::show_blank_frame(Node& frame) {
     frame.iframe_doc->mark_dirty();
     _iframes[frame.id] = std::move(st);
     _frame_navs.erase(frame.id);
+    _frame_bases.erase(frame.id);
+}
+
+// HTML "about base URL": what a frame loads next, or its blank document, has the base from when that began
+Url Page::base_around(const Node& frame) const {
+    const auto it = _frame_bases.find(frame.id);
+    return it != _frame_bases.end() && it->second.nav_gen == frame.iframe_nav_gen ? it->second.url : document_base(frame);
+}
+
+// The address of the document is about to change, which is none for the frames that are to load
+void Page::keep_frame_bases(const Document& doc) {
+    if (!doc._has_iframes || !doc.root) return;
+    walk_nodes(doc.root.get(), true, [&](Node* n) {
+        if (!n->is_element() || n->tag != "iframe") return true;
+        const auto shown = _iframes.find(n->id);
+        if (shown == _iframes.end() || shown->second.loaded_nav_gen != n->iframe_nav_gen) _frame_bases[n->id] = {n->iframe_nav_gen, base_around(*n)};
+        return true;
+    });
+}
+
+// HTML "URL and history update steps" in a frame
+void Page::frame_url_changed(Node& frame, const Url& url) {
+    const auto it = _iframes.find(frame.id);
+    if (!url.valid || it == _iframes.end() || !frame.iframe_doc || it->second.doc_keepalive != frame.iframe_doc) return;
+    const Document& doc = *frame.iframe_doc;
+    keep_frame_bases(doc);
+    IframeState& st = it->second;
+    st.url = url;
+    if (url.scheme != "about") {
+        st.around_base = url;
+        st.around_base.query_encoding = doc.encoding;
+        st.base_url = st.around_base;
+        take_base(doc, st.around_base, st.base_url);
+        if (const auto own = _frame_urls.find(doc.root->id); own != _frame_urls.end() && own->second.valid) own->second = url;
+    }
+    _js.frame_address_changed(frame, url.str());
 }
 
 // styles_only: a layout waits for who needs it, unless the styles depend on the sizes of containers
@@ -8236,7 +8288,7 @@ void Page::collect_frames(FrameHost& host, int64_t deadline, bool allow_remote) 
         } else {
             const std::string raw(n->attr("src"));
             if (raw.empty()) return true;
-            item.url = Url::resolve(scope.base, raw);
+            item.url = Url::resolve(_frame_bases.count(n->id) ? base_around(*n) : scope.base, raw);
             item.key = "src:" + item.url.str();
             if (there && loaded->second.loaded_key == item.key && loaded->second.loaded_nav_gen == n->iframe_nav_gen) return true;
             if (item.url.scheme == "about") item.html = kBlank;
@@ -8435,7 +8487,8 @@ bool Page::start_frame(PendingFrame& item, int64_t deadline, bool allow_remote) 
     st.scroll_to_fragment = !sdoc->url_hash.empty();
     st.loaded_nav_gen = item.nav_gen;
     st.url = item.url;
-    st.base_url = srcdoc || item.url.scheme == "about" ? document_base(*n) : item.url;
+    st.base_url = srcdoc || item.url.scheme == "about" ? base_around(*n) : item.url;
+    _frame_bases.erase(n->id);
     st.base_url.query_encoding = item.encoding;
     st.around_base = st.base_url;
     st.parser = std::make_shared<DocumentParser>(*sdoc, item.html, item.sandbox.allows("allow-scripts"));

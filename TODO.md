@@ -71,7 +71,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `cookieStore`: partitioned cookies are kept as ordinary ones and say `partitioned: false`.
 - [ ] [checked] `Intl` lacks the calendars `chinese`, `dangi`, `islamic` and `islamic-rgsa`.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lacks the classes that are made with their first use (`ReadableStream`, `SVGLength` and others).
-- [ ] `document.open()` does not take the address of its caller; a frame that changes its own `window.name` is still found by the `name` of its element.
+- [ ] A frame that changes its own `window.name` is still found by the `name` of its element.
 - [ ] miro.com: React error 421, an update reaches a part of the page before it is hydrated; Chromium has none. Cause not known, perhaps timing.
 - [ ] gsmarena.com: wrap.js of confiant ends with "Cannot read properties of undefined (reading 'bind')" at a method of `navigator`; which one is not known.
 - [ ] [checked] `PerformanceResourceTiming` has no `renderBlockingStatus`, `firstInterimResponseStart` and `finalResponseHeadersStart` (linkedin.com asks for the first two).

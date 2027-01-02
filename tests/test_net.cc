@@ -5111,6 +5111,110 @@ void test_csp_of_srcdoc() {
     CHECK(line_in(got, "ran /bad/own.js") && line_in(got, "inline own") && !srv.last("GET /bad/own.css ").empty());
 }
 
+// HTML "document open steps", "about base URL" and "can have its URL rewritten", Web IDL of postMessage(); O is the origin. All lines are Chromium's
+void test_addresses_of_frames() {
+    TestServer srv([](const std::string& req) {
+        if (req.starts_with("GET /m.mjs ")) return http_ok(R"JS(import {w} from "./m2.mjs"; export const v=3; top.modv=w+" "+(typeof document)+" "+(document===top.document)+" "+import.meta.url;)JS", "Content-Type: text/javascript\r\n");
+        if (req.starts_with("GET /m2.mjs ")) return http_ok("export const w=7;", "Content-Type: text/javascript\r\n");
+        if (req.starts_with("GET /fopen.html ")) return html(R"HTML(<!doctype html><script>const out=[];const mk=()=>{const f=document.createElement("iframe");document.documentElement.append(f);return f};
+const show=(n,w)=>out.push(n+": "+[w.location.href,w.location.origin,w.origin,w.document.URL,w.document.documentURI,w.document.baseURI,w.document.referrer,w.location.ancestorOrigins&&w.location.ancestorOrigins[0],w.document.domain,w.location.protocol].join(" | ").replaceAll(location.origin,"O"));
+let f=mk();show("blank",f.contentWindow);
+f.contentDocument.open();show("open",f.contentWindow);f.contentDocument.write("<p>x<script>top.inframe=location.href<\/script>");f.contentDocument.close();show("closed",f.contentWindow);out.push("inframe "+String(window.inframe).replace(location.origin,"O"));
+f=mk();f.contentDocument.write("<p>y");show("write",f.contentWindow);f.contentDocument.close();
+f=mk();f.src="javascript:'<p>js'";show("javascript:",f.contentWindow);
+f=mk();f.src="about:blank?q#h";show("about:blank?q",f.contentWindow);
+const g=mk();g.srcdoc="<p>s";
+history.replaceState(null,"","/fopen.html?a=1#frag");f=mk();f.contentDocument.open();show("with fragment",f.contentWindow);const hl=f.contentWindow.history.length;out.push("history "+(hl===history.length));
+const h=mk();const d=h.contentDocument;let s=d.createElement("script");s.type="module";s.src="m.mjs";d.body.append(s);s=d.createElement("script");s.type="module";s.textContent="import {v} from '/m.mjs';top.inl=v";d.body.append(s);
+setTimeout(()=>{show("srcdoc",g.contentWindow);g.contentDocument.open();show("srcdoc opened",g.contentWindow);out.push("modules "+String(window.modv).replaceAll(location.origin,"O")+" "+window.inl);document.open();out.push("self "+document.URL.replaceAll(location.origin,"O"));console.log(out.join("\n")+"\nfinished")},700)</script>)HTML");
+        if (req.starts_with("GET /hist.html ")) return html(R"HTML(<!doctype html><base href="/dir/"><body><script>var out=[];
+const mk=(a={})=>{const f=document.createElement("iframe");Object.assign(f,a);document.body.append(f);return f};
+const t=(n,g)=>{try{out.push(n+": "+g())}catch(e){out.push(n+": "+e.name)}}, O=(s)=>String(s).replaceAll(location.origin,"O");
+const f=mk({src:"/hist_in.html"}), b=mk(), late=mk({srcdoc:"<p>l"}), rel=mk({src:"hist_rel.html"});
+history.replaceState(null,"","/other/page.html?q=1"); document.querySelector("base").href="/second/";
+onload=()=>{ const w=f.contentWindow, d=w.document;
+t("frame push",()=>{w.history.pushState({a:1},"","sub/x.html?y#z");return [O(w.location.href),O(d.URL),O(d.baseURI),JSON.stringify(w.history.state)]});
+t("link",()=>{const a=d.createElement("a");a.href="k.html";return O(a.href)});
+t("cross",()=>w.history.replaceState(null,"","http://other.test/"));
+t("blank push",()=>b.contentWindow.history.pushState(null,"","/x"));
+t("blank hash",()=>{b.contentWindow.history.pushState(null,"","#h");return b.contentWindow.location.href});
+t("blank base",()=>O(b.contentDocument.baseURI)); t("late base",()=>O(late.contentDocument.baseURI)); t("rel",()=>O(rel.contentWindow.location.href));
+t("transfer null",()=>postMessage(1,"*",null)); t("transfer 5",()=>postMessage(1,"*",5)); t("length",()=>[postMessage.length,w.postMessage.length,postMessage.name]);
+t("same error",()=>w.postMessage()); t("frame sym",()=>w.postMessage(1,Symbol()));
+console.log(out.join("\n")+"\nfinished"); }
+</script>)HTML");
+        if (req.starts_with("GET /pm.html ")) return html(R"HTML(<!doctype html><pre id=o></pre><script>
+const out=[];const t=(n,f)=>{try{f();out.push(n+": ok")}catch(e){out.push(n+": "+e.name+" "+e.message)}};
+t("null",()=>postMessage(1,null));t("undefined",()=>postMessage(1,undefined));t("'null'",()=>postMessage(1,"null"));t("{}",()=>postMessage(1,{}));t("null,[]",()=>postMessage(1,null,[]));t("undef,[]",()=>postMessage(1,undefined,[]));
+t("{targetOrigin:null}",()=>postMessage(1,{targetOrigin:null}));t("5",()=>postMessage(1,5));t("fn",()=>postMessage(1,()=>1));t("none",()=>postMessage());t("new String",()=>postMessage(1,new String("*")));t("[]",()=>postMessage(1,[]));t("{} ,[]",()=>postMessage(1,{},[]));t("sym",()=>postMessage(1,Symbol()));t("relative",()=>postMessage(1,"/x"));t("/",()=>postMessage(1,"/"));
+let n=0;addEventListener("message",e=>n++);
+const f=document.createElement("iframe");document.body.append(f);const d=f.contentDocument;
+t("frame null",()=>f.contentWindow.postMessage(1,null));
+const s=d.createElement("script");s.type="module";s.src="m.mjs";d.body.append(s);
+const s2=d.createElement("script");s2.type="module";s2.textContent="import {v} from '/m.mjs';top.inl=v";d.body.append(s2);
+setTimeout(()=>{out.push("messages "+n,"module in frame "+window.modv+" inline "+window.inl);console.log(out.join("\n").replaceAll(location.origin,"O")+"\nfinished")},700)
+</script>)HTML");
+        return html("<p>in");
+    });
+    const std::vector<std::pair<const char*, std::vector<const char*>>> pages = {{"/fopen.html", {
+        "blank: about:blank | null | O | about:blank | about:blank | O/fopen.html | O/fopen.html | O | 127.0.0.1 | about:",
+        "open: O/fopen.html | O | O | O/fopen.html | O/fopen.html | O/fopen.html | O/fopen.html | O | 127.0.0.1 | http:",
+        "closed: O/fopen.html | O | O | O/fopen.html | O/fopen.html | O/fopen.html | O/fopen.html | O | 127.0.0.1 | http:",
+        "inframe O/fopen.html",
+        "write: O/fopen.html | O | O | O/fopen.html | O/fopen.html | O/fopen.html | O/fopen.html | O | 127.0.0.1 | http:",
+        "javascript:: about:blank | null | O | about:blank | about:blank | O/fopen.html | O/fopen.html | O | 127.0.0.1 | about:",
+        "about:blank?q: about:blank | null | O | about:blank | about:blank | O/fopen.html | O/fopen.html | O | 127.0.0.1 | about:",
+        "with fragment: O/fopen.html?a=1 | O | O | O/fopen.html?a=1 | O/fopen.html?a=1 | O/fopen.html?a=1 | O/fopen.html?a=1#frag | O | 127.0.0.1 | http:",
+        "history true",
+        "srcdoc: about:srcdoc | null | O | about:srcdoc | about:srcdoc | O/fopen.html | O/ | O | 127.0.0.1 | about:",
+        "srcdoc opened: O/fopen.html?a=1 | O | O | O/fopen.html?a=1 | O/fopen.html?a=1 | O/fopen.html?a=1 | O/ | O | 127.0.0.1 | http:",
+        "modules 7 object false O/m.mjs 3",
+        "self O/fopen.html?a=1#frag",
+    }}, {"/hist.html", {
+        "frame push: O/sub/x.html?y#z,O/sub/x.html?y#z,O/sub/x.html?y#z,{\"a\":1}",
+        "link: O/sub/k.html",
+        "cross: SecurityError",
+        "blank push: SecurityError",
+        "blank hash: SecurityError",
+        "blank base: O/dir/",
+        "late base: O/dir/",
+        "rel: O/dir/hist_rel.html",
+        "transfer null: TypeError",
+        "transfer 5: TypeError",
+        "length: 1,1,postMessage",
+        "same error: TypeError",
+        "frame sym: TypeError",
+    }}, {"/pm.html", {
+        "null: ok",
+        "undefined: ok",
+        "'null': SyntaxError Failed to execute 'postMessage' on 'Window': Invalid target origin 'null' in a call to 'postMessage'.",
+        "{}: ok",
+        "null,[]: SyntaxError Failed to execute 'postMessage' on 'Window': Invalid target origin 'null' in a call to 'postMessage'.",
+        "undef,[]: SyntaxError Failed to execute 'postMessage' on 'Window': Invalid target origin 'undefined' in a call to 'postMessage'.",
+        "{targetOrigin:null}: SyntaxError Failed to execute 'postMessage' on 'Window': Invalid target origin 'null' in a call to 'postMessage'.",
+        "5: SyntaxError Failed to execute 'postMessage' on 'Window': Invalid target origin '5' in a call to 'postMessage'.",
+        "fn: ok",
+        "none: TypeError Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present.",
+        "new String: ok",
+        "[]: ok",
+        "{} ,[]: SyntaxError Failed to execute 'postMessage' on 'Window': Invalid target origin '[object Object]' in a call to 'postMessage'.",
+        "sym: TypeError Failed to execute 'postMessage' on 'Window': Cannot convert a Symbol value to a string",
+        "relative: SyntaxError Failed to execute 'postMessage' on 'Window': Invalid target origin '/x' in a call to 'postMessage'.",
+        "/: ok",
+        "frame null: ok",
+        "messages 7",
+        "module in frame 7 object false O/m.mjs inline 3",
+    }}};
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/")));
+    for (const auto& [page, lines] : pages) {
+        CHECK(b.navigate(srv.url(page)));
+        const std::string got = console_until(b, "\nfinished\n");
+        for (const char* line : lines) CHECK(line_in(got, line));
+    }
+}
+
 void test_mixed_content_and_bad_ports() {
     // WHATWG Fetch bad-port list
     for (uint16_t p : {uint16_t(1), uint16_t(21), uint16_t(22), uint16_t(23), uint16_t(25),
@@ -5615,6 +5719,7 @@ void run_net_tests() {
     test_referrer_policy_of_documents();
     test_csp_of_srcdoc();
     test_mixed_content_and_bad_ports();
+    test_addresses_of_frames();
     test_private_network_from_sandbox();
     test_corp_coop_coep();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
