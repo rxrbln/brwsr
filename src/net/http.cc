@@ -5169,7 +5169,7 @@ HttpHeaderList HttpClient::build_request_headers(const Hop& hop) {
         if (!cookies.empty()) add("Cookie", std::move(cookies));
     }
     out.insert(out.end(), std::make_move_iterator(custom.begin()), std::make_move_iterator(custom.end()));
-    if (!hop.body.empty() || hop.method == "POST" || hop.method == "PUT" || hop.method == "PATCH")
+    if (!hop.body.empty() || hop.method == "POST" || hop.method == "PUT") // Fetch 4.6
         out.emplace_back("Content-Length", std::to_string(hop.body.size()));
     return out;
 }
@@ -5192,8 +5192,8 @@ HttpHeaderList HttpClient::to_h2_headers(HttpHeaderList headers, const Hop& hop)
         if (kv.first.empty() || kv.first[0] == ':') continue; // reject pseudo-header injection
         if (!is_valid_http_token(kv.first) || has_ctl_chars(kv.second)) continue;
         std::string name = ascii_lower(kv.first);
-        // RFC 9113 §8.2.2: strip connection-specific headers, host, and content-length
-        if (name == "content-length" || name == "host" || name == "connection" ||
+        // RFC 9113 §8.2.2: no connection-specific headers; :authority takes the place of host
+        if (name == "host" || name == "connection" ||
             name == "keep-alive" || name == "proxy-connection" ||
             name == "transfer-encoding" || name == "upgrade") {
             continue;

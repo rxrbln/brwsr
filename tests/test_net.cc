@@ -32,6 +32,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -1172,10 +1173,20 @@ void test_request_headers() {
     for (const auto& kv : h2) {
         CHECK(kv.first == "x-good" || (kv.first != "injected" && kv.first != "x-bad" && kv.first != "bad name" &&
                                        kv.first != "host" && kv.first != "transfer-encoding" &&
-                                       kv.first != "content-length" && kv.first != "x-requested-with"));
+                                       kv.first != "x-requested-with"));
         if (kv.first == "x-good" || (kv.first == "accept" && kv.second == "x/y") || kv.first == ":authority") ++good;
     }
     CHECK(good == 3 && h2[0].first == ":method" && h2[0].second == "POST");
+
+    // Fetch 4.6: the length goes with every body, and with a POST or PUT that has none; servers answer 411 without it
+    hop.headers = {{"Content-Length", "99"}};
+    for (const auto& [method, body, length] : {std::tuple{"POST", "abc", "3"}, {"POST", "", "0"}, {"PUT", "", "0"}, {"DELETE", "abcd", "4"}, {"PATCH", "", ""}, {"GET", "", ""}}) {
+        hop.method = method;
+        hop.body = body;
+        std::string lengths;
+        for (const auto& kv : HttpClient::to_h2_headers(c.build_request_headers(hop), hop)) if (kv.first == "content-length") lengths += kv.second;
+        CHECK(lengths == length);
+    }
 }
 
 std::string header_of(const std::string& raw, const std::string& name) {
