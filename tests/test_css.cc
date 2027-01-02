@@ -7709,6 +7709,32 @@ void test_rows_over_max_height() {
 10: 0,0,200.0,10 0,0,200.0,12 0,12,200.0,12)_");
 }
 
+// CSS Grid 6.2: the height of a stretched item is definite, also where max-height ends it: what Chromium 140 makes of these
+void test_grid_items_at_their_limit() {
+    check_lines(R"_(<!DOCTYPE html><style>body{margin:0}section{font:10px/12px monospace;width:200px;height:120px;position:relative}</style>
+<section><div style="display:grid;max-height:10px;grid-template-rows:minmax(20px,auto)"><div style="align-self:end">dd dd<br>d<br>d</div><div style="height:50px">a</div></div></section>
+<section><div style="display:grid;max-height:10px;grid-template-rows:minmax(20px,auto);overflow:hidden"><div style="align-self:end">dd dd<br>d<br>d</div><div style="height:50px">a</div></div></section>
+<section style="display:grid"><div style="display:grid;max-height:10px;grid-template-rows:minmax(20px,auto);overflow:hidden"><div style="align-self:end">dd dd<br>d<br>d</div><div style="height:50px">a</div></div></section>
+<section style="display:grid"><div style="display:grid;width:min-content"><div style="display:grid;max-height:10px;grid-template-rows:minmax(20px,auto);overflow:hidden;grid-row:span 2"><div style="align-self:end">dd dd<br>d<br>d</div><div style="height:50px">a</div></div></div></section>
+<section style="display:grid"><div style="display:grid;grid-template-rows:minmax(20px,auto)"><div style="align-self:end">dd dd<br>d<br>d</div><div style="height:50px">a</div></div></section>
+<section><div style="display:grid;height:10px;grid-template-rows:minmax(20px,auto)"><div style="align-self:end">dd dd<br>d<br>d</div><div style="height:50px">a</div></div></section>
+<section><div style="display:grid;height:60px;grid-template-rows:minmax(20px,auto) minmax(0,auto)"><div>dd dd<br>d<br>d</div><div style="height:50px">a</div></div></section>
+<section><div style="display:grid;max-height:60px;grid-template-rows:minmax(20px,auto) minmax(0,auto)"><div>dd dd<br>d<br>d</div><div style="height:50px">a</div></div></section>
+<section style="display:grid;height:40px"><div style="display:grid;grid-template-rows:minmax(20px,auto) auto"><div>dd dd<br>d<br>d</div><div style="height:50px">a</div></div></section>
+<section style="display:flex"><div style="display:grid;max-height:10px;grid-template-rows:minmax(20px,auto)"><div style="align-self:end">dd dd<br>d<br>d</div></div></section>
+<section style="display:flex;height:40px"><div style="display:grid;grid-template-rows:minmax(20px,auto)"><div style="align-self:end">dd dd<br>d<br>d<br>e</div></div></section>)_", R"_((()=>[...document.querySelectorAll('section')].map((s,i)=>i+': '+[...s.querySelectorAll('div,img,table')].map(e=>{const r=e.getBoundingClientRect();return [r.x,Math.round((r.y-s.offsetTop)*10)/10,r.width.toFixed(1),r.height]}).join(' ')).join('\n'))())_", R"_(0: 0,0,200.0,10 0,0,200.0,36 0,36,200.0,50
+1: 0,0,200.0,10 0,0,200.0,36 0,36,200.0,50
+2: 0,0,200.0,10 0,-16,200.0,36 0,20,200.0,50
+3: 0,0,0.0,120 0,0,0.0,10 0,-28,12.0,48 0,20,12.0,50
+4: 0,0,200.0,120 0,17,200.0,36 0,53,200.0,50
+5: 0,0,200.0,10 0,-16,200.0,36 0,20,200.0,50
+6: 0,0,200.0,60 0,0,200.0,36 0,36,200.0,50
+7: 0,0,200.0,60 0,0,200.0,36 0,36,200.0,50
+8: 0,0,200.0,86 0,0,200.0,36 0,36,200.0,50
+9: 0,0,30.1,10 0,-16,30.1,36
+10: 0,0,30.1,40 0,-8,30.1,48)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13944,6 +13970,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_grid_items_at_their_limit();
     test_rows_over_max_height();
     test_flex_without_height();
     test_place_between_directions();

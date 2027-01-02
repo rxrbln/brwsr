@@ -859,6 +859,12 @@ struct LayoutCtx {
         return false;
     }
 
+    // A grid lower than its rows, which share another space if the height is a definite one
+    static bool rows_overflow(const LayoutBox& b) {
+        if (!b.grid_tracks || b.style->max_height.is_auto() || b.grid_tracks->rows.empty()) return false;
+        return b.grid_tracks->row_at.back() + b.grid_tracks->rows.back() > b.content_box.h + 0.5f;
+    }
+
     // The item that gets a second layout if it awaits its height; its own items need none in the first one
     const Node* stretched_later = nullptr;
     const Node* high_by_content = nullptr; // LayoutBox::Item::Made::by_content
@@ -6323,7 +6329,7 @@ struct LayoutCtx {
                         mh += ch.pad_t + ch.pad_b + ch.style->border_top + ch.style->border_bottom;
                     dh = std::min(0.0f, std::max(dh, mh - ch.border_box.h));
                 }
-                const bool awaits = dh <= 0.5f && !later && !pl.needs_sg_row_pass2 && awaits_height(ch);
+                const bool awaits = dh <= 0.5f && !later && !pl.needs_sg_row_pass2 && (awaits_height(ch) || rows_overflow(ch));
                 if (awaits || dh < -0.5f || (dh > 0.0f && !grow_item(pl.box, dh, pl.pending_abs, pl.pending_fixed))) {
                     if (pl.needs_sg_row_pass2 || (!awaits && dh > 0.0f && dh <= 0.5f)) {
                         pl.box->border_box.h += dh;
