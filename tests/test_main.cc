@@ -4699,7 +4699,8 @@ void test_agent3_web_platform_apis() {
                 dlg.showModal();
                 const modalStyleOk = dlg.open && !dlg.hasAttribute('style');
                 let dupModalThrew = false;
-                try { dlg.showModal(); } catch (e) { dupModalThrew = (e.name === 'InvalidStateError'); }
+                dlg.showModal(); // HTML 4.11.4: already what it asks for
+                try { dlg.show(); } catch (e) { dupModalThrew = (e.name === 'InvalidStateError'); }
 
                 // Blocked cancel keeps dialog open
                 globalThis.__blockCancel = true;
@@ -4766,7 +4767,7 @@ void test_agent3_web_platform_apis() {
             "true|true|true|true|true|true|true|"
             "cancel:true,cancel:true|"
             "auto|manual|true|true|true|true|true|true|true|"
-            "bt:true:closed->open,bt:true:closed->open,tg:closed->open");
+            "bt:true:closed->open,bt:true:closed->open,bt:true:open->closed"); // the toggle comes later
         for (int i = 0; i < 5; ++i) js.tick_timers(4.0);
         CHECK(js.eval("__dlgEvents.join()", &res) && res == "cancel:true,cancel:true,close:esc,close:esc");
 
