@@ -23,6 +23,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #endif
 
 namespace brwsr {
@@ -853,6 +854,7 @@ struct H2Session::Impl {
         int status = 0;
         H2HeaderList headers;
         bool headers_updated = false;
+        bool shown = false; // all of one read is here, see tell()
         int64_t last_activity_ms = 0;
         std::vector<uint8_t> body;
         std::deque<RxChunk> rx_chunks;
@@ -1081,7 +1083,13 @@ struct H2Session::Impl {
 
     // Wakes the requests once all that arrived is there, a small answer then comes at once
     void tell() {
-        for (const auto& st : told) st->cv.notify_all();
+        for (const auto& st : told) {
+            {
+                std::lock_guard<std::mutex> slk(st->mu);
+                st->shown = true;
+            }
+            st->cv.notify_all();
+        }
         told.clear();
     }
 
@@ -1839,9 +1847,10 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
         {
             std::unique_lock<std::mutex> slk(st->mu);
             st->cv.wait_for(slk, std::chrono::milliseconds(50), [&]() {
-                return st->ended || st->headers_updated || !st->rx_chunks.empty();
+                return st->ended || st->shown;
             });
-            if (st->headers_updated) {
+            const bool shown = st->ended || std::exchange(st->shown, false);
+            if (shown && st->headers_updated) {
                 st->headers_updated = false;
                 last_activity = h2_monotonic_ms();
                 if (streaming && on_headers && !headers_delivered && st->status >= 200) {
@@ -1851,7 +1860,7 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
                     headers_delivered = true;
                 }
             }
-            if (!st->rx_chunks.empty()) {
+            if (shown && !st->rx_chunks.empty()) {
                 chunks.swap(st->rx_chunks);
                 last_activity = h2_monotonic_ms();
             }
