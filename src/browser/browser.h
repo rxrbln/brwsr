@@ -181,6 +181,7 @@ struct BrowserShared {
     DeviceProfile _profile = DeviceProfile::Desktop;
     float _dpr = 1.0f;
     HttpClient _http;
+    FetchQueue _documents{[this](const HttpRequest& req, CancelToken cancel, const HttpBodySink*) { return _http.send(req, 8, cancel); }};
     std::shared_ptr<FontEngine> _fonts_holder;
     FontEngine& _fonts;
     std::shared_ptr<AudioOutput> _audio; // opened by the first sound
@@ -283,7 +284,7 @@ public:
     void go_back();
     void go_forward();
     void reload(bool from_page = false);
-    RequestPolicy history_policy() const;
+    RequestPolicy history_policy(int entry) const;
 
     void resize(int width, int height);
     bool handle_event(const InputEvent& ev);
@@ -1054,7 +1055,7 @@ private:
         if (req.policy.destination == RequestDestination::Script) return HttpResponse(*_http.fetch_shared(req, 20, cancel)); // it may be on its way already
         return _http.fetch_for_page(req, 20, cancel, sink);
     }, 256, 6, [this](const Url& url) { return _http.has_h2_session(url); }};
-    const uint32_t _font_page = _fonts.new_page(); // other pages use the engine, too
+    const uint32_t _id = _fonts.new_page(); // of this page, in what it shares with the others
     mutable PageGlyphs _glyphs{_fonts};
     JsEngine   _js;
     std::unordered_map<uint32_t, std::unique_ptr<MediaElementPlayer>> _media_players;
@@ -1459,6 +1460,23 @@ private:
     bool agreed(const PendingNavigation& nav); // by the page's Navigation API
     int _pending_nav_depth = 0;
     const char* _nav_kind = "navigate"; // of the load that begins, as performance names it
+    // A new document that was asked for
+    struct Navigation {
+        HttpRequest request;
+        bool push = true;              // as a new entry of the history
+        std::string entry;             // or to the one with this id
+        std::string search;            // if there is no such server
+        Url typed;                     // what the search is for, and why it did not load
+        std::string error;
+        const char* kind = "navigate";
+        uint64_t id = 0;
+    };
+    std::unique_ptr<Navigation> _document_request; // that runs
+    bool request_document(Navigation nav);
+    void stop_document_request();
+    bool take_document();
+    bool search_instead(Navigation& nav, const HttpResponse& res) const;
+    bool show_response(const Navigation& nav, HttpResponse res);
 };
 
 // The tabs of a window and what they share. What is not about tabs goes to the page in front

@@ -564,13 +564,13 @@ Browser::~Browser() {
 }
 
 Page::Page(Browser& browser, BrowserShared& shared) : _browser(browser), _shared(shared) {
-    _js.set_font_page(_font_page);
+    _js.set_font_page(_id);
     _js.set_headless(_headless);
 }
 
 Page::~Page() {
     close_document();
-    _fonts.forget_page(_font_page);
+    _fonts.forget_page(_id);
 }
 
 // HTML "navigate": a document that is being unloaded goes nowhere else
@@ -813,7 +813,7 @@ MediaEnv Page::media_env() const {
     MediaEnv env{_layout_w, _layout_h, _dpr, is_touch_device()};
     env.virtual_screen = _headless || is_touch_device();
     env.glyphs = &_glyphs;
-    env.page = _font_page;
+    env.page = _id;
     return env;
 }
 
@@ -821,7 +821,7 @@ MediaEnv Page::frame_env(const IframeState& st, uint32_t frame) const {
     MediaEnv env{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), frame};
     env.virtual_screen = _headless || is_touch_device();
     env.glyphs = &_glyphs;
-    env.page = _font_page;
+    env.page = _id;
     return env;
 }
 
@@ -1390,66 +1390,102 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
 
     // HTML 7.4.2.2: to the address that is shown already, without another entry
     if (push_history && _doc && in_history(_history_idx) && u.str() == _current_url.str() && !_push_same) push_history = false;
+    Navigation nav;
+    nav.request.url = std::move(u);
+    nav.request.policy = policy;
+    nav.push = push_history;
+    nav.search = search;
+    return request_document(std::move(nav));
+}
+
+// The document that is there stays until the answer has come. Nobody waits for that of a page behind
+bool Page::request_document(Navigation nav) {
+    stop_document_request();
+    if (_hidden) {
+        HttpRequest request = nav.request;
+        _document_request = std::make_unique<Navigation>(std::move(nav));
+        _document_request->id = _shared._documents.start(std::move(request), _id);
+        return true;
+    }
     if (_on_progress) _on_progress(0.08f, false);
     if (_is_cancelled && _is_cancelled()) return false;
-
-    HttpRequest req;
-    req.url = u;
-    req.policy = policy;
-    HttpResponse res = _http.send(req, 8);
+    HttpResponse res = _http.send(nav.request, 8);
     if (_is_cancelled && _is_cancelled()) return false;
-    if (!search.empty() && !res.error.empty() && res.body.empty() && !res.tls_failed) {
-        req.url = Url::parse(search);
-        HttpResponse found = _http.send(req, 8);
+    if (search_instead(nav, res)) {
+        res = _http.send(nav.request, 8);
         if (_is_cancelled && _is_cancelled()) return false;
-        if (found.error.empty()) res = std::move(found), u = req.url;
     }
     if (_on_progress) _on_progress(0.24f, false);
-    if (!res.error.empty() && res.body.empty()) {
-        std::string err_html =
-            "<!doctype html><html><head><title>Load Error</title><style>"
-            "body{font-family:sans-serif;padding:40px;background:#0f172a;color:#f8fafc;}"
-            ".err{max-width:600px;margin:0 auto;padding:24px;background:#1e293b;border:1px solid #ef4444;border-radius:10px;}"
-            "h1{color:#f87171;margin-top:0;}"
-            "</style></head><body><div class=\"err\"><h1>Unable to load page</h1><p>" +
-            html_escape(res.error) + "</p><p>URL: " + html_escape(u.str()) + "</p></div></body></html>";
-        load_html(err_html, Url::parse("about:error"));
-        return false;
+    return show_response(nav, std::move(res));
+}
+
+void Page::stop_document_request() {
+    if (_document_request) _shared._documents.cancel(_document_request->id);
+    _document_request = nullptr;
+}
+
+// The answer to request_document() of a page behind; true if it has come
+bool Page::take_document() {
+    if (!_document_request) return false;
+    std::vector<FetchCompletion> done;
+    _shared._documents.poll(done, 0, _id);
+    for (FetchCompletion& c : done) {
+        if (c.id != _document_request->id) continue;
+        Navigation nav = std::move(*_document_request);
+        _document_request = nullptr;
+        if (search_instead(nav, c.response)) request_document(std::move(nav));
+        else show_response(nav, std::move(c.response));
+        return true;
     }
+    return false;
+}
 
-    Url final_u = res.final_url.valid ? res.final_url : u;
+// What was typed and is no server goes to the search engine
+bool Page::search_instead(Navigation& nav, const HttpResponse& res) const {
+    if (nav.search.empty() || res.error.empty() || !res.body.empty() || res.tls_failed) return false;
+    nav.typed = std::exchange(nav.request.url, Url::parse(nav.search));
+    nav.error = res.error;
+    nav.search.clear();
+    return true;
+}
 
-    // Download Manager: handle Content-Disposition: attachment without replacing current page
-    for (const auto& h : res.headers) {
-        if (ascii_ieq(h.first, "content-disposition") &&
-            ascii_lower(h.second).find("attachment") != std::string::npos) {
-            if (!res.error.empty()) {
-                _status_text = "Download failed: " + res.error;
-                return false;
-            }
-            std::string fname = disposition_file_name(h.second);
-            if (fname.empty()) fname = path_file_name(final_u.path);
-            return save_downloaded_bytes(final_u.str(), fname, res.body);
+// HTML "populating a session history entry": a new document, a download or nothing
+bool Page::show_response(const Navigation& nav, HttpResponse res) {
+    if (res.status == 204 || res.status == 205) return false;
+    const bool failed = !res.error.empty() && res.body.empty();
+    const Url url = failed ? nav.typed.valid ? nav.typed : nav.request.url : res.final_url.valid ? res.final_url : nav.request.url;
+    const auto header = [&](const char* name) { const auto it = res.headers.find(name); return it != res.headers.end() ? std::string(it->second) : std::string(); };
+    if (const std::string disposition = header("content-disposition"); !failed && ascii_lower(disposition).find("attachment") != std::string::npos) {
+        if (!res.error.empty()) {
+            _status_text = "Download failed: " + res.error;
+            return false;
         }
+        std::string name = disposition_file_name(disposition);
+        if (name.empty()) name = path_file_name(url.path);
+        return save_downloaded_bytes(url.str(), name, res.body);
     }
 
-    const bool hides = policy.referrer_policy == ReferrerPolicy::NoReferrer || policy.referrer_policy == ReferrerPolicy::Origin;
-    if (_nav_kind == std::string_view("navigate")) leave_entry(push_history ? "push" : "replace");
-    if (push_history) {
-        if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
-        if (_history_idx + 1 < static_cast<int>(_history.size()))
-            _history.erase(_history.begin() + _history_idx + 1, _history.end());
-        _history.push_back(final_u);
+    const bool again = nav.kind != std::string_view("navigate");
+    const bool hides = nav.request.policy.referrer_policy == ReferrerPolicy::NoReferrer || nav.request.policy.referrer_policy == ReferrerPolicy::Origin;
+    if (_doc && in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
+    if (again || !failed) leave_entry(nav.kind == std::string_view("reload") ? "reload" : again ? "traverse" : nav.push ? "push" : "replace");
+    if (!nav.entry.empty()) {
+        const auto to = std::find_if(_history.begin(), _history.end(), [&](const SessionEntry& e) { return e.id == nav.entry; });
+        if (to == _history.end()) return false;
+        _history_idx = static_cast<int>(to - _history.begin());
+    }
+    if (!failed && nav.push) {
+        if (_history_idx + 1 < static_cast<int>(_history.size())) _history.erase(_history.begin() + _history_idx + 1, _history.end());
+        _history.push_back(url);
         _history.back().hide_url = hides;
         _history_idx = static_cast<int>(_history.size()) - 1;
-    } else if (_history_idx >= 0 && static_cast<size_t>(_history_idx) < _history.size()) {
+    } else if (!failed && in_history(_history_idx)) {
         SessionEntry& entry = _history[static_cast<size_t>(_history_idx)];
-        // HTML 7.4.6: an entry that is loaded again keeps what the page stored in it, but for another site
-        const bool again = _nav_kind != std::string_view("navigate") && entry.url.origin() == final_u.origin();
-        SessionEntry fresh = final_u;
-        fresh.hide_url = again ? entry.hide_url : hides;
-        if (entry.url.origin() == final_u.origin()) fresh.key = entry.key;
-        if (again) {
+        const bool same_origin = entry.url.origin() == url.origin();
+        SessionEntry fresh = url;
+        fresh.hide_url = again && same_origin ? entry.hide_url : hides;
+        if (same_origin) fresh.key = entry.key;
+        if (again && same_origin) { // HTML 7.4.6: an entry that is loaded again keeps what the page stored in it, but for another site
             fresh.id = entry.id;
             fresh.navigation_state = std::move(entry.navigation_state);
             fresh.state = std::move(entry.state);
@@ -1459,20 +1495,26 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
         }
         entry = std::move(fresh);
     }
-    const std::string referrer = final_u.scheme == "data" ? local_document_referrer(policy.referrer, policy.referrer_policy) : res.referrer;
-
-    Encoding encoding = Encoding::None;
-    const std::string html = page_markup(res, final_u, encoding);
-
-    std::string csp_hdr;
-    if (auto cit = res.headers.find("content-security-policy"); cit != res.headers.end() && !is_bitmap_type(document_type(res))) { // the document around a picture is ours
-        csp_hdr = cit->second;
+    _nav_kind = nav.kind;
+    bool ok = false;
+    if (failed) {
+        load_html("<!doctype html><html><head><title>Load Error</title><style>"
+                  "body{font-family:sans-serif;padding:40px;background:#0f172a;color:#f8fafc;}"
+                  ".err{max-width:600px;margin:0 auto;padding:24px;background:#1e293b;border:1px solid #ef4444;border-radius:10px;}"
+                  "h1{color:#f87171;margin-top:0;}"
+                  "</style></head><body><div class=\"err\"><h1>Unable to " + std::string(nav.request.method == "POST" ? "submit form" : "load page") + "</h1><p>" +
+                  html_escape(nav.error.empty() ? res.error : nav.error) + "</p><p>URL: " + html_escape(url.str()) + "</p></div></body></html>", Url::parse("about:error"));
+    } else {
+        Encoding encoding = Encoding::None;
+        const std::string html = page_markup(res, url, encoding);
+        const std::string csp = is_bitmap_type(document_type(res)) ? std::string() : header("content-security-policy"); // the document around a picture is ours
+        const std::string policy = header("referrer-policy");
+        const RequestPolicy& from = nav.request.policy;
+        ok = load_html(html, url, csp, policy.empty() ? ReferrerPolicy::StrictOriginWhenCrossOrigin : parse_referrer_policy(policy), encoding,
+                       url.scheme == "data" ? local_document_referrer(from.referrer, from.referrer_policy) : res.referrer, last_modified_of(res));
     }
-    ReferrerPolicy ref_pol = ReferrerPolicy::StrictOriginWhenCrossOrigin;
-    if (auto rit = res.headers.find("referrer-policy"); rit != res.headers.end()) {
-        ref_pol = parse_referrer_policy(rit->second);
-    }
-    return load_html(html, final_u, csp_hdr, ref_pol, encoding, referrer, last_modified_of(res));
+    _nav_kind = "navigate";
+    return ok;
 }
 
 bool Page::load_html(std::string_view html, const Url& base_url, std::string_view csp_header,
@@ -1539,7 +1581,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _has_animated_images = false;
     _tiles.clear();
     _seen_module_urls.clear();
-    _fonts.cancel_font_loads(_font_page);
+    _fonts.cancel_font_loads(_id);
     _fired_sheets.clear();
     _sheet_events_seen = 0;
     _failed_sheet_urls.clear();
@@ -6487,25 +6529,28 @@ void Page::traverse_history(int delta, bool from_page, bool asked) {
     if (!in_history(_history_idx) || !in_history(to)) return;
     const bool leaves = leaves_document(to);
     bool taken = asked;
+    name_entry(_history[static_cast<size_t>(to)]);
     if (!asked && _doc) {
-        name_entry(_history[static_cast<size_t>(to)]);
         const SessionEntry aim = _history[static_cast<size_t>(to)];
         const JsEngine::Travel answer = _js.ask_traversal(aim.key, aim.url.str(), !leaves, !from_page);
         if (answer == JsEngine::Travel::Stop || !in_history(to) || _history[static_cast<size_t>(to)].id != aim.id) return;
         taken = answer == JsEngine::Travel::Taken;
         if (leaves && !may_leave()) return _js.traversal_failed(aim.key, "AbortError");
     }
-    if (leaves) leave_entry("traverse");
     _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
-    _history_idx = static_cast<int>(to);
     const SessionEntry entry = _history[static_cast<size_t>(to)];
     if (leaves) {
         if (from_page && _on_begin_navigation) _on_begin_navigation(entry.url.str());
-        _nav_kind = "back_forward";
-        navigate(entry.url.str(), false, history_policy(), false);
-        _nav_kind = "navigate";
+        Navigation nav;
+        nav.request.url = entry.url;
+        nav.request.policy = history_policy(static_cast<int>(to));
+        nav.push = false;
+        nav.kind = "back_forward";
+        nav.entry = entry.id;
+        request_document(std::move(nav));
         return;
     }
+    _history_idx = static_cast<int>(to);
     if (_doc->url_hash != entry.url.fragment) {
         _doc->url_hash = entry.url.fragment;
         _doc->mark_dirty();
@@ -6521,9 +6566,9 @@ void Page::traverse_history(int delta, bool from_page, bool asked) {
 }
 
 // A request of the browser itself, which repeats the referrer of the entry it goes to
-RequestPolicy Page::history_policy() const {
+RequestPolicy Page::history_policy(int entry) const {
     RequestPolicy pol;
-    if (in_history(_history_idx)) pol.referrer = _history[static_cast<size_t>(_history_idx)].referrer;
+    if (in_history(entry)) pol.referrer = _history[static_cast<size_t>(entry)].referrer;
     pol.referrer_policy = ReferrerPolicy::UnsafeUrl; // it is trimmed already
     return pol;
 }
@@ -6534,11 +6579,12 @@ void Page::reload(bool from_page) {
         _http.clear_cache();
         sheet_cache_clear();
         cross_nav_img_clear();
-        _nav_kind = "reload";
-        if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
-        leave_entry("reload");
-        navigate(_current_url.str(), false, from_page ? navigation_policy(_current_url, _referrer_policy) : history_policy(), false);
-        _nav_kind = "navigate";
+        Navigation nav;
+        nav.request.url = _current_url;
+        nav.request.policy = from_page ? navigation_policy(_current_url, _referrer_policy) : history_policy(_history_idx);
+        nav.push = false;
+        nav.kind = "reload";
+        request_document(std::move(nav));
     }
 }
 
@@ -7668,7 +7714,7 @@ void Page::paint_chrome(std::vector<DrawCmd>& dst) {
 
 std::string Page::font_document(uint32_t frame) {
     const ResourceScope scope = resource_scope(frame);
-    return scope.doc && scope.doc->root ? std::to_string(_font_page) + '.' + std::to_string(_page_number) + '.' + std::to_string(scope.doc->root->id) + ' ' : std::string();
+    return scope.doc && scope.doc->root ? std::to_string(_id) + '.' + std::to_string(_page_number) + '.' + std::to_string(scope.doc->root->id) + ' ' : std::string();
 }
 
 FontFaceDecl Page::font_decl(const FontFaceRule& rule, const Url& base, const DocumentCsp& csp, uint32_t frame) {
@@ -7684,7 +7730,7 @@ FontFaceDecl Page::font_decl(const FontFaceRule& rule, const Url& base, const Do
         _font_sources.emplace(d.urls.back(), FontSource{frame, u.str()});
     }
     d.family = rule.family;
-    d.scope = font_scope(_font_page, frame);
+    d.scope = font_scope(_id, frame);
     d.weight_min = rule.weight_min;
     d.weight_max = rule.weight_max;
     d.stretch_min = rule.stretch_min;
@@ -7721,7 +7767,7 @@ void Page::declare_web_fonts() {
     for (const auto& [id, st] : _iframes)
         if (st.doc_keepalive) declare(st.sheets, st.base_url.valid ? st.base_url : st.url, csp_of(*st.doc_keepalive), id);
     declare_script_fonts(decls);
-    if (!_fonts.declare_fonts(std::move(decls), _font_page)) return;
+    if (!_fonts.declare_fonts(std::move(decls), _id)) return;
     note_glyph_units();
     for (const ResourceScope& scope : resource_scopes()) scope.doc->dirty_layout = true;
 }
@@ -7729,8 +7775,8 @@ void Page::declare_web_fonts() {
 // Takes the fonts that text needs, with their requests
 void Page::take_wanted_fonts(std::vector<FontLoad>& loads) {
     if (!_initial_load_done && initial_load_remaining_ms() < 3000) return;
-    while (_fonts.wants_fonts(_font_page)) { // a refused one is replaced by the next of its rule
-        for (std::string& key : _fonts.take_wanted_fonts(_font_page)) {
+    while (_fonts.wants_fonts(_id)) { // a refused one is replaced by the next of its rule
+        for (std::string& key : _fonts.take_wanted_fonts(_id)) {
             const auto of = _font_sources.find(key);
             const ResourceScope scope = of == _font_sources.end() ? ResourceScope{} : resource_scope(of->second.frame);
             HttpRequest req;
@@ -12739,7 +12785,7 @@ bool Page::flush_pending_navigation() {
             int64_t to = 0;
             if (step_target(step, _history_idx, to)) traverse_history(static_cast<int>(to - _history_idx), true, step.asked);
             else if (!step.key.empty()) _js.traversal_failed(step.key, "InvalidStateError");
-            if (_last_document != shown || has_any_pending_navigation()) return _last_document != shown; // its handlers decide
+            if (_last_document != shown || _document_request || has_any_pending_navigation()) return _last_document != shown || _document_request; // its handlers decide
         }
         return false;
     }
@@ -12761,46 +12807,14 @@ bool Page::flush_pending_navigation() {
         if (!is_url_allowed_from(client, nav.url)) return true;
         if (!may_leave()) return false;
         if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
-        if (_on_progress) _on_progress(0.08f, false);
-        if (_is_cancelled && _is_cancelled()) return true;
-
-        HttpRequest req;
-        req.url = nav.url;
-        req.method = "POST";
-        req.body = nav.body;
-        req.headers.emplace_back("Content-Type", nav.content_type.empty()
-                                     ? "application/x-www-form-urlencoded" : nav.content_type);
-        req.policy = navigation_policy(client, referrer_policy);
-        HttpResponse res = _http.send(req, 8);
-        if (_is_cancelled && _is_cancelled()) return true;
-        if (_on_progress) _on_progress(0.24f, false);
-        if (!res.error.empty() && res.body.empty()) {
-            std::string err_html =
-                "<!doctype html><html><head><title>Load Error</title><style>"
-                "body{font-family:sans-serif;padding:40px;background:#0f172a;color:#f8fafc;}"
-                ".err{max-width:600px;margin:0 auto;padding:24px;background:#1e293b;border:1px solid #ef4444;border-radius:10px;}"
-                "h1{color:#f87171;margin-top:0;}"
-                "</style></head><body><div class=\"err\"><h1>Unable to submit form</h1><p>" +
-                html_escape(res.error) + "</p><p>URL: " + html_escape(nav.url.str()) + "</p></div></body></html>";
-            load_html(err_html, Url::parse("about:error"));
-            return true;
-        }
-        Url final_u = res.final_url.valid ? res.final_url : nav.url;
-        leave_entry(nav.push_history ? "push" : "replace");
-        if (nav.push_history) {
-            if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
-            if (_history_idx + 1 < static_cast<int>(_history.size()))
-                _history.erase(_history.begin() + _history_idx + 1, _history.end());
-            _history.push_back(final_u);
-            _history_idx = static_cast<int>(_history.size()) - 1;
-        }
-        std::string post_csp;
-        if (auto cit = res.headers.find("content-security-policy"); cit != res.headers.end()) {
-            post_csp = cit->second;
-        }
-        Encoding encoding = Encoding::None;
-        const std::string html = page_markup(res, final_u, encoding);
-        load_html(html, final_u, post_csp, ReferrerPolicy::StrictOriginWhenCrossOrigin, encoding, res.referrer, last_modified_of(res));
+        Navigation post;
+        post.request.url = nav.url;
+        post.request.method = "POST";
+        post.request.body = std::move(nav.body);
+        post.request.headers.emplace_back("Content-Type", nav.content_type.empty() ? "application/x-www-form-urlencoded" : nav.content_type);
+        post.request.policy = navigation_policy(client, referrer_policy);
+        post.push = nav.push_history;
+        request_document(std::move(post));
         return true;
     }
     return false;
@@ -13659,7 +13673,7 @@ void Browser::close_tab(int index) {
         _page->_history = target.history;
         _page->_history_idx = target.history_idx;
         if (!target.html_cache.empty()) {
-            _page->load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, _page->history_policy().referrer);
+            _page->load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, _page->history_policy(_page->_history_idx).referrer);
         } else {
             _page->navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
         }
@@ -13681,7 +13695,7 @@ void Browser::switch_tab(int index) {
     _page->_history = target.history;
     _page->_history_idx = target.history_idx;
     if (!target.html_cache.empty()) {
-        _page->load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, _page->history_policy().referrer);
+        _page->load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, _page->history_policy(_page->_history_idx).referrer);
     } else {
         _page->navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
     }
@@ -14356,7 +14370,7 @@ bool Page::save_downloaded_bytes(std::string_view url_str, std::string_view sugg
 bool Page::has_active_work() const {
     if (_effect_watch.waits() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& f) { return f.second.watch.waits(); }) || needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
     if (_doc && (!_doc->image_changes.empty() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& kv) { return kv.second.doc_keepalive && !kv.second.doc_keepalive->image_changes.empty(); }))) return true;
-    if ((_fonts.wants_fonts(_font_page) || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
+    if ((_fonts.wants_fonts(_id) || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;
     if (_http.has_completed()) return true; // what is on its way wakes the thread when it comes
     if (_bg_downloads && _bg_downloads->active_count.load(std::memory_order_relaxed) > 0) return true;

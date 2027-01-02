@@ -49,7 +49,7 @@ uint64_t Page::script_font(Document& doc, JsEngine::FontQuery& q) {
     auto own = _script_fonts.find(q.number);
     if (own != _script_fonts.end() && own->second.document != document) own = _script_fonts.end();
     const auto css = own != _script_fonts.end() ? _css_fonts.end()
-        : std::find_if(_css_fonts.begin(), _css_fonts.end(), [&](const CssFont& f) { return q.number && f.number == q.number && f.decl.scope == font_scope(_font_page, scope.frame); });
+        : std::find_if(_css_fonts.begin(), _css_fonts.end(), [&](const CssFont& f) { return q.number && f.number == q.number && f.decl.scope == font_scope(_id, scope.frame); });
     const auto number_of = [&](CssFont& f) {
         if (!f.number) {
             uint64_t& n = _css_font_numbers[rule_key(f.decl)];
@@ -113,7 +113,7 @@ uint64_t Page::script_font(Document& doc, JsEngine::FontQuery& q) {
     case Op::Rules:
         refresh();
         for (CssFont& f : _css_fonts)
-            if (f.decl.scope == font_scope(_font_page, scope.frame)) q.rules.push_back({number_of(f), load(f.decl), f.descriptors});
+            if (f.decl.scope == font_scope(_id, scope.frame)) q.rules.push_back({number_of(f), load(f.decl), f.descriptors});
         return 1;
     case Op::For: {
         ComputedStyle st;
@@ -121,7 +121,7 @@ uint64_t Page::script_font(Document& doc, JsEngine::FontQuery& q) {
         refresh();
         if (!st.font_families) return 1;
         FontFamilyList families = *st.font_families;
-        families.scope = font_scope(_font_page, scope.frame);
+        families.scope = font_scope(_id, scope.frame);
         families.axes = st.font_axes;
         for (const FontFaceDecl& d : _fonts.fonts_for(q.text, st.font_weight, st.font_italic, families)) {
             for (CssFont& f : _css_fonts) if (f.decl == d) { q.numbers.push_back(number_of(f)); break; }
@@ -133,7 +133,7 @@ uint64_t Page::script_font(Document& doc, JsEngine::FontQuery& q) {
         // Layout shows which fonts are needed
         if (q.number && !scope.frame) flush_layout();
         _font_watch.emplace(scope.frame, _fonts.web_font_generation());
-        return _fonts.loading_fonts(font_scope(_font_page, scope.frame)) || _fonts.loading_fonts(font_scope(_font_page, scope.frame | kUnused));
+        return _fonts.loading_fonts(font_scope(_id, scope.frame)) || _fonts.loading_fonts(font_scope(_id, scope.frame | kUnused));
     }
     return 0;
 }
