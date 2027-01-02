@@ -7115,7 +7115,7 @@ struct LayoutCtx {
             line.y = cur_y + gap_with({});
             flush(&line);
             float fy = std::max(clear_y(cst.clear_mode, line.y), floats.lowest_top());
-            auto fbox = ctx.layout_element(ch, in.w, -1.0f, 0.0f, 0.0f, cst.width.is_auto());
+            auto fbox = ctx.layout_element(ch, in.w, child_ch, 0.0f, 0.0f, cst.width.is_auto());
             if (!fbox) return;
             const float fw = fbox->border_box.w + fbox->mar_l + fbox->mar_r, fh = fbox->border_box.h + fbox->mar_t + fbox->mar_b;
             float lx, rx;

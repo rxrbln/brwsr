@@ -6935,6 +6935,44 @@ void test_border_painting() {
     CHECK(at(270, 60) == 0x9a9a9a && at(270, 89) == 0xeeeeee && at(320, 60) == 0x808080 && at(320, 75) == 0x808080);
 }
 
+// CSS 2.1 10.5: the percentage height of a float is one of its containing block. The boxes are those of Chromium
+void test_float_heights() {
+    const auto check = [](const char* script, const std::string& want) {
+        Browser b(1280, 744, true);
+        b.load_html("<!DOCTYPE html><body>", Url{});
+        std::string got, err;
+        b.js_engine().eval(script, &got, &err);
+        if (got != want) std::fprintf(stderr, "%s%s\n", got.c_str(), err.c_str());
+        CHECK(got == want);
+    };
+    check(R"_((()=>{document.body.innerHTML='<style>body{margin:0}.c{height:200px;width:300px}.f{float:left;width:50px;height:100%}</style>'+[
+'<div class=f>a</div><div class=f>a</div>','<div class=f><div style="height:50%">a</div></div>','<div class=f><span><div style="height:50%">a</div></span></div>','<div class=f style="height:100px"><span><div style="height:50%">a</div></span></div>','<div class=f style="height:100px"><span><div>a</div></span></div>','<div class=f><span><div>a</div></span></div><div class=f>b</div>','<div class=f><div>a</div></div><div class=f>b</div>','<ul style="height:200px;margin:0;padding:0"><li class=f>a</li></ul>','<div class=f><div style="height:100%"></div></div>'].map(h=>'<div class=c>'+h+'</div>').join('');
+return [...document.querySelectorAll('.c')].map(c=>{const p=c.getBoundingClientRect();return [...c.querySelectorAll('div,li')].map(e=>{const r=e.getBoundingClientRect();return [r.x-p.x,r.y-p.y,r.width,r.height]}).join(' / ')}).join('\n')})())_", R"(0,0,50,200 / 50,0,50,200
+0,0,50,200 / 0,0,50,100
+0,0,50,200 / 0,0,50,100
+0,0,50,100 / 0,0,50,50
+0,0,50,100 / 0,0,50,19
+0,0,50,200 / 0,0,50,19 / 50,0,50,200
+0,0,50,200 / 0,0,50,19 / 50,0,50,200
+0,0,50,200
+0,0,50,200 / 0,0,50,200)");
+    check(R"_((()=>{const img='<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" style="height:100%;width:306px;display:block">';
+const deep='<span class="a"><div class="d"><div class="e">'+img+'</div></div></span>';
+document.body.innerHTML=`<style>body{margin:0}ul{list-style:none;margin:0;padding:0;height:490px;white-space:nowrap}li{margin:0 10px 0 0;width:306px;height:100%}.d,.e{height:100%}span.a{}</style>`+
+[['float','ul{}li{float:left}'],['ib','li{display:inline-block}'],['flex','ul{display:flex}li{flex:none}'],['grid','ul{display:grid;grid-auto-flow:column;grid-auto-columns:306px}'],['ibs','ul{width:max-content}li{display:inline-block;vertical-align:top}'],['col','ul{display:flex;width:max-content}li{height:auto}'],['abs','ul{position:absolute;white-space:nowrap}li{float:left}'],['tab','ul{display:table}li{display:table-cell}'],['fl2','ul{width:max-content;float:left}li{float:left}'],['colw','ul{column-width:306px;column-gap:10px;column-fill:auto}li{display:block}'],['ifl','ul{display:inline-flex}']].map(([n,c])=>'<section id='+n+' style="width:1000px;height:600px;position:relative"><style>'+c.replace(/(ul|li)\{/g,'#'+n+' $1{')+'</style><ul>'+('<li>'+deep+'</li>').repeat(3)+'</ul></section>').join('');
+const q=v=>Math.round(v*10)/10;return [...document.querySelectorAll('section')].map(s=>{const p=s.getBoundingClientRect();return s.id+': '+[...s.querySelectorAll('ul,li,img')].map(e=>{const r=e.getBoundingClientRect();return e.tagName[0]+[q(r.x-p.x),q(r.y-p.y),q(r.width),q(r.height)]}).join(' ')}).join('\n')})())_", R"(float: U0,0,1000,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490
+ib: U0,0,1000,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490
+flex: U0,0,1000,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490
+grid: U0,0,1000,490 L0,0,306,490 I0,0,306,490 L306,0,306,490 I306,0,306,490 L612,0,306,490 I612,0,306,490
+ibs: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490
+col: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490
+abs: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490
+tab: U0,0,918,490 L0,0,306,490 I0,0,306,490 L306,0,306,490 I306,0,306,490 L612,0,306,490 I612,0,306,490
+fl2: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490
+colw: U0,0,1000,490 L0,0,306,490 I0,0,306,490 L336.7,0,306,490 I336.7,0,306,490 L673.3,0,306,490 I673.3,0,306,490
+ifl: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490)");
+}
+
 // CSSOM 9: the resolved value of a margin is the used one, with what an automatic one takes; the values are those of Chromium
 void test_used_margins() {
     Browser b(1000, 800, true);
@@ -12844,6 +12882,7 @@ void run_css_tests() {
     test_painted_texts();
     test_clip_path_mixes();
     test_used_margins();
+    test_float_heights();
     test_timing_functions();
     test_css_animations();
     test_hover_events();
