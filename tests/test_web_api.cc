@@ -318,6 +318,19 @@ const bytes = (more, strategy) => { let c; const s = new ReadableStream({ type: 
     for (const char* line : want) CHECK(p.expect(("out[" + std::to_string(at++) + "]").c_str(), line));
 }
 
+// cancel() of a transformer, which Chromium 140 does not have: the order is that of node 26
+void test_transform_cancel() {
+    Page p("<html><body></body></html>");
+    p.eval("var log = []; const note = (n, p) => p.then(() => log.push(n), (e) => log.push(n + ' ' + e));"
+           "const make = (more) => new TransformStream({ cancel(r) { log.push('cancel ' + r + arguments.length); }, flush() { log.push('flush'); }, ...more });"
+           "(async () => { let t = make(), w = t.writable.getWriter(); note('done', t.readable.cancel('gone')); note('write', w.write(1)); await w.closed.catch((e) => log.push('closed ' + e));"
+           "t = make(); let r = t.readable.getReader(); await note('abort', t.writable.abort('off')); await note('read', r.read());"
+           "t = make({ cancel() { throw 'bad'; } }); w = t.writable.getWriter(); await note('cancel', t.readable.cancel('x')); await note('closed', w.closed);"
+           "t = make(); w = t.writable.getWriter(); r = t.readable.getReader(); await note('close', w.close()); await note('late', r.cancel('y')); log.push('end'); })();");
+    for (int i = 0; i < 10; ++i) p.js.tick_timers(1.0);
+    CHECK(p.expect("log.join('|')", "cancel gone1|done|write gone|closed gone|cancel off1|abort|read off|cancel bad|closed bad|flush|close|late|end"));
+}
+
 // Libraries look for CSS properties with `name in element.style`
 void test_style_names() {
     Page p("<html><body><div id='d' style='color: red; --x: 1'></div></body></html>");
@@ -1695,6 +1708,7 @@ void run_web_api_tests() {
     test_element_interfaces();
     test_fetch_body();
     test_byte_streams();
+    test_transform_cancel();
     test_style_names();
     test_document_members();
     test_replaced_attribute_methods();

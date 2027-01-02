@@ -1,0 +1,97 @@
+WritableStream: abort close constructor getWriter locked, 0, length name prototype, [object WritableStream]
+WritableStreamDefaultWriter: abort close closed constructor desiredSize ready releaseLock write, 1, length name prototype, [object WritableStreamDefaultWriter]
+WritableStreamDefaultController: constructor error signal, 0, length name prototype, [object WritableStreamDefaultController]
+TransformStream: constructor readable writable, 0, length name prototype, [object TransformStream]
+TransformStreamDefaultController: constructor desiredSize enqueue error terminate, 0, length name prototype, [object TransformStreamDefaultController]
+ByteLengthQueuingStrategy: constructor highWaterMark size, 1, length name prototype, [object ByteLengthQueuingStrategy]
+CountQueuingStrategy: constructor highWaterMark size, 1, length name prototype, [object CountQueuingStrategy]
+TextEncoderStream: constructor encoding readable writable, 0, length name prototype, [object TextEncoderStream]
+TextDecoderStream: constructor encoding fatal ignoreBOM readable writable, 0, length name prototype, [object TextDecoderStream]
+ReadableStream: cancel constructor getReader locked pipeThrough pipeTo tee values, 0, length name prototype, [object ReadableStream]
+ReadableStreamDefaultReader: cancel closed constructor read releaseLock, 1, length name prototype, [object ReadableStreamDefaultReader]
+ReadableStreamDefaultController: close constructor desiredSize enqueue error, 0, length name prototype, [object ReadableStreamDefaultController]
+controller: throws TypeError: Failed to construct 'WritableStreamDefaultController': Illegal constructor
+transform controller: throws TypeError: Failed to construct 'TransformStreamDefaultController': Illegal constructor
+writer of none: throws TypeError: Failed to construct 'WritableStreamDefaultWriter': 1 argument required, but only 0 present.
+writer of {}: throws TypeError: Failed to construct 'WritableStreamDefaultWriter': parameter 1 is not of type 'WritableStream'.
+sink null: throws TypeError: Failed to construct 'WritableStream': Cannot convert undefined or null to object
+sink 1: [object WritableStream]
+sink type: throws RangeError: Failed to construct 'WritableStream': Invalid type is specified
+sink start: throws TypeError: Failed to construct 'WritableStream': underlyingSink.start must be a function or undefined
+sink write null: throws TypeError: Failed to construct 'WritableStream': underlyingSink.write must be a function or undefined
+start throws: throws RangeError: s
+mark NaN: throws RangeError: Failed to construct 'WritableStream': A queuing strategy's highWaterMark property must be a nonnegative, non-NaN number
+mark -1: throws RangeError: Failed to construct 'WritableStream': A queuing strategy's highWaterMark property must be a nonnegative, non-NaN number
+mark text: 3
+mark infinite: Infinity
+size 1: throws TypeError: Failed to construct 'WritableStream': A queuing strategy's size property must be a function
+ByteLength none: throws TypeError: Failed to construct 'ByteLengthQueuingStrategy': 1 argument required, but only 0 present.
+ByteLength {}: throws TypeError: Failed to construct 'ByteLengthQueuingStrategy': Failed to read the 'highWaterMark' property from 'QueuingStrategyInit': Required member is undefined.
+Count: 5,NaN,true,size,0,1
+ByteLength: size,1,3,x,false
+ByteLength size(): TypeError
+queue: start [object WritableStreamDefaultController] false | true | 3 | true | [object WritableStreamDefaultWriter] | ready | write a true | 2 | 0 | -3 | true
+end: write bb true | a | -2 | write ccc true | bb | 0 | 0 | ready2 | late failed TypeError: Cannot write to a closing writable stream | twice failed TypeError: Failed to execute 'close' on 'WritableStreamDefaultWriter': Cannot close a writable stream that has already been requested to be closed | close 0 | ccc | close | closed | 0
+after the end: after failed TypeError: Cannot write to a CLOSED writable stream | close after failed TypeError: Cannot close a CLOSED writable stream | abort after
+write fails: wrote 1 | ready | w1 | w2 failed RangeError: two | w3 failed RangeError: two | close failed RangeError: two | closed failed RangeError: two |  | later failed RangeError: two | abort | ready failed RangeError: two
+abort in a write: write 1 | signal why |  | ready failed value why | w3 failed value why
+the write ends: sink abort why | w1 | w2 failed value why | abort | abort2 | closed failed value why
+abort fails: abort failed RangeError: no | again failed RangeError: no | closed failed value undefined | ready failed value undefined
+controller.error:  | ready | closed failed value bad | w failed value bad | close failed TypeError: Cannot close a ERRORED writable stream
+second writer: throws TypeError: Failed to execute 'getWriter' on 'WritableStream': Cannot create writer when WritableStream is locked
+new writer: throws TypeError: Failed to construct 'WritableStreamDefaultWriter': Cannot create writer when WritableStream is locked
+size when released: throws TypeError: Failed to read the 'desiredSize' property from 'WritableStreamDefaultWriter': This writable stream writer has been released and cannot be used to get the desiredSize
+release: false | true | locked abort failed TypeError: Failed to execute 'abort' on 'WritableStream': Cannot abort a locked stream | locked close failed TypeError: Failed to execute 'close' on 'WritableStream': Cannot close a locked stream | closed failed TypeError: This writable stream writer has been released and cannot be used to monitor the stream's state | closed2 failed TypeError: This writable stream writer has been released and cannot be used to monitor the stream's state | ready failed TypeError: This writable stream writer has been released and cannot be used to monitor the stream's state | w failed TypeError: Failed to execute 'write' on 'WritableStreamDefaultWriter': This writable stream writer has been released and cannot be written to | abort failed TypeError: Failed to execute 'abort' on 'WritableStreamDefaultWriter': This writable stream writer has been released and cannot be aborted | close failed TypeError: Failed to execute 'close' on 'WritableStreamDefaultWriter': This writable stream writer has been released and cannot be closed | v | v close
+start rejects: w failed RangeError: late | closed failed RangeError: late
+abort while it closes: closing | close | abort | closed
+size throws: w failed RangeError: size | closed failed RangeError: size
+transformer readableType: throws RangeError: Failed to construct 'TransformStream': Invalid readableType was specified
+transformer writableType: throws RangeError: Failed to construct 'TransformStream': Invalid writableType was specified
+transformer null: throws TypeError: Failed to construct 'TransformStream': Cannot convert undefined or null to object
+transformer start: throws TypeError: Failed to construct 'TransformStream': transformer.start must be a function or undefined
+transformer start throws: throws RangeError: s
+identity: 1 | -1 | ready | before a read | r1 {"done":false,"value":1} | w1 | r2 {"done":false,"value":2} | w2 | close | r3 {"done":true}
+transform waits: [object TransformStreamDefaultController] | 2 | t1 | 1 | -1 | w1
+transform ends: t2 | 1 | -1 | t3 | 2 | 0 | w2 | w3 | close | ["s",1,10,2,20,3,30,"f"]
+transform throws: r closed failed RangeError: t | r failed RangeError: t | w1 failed RangeError: t | w2 failed RangeError: t | closed failed RangeError: t
+flush throws: r failed RangeError: f | close failed RangeError: f
+terminate: r {"done":true} | w1 | w2 failed TypeError: The transform stream has been terminated | closed failed TypeError: The transform stream has been terminated
+error: TypeError: Failed to execute 'enqueue' on 'TransformStreamDefaultController': Cannot enqueue a chunk into an errored readable stream | r failed RangeError: e | w1 | w2 failed RangeError: e
+writable aborted: r failed value off | abort
+pipe: pull | write 0 | pull | write 1 | pull | close | pipe
+pipe without close: true | true | pull | write 0 | pull | pipe | false | false | write more | w
+source fails: abort RangeError: src | pipe failed RangeError: src
+source fails, no abort: pipe failed RangeError: src
+sink fails: pull | cancel RangeError: dst | pipe failed RangeError: dst
+sink fails, no cancel: pull | pipe failed RangeError: dst
+sink closed: close | cancel TypeError: Destination stream closed | pipe failed TypeError: Destination stream closed
+pipe stopped in a write: pull | write 0
+the write ended: abort RangeError: stop | cancel RangeError: stop | pipe failed RangeError: stop
+stopped before: abort DOMException: signal is aborted without reason | cancel DOMException: signal is aborted without reason | pipe failed DOMException: signal is aborted without reason
+pipe fills the queue: write 0 | -1 | write 1 | write 2 | write 3 | write 4 | 1 | pipe
+pipeTo arguments: to {} failed TypeError: Failed to execute 'pipeTo' on 'ReadableStream': parameter 1 is not of type 'WritableStream'. | signal failed TypeError: Failed to execute 'pipeTo' on 'ReadableStream': Failed to read the 'signal' property from 'StreamPipeOptions': Failed to convert value to 'AbortSignal'. | locked failed TypeError: Failed to execute 'pipeTo' on 'ReadableStream': Cannot pipe a locked stream | locked too failed TypeError: Failed to execute 'pipeTo' on 'ReadableStream': Cannot pipe to a locked stream
+through {}: throws TypeError: Failed to execute 'pipeThrough' on 'ReadableStream': Failed to read the 'readable' property from 'ReadableWritablePair': Required member is undefined.
+through none: throws TypeError: Failed to execute 'pipeThrough' on 'ReadableStream': 1 argument required, but only 0 present.
+through no writable: throws TypeError: Failed to execute 'pipeThrough' on 'ReadableStream': Failed to read the 'writable' property from 'ReadableWritablePair': Required member is undefined.
+through locked: throws TypeError: Failed to execute 'pipeThrough' on 'ReadableStream': parameter 1's 'writable' is locked
+through itself locked: throws TypeError: Failed to execute 'pipeThrough' on 'ReadableStream': Cannot pipe a locked stream
+through: [1,2,3]
+through log: pull | pull | pull | pull
+encode plain: U97 / U98,99
+encode empty: 
+encode pair: U240,159,152,128,120
+encode pair with a gap: U240,159,152,128
+encode half: U97 / U239,191,189
+encode half and text: U239,191,189,120
+encode two halves: U239,191,189,240,159,152,128
+encode low: U239,191,189
+encode values: U49 / U110,117,108,108 / U117,110,100,101,102,105,110,101,100 / U111
+encode symbol: TypeError: Cannot convert a Symbol value to a string
+encode log: TypeError: Cannot convert a Symbol value to a string
+decoder fatal: r failed TypeError: The encoded data was not valid. | w failed TypeError: The encoded data was not valid.
+decode: ["😀A","�"]
+decoder label: throws RangeError: Failed to construct 'TextDecoderStream': The encoding label provided ('none') is invalid.
+for await: 1,2 false
+iterator: [object ReadableStream AsyncIterator]next,return
+iterator: cancel v | return {"done":true,"value":"v"} | next {"done":true}
+end

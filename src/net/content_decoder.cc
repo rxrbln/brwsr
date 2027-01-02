@@ -9,6 +9,8 @@
 #include "core/bytes.h"
 #include "core/memory_profile.h"
 #include "core/str.h"
+#include "deflate/checksum.h"
+#include "deflate/symbols.h"
 #include "net/brotli.h"
 
 #include <algorithm>
@@ -25,7 +27,10 @@ public:
     virtual ~ContentCoding() = default;
 
     bool feed(const uint8_t* data, size_t len, bool last, const ContentDecoder::Sink& sink) {
-        if (_ended) return true; // servers append bytes
+        if (_ended) { // servers append bytes
+            _junk = _junk || len > 0;
+            return true;
+        }
         if (_rest.empty()) {
             _src = data, _len = len;
         } else {
@@ -47,6 +52,7 @@ public:
             }
             if (step == DecodeStep::Full) continue;
             _ended = step == DecodeStep::End;
+            _junk = _ended && _pos < _len;
             if (_ended) _rest.clear();
             else if (_src == _rest.data()) _rest.erase(_rest.begin(), _rest.begin() + static_cast<ptrdiff_t>(_pos));
             else _rest.assign(_src + _pos, _src + _len);
@@ -62,6 +68,9 @@ public:
         out = std::move(_out);
         return true;
     }
+
+    bool ended() const { return _ended; }
+    bool junk() const { return _junk; } // bytes after the end; only strict codings take the whole end
 
 protected:
     static constexpr size_t kStretch = 256u << 10; // about what the sink gets at once
@@ -82,7 +91,7 @@ protected:
 private:
     std::vector<uint8_t> _rest; // an unfinished element of the input
     size_t _given = 0;
-    bool _ended = false;
+    bool _ended = false, _junk = false;
 };
 
 namespace {
@@ -94,6 +103,7 @@ using usr::detail::DeflateHuffTable;
 class DeflateCoding final : public ContentCoding {
 public:
     explicit DeflateCoding(bool gzip) : _gzip(gzip) {}
+    explicit DeflateCoding(InflateStream::Format format) : _gzip(format == InflateStream::Format::Gzip), _strict(true), _bare(format == InflateStream::Format::Raw) {}
 
 protected:
     size_t window() const override { return 32768; }
@@ -105,7 +115,10 @@ protected:
     DecodeStep run(size_t full, size_t max_out) override {
         size_t summed = _out.size();
         auto sum = [&] {
-            if (_zlib) add_adler(_out.data() + summed, _out.size() - summed);
+            const uint8_t* const p = _out.data() + summed;
+            const size_t n = _out.size() - summed;
+            if (_zlib) _sum = flate::adler32(_sum, p, n);
+            else if (_gzip && _strict) _sum = flate::crc32(_sum, p, n), _size += static_cast<uint32_t>(n);
             summed = _out.size();
         };
         if (_at == At::Head && !read_wrapping()) return _bad ? DecodeStep::Bad : DecodeStep::Input;
@@ -136,8 +149,15 @@ protected:
             br.align_byte();
             // Some servers omit the checksum or append bytes after it; the one of gzip is not looked at
             step = DecodeStep::End;
-            if (_zlib && br.len - br.pos < 4 && !_last) step = DecodeStep::Input;
-            else if (_zlib && br.len - br.pos >= 4 && abi::rd_be32(br.src + br.pos) != (_adler_b << 16 | _adler_a)) step = DecodeStep::Bad;
+            const size_t left = br.len - br.pos;
+            if (_strict) {
+                const size_t size = _zlib ? 4 : _gzip ? 8 : 0;
+                const uint8_t* const p = br.src + br.pos;
+                if (left < size) step = DecodeStep::Input;
+                else if (_zlib ? abi::rd_be32(p) != _sum : _gzip && (abi::rd_le32(p) != _sum || abi::rd_le32(p + 4) != _size)) step = DecodeStep::Bad;
+                else br.pos += size;
+            } else if (_zlib && left < 4 && !_last) step = DecodeStep::Input;
+            else if (_zlib && left >= 4 && abi::rd_be32(br.src + br.pos) != _sum) step = DecodeStep::Bad;
         }
         const uint64_t bits = uint64_t{br.pos} * 8u - br.bitcnt;
         _pos = static_cast<size_t>(bits / 8u);
@@ -158,15 +178,21 @@ private:
         const uint8_t* p = _src + _pos;
         const size_t n = _len - _pos;
         size_t size = 0;
+        if (_bare) {
+            _at = At::Block;
+            return true;
+        }
         if (n < 2) return false;
         if (!_gzip) { // some servers send the bare stream as "deflate"
             _zlib = (p[0] & 0x0Fu) == 8u && (p[0] >> 4) <= 7u && (uint32_t{p[0]} << 8 | p[1]) % 31u == 0u && (p[1] & 0x20u) == 0u;
+            if (_strict && !_zlib) return fail();
             size = _zlib ? 2 : 0;
         } else {
             if (p[0] != 0x1F || p[1] != 0x8B || (n > 2 && p[2] != 8)) return fail();
             size = 10;
             if (n < size) return false;
             const uint8_t flags = p[3];
+            if (_strict && (flags & 0xE0)) return fail();
             if (flags & 0x04) {
                 if (n < size + 2) return false;
                 size += 2u + abi::rd_le16(p + size);
@@ -178,6 +204,7 @@ private:
             }
             if (flags & 0x02) size += 2;
             if (size > n) return false;
+            if (_strict && (flags & 0x02) && abi::rd_le16(p + size - 2) != (flate::crc32(0, p, size - 2) & 0xFFFFu)) return fail();
         }
         _pos += size;
         _at = At::Block;
@@ -217,7 +244,6 @@ private:
     }
 
     bool read_lengths(DeflateBitReader& br, uint8_t* lens, uint32_t& literals, uint32_t& distances) {
-        static constexpr uint8_t kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
         uint32_t codes = 0u;
         if (!br.read_bits(5u, &literals) || !br.read_bits(5u, &distances) || !br.read_bits(4u, &codes)) return false;
         literals += 257u, distances += 1u, codes += 4u;
@@ -226,7 +252,7 @@ private:
         for (uint32_t i = 0u; i < codes; ++i) {
             uint32_t v = 0u;
             if (!br.read_bits(3u, &v)) return false;
-            code_lens[kOrder[i]] = static_cast<uint8_t>(v);
+            code_lens[flate::kLengthOrder[i]] = static_cast<uint8_t>(v);
         }
         DeflateHuffTable table{};
         if (!table.build(code_lens, 19u)) return fail();
@@ -262,13 +288,6 @@ private:
     }
 
     bool read_codes(DeflateBitReader& reader, size_t full, size_t max_out) {
-        static constexpr uint16_t kLenBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-                                                  35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-        static constexpr uint8_t kLenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-        static constexpr uint16_t kDistBase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769,
-                                                   1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-        static constexpr uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-                                                   7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
         DeflateBitReader br = reader, mark = reader;
         auto stop = [&](bool result) {
             reader = br;
@@ -295,10 +314,10 @@ private:
             if (sym > 285u) return fail();
             uint32_t extra = 0u, far = 0u;
             uint16_t code = 0u;
-            if (!br.read_bits(kLenExtra[sym - 257u], &extra) || !_distances.decode(br, &code)) return fall_short();
+            if (!br.read_bits(flate::kLenExtra[sym - 257u], &extra) || !_distances.decode(br, &code)) return fall_short();
             if (code >= 30u) return fail();
-            if (!br.read_bits(kDistExtra[code], &far)) return fall_short();
-            const size_t length = size_t{kLenBase[sym - 257u]} + extra, distance = size_t{kDistBase[code]} + far, at = _out.size();
+            if (!br.read_bits(flate::kDistExtra[code], &far)) return fall_short();
+            const size_t length = size_t{flate::kLenBase[sym - 257u]} + extra, distance = size_t{flate::kDistBase[code]} + far, at = _out.size();
             if (distance > at || length > max_out - at) return fail();
             _out.resize(at + length);
             uint8_t* dst = _out.data() + at;
@@ -318,19 +337,10 @@ private:
         return stop(true);
     }
 
-    void add_adler(const uint8_t* p, size_t n) {
-        while (n > 0) {
-            const size_t part = std::min<size_t>(n, 5552); // the sums cannot overflow before
-            for (size_t i = 0; i < part; ++i) _adler_a += p[i], _adler_b += _adler_a;
-            _adler_a %= 65521u, _adler_b %= 65521u;
-            p += part, n -= part;
-        }
-    }
-
-    bool _gzip, _zlib = false, _final = false, _bad = false;
+    bool _gzip, _strict = false, _bare = false, _zlib = false, _final = false, _bad = false;
     At _at = At::Head;
     uint32_t _stored = 0;
-    uint32_t _adler_a = 1, _adler_b = 0;
+    uint32_t _sum = _gzip ? 0 : 1, _size = 0; // of what came out
     DeflateHuffTable _literals{}, _distances{};
 };
 
@@ -601,6 +611,16 @@ bool ContentDecoder::finish(const Sink& sink) {
     if (_any) _bad = _bad || !pass(0, nullptr, 0, true, sink);
     return !_bad;
 }
+
+InflateStream::InflateStream(Format format) : _coding(std::make_unique<DeflateCoding>(format)) {}
+InflateStream::~InflateStream() = default;
+
+InflateStream::Result InflateStream::feed(const uint8_t* data, size_t len, const ContentDecoder::Sink& sink) {
+    if (!_coding->feed(data, len, false, sink)) return Result::Bad;
+    return _coding->junk() ? Result::Junk : Result::Ok;
+}
+
+InflateStream::Result InflateStream::finish() const { return _coding->ended() ? Result::Ok : Result::Short; }
 
 bool decompress_body(std::string_view content_encoding, std::vector<uint8_t>& body) {
     std::vector<std::unique_ptr<ContentCoding>> codings;

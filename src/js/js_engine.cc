@@ -35,7 +35,7 @@
 #include "net/webcrypto.h"
 #include "net/websocket.h"
 #include "abi/endian.h"
-#include "common/decompress.h"
+#include "deflate/deflate.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -61,6 +61,7 @@
 #include "js/indexed_db.h"
 #include "js/realm_hub.h"
 #include "js/web_storage.h"
+#include "net/content_decoder.h"
 #include "net/http.h"
 #include "net/public_suffix.h"
 #include "net/security.h"
@@ -266,6 +267,13 @@ struct WorkerScope {
     bool started = false, closing = false;
     std::unique_ptr<Document> doc;
     std::function<bool(std::string_view, std::string&)> load_module;
+};
+
+// The state of a CompressionStream or a DecompressionStream
+struct StreamCodec {
+    std::unique_ptr<flate::Encoder> packs;
+    std::unique_ptr<InflateStream> unpacks;
+    std::vector<uint8_t> out;
 };
 
 struct DomBridge {
@@ -519,6 +527,8 @@ struct DomBridge {
     uint32_t next_thread_job = 1;
     std::unordered_map<uint32_t, SseParser> sse_parsers;     // of the EventSources
     uint32_t next_sse_id = 1;
+    std::unordered_map<uint32_t, StreamCodec> codecs; // of compression streams, by number
+    uint32_t last_codec = 0;
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
     std::unordered_map<uint32_t, uint32_t> frame_timers; // timers set on windows of frames that share the runtime
     uint32_t next_frame_id = 1;
@@ -14513,7 +14523,7 @@ R"JS(    // --- Picture-in-Picture API on Document ---
     if (_H.__brwsr_nav_entries) regLazy(13, ['Navigation', 'NavigationHistoryEntry', 'NavigateEvent', 'NavigationCurrentEntryChangeEvent', 'NavigationDestination', 'NavigationTransition',
       'NavigationActivation', 'NavigationPrecommitController', 'navigation']);
     regLazy(5, ['ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamBYOBReader', 'ReadableStreamDefaultController', 'ReadableByteStreamController', 'ReadableStreamBYOBRequest',
-      'WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
+      'WritableStream', 'WritableStreamDefaultWriter', 'WritableStreamDefaultController', 'TransformStream', 'TransformStreamDefaultController', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
   }
 
   // HTML Standard §7.2.2: window.document is an [Unforgeable] own getter accessor on Window
@@ -17456,19 +17466,8 @@ constexpr const char* kLazyTrustedTypes =
 constexpr const char* kLazyStreams = R"JS(
 (function(G, _H) {
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
-  const _bytesToUtf8 = _H.__brwsr_bytes_to_utf8;
   const _utf8ToBytes = _H.__brwsr_utf8_to_bytes, _bufferArgument = _H.__brwsr_buffer_argument;
   // --- Full WHATWG Streams (ReadableStream, WritableStream, TransformStream, TextEncoder/DecoderStream) ---
-  class ByteLengthQueuingStrategy {
-    constructor(init) { this._highWaterMark = init && init.highWaterMark !== undefined ? Number(init.highWaterMark) : 0; }
-    size(chunk) { return chunk && chunk.byteLength !== undefined ? chunk.byteLength : 0; }
-  }
-  _members(ByteLengthQueuingStrategy, 'highWaterMark');
-  class CountQueuingStrategy {
-    constructor(init) { this._highWaterMark = init && init.highWaterMark !== undefined ? Number(init.highWaterMark) : 1; }
-    size() { return 1; }
-  }
-  _members(CountQueuingStrategy, 'highWaterMark');
   // ReadableStream by the Streams Standard. Members with _ are for this file and the bodies of fetch
   const _deferred = () => {
     const d = {};
@@ -17512,7 +17511,7 @@ constexpr const char* kLazyStreams = R"JS(
     _open() { return !this._closeRequested && this._stream._state === 'readable'; }
     _enqueue(chunk) {
       const reads = this._stream._reader && this._stream._reader._reads;
-      if (reads && reads.length) reads.shift().resolve({ value: chunk, done: false });
+      if (reads && reads.length) reads.shift().resolve({ done: false, value: chunk });
       else {
         let size = 1;
         if (this._size) {
@@ -17605,7 +17604,7 @@ constexpr const char* kLazyStreams = R"JS(
         if (!reads.length) this._put(buffer, offset, length);
         else {
           if (this._pullIntos.length) this._pullIntos.shift();
-          reads.shift().resolve({ value: new Uint8Array(buffer, offset, length), done: false });
+          reads.shift().resolve({ done: false, value: new Uint8Array(buffer, offset, length) });
         }
       } else {
         this._put(buffer, offset, length);
@@ -17640,7 +17639,7 @@ constexpr const char* kLazyStreams = R"JS(
       const { buffer, offset, length } = this._queue.shift();
       this._total -= length;
       this._drained();
-      read.resolve({ value: new Uint8Array(buffer, offset, length), done: false });
+      read.resolve({ done: false, value: new Uint8Array(buffer, offset, length) });
     }
     _drained() {
       if (this._closeRequested && !this._total) _finish(this);
@@ -17661,7 +17660,7 @@ constexpr const char* kLazyStreams = R"JS(
       try { d.buffer = view.buffer.transfer(); } catch (e) { read.reject(e); return; }
       const into = this._stream._reader._readIntos;
       if (this._pullIntos.length) { this._pullIntos.push(d); into.push(read); return; }
-      if (this._stream._state === 'closed') { read.resolve({ value: this._view(d, 0), done: true }); return; }
+      if (this._stream._state === 'closed') { read.resolve({ done: true, value: this._view(d, 0) }); return; }
       if (this._total) {
         if (this._fill(d)) { const value = this._view(d, d.filled); this._drained(); read.resolve({ value, done: false }); return; }
         if (this._closeRequested) {
@@ -17701,7 +17700,7 @@ constexpr const char* kLazyStreams = R"JS(
     }
     _commit(d) {
       const closed = this._stream._state === 'closed', value = this._view(d, d.filled), reader = this._stream._reader;
-      (d.reader === 'default' ? reader._reads : reader._readIntos).shift().resolve(closed && d.reader === 'default' ? { value: undefined, done: true } : { value, done: closed });
+      (d.reader === 'default' ? reader._reads : reader._readIntos).shift().resolve(closed && d.reader === 'default' ? { done: true, value: undefined } : { value, done: closed });
     }
     _respond(bytes) {
       const d = this._pullIntos[0];
@@ -17796,7 +17795,7 @@ constexpr const char* kLazyStreams = R"JS(
     s._state = 'closed';
     if (!reader) return;
     reader._closed.resolve(undefined);
-    if (reader._reads) for (const read of reader._reads.splice(0)) read.resolve({ value: undefined, done: true });
+    if (reader._reads) for (const read of reader._reads.splice(0)) read.resolve({ done: true, value: undefined });
   }
   function _cancelStream(s, reason) {
     const reader = s._reader, c = s._controller;
@@ -17804,22 +17803,23 @@ constexpr const char* kLazyStreams = R"JS(
     if (s._state === 'closed') return Promise.resolve();
     if (s._state === 'errored') return Promise.reject(s._storedError);
     _closeStream(s);
-    if (reader && reader._readIntos) for (const read of reader._readIntos.splice(0)) read.resolve({ value: undefined, done: true });
+    if (reader && reader._readIntos) for (const read of reader._readIntos.splice(0)) read.resolve({ done: true, value: undefined });
     if (c._pullIntos) { c._dropRequest(); c._pullIntos = []; }
     const cancel = c._onCancel;
     _forget(c);
     return (cancel ? cancel(reason) : Promise.resolve()).then(() => undefined);
   }
 
+  function _attach(reader, stream) {
+    if (stream._reader) throw new TypeError('The ReadableStream is locked to a reader already');
+    reader._stream = stream;
+    reader._closed = _deferred();
+    stream._reader = reader;
+    if (stream._state === 'closed') reader._closed.resolve(undefined);
+    else if (stream._state === 'errored') reader._closed.reject(stream._storedError);
+  }
+  // What both readers have; each interface has members of its own
   class _Reader {
-    _attach(stream) {
-      if (stream._reader) throw new TypeError('The ReadableStream is locked to a reader already');
-      this._stream = stream;
-      this._closed = _deferred();
-      stream._reader = this;
-      if (stream._state === 'closed') this._closed.resolve(undefined);
-      else if (stream._state === 'errored') this._closed.reject(stream._storedError);
-    }
     get closed() { return this._closed.promise; }
     cancel(reason) { return this._stream ? _cancelStream(this._stream, reason) : Promise.reject(_released()); }
     releaseLock() {
@@ -17835,29 +17835,27 @@ constexpr const char* kLazyStreams = R"JS(
     }
   }
   const _released = () => new TypeError('The reader was released');
-  class ReadableStreamDefaultReader extends _Reader {
+  class ReadableStreamDefaultReader {
     constructor(stream) {
       if (!(stream instanceof ReadableStream)) throw new TypeError('The reader needs a ReadableStream');
-      super();
       this._reads = [];
-      this._attach(stream);
+      _attach(this, stream);
     }
     read() {
       const s = this._stream;
       if (!s) return Promise.reject(_released());
       s._disturbed = true;
-      if (s._state === 'closed') return Promise.resolve({ value: undefined, done: true });
+      if (s._state === 'closed') return Promise.resolve({ done: true, value: undefined });
       if (s._state === 'errored') return Promise.reject(s._storedError);
       return new Promise((resolve, reject) => { s._controller._read({ resolve, reject }); });
     }
   }
-  class ReadableStreamBYOBReader extends _Reader {
+  class ReadableStreamBYOBReader {
     constructor(stream) {
       if (!(stream instanceof ReadableStream)) throw new TypeError('The reader needs a ReadableStream');
       if (!(stream._controller instanceof ReadableByteStreamController)) throw new TypeError('Only a stream of bytes can be read into a buffer');
-      super();
       this._readIntos = [];
-      this._attach(stream);
+      _attach(this, stream);
     }
     read(view, options) {
       const s = this._stream;
@@ -17875,6 +17873,9 @@ constexpr const char* kLazyStreams = R"JS(
       } catch (e) { return Promise.reject(e); }
     }
   }
+
+  for (const C of [ReadableStreamDefaultReader, ReadableStreamBYOBReader])
+    for (const [name, d] of Object.entries(Object.getOwnPropertyDescriptors(_Reader.prototype))) if (name !== 'constructor') Object.defineProperty(C.prototype, name, d);
 
   class ReadableStream {
     constructor(source, strategy) {
@@ -17959,55 +17960,7 @@ constexpr const char* kLazyStreams = R"JS(
         }
       }, { highWaterMark: bytes ? 0 : 1 }));
     }
-    pipeTo(destination, options) {
-      const opts = options || {}, signal = opts.signal;
-      if (!destination || typeof destination.getWriter !== 'function')
-        return Promise.reject(new TypeError('pipeTo destination must be a WritableStream'));
-      if (signal !== undefined && !(signal instanceof G.AbortSignal)) return Promise.reject(new TypeError('The signal is no AbortSignal'));
-      if (this._reader) return Promise.reject(new TypeError('ReadableStream is locked'));
-      if (destination.locked) return Promise.reject(new TypeError('WritableStream is locked'));
-      const reader = this.getReader(), writer = destination.getWriter();
-      const stop = () => { if (opts.preventCancel) reader.releaseLock(); else reader.cancel(signal.reason).catch(() => {}); }; // ends a read that waits
-      if (signal) signal.addEventListener('abort', stop, { once: true });
-      return (async () => {
-        try {
-          if (signal && signal.aborted) throw signal.reason;
-          while (true) {
-            const step = await reader.read().catch((e) => { throw signal && signal.aborted ? signal.reason : e; });
-            if (signal && signal.aborted) throw signal.reason;
-            if (step.done) break;
-            await writer.write(step.value);
-          }
-          if (!opts.preventClose) await writer.close();
-        } catch (err) {
-          if (!opts.preventAbort) { try { await writer.abort(err); } catch (_) {} }
-          if (!opts.preventCancel) { try { await reader.cancel(err); } catch (_) {} }
-          throw err;
-        } finally {
-          if (signal) signal.removeEventListener('abort', stop);
-          reader.releaseLock();
-          writer.releaseLock();
-        }
-      })();
-    }
-    pipeThrough(transform, options) {
-      if (!transform || !transform.writable || !transform.readable) throw new TypeError('pipeThrough needs an object with readable and writable');
-      if (this._reader || transform.writable.locked) throw new TypeError('The stream is locked');
-      this.pipeTo(transform.writable, options).catch(() => {});
-      return transform.readable;
-    }
-    values(options) {
-      const reader = this.getReader(), preventCancel = !!(options && options.preventCancel);
-      return (async function* () {
-        try {
-          for (let step; !(step = await reader.read()).done;) yield step.value;
-        } finally {
-          if (!preventCancel && reader._stream) await reader.cancel();
-          reader.releaseLock();
-        }
-      })();
-    }
-    [Symbol.asyncIterator](options) { return this.values(options); }
+    values(options) { return _iterate(this.getReader(), !!(options && options.preventCancel)); }
     static from(asyncIterable) {
       const iterFn = asyncIterable && (asyncIterable[Symbol.asyncIterator] || asyncIterable[Symbol.iterator]);
       if (typeof iterFn !== 'function') throw new TypeError('ReadableStream.from requires an iterable');
@@ -18024,324 +17977,42 @@ constexpr const char* kLazyStreams = R"JS(
       }, { highWaterMark: 0 });
     }
   }
-  class WritableStream {
-    constructor(underlyingSink, strategy) {
-      this._sink = (underlyingSink && typeof underlyingSink === 'object') ? underlyingSink : {};
-      this._hwm = (strategy && typeof strategy.highWaterMark === 'number') ? strategy.highWaterMark : 1;
-      this._state = 'writable'; // 'writable' | 'closing' | 'closed' | 'errored'
-      this._storedError = undefined;
-      this._locked = false;
-      this._closedResolvers = [];
-      this._closePromise = null;
-      this._abortCtrl = new G.AbortController();
-      const self = this;
-      this._ctrl = {
-        get signal() { return self._abortCtrl.signal; },
-        error(e) {
-          if (self._state !== 'writable' && self._state !== 'closing') return;
-          self._state = 'errored';
-          self._storedError = e;
-          self._settleClosed(true, e);
-        }
-      };
-      this._startPromise = Promise.resolve();
-      if (typeof this._sink.start === 'function') {
-        try {
-          const r = this._sink.start(this._ctrl);
-          if (r && typeof r.then === 'function') {
-            this._startPromise = r.catch((e) => { this._ctrl.error(e); throw e; });
-          }
-        } catch (e) {
-          this._ctrl.error(e);
-        }
-      }
-      this._queue = this._startPromise.catch(() => {});
-    }
-    get locked() { return this._locked; }
-    _settleClosed(isErr, err) {
-      const list = this._closedResolvers.splice(0);
-      for (const r of list) { if (isErr) r.reject(err); else r.resolve(undefined); }
-    }
-    _writeInternal(chunk) {
-      if (this._state === 'errored') return Promise.reject(this._storedError);
-      if (this._state === 'closing' || this._state === 'closed') {
-        return Promise.reject(new TypeError('WritableStream is closed'));
-      }
-      const p = this._queue.then(() => {
-        if (this._state === 'errored') throw this._storedError;
-        if (typeof this._sink.write === 'function') return this._sink.write(chunk, this._ctrl);
-      }).then(() => undefined, (e) => { this._ctrl.error(e); throw e; });
-      this._queue = p.catch(() => {});
-      return p;
-    }
-    _closeInternal() {
-      if (this._state === 'errored') return Promise.reject(this._storedError);
-      if (this._state === 'closed') return Promise.resolve();
-      if (this._state === 'closing' && this._closePromise) return this._closePromise;
-      this._state = 'closing';
-      const p = this._queue.then(() => {
-        if (this._state === 'errored') throw this._storedError;
-        if (typeof this._sink.close === 'function') return this._sink.close();
-      }).then(() => {
-        if (this._state === 'errored') throw this._storedError;
-        this._state = 'closed';
-        this._settleClosed(false);
-      }, (e) => {
-        this._state = 'errored';
-        this._storedError = e;
-        this._settleClosed(true, e);
-        throw e;
+  Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, { value: ReadableStream.prototype.values, writable: true, configurable: true });
+  // Web IDL 3.7.10: each step waits for the one before, return() ends the stream even if nothing was read
+  const _iterators = Object.create(Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype));
+  const _iterate = (reader, preventCancel) => {
+    const it = Object.create(_iterators);
+    it._reader = reader; it._keep = preventCancel; it._last = null; it._over = false;
+    return it;
+  };
+  const _inTurn = (it, step) => it._last = it._last ? it._last.then(step, step) : step();
+  const _steps = {
+    next() {
+      return _inTurn(this, () => {
+        if (this._over) return Promise.resolve({ done: true, value: undefined });
+        return this._reader.read().then((got) => { if (got.done) { this._over = true; this._reader.releaseLock(); } return got; }, (e) => { this._over = true; this._reader.releaseLock(); throw e; });
       });
-      this._closePromise = p;
-      this._queue = p.catch(() => {});
-      return p;
-    }
-    _abortInternal(reason) {
-      if (this._state === 'closed') return Promise.resolve();
-      if (this._state === 'errored') return Promise.resolve();
-      this._state = 'errored';
-      this._storedError = reason;
-      try { this._abortCtrl.abort(reason); } catch (_) {}
-      this._settleClosed(true, reason);
-      if (typeof this._sink.abort === 'function') {
-        try { return Promise.resolve(this._sink.abort(reason)).then(() => undefined); }
-        catch (e) { return Promise.reject(e); }
-      }
-      return Promise.resolve();
-    }
-    close() {
-      if (this._locked) return Promise.reject(new TypeError('WritableStream is locked'));
-      return this._closeInternal();
-    }
-    abort(reason) {
-      if (this._locked) return Promise.reject(new TypeError('WritableStream is locked'));
-      return this._abortInternal(reason);
-    }
-    getWriter() {
-      if (this._locked) throw new TypeError('WritableStream is locked');
-      this._locked = true;
-      const self = this;
-      let released = false;
-      const closedPromise = new Promise((resolve, reject) => {
-        if (self._state === 'errored') reject(self._storedError);
-        else if (self._state === 'closed') resolve(undefined);
-        else self._closedResolvers.push({ resolve, reject });
+    },
+    return(value) {
+      return _inTurn(this, () => {
+        const result = () => ({ done: true, value });
+        if (this._over) return Promise.resolve(result());
+        this._over = true;
+        const ended = this._keep ? Promise.resolve() : this._reader.cancel(value);
+        this._reader.releaseLock();
+        return ended.then(result);
       });
-      return {
-        get desiredSize() { return (self._state === 'writable' || self._state === 'closing') ? self._hwm : (self._state === 'closed' ? 0 : null); },
-        get ready() { return self._state === 'errored' ? Promise.reject(self._storedError) : Promise.resolve(); },
-        get closed() { return closedPromise; },
-        write(chunk) {
-          if (released) return Promise.reject(new TypeError('Writer lock has been released'));
-          return self._writeInternal(chunk);
-        },
-        close() {
-          if (released) return Promise.reject(new TypeError('Writer lock has been released'));
-          return self._closeInternal();
-        },
-        abort(reason) {
-          if (released) return Promise.reject(new TypeError('Writer lock has been released'));
-          return self._abortInternal(reason);
-        },
-        releaseLock() {
-          if (released) return;
-          released = true;
-          self._locked = false;
-        }
-      };
     }
-  }
-  class TransformStream {
-    constructor(transformer, writableStrategy, readableStrategy) {
-      const tr = (transformer && typeof transformer === 'object') ? transformer : {};
-      let rCtrl = null;
-      const end = () => { if (rCtrl._open()) rCtrl._close(); };
-      this._readable = new ReadableStream({ start(c) { rCtrl = c; } }, readableStrategy);
-      const tCtrl = {
-        get desiredSize() { return rCtrl ? rCtrl.desiredSize : 0; },
-        enqueue(chunk) { rCtrl.enqueue(chunk); },
-        error(e) { rCtrl.error(e); },
-        terminate() { end(); }
-      };
-      this._writable = new WritableStream({
-        start() {
-          if (typeof tr.start === 'function') return tr.start(tCtrl);
-        },
-        write(chunk) {
-          if (typeof tr.transform === 'function') return tr.transform(chunk, tCtrl);
-          tCtrl.enqueue(chunk);
-        },
-        close() {
-          if (typeof tr.flush === 'function') {
-            return Promise.resolve(tr.flush(tCtrl)).then(end);
-          }
-          end();
-        },
-        abort(reason) { rCtrl.error(reason); }
-      }, writableStrategy);
-    }
-  }
-  _members(TransformStream, 'readable writable');
-  class TextEncoderStream {
-    constructor() {
-      this._encoding = 'utf-8';
-      const enc = (typeof G.TextEncoder === 'function') ? new G.TextEncoder() : null;
-      const ts = new TransformStream({
-        transform(chunk, controller) {
-          const s = String(chunk);
-          controller.enqueue(enc ? enc.encode(s) : _utf8ToBytes(s));
-        }
-      });
-      this._readable = ts.readable;
-      this._writable = ts.writable;
-    }
-  }
-  _members(TextEncoderStream, 'encoding readable writable');
-  class TextDecoderStream {
-    constructor(label, options) {
-      const opts = options || {};
-      const dec = new G.TextDecoder(label, opts);
-      this._encoding = dec.encoding;
-      this._fatal = dec.fatal;
-      this._ignoreBOM = dec.ignoreBOM;
-      const ts = new TransformStream({
-        transform(chunk, controller) {
-          const s = dec.decode(_bufferArgument(chunk, '', 1, undefined, 2), { stream: true });
-          if (s.length > 0) controller.enqueue(s);
-        },
-        flush(controller) {
-          const s = dec.decode();
-          if (s.length > 0) controller.enqueue(s);
-        }
-      });
-      this._readable = ts.readable;
-      this._writable = ts.writable;
-    }
-  }
-  _members(TextDecoderStream, 'encoding fatal ignoreBOM readable writable');
-  class DecompressionStream {
-    constructor(format) {
-      this._format = String(format || 'deflate').toLowerCase();
-      const chunks = [];
-      let total = 0;
-      const self = this;
-      const ts = new TransformStream({
-        transform(chunk) {
-          const u = new Uint8Array(_H.__brwsr_crypto_copy_ab(_bufferArgument(chunk, '', 1)));
-          chunks.push(u); total += u.length;
-        },
-        flush(controller) {
-          const merged = new Uint8Array(total);
-          let off = 0;
-          for (const c of chunks) { merged.set(c, off); off += c.length; }
-          const out = self._transformBytes(merged);
-          if (out && out.length > 0) controller.enqueue(out);
-        }
-      });
-      this._readable = ts.readable;
-      this._writable = ts.writable;
-    }
-    _transformBytes(u8) {
-      if (typeof _H.__brwsr_inflate === 'function') {
-        const ab = _H.__brwsr_inflate(u8, this._format);
-        if (ab && ab.byteLength) return new Uint8Array(ab);
-      }
-      return u8;
-    }
-  }
-  _members(DecompressionStream, 'readable writable');
-  function _crc32(u8) {
-    let crc = 0xFFFFFFFF;
-    for (let i = 0; i < u8.length; i++) {
-      crc ^= u8[i];
-      for (let b = 0; b < 8; b++) crc = (crc >>> 1) ^ (0xEDB88320 & -(crc & 1));
-    }
-    return (crc ^ 0xFFFFFFFF) >>> 0;
-  }
-  function _adler32(u8) {
-    let a = 1, b = 0;
-    for (let i = 0; i < u8.length; i++) {
-      a = (a + u8[i]) % 65521;
-      b = (b + a) % 65521;
-    }
-    return ((b << 16) | a) >>> 0;
-  }
-  function _deflateStored(u8) {
-    const nBlocks = Math.max(1, Math.ceil(u8.length / 65535));
-    const out = new Uint8Array(u8.length + nBlocks * 5);
-    let inOff = 0, outOff = 0;
-    for (let bi = 0; bi < nBlocks; bi++) {
-      const len = Math.min(65535, u8.length - inOff);
-      const isFinal = (bi === nBlocks - 1) ? 1 : 0;
-      const nlen = (~len) & 0xFFFF;
-      out[outOff++] = isFinal;
-      out[outOff++] = len & 0xFF;
-      out[outOff++] = (len >>> 8) & 0xFF;
-      out[outOff++] = nlen & 0xFF;
-      out[outOff++] = (nlen >>> 8) & 0xFF;
-      if (len > 0) {
-        out.set(u8.subarray(inOff, inOff + len), outOff);
-        inOff += len;
-        outOff += len;
-      }
-    }
-    return out;
-  }
-  class CompressionStream {
-    constructor(format) {
-      this._format = String(format || 'deflate').toLowerCase();
-      const chunks = [];
-      let total = 0;
-      const self = this;
-      const ts = new TransformStream({
-        transform(chunk) {
-          const u = new Uint8Array(_H.__brwsr_crypto_copy_ab(_bufferArgument(chunk, '', 1)));
-          chunks.push(u); total += u.length;
-        },
-        flush(controller) {
-          const merged = new Uint8Array(total);
-          let off = 0;
-          for (const c of chunks) { merged.set(c, off); off += c.length; }
-          const out = self._transformBytes(merged);
-          if (out && out.length > 0) controller.enqueue(out);
-        }
-      });
-      this._readable = ts.readable;
-      this._writable = ts.writable;
-    }
-    _transformBytes(u8) {
-      const raw = _deflateStored(u8);
-      if (this._format === 'deflate-raw') return raw;
-      if (this._format === 'gzip') {
-        const out = new Uint8Array(10 + raw.length + 8);
-        out[0] = 0x1F; out[1] = 0x8B; out[2] = 0x08; out[9] = 0xFF;
-        out.set(raw, 10);
-        const crc = _crc32(u8);
-        const sz = u8.length >>> 0;
-        const t = 10 + raw.length;
-        out[t] = crc & 0xFF; out[t + 1] = (crc >>> 8) & 0xFF; out[t + 2] = (crc >>> 16) & 0xFF; out[t + 3] = (crc >>> 24) & 0xFF;
-        out[t + 4] = sz & 0xFF; out[t + 5] = (sz >>> 8) & 0xFF; out[t + 6] = (sz >>> 16) & 0xFF; out[t + 7] = (sz >>> 24) & 0xFF;
-        return out;
-      }
-      const out = new Uint8Array(2 + raw.length + 4);
-      out[0] = 0x78; out[1] = 0x01;
-      out.set(raw, 2);
-      const ad = _adler32(u8);
-      const t = 2 + raw.length;
-      out[t] = (ad >>> 24) & 0xFF; out[t + 1] = (ad >>> 16) & 0xFF; out[t + 2] = (ad >>> 8) & 0xFF; out[t + 3] = ad & 0xFF;
-      return out;
-    }
-  }
-  _members(CompressionStream, 'readable writable');
+  };
+  Object.defineProperties(_iterators, Object.getOwnPropertyDescriptors({ next: _steps.next, return: _steps.return }));
+  Object.defineProperty(_iterators, Symbol.toStringTag, { value: 'ReadableStream AsyncIterator', configurable: true });
+  for (const C of [ReadableStream, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest]) Object.defineProperty(C, 'length', { value: 0, configurable: true });
+)JS"
+#include "writable_streams.js.h"
+R"JS(
   Object.assign(G, { ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, ReadableByteStreamController, ReadableStreamBYOBRequest });
-  G.WritableStream = WritableStream;
-  G.TransformStream = TransformStream;
-  G.TextEncoderStream = TextEncoderStream;
-  G.TextDecoderStream = TextDecoderStream;
-  G.DecompressionStream = DecompressionStream;
-  G.CompressionStream = CompressionStream;
-  G.ByteLengthQueuingStrategy = ByteLengthQueuingStrategy;
-  G.CountQueuingStrategy = CountQueuingStrategy;
+  Object.assign(G, { WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextEncoderStream, TextDecoderStream,
+    CompressionStream, DecompressionStream, ByteLengthQueuingStrategy, CountQueuingStrategy });
 
 })(globalThis, this);
 )JS";
@@ -25482,58 +25153,45 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_wasm_mem_grow"));
 #endif
 
-    // W3C Compression Streams API native inflate (deflate / deflate-raw / gzip)
-    set_hook(b, rt, "__brwsr_inflate", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 1) return make_array_buffer(r, nullptr, 0);
-        std::vector<uint8_t> in;
-        if (!extract_bytes_val(r, a[0], in) || in.empty()) return make_array_buffer(r, nullptr, 0);
-        std::string fmt = (argc >= 2) ? ascii_lower(r->toString(a[1])) : std::string("deflate");
-        std::vector<uint8_t> out;
-        bool ok = false;
-        if (fmt == "gzip") {
-            if (in.size() >= 18 && in[0] == 0x1F && in[1] == 0x8B && in[2] == 8) {
-                uint8_t flg = in[3];
-                size_t pos = 10;
-                if ((flg & 0x04) && pos + 2 <= in.size()) pos += 2 + abi::rd_le16(in.data() + pos);
-                if (flg & 0x08) { while (pos < in.size() && in[pos] != 0) ++pos; ++pos; }
-                if (flg & 0x10) { while (pos < in.size() && in[pos] != 0) ++pos; ++pos; }
-                if (flg & 0x02) pos += 2;
-                if (pos + 8 <= in.size()) {
-                    size_t cap = std::max<size_t>(in.size() * 4 + 4096, 16384);
-                    for (int attempt = 0; attempt < 16; ++attempt) {
-                        out.resize(cap);
-                        size_t actual = 0;
-                        if (usr::inflate_raw(in.data() + pos, in.size() - pos - 8, out.data(), out.size(), &actual)) {
-                            out.resize(actual);
-                            ok = true;
-                            break;
-                        }
-                        if (cap > SIZE_MAX / 2) break;
-                        cap *= 2;
-                    }
-                }
-            }
-        } else {
-            size_t cap = std::max<size_t>(in.size() * 4 + 4096, 16384);
-            for (int attempt = 0; attempt < 16; ++attempt) {
-                out.resize(cap);
-                size_t actual = 0;
-                if (fmt == "deflate-raw") {
-                    if (usr::inflate_raw(in.data(), in.size(), out.data(), out.size(), &actual)) {
-                        out.resize(actual); ok = true; break;
-                    }
-                } else {
-                    if (usr::inflate_zlib(in.data(), in.size(), out.data(), out.size(), &actual) ||
-                        usr::inflate_raw(in.data(), in.size(), out.data(), out.size(), &actual)) {
-                        out.resize(actual); ok = true; break;
-                    }
-                }
-                if (cap > SIZE_MAX / 2) break;
-                cap *= 2;
-            }
+    // Compression Streams: (whether it compresses, format as in InflateStream), the number of the codec
+    set_hook(b, rt, "__brwsr_codec_start", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_UNDEF;
+        const int format = static_cast<int>(toNumber(a[1]));
+        auto& codec = br->codecs[++br->last_codec];
+        if (isTruthy(a[0])) codec.packs = std::make_unique<flate::Encoder>(static_cast<flate::Wrap>(format));
+        else codec.unpacks = std::make_unique<InflateStream>(static_cast<InflateStream::Format>(format));
+        return fromNum(br->last_codec);
+    }, "__brwsr_codec_start"));
+    // (codec, bytes, whether that is all, array that gets the buffers that come out): 0 or the number of the error
+    set_hook(b, rt, "__brwsr_codec_run", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 4 || !isTag(a[3], TAG_ARR)) return JS_UNDEF;
+        const auto it = br->codecs.find(static_cast<uint32_t>(toNumber(a[0])));
+        if (it == br->codecs.end()) return JS_UNDEF;
+        uint8_t* in = nullptr;
+        size_t size = 0;
+        if (isTag(a[1], TAG_TYPED) && !ta_valid_bytes(asPtr<JSTypedArray>(a[1]), in, size)) in = nullptr, size = 0;
+        const bool last = isTruthy(a[2]);
+        StreamCodec& codec = it->second;
+        const auto give = [&](const uint8_t* data, size_t n) {
+            if (n) r->arrAppend(asPtr<JSArray>(a[3]), make_array_buffer(r, data, n));
+            return true;
+        };
+        if (codec.packs) {
+            codec.out.clear();
+            codec.packs->write(in, size, last, codec.out);
+            give(codec.out.data(), codec.out.size());
+            return fromNum(0);
         }
-        return ok ? make_array_buffer(r, out.data(), out.size()) : make_array_buffer(r, nullptr, 0);
-    }, "__brwsr_inflate"));
+        auto result = codec.unpacks->feed(in, size, give);
+        if (last && result == InflateStream::Result::Ok) result = codec.unpacks->finish();
+        return fromNum(static_cast<double>(result));
+    }, "__brwsr_codec_run"));
+    set_hook(b, rt, "__brwsr_codec_end", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (auto* br = get_bridge(r); br && argc) br->codecs.erase(static_cast<uint32_t>(toNumber(a[0])));
+        return JS_UNDEF;
+    }, "__brwsr_codec_end"));
 
     // Live capture / MediaRecorder / WebRTC native hooks
     set_hook(b, rt, "__brwsr_enumerate_devices", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {

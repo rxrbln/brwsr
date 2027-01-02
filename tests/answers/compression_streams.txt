@@ -1,0 +1,115 @@
+CompressionStream members: constructor,readable,writable 1 [object CompressionStream]
+CompressionStream gzip: ok
+CompressionStream deflate: ok
+CompressionStream deflate-raw: ok
+CompressionStream brotli: throws TypeError: Failed to construct 'CompressionStream': Unsupported compression format: 'brotli'
+CompressionStream zstd: throws TypeError: Failed to construct 'CompressionStream': Unsupported compression format: 'zstd'
+CompressionStream GZIP: throws TypeError: Failed to construct 'CompressionStream': Unsupported compression format: 'GZIP'
+CompressionStream br: throws TypeError: Failed to construct 'CompressionStream': Unsupported compression format: 'br'
+CompressionStream : throws TypeError: Failed to construct 'CompressionStream': Unsupported compression format: ''
+CompressionStream null: throws TypeError: Failed to construct 'CompressionStream': Unsupported compression format: 'null'
+CompressionStream gzip: ok
+CompressionStream none: throws TypeError: Failed to construct 'CompressionStream': 1 argument required, but only 0 present.
+CompressionStream same: true,ReadableStream,WritableStream,false
+DecompressionStream members: constructor,readable,writable 1 [object DecompressionStream]
+DecompressionStream gzip: ok
+DecompressionStream deflate: ok
+DecompressionStream deflate-raw: ok
+DecompressionStream brotli: throws TypeError: Failed to construct 'DecompressionStream': Unsupported compression format: 'brotli'
+DecompressionStream zstd: throws TypeError: Failed to construct 'DecompressionStream': Unsupported compression format: 'zstd'
+DecompressionStream GZIP: throws TypeError: Failed to construct 'DecompressionStream': Unsupported compression format: 'GZIP'
+DecompressionStream br: throws TypeError: Failed to construct 'DecompressionStream': Unsupported compression format: 'br'
+DecompressionStream : throws TypeError: Failed to construct 'DecompressionStream': Unsupported compression format: ''
+DecompressionStream null: throws TypeError: Failed to construct 'DecompressionStream': Unsupported compression format: 'null'
+DecompressionStream gzip: ok
+DecompressionStream none: throws TypeError: Failed to construct 'DecompressionStream': 1 argument required, but only 0 present.
+DecompressionStream same: true,ReadableStream,WritableStream,false
+gzip empty: done Uint8Array, back done  true
+gzip nothing: done Uint8Array, back done  true
+gzip one: done Uint8Array, back done Uint8Array true
+gzip parts: done Uint8Array, back done Uint8Array true
+gzip long: done Uint8Array, back done Uint8Array true small
+gzip noise: done Uint8Array, back done Uint8Array true
+gzip mixed: done Uint8Array, back done Uint8Array true small
+gzip starts 1f8b0800000000000003
+gzip cut: TypeError: Compressed input was truncated. close TypeError: Compressed input was truncated. "abcabcabcabcd"
+gzip cut early: TypeError: Compressed input was truncated. close TypeError: Compressed input was truncated. ""
+gzip none: TypeError: Compressed input was truncated. close TypeError: Compressed input was truncated. ""
+gzip junk after: TypeError: Junk found after end of compressed data. close TypeError: Cannot close a ERRORED writable stream write TypeError: Junk found after end of compressed data. "abcabcabcabcd"
+gzip junk in a part of its own: TypeError: Junk found after end of compressed data. close TypeError: Cannot close a ERRORED writable stream write TypeError: Junk found after end of compressed data. "abcabcabcabcd"
+gzip empty part after: done "abcabcabcabcd"
+gzip twice: TypeError: Junk found after end of compressed data. close TypeError: Cannot close a ERRORED writable stream write TypeError: Junk found after end of compressed data. "abcabcabcabcd"
+gzip bytes alone: done "abcabcabcabcd"
+gzip wrong start: TypeError: The compressed data was not valid. close TypeError: Cannot close a ERRORED writable stream write TypeError: The compressed data was not valid. ""
+gzip wrong sum: TypeError: The compressed data was not valid. close TypeError: Cannot close a ERRORED writable stream write TypeError: The compressed data was not valid. ""
+gzip bad block: TypeError: The compressed data was not valid. close TypeError: Cannot close a ERRORED writable stream write TypeError: The compressed data was not valid. ""
+gzip before the end: true The quick
+gzip takes string: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+gzip takes number: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+gzip takes null: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+gzip takes undefined: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+gzip takes object: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+gzip takes blob: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+gzip takes list: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+gzip views: done abcabcabcabcd
+deflate empty: done Uint8Array, back done  true
+deflate nothing: done Uint8Array, back done  true
+deflate one: done Uint8Array, back done Uint8Array true
+deflate parts: done Uint8Array, back done Uint8Array true
+deflate long: done Uint8Array, back done Uint8Array true small
+deflate noise: done Uint8Array, back done Uint8Array true
+deflate mixed: done Uint8Array, back done Uint8Array true small
+deflate starts 789c
+deflate cut: TypeError: Compressed input was truncated. close TypeError: Compressed input was truncated. "abcabcabcabcd"
+deflate cut early: TypeError: Compressed input was truncated. close TypeError: Compressed input was truncated. ""
+deflate none: TypeError: Compressed input was truncated. close TypeError: Compressed input was truncated. ""
+deflate junk after: TypeError: Junk found after end of compressed data. close TypeError: Cannot close a ERRORED writable stream write TypeError: Junk found after end of compressed data. "abcabcabcabcd"
+deflate junk in a part of its own: TypeError: Junk found after end of compressed data. close TypeError: Cannot close a ERRORED writable stream write TypeError: Junk found after end of compressed data. "abcabcabcabcd"
+deflate empty part after: done "abcabcabcabcd"
+deflate twice: TypeError: Junk found after end of compressed data. close TypeError: Cannot close a ERRORED writable stream write TypeError: Junk found after end of compressed data. "abcabcabcabcd"
+deflate bytes alone: done "abcabcabcabcd"
+deflate wrong start: TypeError: The compressed data was not valid. close TypeError: Cannot close a ERRORED writable stream write TypeError: The compressed data was not valid. ""
+deflate wrong sum: TypeError: The compressed data was not valid. close TypeError: Cannot close a ERRORED writable stream write TypeError: The compressed data was not valid. ""
+deflate bad block: TypeError: The compressed data was not valid. close TypeError: Cannot close a ERRORED writable stream write TypeError: The compressed data was not valid. ""
+deflate before the end: true The quick
+deflate takes string: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate takes number: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate takes null: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate takes undefined: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate takes object: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate takes blob: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate takes list: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate views: done abcabcabcabcd
+deflate-raw empty: done Uint8Array, back done  true
+deflate-raw nothing: done Uint8Array, back done  true
+deflate-raw one: done Uint8Array, back done Uint8Array true
+deflate-raw parts: done Uint8Array, back done Uint8Array true
+deflate-raw long: done Uint8Array, back done Uint8Array true small
+deflate-raw noise: done Uint8Array, back done Uint8Array true
+deflate-raw mixed: done Uint8Array, back done Uint8Array true small
+deflate-raw starts 
+deflate-raw cut: TypeError: Compressed input was truncated. close TypeError: Compressed input was truncated. "abcabcabcabcd"
+deflate-raw cut early: TypeError: Compressed input was truncated. close TypeError: Compressed input was truncated. "ab"
+deflate-raw none: TypeError: Compressed input was truncated. close TypeError: Compressed input was truncated. ""
+deflate-raw junk after: TypeError: Junk found after end of compressed data. close TypeError: Cannot close a ERRORED writable stream write TypeError: Junk found after end of compressed data. "abcabcabcabcd"
+deflate-raw junk in a part of its own: TypeError: Junk found after end of compressed data. close TypeError: Cannot close a ERRORED writable stream write TypeError: Junk found after end of compressed data. "abcabcabcabcd"
+deflate-raw empty part after: done "abcabcabcabcd"
+deflate-raw twice: TypeError: Junk found after end of compressed data. close TypeError: Cannot close a ERRORED writable stream write TypeError: Junk found after end of compressed data. "abcabcabcabcd"
+deflate-raw bytes alone: done "abcabcabcabcd"
+deflate-raw wrong start: TypeError: The compressed data was not valid. close TypeError: Cannot close a ERRORED writable stream write TypeError: The compressed data was not valid. ""
+deflate-raw bad block: TypeError: The compressed data was not valid. close TypeError: Cannot close a ERRORED writable stream write TypeError: The compressed data was not valid. ""
+deflate-raw before the end: true The quick
+deflate-raw takes string: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate-raw takes number: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate-raw takes null: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate-raw takes undefined: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate-raw takes object: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate-raw takes blob: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate-raw takes list: TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'. write TypeError: The provided value is not of type '(ArrayBuffer or ArrayBufferView)'.
+deflate-raw views: done abcabcabcabcd
+wants 1
+after a write 0
+abort RangeError: stop
+cancel value no more
+pipe true
+end
