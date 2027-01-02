@@ -1481,6 +1481,79 @@ void test_font_features() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// font-variant-caps: the small capitals of a font, or its capitals in a smaller size. Values as in Chromium
+void test_font_capitals() {
+    const auto make = [](bool own) {
+        FontOptions opt;
+        auto numbers = [&](std::initializer_list<int> v) { for (const int i : v) u16(opt.gsub, i); };
+        if (own) { // smcp: glyph 1 is 6
+            numbers({1, 0, 10, 30, 44, 1});
+            add(opt.gsub, {'l', 'a', 't', 'n'});
+            numbers({8, 4, 0, 0, 0xFFFF, 1, 0, 1});
+            add(opt.gsub, {'s', 'm', 'c', 'p'});
+            numbers({8, 0, 1, 0, 1, 4, 1, 0, 1, 8, 2, 8, 1, 6, 1, 1, 1});
+        }
+        return make_font({{'a', 400, 400, 100}, {'1', 500, 500, 100}, {'A', 1000, 1000, 100}, {'B', 800, 800, 100}, {0xDF, 450, 450, 100}, {0xE000, 650, 650, 100}, {'S', 600, 600, 100}}, opt);
+    };
+    const auto page = [&](const std::string& body) {
+        return "<!doctype html><meta charset=utf-8><style>@font-face{font-family:q;src:url(" + data_url(make(false)) + ")}@font-face{font-family:r;src:url(" + data_url(make(true)) +
+               ")}body{font:100px/20px q}p,i{margin:0;width:max-content}p>b{font-weight:400}</style>" + body;
+    };
+    std::string body;
+    for (const char* family : {"q", "r"})
+        for (const char* css : {"normal", "small-caps", "all-small-caps", "petite-caps", "unicase", "titling-caps", "small-caps;font-synthesis:none"})
+            body += "<p style='font-family:" + std::string(family) + ";font-variant-caps:" + css + "'>aB1</p>";
+    body += "<p style='font-variant:small-caps'>\xC3\x9F</p><p style='font-variant:small-caps;letter-spacing:5px'>a\xC3\x9F</p><p style='font:small-caps 100px/20px q'>a<b style='font:100px q'>a</b></p>"
+            "<section style='font:initial;font-size:20px'><i style='font-style:normal'>hello</i><br><i style='font-style:normal;font-variant:small-caps'>hello</i><br><i style='font-style:normal;font-size:14px'>HELLO</i></section><div id=d>";
+    Browser b(1300, 900, true);
+    b.load_html(page(body), Url{});
+    for (int i = 0; i < 5; ++i) { b.tick_frame(false, 0.016f); b.update(); }
+    if (!b.js_engine().available()) return;
+    const auto is = [&](const char* code, const std::string& want) {
+        std::string out, err;
+        const bool ok = b.js_engine().eval(code, &out, &err) && out == want;
+        if (!ok) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", out.c_str(), err.c_str(), want.c_str());
+        return ok;
+    };
+    CHECK(is("[...document.querySelectorAll('p')].map(p => Math.round(p.getBoundingClientRect().width)).join()", "170,200,176,200,146,170,170," "170,195,176,195,146,170,195," "84,169,110"));
+    CHECK(is("(() => { const [a, b, c] = [...document.querySelectorAll('i')].map(i => i.getBoundingClientRect().width); return b > a && b === c; })()", "true"));
+    CHECK(is("(() => { const out = [], s = getComputedStyle(d); for (const [p, v] of [['font-variant', 'small-caps'], ['font-variant', 'small-caps tabular-nums ruby'], ['font-variant', 'none'], ['font-variant', 'small-caps unicase'],"
+             "['font-variant-caps', 'SMALL-CAPS'], ['font-variant-caps', 'x'], ['font', 'small-caps 12px a'], ['font', 'all-small-caps 12px a'], ['font-variant-east-asian', 'ruby jis78 full-width'], ['font-variant-east-asian', 'jis78 jis83'], ['font-variant', 'jis04 no-common-ligatures']]) {"
+             "d.style.cssText = ''; d.style.setProperty(p, v); out.push(d.style.cssText + ' ' + [s.fontVariantCaps, s.fontVariantEastAsian, s.fontVariantNumeric].join() + ' ' + s.fontVariant + ' ' + s.font); } return out.join('|'); })()",
+             "font-variant: small-caps; small-caps,normal,normal small-caps small-caps 100px / 20px q|font-variant: small-caps tabular-nums ruby; small-caps,ruby,tabular-nums small-caps tabular-nums ruby |"
+             "font-variant: none; normal,normal,normal none | normal,normal,normal normal 100px / 20px q|font-variant-caps: small-caps; small-caps,normal,normal small-caps small-caps 100px / 20px q| normal,normal,normal normal 100px / 20px q|"
+             "font: small-caps 12px a; small-caps,normal,normal small-caps small-caps 12px a| normal,normal,normal normal 100px / 20px q|font-variant-east-asian: jis78 full-width ruby; normal,jis78 full-width ruby,normal jis78 full-width ruby |"
+             " normal,normal,normal normal 100px / 20px q|font-variant: no-common-ligatures jis04; normal,jis04,normal no-common-ligatures jis04 "));
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// The font of a canvas is parsed as in a style sheet. Answers of Chromium
+void test_canvas_fonts() {
+    Browser b(1280, 720, true);
+    b.load_html("<!doctype html><style>@font-face{font-family:q;src:url(" + data_url(make_font({{'a', 400, 400, 100}, {'A', 1000, 1000, 100}})) + ")}body{font:20px/2 serif}canvas{font:30px/3 sans-serif}</style><canvas id=c><a id=a href=x>x</a></canvas><p style='font-family:q'>a", Url{});
+    for (int i = 0; i < 5; ++i) { b.tick_frame(false, 0.016f); b.update(); }
+    if (!b.js_engine().available()) return;
+    const auto is = [&](const char* code, const std::string& want) {
+        std::string out, err;
+        const bool ok = b.js_engine().eval(code, &out, &err) && out == want;
+        if (!ok) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", out.c_str(), err.c_str(), want.c_str());
+        return ok;
+    };
+    CHECK(is(R"JS(globalThis.g = c.getContext('2d'); ['bold 20px/30px x','700 20px x','600 20px A B, "c d",\'e\'','italic 20px serif','oblique 20px serif','2em x','2rem x','150% x','larger x','12pt x','condensed 20px x','small-caps 20px x','unicase 20px x','normal normal 20px x','20px','20px/1','inherit','initial','20px inherit','var(--a)','calc(10px + 1em) x','0px x','-1px x','20PX X','  20px   x ','20px x;','20px x !important','20px 1a','20px "a"b','100 20px x','lighter 20px x','bolder 20px x','1000 20px x','1001 20px x','bold bold 20px x','20.55px x','1e1px x','20px system-ui','1in x'].map(f => { g.font = '11px z'; g.font = f; return g.font; }).join('|'))JS",
+             R"(bold 20px x|bold 20px x|600 20px "A B", "c d", e|italic 20px serif|italic 20px serif|60px x|32px x|45px x|36px x|16px x|20px x|small-caps 20px x|11px z|20px x|11px z|11px z|11px z|11px z|11px z|11px z|40px x|0px x|11px z|20px X|20px x|11px z|11px z|11px z|11px z|100 20px x|100 20px x|bold 20px x|1000 20px x|11px z|11px z|20.55px x|10px x|20px system-ui|96px x)"));
+    CHECK(is("(() => { const o = []; g.font = '11px z'; g.fontStretch = 'condensed'; o.push(g.font); g.font = '12px z'; o.push(g.fontStretch); g.font = 'expanded 12px z'; o.push(g.font, g.fontStretch); g.fontKerning = 'none'; g.font = '13px z'; o.push(g.fontKerning);"
+             "c.style.fontSize = '50px'; o.push(g.font); g.font = '2em z'; o.push(g.font); c.style.fontSize = '10px'; c.style.fontWeight = 'bold'; g.font = 'bolder 1em z'; o.push(g.font); g.fontVariantCaps = 'small-caps'; o.push(g.font); g.fontVariantCaps = 'bogus';"
+             "o.push(g.fontVariantCaps); g.fontVariantCaps = 'unicase'; o.push(g.font); g.font = 'italic small-caps 9px z'; o.push(g.fontVariantCaps); g.fontVariantCaps = 'normal'; o.push(g.font); g.save(); g.fontVariantCaps = 'unicase'; g.restore(); o.push(g.fontVariantCaps); g.reset(); o.push(g.font);"
+             "const d = document.createElement('canvas').getContext('2d'); d.font = '2em z'; o.push(d.font); return o.join('|'); })()",
+             "11px z|normal|12px z|expanded|none|13px z|100px z|900 10px z|small-caps 900 10px z|small-caps|900 10px z|small-caps|italic 9px z|normal|10px sans-serif|20px z"));
+    CHECK(is("g.font = '100px q'; [g.measureText('aA').width, (g.fontVariantCaps = 'small-caps', g.measureText('aA').width), (g.fontVariantCaps = 'all-small-caps', g.measureText('aA').width), (g.font = '100px q', g.measureText('aA').width)].map(Math.round).join()", "140,170,140,140"));
+    // The focus ring
+    CHECK(is("(() => { const red = () => { const d = g.getImageData(0, 0, 50, 50).data; let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i] > 0; return n > 0; }, o = [], e = (f) => { try { return f(); } catch (x) { return x.name; } };"
+             "g.reset(); g.beginPath(); g.rect(10, 10, 20, 20); g.drawFocusIfNeeded(a); o.push(red()); a.focus(); g.globalAlpha = 0; g.drawFocusIfNeeded(a); o.push(red(), g.globalAlpha, g.lineWidth); g.reset(); const p = new Path2D; p.rect(5, 5, 9, 9); g.drawFocusIfNeeded(p, a); o.push(red(), e(() => g.drawFocusIfNeeded()), e(() => g.drawFocusIfNeeded({}, a))); return o.join(); })()",
+             "false,true,0,1,true,TypeError,TypeError"));
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 // Paints of COLR version 1; the paints inside follow behind the one that has them
 Bytes paint(int format, const std::vector<int>& values, const std::vector<Bytes>& inside = {}) {
     Bytes b;
@@ -1647,6 +1720,8 @@ void run_font_tests() {
     test_color_glyphs();
     test_ligatures();
     test_font_features();
+    test_font_capitals();
+    test_canvas_fonts();
     test_font_file();
     test_variable_font();
     test_damaged_fonts();
