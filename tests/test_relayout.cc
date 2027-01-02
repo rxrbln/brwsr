@@ -17,9 +17,9 @@ namespace {
 
 #define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
 
-struct Page {
+struct TestPage {
     Browser b{800, 600, true};
-    explicit Page(const std::string& html, const std::string& doctype = "<!doctype html>") {
+    explicit TestPage(const std::string& html, const std::string& doctype = "<!doctype html>") {
         b.load_html(doctype + "<style>body { margin: 0 }</style><script>const at = id => document.getElementById(id)</script>" + html, Url::parse("https://relayout.test/"));
         b.update();
     }
@@ -44,7 +44,7 @@ std::string rows(int n) {
 
 // Only the way to the change and the changed block itself
 void test_kept_blocks() {
-    Page p("<style>.row { padding: 3px } .big { height: 90px }</style><div id=list>" + rows(50) + "</div>");
+    TestPage p("<style>.row { padding: 3px } .big { height: 90px }</style><div id=list>" + rows(50) + "</div>");
     const uint64_t all = p.b.layout_root()->laid_out;
     CHECK(all > 150);
     CHECK(p.after("at('r7').firstChild.firstChild.data = 'much longer text than before'") < 12);
@@ -65,7 +65,7 @@ void test_kept_blocks() {
 void test_kept_cells() {
     std::string html = "<style>td { padding: 2px; height: 30px }</style><table id=t><tr><td style='width: 200px'>first<td style='width: 200px'>row</tr>";
     for (int i = 0; i < 300; ++i) html += "<tr id=r" + std::to_string(i) + "><td>row " + std::to_string(i) + "<td><p>value</p></tr>";
-    Page p(html + "</table>");
+    TestPage p(html + "</table>");
     CHECK(p.b.layout_root()->laid_out > 900);
     CHECK(p.after("at('r7').cells[0].textContent = 'new'") < 12);
     CHECK(p.after("at('r7').cells[1].firstChild.style.height = '90px'") < 12);
@@ -86,7 +86,7 @@ void test_second_pass() {
              "<div class=g style='height: 2000px'><div class='c'><div class=m>" + inner + "</div></div><div style='height: 50%'>" + inner + "</div></div>",
              "<div class=g style='height: 100vh; grid-template-rows: auto 1fr'><div>head</div><div class=r style='min-height: 0'><div class=c style='flex: 1'><div class=s style='flex: 1'>" + inner + "</div></div><div class=c style='flex: 1'>" + inner + "</div></div></div>",
              "<table style='height: 3000px'><tr><td><div style='height: 100%'>" + inner + "</div><td>" + inner + "</table>"}) {
-        Page p(css + html);
+        TestPage p(css + html);
         for (const char* script : {"at('x').textContent = 'longer text'", "at('r7').firstChild.textContent = 'changed'", "at('r8').style.height = '90px'", "at('r9').remove()", "document.querySelector('td td p').textContent = 'new'", "at('x').style.height = '70px'"}) p.after(script);
     }
 }
@@ -97,7 +97,7 @@ void test_kept_items() {
     for (const char* kind : {"f", "g", "c"}) {
         std::string html = css + "<div class=" + kind + " id=o>";
         for (int i = 0; i < 12; ++i) html += "<div id=i" + std::to_string(i) + "><p>one <b>two</b></p>" + rows(10) + "</div>";
-        Page p(html + "</div>");
+        TestPage p(html + "</div>");
         const uint64_t all = p.b.layout_root()->laid_out;
         CHECK(all > 360);
         CHECK(p.after("at('i3').firstChild.firstChild.data = 'six '") < all / 4);
@@ -110,7 +110,7 @@ void test_kept_items() {
 void test_repeated_items() {
     std::string html = "<style>.c { display: flex; flex-direction: column } #top { height: 100vh } .m { flex: 1 1 auto; min-height: 0 } .s { overflow: auto }</style><div class=c id=top><div>head</div>";
     for (int i = 0; i < 6; ++i) html += "<div class='c m'><p id=p" + std::to_string(i) + ">text</p>";
-    Page p(html + "<div class='m s'>" + rows(100) + "</div>");
+    TestPage p(html + "<div class='m s'>" + rows(100) + "</div>");
     CHECK(p.b.layout_root()->laid_out < 1500);
     CHECK(p.after("at('p5').textContent = 'changed'") < 100);
     CHECK(p.after("at('r50').firstChild.textContent = 'changed'") < 100);
@@ -120,7 +120,7 @@ void test_repeated_items() {
 void test_open_height() {
     for (const char* doctype : {"<!doctype html>", ""})
         for (const char* own : {"", "height: 50%", "min-height: 40%", "max-height: 5%", "height: calc(10% + 7px)", "position: relative; top: 20%"}) {
-            Page p(std::string("<style>.c { display: flex; flex-direction: column; height: 100vh } .m { flex: 1 1 auto; min-height: 0 } .q { ") + own + " }</style><div class=c><p id=x>one</p><div class=m>" +
+            TestPage p(std::string("<style>.c { display: flex; flex-direction: column; height: 100vh } .m { flex: 1 1 auto; min-height: 0 } .q { ") + own + " }</style><div class=c><p id=x>one</p><div class=m>" +
                    "<div class=q><div class=q>in</div><img class=q width=9 height=9></div><div><div class=q>two</div></div>" + rows(20) + "</div></div>", doctype);
             CHECK(p.b.document()->quirks == !*doctype);
             for (const char* script : {"at('x').textContent = 'two'", "at('x').style.height = '200px'", "at('r3').firstChild.textContent = 'new'", "document.querySelector('.c').style.height = '300px'", "document.querySelector('.c').style.height = 'auto'"}) p.after(script);
@@ -129,7 +129,7 @@ void test_open_height() {
 
 // A box whose insets change goes to its new place without a layout, if nothing else depends on it
 void test_insets() {
-    Page p("<style>.a { position: absolute; width: 30px; height: 20px } #o { position: relative; overflow: hidden; height: 200px; margin: 7px } #s { position: relative; overflow: auto; height: 90px }</style>"
+    TestPage p("<style>.a { position: absolute; width: 30px; height: 20px } #o { position: relative; overflow: hidden; height: 200px; margin: 7px } #s { position: relative; overflow: auto; height: 90px }</style>"
            "<div id=o><div class=a id=a style='left: 5px; top: 5px'>a<div class=a id=i style='right: 1px; bottom: 2px'>i</div></div><div class=a id=b style='right: 10%; bottom: 4px'>b</div>"
            "<div id=w style='position: absolute; left: 10px; top: 3px'>by its content</div></div><div id=f style='position: fixed; left: 1vw; top: 1em'>fixed</div>"
            "<div id=s><p style='height: 300px'>text</p><div class=a id=c style='left: 0; top: 0'>c</div></div>"
@@ -165,12 +165,12 @@ void test_insets_picture() {
                              " .i { position: absolute; right: 4px; bottom: 4px; background: #3c3 } .f { position: fixed; left: 9px; top: 300px; background: #33c; color: #fff } #s { position: relative; height: 120px; width: 300px; overflow: auto }</style>"
                              "<div class=o><p>text that is under the box</p><div class=b id=b style='left: 5px; top: 5px'>box <b>bold</b><div class=i id=i>in</div></div></div><p>more text</p><div class=f id=f>fixed</div>"
                              "<div id=s><p style='height: 400px'>text in a scroller</p><div class=b id=c style='left: 2px; top: 3px'>inside</div></div>";
-    const auto picture = [](Page& p) {
+    const auto picture = [](TestPage& p) {
         p.b.render_software();
         const auto& sw = p.b.software_renderer();
         return std::vector<uint8_t>(sw.pixels(), sw.pixels() + static_cast<size_t>(sw.width()) * sw.height() * 4u);
     };
-    Page p(html);
+    TestPage p(html);
     std::vector<uint8_t> last = picture(p);
     std::string steps;
     struct Move { const char* script; bool kept; };
@@ -181,7 +181,7 @@ void test_insets_picture() {
         const uint64_t layouts = p.b.layout_stats().layouts;
         p.after(m.script);
         if (m.kept) CHECK(p.b.layout_stats().layouts == layouts);
-        Page fresh(html + "<script>" + steps + "</script>");
+        TestPage fresh(html + "<script>" + steps + "</script>");
         const std::vector<uint8_t> now = picture(p);
         CHECK(now != last && now == picture(fresh));
         last = now;
@@ -247,7 +247,7 @@ void test_cases() {
         {"directions", "<div dir=rtl id=r>" + filler + "<p>a</p><p style='width: 90px'>b</p></div><div style='writing-mode: vertical-rl'><p id=t>c</p></div>", {"at('r').dir = 'ltr'", "at('t').textContent = 'dd'", "at('r').style.justifyItems = 'center'"}},
     };
     for (const Case& c : cases) {
-        Page p(c.html);
+        TestPage p(c.html);
         const uint64_t before = 0;
         CHECK(p.b.layout_stats().differences == before);
         for (const std::string& step : c.steps) p.after(step);
@@ -262,7 +262,7 @@ void test_any_changes() {
                        ".c7 { display: inline-block } .c8 { text-decoration: underline } .c9 { display: list-item } .c10 { height: 40px } .c11 { columns: 2 } .c12 { display: grid } .c13 { display: none } .c14 { padding: 5% }"
                        ".c15 { display: contents } .c16 { position: sticky; top: 0 } .c17 { overflow: auto; height: 50px } .c18 { transform: translateY(9px) } .c19 { min-height: 50% } .c20::before { content: counter(list-item) ' ' }</style><div id=all>";
     for (int i = 0; i < 60; ++i) html += std::string(i % 7 == 3 ? "<ul>" : "<div>") + "<p class=c" + std::to_string(i % 21) + ">text " + std::to_string(i) + " <b>bold</b> and <span>more<i>x</i></span></p><li>item<div><p>deep</p></div>" + (i % 7 == 3 ? "</ul>" : "</div>") + (i % 11 == 5 ? "<table><tr><td>a<td><p>b</p></table>" : "");
-    Page p(html + "</div>");
+    TestPage p(html + "</div>");
     p.after(R"JS(
         var seed = 7, next = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
         var any = () => { const l = at('all').getElementsByTagName('*'); return l[next(l.length)]; };
@@ -285,7 +285,7 @@ void test_any_changes() {
 
 // The user types into a text deep inside the element that is edited
 void test_typing() {
-    Page p("<div>" + rows(10) + "</div><div id=e contenteditable style='height: 40px'><p>one</p><p>two</p></div>");
+    TestPage p("<div>" + rows(10) + "</div><div id=e contenteditable style='height: 40px'><p>one</p><p>two</p></div>");
     const Rect at = p.b.layout_root()->find_box(p.b.document()->get_element_by_id("e"))->border_box;
     p.b.click_at(static_cast<int>(at.x + 2.0f), static_cast<int>(at.y + p.b.chrome_height() + 20.0f));
     InputEvent ev{};
@@ -299,7 +299,7 @@ void test_typing() {
 
 // Another size or scale of the view lays out everything
 void test_other_view() {
-    Page p(rows(20));
+    TestPage p(rows(20));
     const uint64_t all = p.b.layout_root()->laid_out;
     const auto cost = [&](auto change) {
         const uint64_t was = p.b.layout_stats().elements;
@@ -319,7 +319,7 @@ void test_other_view() {
 void test_many_moves() {
     std::string html = "<style>.r { padding: 3.3px 0; font: 13.7px/1.37 sans-serif }</style><div id=m></div>";
     for (int i = 0; i < 1500; ++i) html += "<div class=r><p>row " + std::to_string(i) + " <b>b</b></p></div>";
-    Page p(html);
+    TestPage p(html);
     std::string res, err;
     Browser::compares_layouts() = false;
     CHECK(p.b.js_engine().eval("for (let i = 0; i < 1000; ++i) { at('m').style.height = (20 + i * 0.37) + 'px'; document.body.offsetHeight }", &res, &err));
@@ -329,7 +329,7 @@ void test_many_moves() {
 
 // After 2^32 a round must not be taken for an old one, whose marks are still in the tree
 void test_many_rounds() {
-    Page p("<div><div><p id=a>one</p></div></div><p id=b>two</p>");
+    TestPage p("<div><div><p id=a>one</p></div></div><p id=b>two</p>");
     uint64_t& round = const_cast<Document*>(p.b.document())->layout_round;
     const uint64_t old = round;
     p.after("at('a').style.height = '50px'");

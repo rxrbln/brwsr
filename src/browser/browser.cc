@@ -444,11 +444,11 @@ void scrolled_by(const LayoutBox& root, const StyleMap& styles, const Node* node
     }
 }
 
-int64_t Browser::initial_load_elapsed_ms() const {
+int64_t Page::initial_load_elapsed_ms() const {
     return (_load_start_ms > 0) ? (mono_ms() - _load_start_ms) : 0;
 }
 
-int64_t Browser::initial_load_remaining_ms() const {
+int64_t Page::initial_load_remaining_ms() const {
     int64_t rem = kInitialLoadTotalBudgetMs - initial_load_elapsed_ms();
     return rem > 0 ? rem : 0;
 }
@@ -502,64 +502,69 @@ ViewportMeta parse_viewport_meta(std::string_view content) {
 
 Browser::Browser(int width, int height, bool headless, DeviceProfile profile,
                  std::shared_ptr<FontEngine> shared_fonts)
-    : _w(std::max(1, width)), _h(std::max(1, height)), _headless(headless), _profile(profile),
-      _fonts_holder(shared_fonts ? std::move(shared_fonts) : std::make_shared<FontEngine>()),
-      _fonts(*_fonts_holder) {
+    : _shared(width, height, headless, profile, std::move(shared_fonts)), _page(std::make_unique<Page>(*this, _shared)) {
     init_rivr_media_jit();
-    _js.set_font_page(_font_page);
-    _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
-    _sw.resize(_w, _h);
-    _tabs.push_back(TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, 1.0f});
-    _active_tab = 0;
+    _shared._dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
+    _shared._sw.resize(_shared._w, _shared._h);
+    _shared._tabs.push_back(TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, 1.0f});
+    _shared._active_tab = 0;
 #ifndef BRWSR_KRNL
-    _download_dir = default_download_dir();
-    if (!_headless) {
-        _config_dir = default_config_dir();
+    _shared._download_dir = default_download_dir();
+    if (!_shared._headless) {
+        _shared._config_dir = default_config_dir();
         load_persistent_data();
-        if (!_config_dir.empty() && ensure_dir_recursive(_config_dir)) {
-            _http.set_cookies_path(_config_dir + "/cookies.tsv");
+        if (!_shared._config_dir.empty() && ensure_dir_recursive(_shared._config_dir)) {
+            _shared._http.set_cookies_path(_shared._config_dir + "/cookies.tsv");
         }
         std::string cdir = HttpClient::default_cache_dir();
-        if (!cdir.empty()) _http.set_cache_dir(cdir);
+        if (!cdir.empty()) _shared._http.set_cache_dir(cdir);
     }
 #endif
-    apply_device_user_agent();
-    update_viewport_metrics();
+    _page->apply_device_user_agent();
+    _page->update_viewport_metrics();
 }
 
 Browser::~Browser() {
-    _destroying = true;
-    _http.set_async_complete_callback(nullptr);
-    _js_fetches.set_wakeup(nullptr);
-    if (_bg_downloads) {
-        _bg_downloads->cancel_gen.fetch_add(1, std::memory_order_release);
+    _page->_destroying = true;
+    _shared._http.set_async_complete_callback(nullptr);
+    _page->_js_fetches.set_wakeup(nullptr);
+    if (const auto downloads = _shared._bg_downloads) {
+        downloads->cancel_gen.fetch_add(1, std::memory_order_release);
 #ifndef BRWSR_KRNL
-        std::unique_lock<std::mutex> lk(_bg_downloads->mu);
-        _bg_downloads->wakeup_cb = nullptr;
-        _bg_downloads->cv.wait_for(lk, std::chrono::seconds(2), [this]() {
-            return _bg_downloads->active_count.load(std::memory_order_acquire) == 0;
+        std::unique_lock<std::mutex> lk(downloads->mu);
+        downloads->wakeup_cb = nullptr;
+        downloads->cv.wait_for(lk, std::chrono::seconds(2), [&]() {
+            return downloads->active_count.load(std::memory_order_acquire) == 0;
         });
 #else
-        _bg_downloads->wakeup_cb = nullptr;
+        downloads->wakeup_cb = nullptr;
 #endif
     }
 #ifndef BRWSR_KRNL
-    if (_bg_history) {
-        std::unique_lock<std::mutex> lk(_bg_history->mu);
-        _bg_history->cv.wait(lk, [this]() { return _bg_history->inflight == 0; });
+    if (const auto writer = _shared._bg_history) {
+        std::unique_lock<std::mutex> lk(writer->mu);
+        writer->cv.wait(lk, [&]() { return writer->inflight == 0; });
     }
-    if (!_config_dir.empty() && (!_headless || _config_dir_explicit)) {
-        if (ensure_dir_recursive(_config_dir)) {
-            _http.flush_cookies(true);
+    if (!_shared._config_dir.empty() && (!_shared._headless || _shared._config_dir_explicit)) {
+        if (ensure_dir_recursive(_shared._config_dir)) {
+            _shared._http.flush_cookies(true);
         }
     }
 #endif
+    _page->close_document(); // its last scripts may still ask for the page in front
+}
+
+Page::Page(Browser& browser, BrowserShared& shared) : _browser(browser), _shared(shared) {
+    _js.set_font_page(_font_page);
+}
+
+Page::~Page() {
     close_document();
     _fonts.forget_page(_font_page);
 }
 
 // HTML "navigate": a document that is being unloaded goes nowhere else
-bool Browser::is_leaving(const Document* doc) const {
+bool Page::is_leaving(const Document* doc) const {
     while (doc && !doc->leaving) {
         const Node* frame = containing_frame(doc);
         doc = frame ? frame->owner_doc : nullptr;
@@ -567,7 +572,7 @@ bool Browser::is_leaving(const Document* doc) const {
     return doc;
 }
 
-void Browser::leave_document(Node* frame) {
+void Page::leave_document(Node* frame) {
     const std::shared_ptr<Document> inner = frame ? frame->iframe_doc : nullptr;
     Document* doc = frame ? inner.get() : _doc.get();
     if (!doc || !doc->root || !_js.available() || std::exchange(doc->leaving, true)) return;
@@ -583,7 +588,7 @@ void Browser::leave_document(Node* frame) {
     doc->leaving = false;
 }
 
-void Browser::set_hidden(bool hidden) {
+void Page::set_hidden(bool hidden) {
     if (std::exchange(_hidden, hidden) == hidden) return;
     _js.set_hidden(hidden);
     if (!_doc || !_doc->root) return;
@@ -601,7 +606,7 @@ void Browser::set_hidden(bool hidden) {
     for (const NodeRef& f : frames) if (f && f->connected) _js.page_step(state, f.get()); // a handler may remove some
 }
 
-void Browser::close_document() {
+void Page::close_document() {
     _parser.reset();
     if (_doc) _doc->on_node_destroyed = nullptr;
     _js.detach();
@@ -655,24 +660,24 @@ void Browser::close_document() {
 }
 
 void Browser::set_async_wakeup_callback(AsyncWakeupCallback cb) {
-    _http.set_async_complete_callback(cb);
-    _js_fetches.set_wakeup(cb);
-    if (_bg_downloads) {
+    _shared._http.set_async_complete_callback(cb);
+    _page->_js_fetches.set_wakeup(cb);
+    if (_shared._bg_downloads) {
 #ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(_bg_downloads->mu);
+        std::lock_guard<std::mutex> lk(_shared._bg_downloads->mu);
 #endif
-        _bg_downloads->wakeup_cb = std::move(cb);
+        _shared._bg_downloads->wakeup_cb = std::move(cb);
     }
 }
 
-const Stylesheet* Browser::sheet_cache_get(const std::string& key) {
+const Stylesheet* Page::sheet_cache_get(const std::string& key) {
     auto it = _parsed_sheet_cache.find(key);
     if (it == _parsed_sheet_cache.end()) return nullptr;
     _sheet_cache_lru.splice(_sheet_cache_lru.begin(), _sheet_cache_lru, it->second.lru_it);
     return &it->second.sheet;
 }
 
-void Browser::sheet_cache_put(const std::string& key, Stylesheet sheet) {
+void Page::sheet_cache_put(const std::string& key, Stylesheet sheet) {
     auto it = _parsed_sheet_cache.find(key);
     if (it != _parsed_sheet_cache.end()) {
         it->second.sheet = std::move(sheet);
@@ -683,14 +688,14 @@ void Browser::sheet_cache_put(const std::string& key, Stylesheet sheet) {
     _parsed_sheet_cache.emplace(key, CachedSheetEntry{std::move(sheet), _sheet_cache_lru.begin()});
 }
 
-void Browser::sheet_cache_trim(size_t keep) {
+void Page::sheet_cache_trim(size_t keep) {
     while (_sheet_cache_lru.size() > std::max(keep, kMaxParsedSheetCache)) {
         _parsed_sheet_cache.erase(_sheet_cache_lru.back());
         _sheet_cache_lru.pop_back();
     }
 }
 
-void Browser::sheet_cache_clear() {
+void Page::sheet_cache_clear() {
     _parsed_sheet_cache.clear();
     _sheet_cache_lru.clear();
 }
@@ -702,7 +707,7 @@ static void keep_file(Image& img, std::shared_ptr<const std::vector<uint8_t>> fi
 }
 
 // Drops the pixels of the images that were not painted for the longest time, so that a page may have any number.
-void Browser::trim_images() {
+void Page::trim_images() {
     const uint32_t now = Image::paint_clock.fetch_add(1u, std::memory_order_relaxed);
     const size_t budget = active_memory_profile().image_cache_bytes;
     if (Image::droppable_bytes.load(std::memory_order_relaxed) <= budget) return;
@@ -719,14 +724,14 @@ void Browser::trim_images() {
     }
 }
 
-std::shared_ptr<Image> Browser::cross_nav_img_get(const std::string& abs_url) {
+std::shared_ptr<Image> Page::cross_nav_img_get(const std::string& abs_url) {
     auto it = _cross_nav_images.find(abs_url);
     if (it == _cross_nav_images.end()) return nullptr;
     _cross_nav_img_lru.splice(_cross_nav_img_lru.begin(), _cross_nav_img_lru, it->second.lru_it);
     return it->second.image;
 }
 
-void Browser::cross_nav_img_put(const std::string& abs_url, const std::shared_ptr<Image>& img) {
+void Page::cross_nav_img_put(const std::string& abs_url, const std::shared_ptr<Image>& img) {
     if (!img || !img->has_content()) return;
     if (!ascii_istarts_with(abs_url, "http://") && !ascii_istarts_with(abs_url, "https://")) return;
     size_t approx = static_cast<size_t>(img->width) * static_cast<size_t>(img->height) * 4u;
@@ -761,19 +766,19 @@ void Browser::cross_nav_img_put(const std::string& abs_url, const std::shared_pt
     }
 }
 
-void Browser::cross_nav_img_clear() {
+void Page::cross_nav_img_clear() {
     _cross_nav_images.clear();
     _cross_nav_img_lru.clear();
     _cross_nav_img_bytes = 0;
 }
 
-void Browser::apply_device_user_agent() {
+void Page::apply_device_user_agent() {
     _http.set_user_agent(_profile == DeviceProfile::Mobile   ? kUserAgentMobile
                          : _profile == DeviceProfile::Tablet ? kUserAgentTablet
                                                              : kUserAgentDesktop);
 }
 
-void Browser::set_device_profile(DeviceProfile profile) {
+void Page::set_device_profile(DeviceProfile profile) {
     _profile = profile;
     _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
     apply_device_user_agent();
@@ -785,21 +790,21 @@ void Browser::set_device_profile(DeviceProfile profile) {
     if (_doc) _doc->mark_dirty();
 }
 
-void Browser::set_dpr(float dpr) {
+void Page::set_dpr(float dpr) {
     _dpr = std::clamp(dpr, 1.0f, 4.0f);
     sheet_cache_clear();
     _sheets_synced = false;
     if (_doc) _doc->mark_dirty();
 }
 
-MediaEnv Browser::media_env() const {
+MediaEnv Page::media_env() const {
     MediaEnv env{_layout_w, _layout_h, _dpr, is_touch_device()};
     env.glyphs = &_glyphs;
     env.page = _font_page;
     return env;
 }
 
-MediaEnv Browser::frame_env(const IframeState& st, uint32_t frame) const {
+MediaEnv Page::frame_env(const IframeState& st, uint32_t frame) const {
     MediaEnv env{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), frame};
     env.glyphs = &_glyphs;
     env.page = _font_page;
@@ -807,12 +812,12 @@ MediaEnv Browser::frame_env(const IframeState& st, uint32_t frame) const {
 }
 
 // ch, ex, cap and ic are others once a font has arrived
-void Browser::note_glyph_units() {
+void Page::note_glyph_units() {
     for (const uint32_t frame : _glyphs.changed())
         if (const ResourceScope scope = resource_scope(frame); scope.doc) scope.doc->mark_style_dirty();
 }
 
-void Browser::update_viewport_metrics() {
+void Page::update_viewport_metrics() {
     const float view_w = static_cast<float>(std::max(1, _w));
     const float view_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
     _zoom_min = _viewport_meta.min_scale;
@@ -854,7 +859,7 @@ void Browser::update_viewport_metrics() {
     _tile_scale = std::clamp(_zoom, 0.25f, 3.0f);
 }
 
-void Browser::sync_js_visual_viewport() {
+void Page::sync_js_visual_viewport() {
     const float view_w = static_cast<float>(std::max(1, _w));
     const float view_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
     const float z = std::max(0.1f, _zoom);
@@ -869,13 +874,13 @@ void Browser::sync_js_visual_viewport() {
     else if (_layout) _js.run_observers();
 }
 
-void Browser::screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const {
+void Page::screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const {
     const float z = std::max(0.1f, _zoom);
     doc_x = _scroll_x + (sx - _overscroll_x) / z;
     doc_y = _scroll_y + (sy - chrome_height() - _overscroll_y) / z;
 }
 
-ViewTransform Browser::view_transform() const {
+ViewTransform Page::view_transform() const {
     ViewTransform vt;
     vt.scroll_x = _scroll_x;
     vt.scroll_y = _scroll_y;
@@ -889,12 +894,12 @@ ViewTransform Browser::view_transform() const {
     return vt;
 }
 
-std::string Browser::window_title() const {
+std::string Page::window_title() const {
     if (const std::string title = _doc ? _doc->title() : std::string(); !title.empty()) return title + " — " BRWSR_NAME;
     return BRWSR_NAME;
 }
 
-bool Browser::start_resizing(Node* hit, float x, float y) {
+bool Page::start_resizing(Node* hit, float x, float y) {
     for (Node* n = hit; n; n = n->parent) {
         float px = x, py = y;
         const LayoutBox* box = n->is_element() ? box_of(n, px, py) : nullptr;
@@ -908,7 +913,7 @@ bool Browser::start_resizing(Node* hit, float x, float y) {
 }
 
 // Min and max sizes are limits of the layout as for any other value
-void Browser::resize_to(float x, float y) {
+void Page::resize_to(float x, float y) {
     const auto set = [&](const char* prop, float from, float by) {
         const float to = std::max(from + by, std::min(from, 15.0f));
         if (from >= 0.0f) _js.set_inline_style(_resizing.node.get(), prop, std::to_string(std::lround(to)) + "px");
@@ -918,7 +923,7 @@ void Browser::resize_to(float x, float y) {
     _dirty_present = true;
 }
 
-std::string Browser::cursor() const {
+std::string Page::cursor() const {
     if (!_hovered_node || _ctx_open || static_cast<float>(_last_mouse_y) < chrome_height()) return "default";
     const Node* n = _hovered_node->is_element() ? _hovered_node : _hovered_node->parent;
     const StyleMap* styles = &_styles;
@@ -949,7 +954,7 @@ static std::string javascript_url_code(std::string_view href) {
     return code;
 }
 
-bool Browser::execute_javascript_url(std::string_view href, const Node* source) {
+bool Page::execute_javascript_url(std::string_view href, const Node* source) {
     if (!is_javascript_url(href)) return false;
     if (!(source && source->owner_doc ? csp_of(*source->owner_doc) : csp_of(0u)).allows("script-src-attr", "")) {
         log_console("[security] Blocked javascript: URL by Content-Security-Policy");
@@ -975,31 +980,31 @@ bool Browser::execute_javascript_url(std::string_view href, const Node* source) 
     return true;
 }
 
-const Url& Browser::client_url(uint32_t document_id) const {
+const Url& Page::client_url(uint32_t document_id) const {
     static const Url kUnknown;
     if (document_id == 0) return _current_url;
     auto it = _frame_urls.find(document_id);
     return it == _frame_urls.end() ? kUnknown : it->second;
 }
 
-ReferrerPolicy Browser::client_referrer_policy(uint32_t document_id) const {
+ReferrerPolicy Page::client_referrer_policy(uint32_t document_id) const {
     if (document_id == 0) return _referrer_policy;
     const auto it = _frame_referrer_policies.find(document_id);
     return it == _frame_referrer_policies.end() ? ReferrerPolicy::StrictOriginWhenCrossOrigin : it->second;
 }
 
-uint32_t Browser::node_document_id(const Node& n) const {
+uint32_t Page::node_document_id(const Node& n) const {
     return n.owner_doc ? _js.responsible_document_id(*n.owner_doc) : 0;
 }
 
-void Browser::set_pending_nav_client(uint32_t document_id) {
+void Page::set_pending_nav_client(uint32_t document_id) {
     _pending_nav.in_frame = document_id != 0;
     _pending_nav.client = client_url(document_id);
     _pending_nav.referrer_policy = client_referrer_policy(document_id);
 }
 
 // nullptr for the page itself and for documents without a frame
-Node* Browser::containing_frame(const Document* doc) const {
+Node* Page::containing_frame(const Document* doc) const {
     if (!doc || !_doc || doc == _doc.get()) return nullptr;
     for (const auto& kv : _iframes)
         if (Node* n = _doc->find_by_node_id(kv.first); n && n->iframe_doc.get() == doc) return n;
@@ -1007,32 +1012,32 @@ Node* Browser::containing_frame(const Document* doc) const {
 }
 
 // Also true in a frame, if that is in the page
-bool Browser::in_page(const Node& n) const {
+bool Page::in_page(const Node& n) const {
     const Node* cur = &n;
     while (cur && cur->connected && cur->owner_doc != _doc.get()) cur = containing_frame(static_cast<const Document*>(cur->owner_doc));
     return cur && cur->connected;
 }
 
-bool Browser::frame_allows(const Node* frame, std::string_view token) const {
+bool Page::frame_allows(const Node* frame, std::string_view token) const {
     for (; frame; frame = containing_frame(static_cast<const Document*>(frame->owner_doc))) {
         if (!loaded_sandbox(*frame).allows(token)) return false;
     }
     return true;
 }
 
-bool Browser::may_navigate_top(const Node* frame) const {
+bool Page::may_navigate_top(const Node* frame) const {
     return frame_allows(frame, "allow-top-navigation") ||
            (_user_activation && frame_allows(frame, "allow-top-navigation-by-user-activation"));
 }
 
-bool Browser::script_may_navigate_page() const {
+bool Page::script_may_navigate_page() const {
     const uint32_t id = _js.active_document_id();
     const Node* frame = frame_of_document(id);
     return !id || (frame && may_navigate_top(frame));
 }
 
 // HTML "allowed by sandboxing to navigate"
-bool Browser::script_may_navigate_frame(uint32_t document_id, const Node& frame) const {
+bool Page::script_may_navigate_frame(uint32_t document_id, const Node& frame) const {
     const Node* own = frame_of_document(document_id);
     if (!own) return document_id == 0;
     for (const Node* n = &frame; n; n = containing_frame(static_cast<const Document*>(n->owner_doc)))
@@ -1042,7 +1047,7 @@ bool Browser::script_may_navigate_frame(uint32_t document_id, const Node& frame)
     return !loaded_sandbox(*own).active;
 }
 
-Url Browser::document_base(const Node& n, bool own) const {
+Url Page::document_base(const Node& n, bool own) const {
     const Document* doc = n.owner_doc ? n.owner_doc : _doc.get();
     Url around = _current_url;
     if (doc && doc != _doc.get()) {
@@ -1058,7 +1063,7 @@ Url Browser::document_base(const Node& n, bool own) const {
     return u;
 }
 
-Browser::Navigable Browser::choose_navigable(const Node& from, std::string_view target, Node*& frame) const {
+Page::Navigable Page::choose_navigable(const Node& from, std::string_view target, Node*& frame) const {
     const Document* doc = static_cast<const Document*>(from.owner_doc);
     const bool in_page = !doc || doc == _doc.get();
     Node* own = containing_frame(doc);
@@ -1103,7 +1108,7 @@ Browser::Navigable Browser::choose_navigable(const Node& from, std::string_view 
     return frame_allows(own, "allow-popups") ? Navigable::NewTab : Navigable::Blocked;
 }
 
-void Browser::start_navigation(PendingNavigation nav, const Node& from, std::string_view target) {
+void Page::start_navigation(PendingNavigation nav, const Node& from, std::string_view target) {
     const uint32_t client = node_document_id(from);
     Node* frame = nullptr;
     Navigable to = choose_navigable(from, target, frame);
@@ -1123,7 +1128,7 @@ void Browser::start_navigation(PendingNavigation nav, const Node& from, std::str
     _pending_nav.referrer_policy = policy;
 }
 
-void Browser::show_in_frame(Node& frame, const std::string& fragment) {
+void Page::show_in_frame(Node& frame, const std::string& fragment) {
     if (!frame.iframe_doc) return;
     if (auto it = _iframes.find(frame.id); it != _iframes.end()) {
         it->second.url.set_fragment(fragment);
@@ -1133,7 +1138,7 @@ void Browser::show_in_frame(Node& frame, const std::string& fragment) {
     frame.iframe_doc->mark_dirty();
 }
 
-void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document) {
+void Page::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document) {
     const Url& client = client_url(client_document);
     if (!in_page(frame)) return;
     if (auto it = _iframes.find(frame.id); it != _iframes.end() && frame.iframe_doc && nav.kind == PendingNavigation::Kind::Get && nav.fragment) {
@@ -1181,7 +1186,7 @@ static const char* initiator_of(RequestDestination dest) {
     }
 }
 
-HttpRequest Browser::page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
+HttpRequest Page::page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
                                   ReferrerPolicy referrer_policy, uint32_t document) {
     HttpRequest req;
     req.url = url;
@@ -1202,7 +1207,7 @@ HttpRequest Browser::page_request(const Url& url, RequestDestination dest, Reque
     return req;
 }
 
-Browser::DocumentPolicies& Browser::policies_of(uint32_t document_id) {
+Page::DocumentPolicies& Page::policies_of(uint32_t document_id) {
     Document* doc = _doc.get();
     DocumentPolicies* csp = &_csp;
     if (document_id) {
@@ -1225,12 +1230,12 @@ Browser::DocumentPolicies& Browser::policies_of(uint32_t document_id) {
     return *csp;
 }
 
-const DocumentCsp& Browser::csp_of(const Node& element) {
+const DocumentCsp& Page::csp_of(const Node& element) {
     const DocumentPolicies& csp = policies_of(element.owner_doc ? policy_document(*element.owner_doc) : 0u);
     return element.meta_policies < csp.before.size() ? csp.before[element.meta_policies] : csp.all;
 }
 
-DocumentCsp Browser::csp_of(const JsHttpRequest& req) {
+DocumentCsp Page::csp_of(const JsHttpRequest& req) {
     if (!req.worker || !req.worker->own_policy) {
         const DocumentPolicies& of = policies_of(req.document);
         return req.meta_policies < of.before.size() ? of.before[req.meta_policies] : of.all;
@@ -1241,7 +1246,7 @@ DocumentCsp Browser::csp_of(const JsHttpRequest& req) {
     return csp;
 }
 
-bool Browser::csp_admits(const DocumentCsp& csp, HttpRequest& req, std::string_view nonce, bool parser_inserted) {
+bool Page::csp_admits(const DocumentCsp& csp, HttpRequest& req, std::string_view nonce, bool parser_inserted) {
     csp.upgrade(req.url);
     const char* directive = csp_directive(req.policy.destination);
     if (const std::string url = req.url.str(); !csp.allows(directive, url, nonce, parser_inserted)) {
@@ -1252,12 +1257,12 @@ bool Browser::csp_admits(const DocumentCsp& csp, HttpRequest& req, std::string_v
     return true;
 }
 
-bool Browser::csp_admits(HttpRequest& req, const Node& element) {
+bool Page::csp_admits(HttpRequest& req, const Node& element) {
     return csp_admits(csp_of(element), req, _js.element_nonce(element),
                       element.tag != "script" || element.parser_inserted);
 }
 
-RequestPolicy Browser::navigation_policy(const Url& client, ReferrerPolicy referrer_policy) {
+RequestPolicy Page::navigation_policy(const Url& client, ReferrerPolicy referrer_policy) {
     RequestPolicy pol;
     if (client.valid && client.scheme == "about") return pol; // the browser's own pages
     pol.origin = pol.site_for_cookies = document_origin(client);
@@ -1266,7 +1271,7 @@ RequestPolicy Browser::navigation_policy(const Url& client, ReferrerPolicy refer
     return pol;
 }
 
-Browser::FetchedMap Browser::fetch_resources(const std::vector<HttpRequest>& reqs, int max_concurrent) {
+Page::FetchedMap Page::fetch_resources(const std::vector<HttpRequest>& reqs, int max_concurrent) {
     FetchedMap out;
     auto results = _http.fetch_batch_shared(reqs, max_concurrent);
     for (size_t i = 0; i < reqs.size(); ++i) out.emplace(reqs[i].url.str(), std::move(results[i]));
@@ -1282,7 +1287,7 @@ static void apply_worker_client(const JsWorkerClient& worker, RequestPolicy& pol
     pol.origin = pol.site_for_cookies = "null";
 }
 
-bool Browser::prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpRequest& out) {
+bool Page::prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpRequest& out) {
     const Url& client = client_url(req.client_document);
     RequestMode mode = RequestMode::Cors;
     if (req.mode == "no-cors") mode = RequestMode::NoCors;
@@ -1309,7 +1314,7 @@ bool Browser::prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpReq
     return true;
 }
 
-bool Browser::convert_page_response(HttpResponse&& res, JsHttpResponse& out) {
+bool Page::convert_page_response(HttpResponse&& res, JsHttpResponse& out) {
     if (!res.error.empty()) return false; // network error, also for an incomplete body
     static constexpr const char* kTypes[] = {"basic", "cors", "opaque", "opaqueredirect"};
     out.type = kTypes[static_cast<size_t>(res.type)];
@@ -1322,13 +1327,13 @@ bool Browser::convert_page_response(HttpResponse&& res, JsHttpResponse& out) {
     return true;
 }
 
-bool Browser::open_typed(std::string_view text) {
+bool Page::open_typed(std::string_view text) {
     if (!_handlers.page_for(text).empty()) return navigate(text); // mailto: and the like, if a page opens them
     const TypedAddress to = typed_address(text);
     return navigate(to.url, true, {}, true, to.search);
 }
 
-bool Browser::navigate(std::string_view url_str, bool push_history, const RequestPolicy& policy, bool ask, std::string_view search) {
+bool Page::navigate(std::string_view url_str, bool push_history, const RequestPolicy& policy, bool ask, std::string_view search) {
     std::string trimmed = trim(url_str);
     if (trimmed.empty()) return false;
     if (is_javascript_url(trimmed)) {
@@ -1421,7 +1426,7 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
     return load_html(html, final_u, csp_hdr, ref_pol, encoding, referrer);
 }
 
-bool Browser::load_html(std::string_view html, const Url& base_url, std::string_view csp_header,
+bool Page::load_html(std::string_view html, const Url& base_url, std::string_view csp_header,
                         ReferrerPolicy referrer_policy, Encoding encoding, std::string_view referrer) {
     leave_document(nullptr);
     _pending_nav = {};
@@ -1956,7 +1961,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_audio_decode_handler([](const uint8_t* data, size_t len, uint32_t& rate, uint32_t& ch, std::vector<float>& pcm) -> bool {
         return decode_audio_bytes(data, len, rate, ch, pcm);
     });
-    _js.set_audio_output([this] { return audio_output(); });
+    _js.set_audio_output([this] { return _shared.audio_output(); });
     _js.set_hit_query([this](Node* root, float x, float y, bool all, std::vector<Node*>& out) {
         flush_layout();
         const LayoutBox* layout = _layout.get();
@@ -2884,8 +2889,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (try_flush_initial_nav()) return true;
         finish_initial_load();
         _last_load_ms = mono_ms() - _load_start_ms;
-        sync_active_tab_meta();
-        record_history(_current_url, _doc ? _doc->title() : std::string());
+        _browser.sync_active_tab_meta();
+        _browser.record_history(_current_url, _doc ? _doc->title() : std::string());
         log_console("[load] " + _current_url.str() + " (" + std::to_string(_last_load_ms) + " ms)");
         sync_js_console();
         if (_find_open && !_find_query.empty()) update_find_matches(false);
@@ -3003,8 +3008,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     }
     finish_initial_load();
     _last_load_ms = mono_ms() - _load_start_ms;
-    sync_active_tab_meta();
-    record_history(_current_url, _doc ? _doc->title() : std::string());
+    _browser.sync_active_tab_meta();
+    _browser.record_history(_current_url, _doc ? _doc->title() : std::string());
     log_console("[load] " + _current_url.str() + " (" + std::to_string(_last_load_ms) + " ms)");
     sync_js_console();
     if (_find_open && !_find_query.empty()) update_find_matches(false);
@@ -3012,11 +3017,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
 }
 
 // Headless ticks wait for fetch(), which must not hold up what the load event waits for
-int64_t Browser::load_tick_budget_ms() const {
+int64_t Page::load_tick_budget_ms() const {
     return _headless ? kLoadTickMs : std::clamp<int64_t>(initial_load_remaining_ms(), 100, 1500);
 }
 
-bool Browser::load_event_delayed() const {
+bool Page::load_event_delayed() const {
     const auto open = [](const auto& parser) { return parser && parser->opened(); }; // until document.close()
     return std::any_of(_pending_scripts.begin(), _pending_scripts.end(), [](const PendingScript& s) { return !s.frame; }) || _pending_interactive_iframes || open(_parser) ||
            std::any_of(_iframes.begin(), _iframes.end(), [&](const auto& kv) { return kv.second.load_waits || open(kv.second.parser); }) ||
@@ -3024,7 +3029,7 @@ bool Browser::load_event_delayed() const {
 }
 
 // HTML 13.2.7: the document is interactive before the scripts with defer run
-void Browser::end_parsing() {
+void Page::end_parsing() {
     if (_parser || !std::exchange(_parsing, false)) return;
     _js.set_ready_state(nullptr, "interactive");
     _js.page_step("domInteractive");
@@ -3032,7 +3037,7 @@ void Browser::end_parsing() {
 }
 
 // The document is complete once nothing delays its load event any more
-void Browser::finish_document_load() {
+void Page::finish_document_load() {
     start_loose_images();
     finish_frames();
     if (!_load_event_pending || load_event_delayed()) return;
@@ -3050,7 +3055,7 @@ void Browser::finish_document_load() {
     print_loaded(0);
 }
 
-void Browser::collect_resources(Node* root) {
+void Page::collect_resources(Node* root) {
     if (!root) return;
     // Resolve stylesheets & same-origin <include-fragment> elements before scripts run;
     // visible <img>/<video poster>/background-image assets are fetched after styles are computed
@@ -3095,11 +3100,11 @@ void Browser::collect_resources(Node* root) {
     }
 }
 
-void Browser::preload_html_subresources(std::string_view html) {
+void Page::preload_html_subresources(std::string_view html) {
     preload_html_subresources(html, {_current_url, _current_url, _current_url, csp_of(0u), client_referrer_policy(0u)});
 }
 
-void Browser::preload_html_subresources(std::string_view html, MarkupScope scope) {
+void Page::preload_html_subresources(std::string_view html, MarkupScope scope) {
     // Speculative HTML preload scanner: extracts <base href>, skips comments and raw-text
     // elements (<script>, <style>, <template>, <noscript>), triggers DNS/preconnect resource
     // hints, and prefetches critical stylesheets, scripts, and above-the-fold images directly
@@ -3399,19 +3404,19 @@ void Browser::preload_html_subresources(std::string_view html, MarkupScope scope
     }
 }
 
-bool& Browser::compares_layouts() {
+bool& Page::compares_layouts() {
     static bool on = std::getenv("BRWSR_COMPARE_LAYOUT") != nullptr;
     return on;
 }
 
-void Browser::note_difference(const LayoutBox& whole, const LayoutBox& kept) {
+void Page::note_difference(const LayoutBox& whole, const LayoutBox& kept) {
     const std::string found = layout_difference(whole, kept);
     if (found.empty()) return;
     ++_layout_stats.differences;
     std::fprintf(stderr, "layout differs at %s\n", found.c_str());
 }
 
-std::unique_ptr<LayoutBox> Browser::make_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox> last) {
+std::unique_ptr<LayoutBox> Page::make_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox> last) {
     // Both from here: a page that is too deep for the stack ends where that does
     const auto whole = compares_layouts() ? compute_layout(doc, styles, _fonts, images, w, h, nullptr, true) : nullptr;
     auto root = compute_layout(doc, styles, _fonts, images, w, h, last.get());
@@ -3423,7 +3428,7 @@ std::unique_ptr<LayoutBox> Browser::make_layout(Document& doc, const StyleMap& s
     return root;
 }
 
-void Browser::layout_page() {
+void Page::layout_page() {
     _doc->skips_far = _doc->has_auto_content;
     _doc->page_x = _scroll_x;
     _doc->page_y = _scroll_y;
@@ -3446,7 +3451,7 @@ void Browser::layout_page() {
     _js.layout_changed();
 }
 
-void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) {
+void Page::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) {
     doc.page_y = st.scroll_y;
     st.layout = make_layout(doc, st.styles, st.images, env.vw, env.vh);
     bool fresh = false;
@@ -3458,7 +3463,7 @@ void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) 
 }
 
 // What was near the window once stays laid out
-bool Browser::show_near_content() {
+bool Page::show_near_content() {
     if (!_doc || !_doc->skips_far || !_layout || !_layout->box_index) return false;
     _last_near_check_y = _scroll_y;
     const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom)), margin = std::max(vis_h * 1.5f, 600.0f);
@@ -3475,7 +3480,7 @@ bool Browser::show_near_content() {
     return more;
 }
 
-void Browser::show_content_of(const Node& n) {
+void Page::show_content_of(const Node& n) {
     if (!_doc || !_doc->skips_far || n.owner_doc != _doc.get()) return;
     for (const Node* p = n.parent ? n.parent : n.shadow_host; p; p = p->parent ? p->parent : p->shadow_host) {
         if (p->near_view || p->asked_view) continue;
@@ -3486,7 +3491,7 @@ void Browser::show_content_of(const Node& n) {
     }
 }
 
-void Browser::view_moved() {
+void Page::view_moved() {
     if (_has_deferred_lazy_images && !_headless && _layout && std::fabs(_scroll_y - _last_lazy_check_scroll_y) >= 150.0f) collect_visible_images();
     if (_doc && _doc->anchored_to_page && (_doc->page_x != _scroll_x || _doc->page_y != _scroll_y)) _doc->dirty_layout = true;
     if (!_doc || !_doc->skips_far || _doc->dirty_layout || std::fabs(_scroll_y - _last_near_check_y) < 150.0f || layout_has_dead_nodes()) return;
@@ -3494,7 +3499,7 @@ void Browser::view_moved() {
 }
 
 // Brings style and layout up to date if, and only if, something changed
-void Browser::flush_layout() {
+void Page::flush_layout() {
     if (_in_layout_query || !_doc) return;
     if (!_doc->needs_style_recompute() && !_doc->dirty_layout && _layout) return;
     _in_layout_query = true;
@@ -3516,13 +3521,13 @@ void Browser::flush_layout() {
     _in_layout_query = false;
 }
 
-void Browser::report_truncated_layout(const LayoutBox* root) {
+void Page::report_truncated_layout(const LayoutBox* root) {
     if (!root || !root->truncated || _truncated_layout_reported) return;
     _truncated_layout_reported = true;
     log_console("[warning] Elements are nested too deeply: the innermost ones are not displayed");
 }
 
-Node* Browser::hit_node(float doc_x, float doc_y) {
+Node* Page::hit_node(float doc_x, float doc_y) {
     if (layout_has_dead_nodes()) flush_layout();
     const Node* hit = _layout ? _layout->hit_test(doc_x, doc_y, _scroll_x, _scroll_y) : nullptr;
     if (hit && !hit->connected) {
@@ -3551,11 +3556,11 @@ Rect user_range(const LayoutBox& lb) {
 
 } // namespace
 
-float Browser::IframeState::max_scroll_y() const {
+float Page::IframeState::max_scroll_y() const {
     return layout ? std::max(0.0f, std::max(layout->border_box.h, layout->scroll_h) - static_cast<float>(height)) : 0.0f;
 }
 
-float Browser::user_scroll_range(const Node& frame, const IframeState& st) const {
+float Page::user_scroll_range(const Node& frame, const IframeState& st) const {
     if (!st.layout || !frame.iframe_doc || ascii_ieq(trim_view(frame.attr("scrolling")), "no")) return 0.0f;
     for (const Node* n : {static_cast<const Node*>(frame.iframe_doc->document_element()), static_cast<const Node*>(frame.iframe_doc->body())}) {
         auto it = n ? st.styles.find(n) : st.styles.end();
@@ -3564,7 +3569,7 @@ float Browser::user_scroll_range(const Node& frame, const IframeState& st) const
     return st.max_scroll_y() > 1.0f ? st.max_scroll_y() : 0.0f;
 }
 
-void Browser::rebuild_scrollable_regions() {
+void Page::rebuild_scrollable_regions() {
     auto regs = std::make_shared<std::vector<ScrollableRegion>>();
     // One for the wheel, one for touch
     struct Blocking {
@@ -3670,11 +3675,11 @@ void Browser::rebuild_scrollable_regions() {
     _regions_dirty = false;
 }
 
-bool Browser::scroll_at(float doc_x, float doc_y, float dx, float dy) {
+bool Page::scroll_at(float doc_x, float doc_y, float dx, float dy) {
     return scroll_from(hit_test_page(doc_x, doc_y), dx, dy, 0.5f);
 }
 
-bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
+bool Page::scroll_from(Node* cur, float dx, float dy, float least) {
     while (cur && _layout && _doc) {
         Node* element = nullptr;
         frame_of(cur, &element);
@@ -3713,13 +3718,13 @@ bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
     return false;
 }
 
-void Browser::sync_scroll_regions() {
+void Page::sync_scroll_regions() {
     if (!_regions_dirty && _js.scroll_listeners_version() == _regions_listeners) return;
     // With a layout to come, the boxes may name dead nodes: update() makes new regions then
     if (_layout && _doc && !_layout_node_died && !_doc->dirty_layout && !_doc->needs_style_recompute()) rebuild_scrollable_regions();
 }
 
-bool Browser::send_wheel(const InputEvent& ev, bool cancelable) {
+bool Page::send_wheel(const InputEvent& ev, bool cancelable) {
     if (!_doc || ev.y < static_cast<int>(chrome_height())) return true;
     const float z = std::max(0.1f, _zoom), scale = 96.0f / std::max(0.25f, _zoom);
     const float x = _scroll_x + static_cast<float>(ev.x) / z;
@@ -3736,7 +3741,7 @@ bool Browser::send_wheel(const InputEvent& ev, bool cancelable) {
     return _js.dispatch_wheel_event(hit.get(), we);
 }
 
-bool Browser::scroll_wheel_container(const InputEvent& ev) {
+bool Page::scroll_wheel_container(const InputEvent& ev) {
     if (!_layout || !_doc || ev.y < static_cast<int>(chrome_height())) return false;
     const float z = std::max(0.1f, _zoom), scale = 96.0f / std::max(0.25f, _zoom);
     const bool moved = scroll_at(_scroll_x + static_cast<float>(ev.x) / z, _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z,
@@ -3745,7 +3750,7 @@ bool Browser::scroll_wheel_container(const InputEvent& ev) {
     return moved;
 }
 
-const ComputedStyle* Browser::style_of(const Node& n) const {
+const ComputedStyle* Page::style_of(const Node& n) const {
     const IframeState* fr = frame_of(&n);
     if (!fr && n.owner_doc != _doc.get()) return nullptr;
     const StyleMap& styles = fr ? fr->styles : _styles;
@@ -3753,7 +3758,7 @@ const ComputedStyle* Browser::style_of(const Node& n) const {
     return it != styles.end() ? &it->second : nullptr;
 }
 
-const LayoutBox* Browser::flushed_layout(Node& n, IframeState** frame) {
+const LayoutBox* Page::flushed_layout(Node& n, IframeState** frame) {
     if (!n.owner_doc || !_doc) return nullptr;
     flush_layout();
     if (n.owner_doc == _doc.get()) return _layout.get();
@@ -3763,7 +3768,7 @@ const LayoutBox* Browser::flushed_layout(Node& n, IframeState** frame) {
     return fr ? fr->layout.get() : nullptr;
 }
 
-bool Browser::box_sizes(Node& n, JsEngine::BoxSizes& out) {
+bool Page::box_sizes(Node& n, JsEngine::BoxSizes& out) {
     const LayoutBox* layout = n.connected ? flushed_layout(n) : nullptr;
     const LayoutBox* box = layout ? layout->find_box(&n) : nullptr;
     if (!box || box->inline_fragment) return false;
@@ -3773,7 +3778,7 @@ bool Browser::box_sizes(Node& n, JsEngine::BoxSizes& out) {
 }
 
 // Intersection Observer 3.2.7: the target is cut by all that clips it, up to the root
-bool Browser::intersection(Node& target, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out) {
+bool Page::intersection(Node& target, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out) {
     IframeState* fr = nullptr;
     const LayoutBox* layout = target.connected ? flushed_layout(target, &fr) : nullptr;
     if (!layout || !layout->screen_rect(&target, out.target) || (root && root->owner_doc != target.owner_doc)) return false;
@@ -3864,7 +3869,7 @@ bool Browser::intersection(Node& target, Node* root, const JsEngine::RootMargin 
 }
 
 // CSSOM View: <html>, or <body> in quirks mode. A <body> that scrolls inside of <html> is laid out as the page, too.
-Node* Browser::scroll_target(Node& n) {
+Node* Page::scroll_target(Node& n) {
     const Document* doc = n.owner_doc;
     Node* const root = doc ? doc->root.get() : nullptr;
     if (&n == root) return root;
@@ -3876,7 +3881,7 @@ Node* Browser::scroll_target(Node& n) {
     return doc->quirks || (scrolls(hs) && scrolls(bs)) ? root : &n;
 }
 
-bool Browser::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
+bool Page::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
     IframeState* fr = nullptr;
     const LayoutBox* layout = n.connected || (n.owner_doc && &n == n.owner_doc->root.get()) ? flushed_layout(n, &fr) : nullptr;
     if (!layout) return false;
@@ -3912,7 +3917,7 @@ bool Browser::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
     return true;
 }
 
-bool Browser::offset_from(Node& n, Node* parent, float& x, float& y) {
+bool Page::offset_from(Node& n, Node* parent, float& x, float& y) {
     if (n.connected) show_content_of(n);
     IframeState* fr = nullptr;
     const LayoutBox* layout = n.connected ? flushed_layout(n, &fr) : nullptr;
@@ -3944,7 +3949,7 @@ bool Browser::offset_from(Node& n, Node* parent, float& x, float& y) {
 }
 
 // CSSOM View 9: a place in the window, in the coordinates of a box from its padding edge
-bool Browser::point_in(Node& n, float& x, float& y) {
+bool Page::point_in(Node& n, float& x, float& y) {
     const Node* shown = &n;
     for (const Node* p = &n; p && p->is_element() && (p == &n || in_svg(p)); p = p->parent) if (p->tag == "svg") shown = p; // its parts have no boxes
     IframeState* fr = nullptr;
@@ -3967,7 +3972,7 @@ bool Browser::point_in(Node& n, float& x, float& y) {
     return true;
 }
 
-void Browser::note_scrolled(Node* target, bool ended) {
+void Page::note_scrolled(Node* target, bool ended) {
     if (!target) return;
     _js.scrolled(target, ended);
     const auto it = std::find_if(_scrolling.begin(), _scrolling.end(), [&](const NodeRef& n) { return n.get() == target; });
@@ -3980,7 +3985,7 @@ void Browser::note_scrolled(Node* target, bool ended) {
 }
 
 // n is an element or the root node of a document, x and y are in its range
-void Browser::set_scroll_position(Node& n, IframeState* frame, float x, float y, bool ended) {
+void Page::set_scroll_position(Node& n, IframeState* frame, float x, float y, bool ended) {
     if (&n != n.owner_doc->root.get()) {
         if (n.scroll_left == x && n.scroll_top == y) return;
         n.scroll_left = x;
@@ -4008,7 +4013,7 @@ void Browser::set_scroll_position(Node& n, IframeState* frame, float x, float y,
     }
 }
 
-void Browser::scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how) {
+void Page::scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how) {
     using How = JsEngine::ScrollBehavior;
     IframeState* fr = nullptr;
     const LayoutBox* layout = flushed_layout(n, &fr);
@@ -4063,7 +4068,7 @@ void Browser::scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how)
 }
 
 // CSS Scroll Snap 1 6: the nearest position at which the edge or middle of a box meets that of the port
-bool Browser::snap(const LayoutBox& scroller, const ScrollStyle& how, Rect port, const Rect& range, float& x, float& y) const {
+bool Page::snap(const LayoutBox& scroller, const ScrollStyle& how, Rect port, const Rect& range, float& x, float& y) const {
     const auto edge = [&](const Length& l, const ComputedStyle& of, float size) { return l.is_auto() ? 0.0f : l.resolve(size, of.font_size, 16.0f, _layout_w, _layout_h); };
     const float w = port.w, h = port.h, left = edge(how.padding.left, scroller.style, w), top = edge(how.padding.top, scroller.style, h);
     port = {port.x + left, port.y + top, std::max(0.0f, w - left - edge(how.padding.right, scroller.style, w)), std::max(0.0f, h - top - edge(how.padding.bottom, scroller.style, h))};
@@ -4106,7 +4111,7 @@ bool Browser::snap(const LayoutBox& scroller, const ScrollStyle& how, Rect port,
     return found;
 }
 
-bool Browser::snap_after_layout() {
+bool Page::snap_after_layout() {
     if (!_doc->has_snap || !_layout || !_layout->box_index) return false;
     bool moved = false;
     for (const auto& [n, box] : *_layout->box_index) {
@@ -4126,7 +4131,7 @@ bool Browser::snap_after_layout() {
     return moved;
 }
 
-bool Browser::snap_to_rest(Node& n) {
+bool Page::snap_to_rest(Node& n) {
     JsEngine::ScrollMetrics was;
     if (!n.connected && !(n.owner_doc && &n == n.owner_doc->root.get())) return false;
     const Node* styled = n.owner_doc && &n == n.owner_doc->root.get() ? n.owner_doc->document_element() : &n;
@@ -4138,12 +4143,12 @@ bool Browser::snap_to_rest(Node& n) {
     return static_cast<int>(_scroll_requests) != requests || _smooth_scrolls.size() != moving;
 }
 
-void Browser::stop_smooth_scroll(const Node* target) {
+void Page::stop_smooth_scroll(const Node* target) {
     const auto it = std::find_if(_smooth_scrolls.begin(), _smooth_scrolls.end(), [&](const SmoothScroll& s) { return s.target.get() == target; });
     if (it != _smooth_scrolls.end()) _smooth_scrolls.erase(it);
 }
 
-bool Browser::step_smooth_scrolls() {
+bool Page::step_smooth_scrolls() {
     if (_smooth_scrolls.empty()) return false;
     for (SmoothScroll& s : std::exchange(_smooth_scrolls, {})) {
         IframeState* fr = nullptr;
@@ -4158,7 +4163,7 @@ bool Browser::step_smooth_scrolls() {
     return true;
 }
 
-void Browser::scroll_into_view(Node& start, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how) {
+void Page::scroll_into_view(Node& start, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how) {
     using Align = JsEngine::ScrollAlign;
     // How far to move so that `size` at `at` comes to its place in the view
     const auto distance = [](Align align, float at, float size, float from, float view) {
@@ -4271,7 +4276,7 @@ void Browser::scroll_into_view(Node& start, JsEngine::ScrollAlign block, JsEngin
     }
 }
 
-bool Browser::sync_stylesheets() {
+bool Page::sync_stylesheets() {
     if (!_doc || !_doc->root) return false;
     if (!_doc->stylesheets_dirty && _sheets_synced) return false;
     _doc->stylesheets_dirty = false;
@@ -4408,7 +4413,7 @@ bool Browser::sync_stylesheets() {
 }
 
 // CSS Cascade 5, 2: an imported sheet counts as if it stood where its @import is
-bool Browser::add_with_imports(const std::vector<std::string>& keys, const ResourceScope& scope, const MediaEnv& env, SheetMap* own, bool fetch, std::vector<Stylesheet>& out) {
+bool Page::add_with_imports(const std::vector<std::string>& keys, const ResourceScope& scope, const MediaEnv& env, SheetMap* own, bool fetch, std::vector<Stylesheet>& out) {
     constexpr int kMaxDepth = 8;
     const auto get = [&](const std::string& key) -> const Stylesheet* {
         if (!own) return sheet_cache_get(key);
@@ -4508,7 +4513,7 @@ static bool may_import(std::string_view css) {
 }
 
 // CSS Scoping 3: the linked and imported sheets of the shadow trees in a document
-bool Browser::sync_shadow_sheets(const ResourceScope& scope, const MediaEnv& env, bool fetch) {
+bool Page::sync_shadow_sheets(const ResourceScope& scope, const MediaEnv& env, bool fetch) {
     std::vector<const Node*> found;
     walk_nodes(scope.doc->root.get(), true, [&](const Node* host) {
         if (!host->shadow_root) return;
@@ -4594,7 +4599,7 @@ bool Browser::sync_shadow_sheets(const ResourceScope& scope, const MediaEnv& env
 }
 
 // HTML 4.2.4 and 4.2.6: a new or changed sheet is there, or it is not
-size_t Browser::fire_sheet_events(Document& doc, size_t& seen) {
+size_t Page::fire_sheet_events(Document& doc, size_t& seen) {
     if (std::exchange(seen, doc.stylesheets_dirty.count() + 1) == doc.stylesheets_dirty.count() + 1) return 0;
     struct Event { NodeRef node; bool sheet; };
     std::vector<Event> events;
@@ -4650,7 +4655,7 @@ size_t Browser::fire_sheet_events(Document& doc, size_t& seen) {
     return events.size();
 }
 
-Browser::ResourceScope Browser::resource_scope(uint32_t frame) {
+Page::ResourceScope Page::resource_scope(uint32_t frame) {
     if (!frame) return {_doc.get(), &_styles, &_images, &_attempted_image_keys, 0, 0, base_url(), media_env()};
     const auto it = _iframes.find(frame);
     if (it == _iframes.end() || !it->second.doc_keepalive || !it->second.doc_keepalive->root) return {};
@@ -4661,13 +4666,13 @@ Browser::ResourceScope Browser::resource_scope(uint32_t frame) {
 }
 
 // Of the document that the node belongs to
-Browser::ResourceScope Browser::resource_scope(const Node* node) {
+Page::ResourceScope Page::resource_scope(const Node* node) {
     if (node && _doc && node->owner_doc != _doc.get())
         for (const auto& [id, st] : _iframes) if (st.doc_keepalive && st.doc_keepalive.get() == node->owner_doc) return resource_scope(id);
     return resource_scope(0u);
 }
 
-std::vector<Browser::ResourceScope> Browser::resource_scopes() {
+std::vector<Page::ResourceScope> Page::resource_scopes() {
     std::vector<ResourceScope> out;
     if (!_doc || !_doc->root) return out;
     out.push_back(resource_scope(0u));
@@ -4676,7 +4681,7 @@ std::vector<Browser::ResourceScope> Browser::resource_scopes() {
 }
 
 // The request of a document for an image or font, false if it may not load it
-bool Browser::scoped_request(const ResourceScope& scope, Url url, RequestDestination dest, RequestMode mode, HttpRequest& req) {
+bool Page::scoped_request(const ResourceScope& scope, Url url, RequestDestination dest, RequestMode mode, HttpRequest& req) {
     const Url& client = scope.frame ? client_url(scope.client) : _current_url;
     const DocumentCsp& csp = scope.doc ? csp_of(*scope.doc) : csp_of(0u);
     csp.upgrade(url);
@@ -4697,7 +4702,7 @@ static std::string_view object_image(const Node& n) {
     return {};
 }
 
-bool Browser::image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req) {
+bool Page::image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req) {
     if (!scoped_request(scope, Url::resolve(scope.base, raw), RequestDestination::Image, RequestMode::NoCors, req)) return false;
     if (img) req.policy.referrer_policy = element_referrer_policy(*img, req.policy.referrer_policy), req.report.initiator = img->tag;
     else req.report.initiator = "css";
@@ -4707,7 +4712,7 @@ bool Browser::image_request(const ResourceScope& scope, std::string_view raw, co
 }
 
 // Gives decoded images to the <img> nodes, for layout and drawImage()
-void Browser::attach_images(const ResourceScope& scope) {
+void Page::attach_images(const ResourceScope& scope) {
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
         if (!node->is_element()) return true;
         if (takes_svg_picture(node) && in_svg(node)) {
@@ -4742,7 +4747,7 @@ static std::shared_ptr<Image> svg_file_from(const HttpResponse& res) {
 }
 
 // Gives the <use> elements the files that they take parts of, and asks for those that are not there
-void Browser::collect_svg_files(const ResourceScope& scope) {
+void Page::collect_svg_files(const ResourceScope& scope) {
     ImageCache& images = *scope.images;
     std::vector<std::pair<std::string, HttpRequest>> wanted;
     std::vector<std::shared_ptr<Image>> files;
@@ -4816,12 +4821,12 @@ void Browser::collect_svg_files(const ResourceScope& scope) {
     if (came && !stack_low()) collect_svg_files(scope);
 }
 
-void Browser::collect_visible_images() {
+void Page::collect_visible_images() {
     if (_doc && _doc->root) collect_images(resource_scope(0u));
 }
 
 // The address that an <img> or <a-img> shows, by its <picture>, srcset and src
-Browser::SrcsetPick Browser::select_source(Node* node, const MediaEnv& menv) {
+Page::SrcsetPick Page::select_source(Node* node, const MediaEnv& menv) {
     const float target_w = std::min(2400.0f, menv.vw * menv.dpr);
     const float target_dpr = menv.dpr;
 
@@ -4974,7 +4979,7 @@ Browser::SrcsetPick Browser::select_source(Node* node, const MediaEnv& menv) {
     return pick;
 }
 
-void Browser::collect_images(const ResourceScope& scope) {
+void Page::collect_images(const ResourceScope& scope) {
     ImageCache& images = *scope.images;
     std::unordered_set<std::string>& attempted = *scope.attempted;
     std::vector<std::pair<std::string, HttpRequest>> img_reqs;
@@ -5153,7 +5158,7 @@ void Browser::collect_images(const ResourceScope& scope) {
 }
 
 // Images outside of the document: the collection of resources does not see them
-void Browser::start_loose_images() {
+void Page::start_loose_images() {
     if (!_doc) return;
     std::vector<NodeRef> changed = std::exchange(_doc->image_changes, {});
     for (const auto& kv : _iframes) {
@@ -5189,7 +5194,7 @@ void Browser::start_loose_images() {
 }
 
 // The request for a script with an address. False if the document may not ask for it
-bool Browser::script_request(const Node& script, bool is_module, const Url& url, uint32_t frame, HttpRequest& req) {
+bool Page::script_request(const Node& script, bool is_module, const Url& url, uint32_t frame, HttpRequest& req) {
     Url to = url;
     csp_of(script).upgrade(to);
     const uint32_t client_id = frame ? _js.responsible_document_id(*script.owner_doc) : 0u;
@@ -5204,7 +5209,7 @@ bool Browser::script_request(const Node& script, bool is_module, const Url& url,
 }
 
 // HTML 4.12.1.1: what no parser waits for is asked for as soon as it is inserted, in the page and its frames
-void Browser::start_script_fetches() {
+void Page::start_script_fetches() {
     if (!_doc || !_js.available()) return;
     const auto start = [&](Document& doc, uint32_t frame) {
         if (!doc.inserted_scripts.empty()) std::erase_if(doc.inserted_scripts, [&](const Document::InsertedScript& s) { return start_script_fetch(s, doc, frame); });
@@ -5214,7 +5219,7 @@ void Browser::start_script_fetches() {
         if (state.doc_keepalive && state.doc_keepalive->root && state.doc_keepalive->sandbox.allows("allow-scripts") && shown_frame(id, state.doc_keepalive.get())) start(*state.doc_keepalive, id);
 }
 
-bool Browser::start_script_fetch(const Document::InsertedScript& script, Document& doc, uint32_t frame) {
+bool Page::start_script_fetch(const Document::InsertedScript& script, Document& doc, uint32_t frame) {
     const NodeRef& node = script.node;
     if (!node || node->owner_doc != &doc || !script.has_src || (node->parser_inserted && !script.async)) return false;
     const Url& base = !frame ? base_url() : _iframes.at(frame).base_url.valid ? _iframes.at(frame).base_url : _iframes.at(frame).url;
@@ -5232,7 +5237,7 @@ bool Browser::start_script_fetch(const Document::InsertedScript& script, Documen
     return true;
 }
 
-bool Browser::run_arrived_scripts() {
+bool Page::run_arrived_scripts() {
     if (_runs_arrived_scripts) return false;
     _runs_arrived_scripts = true;
     bool any = false;
@@ -5256,7 +5261,7 @@ bool Browser::run_arrived_scripts() {
     return any;
 }
 
-bool Browser::run_arrived_script(const PendingScript& script) {
+bool Page::run_arrived_script(const PendingScript& script) {
     std::shared_ptr<Document> inner;
     std::string frame_url;
     if (script.frame) {
@@ -5301,7 +5306,7 @@ bool Browser::run_arrived_script(const PendingScript& script) {
 }
 
 // There is no loop of events behind a step of a headless browser, so that waits for scripts and for the images of frames
-void Browser::await_fetches(int64_t budget_ms, bool scripts) {
+void Page::await_fetches(int64_t budget_ms, bool scripts) {
     if (!_headless) return;
     const auto waits = [&] {
         const int64_t first = mono_ms() - kArrivalPatienceMs;
@@ -5312,13 +5317,13 @@ void Browser::await_fetches(int64_t budget_ms, bool scripts) {
         if (!drain_async_fetches()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
-bool Browser::drain_async_fetches() {
+bool Page::drain_async_fetches() {
     start_script_fetches();
     const bool any = take_arrived_fetches();
     return run_arrived_scripts() || any;
 }
 
-bool Browser::take_arrived_fetches() {
+bool Page::take_arrived_fetches() {
     start_loose_images();
     take_arrived_fonts();
     bool any_download_done = false;
@@ -5342,10 +5347,10 @@ bool Browser::take_arrived_fetches() {
                 } else {
                     std::snprintf(size_buf, sizeof(size_buf), "%zu B", rec.bytes);
                 }
-                show_banner("Downloaded " + rec.filename + " (" + size_buf + ")", 4.0f);
+                _browser.show_banner("Downloaded " + rec.filename + " (" + size_buf + ")", 4.0f);
                 log_console("[download] Saved " + rec.filename + " (" + size_buf + ") -> " + rec.saved_path);
             } else {
-                show_banner("Download failed: " + rec.filename, 4.0f);
+                _browser.show_banner("Download failed: " + rec.filename, 4.0f);
                 log_console("[download] Failed: " + rec.url);
             }
             _downloads.push_back(std::move(rec));
@@ -5443,7 +5448,7 @@ bool Browser::take_arrived_fetches() {
                 rec.filename = dfname;
                 rec.failed = true;
                 _downloads.push_back(std::move(rec));
-                show_banner("Download failed: " + dfname, 4.0f);
+                _browser.show_banner("Download failed: " + dfname, 4.0f);
                 log_console("[download] Failed: " + durl);
             }
             any_download_done = true;
@@ -5675,19 +5680,19 @@ bool Browser::take_arrived_fetches() {
     return any_new || any_font_loaded || any_media_loaded || any_download_done;
 }
 
-void Browser::script_failed(const std::string& label, const std::string& error, bool muted, const Node* iframe) {
+void Page::script_failed(const std::string& label, const std::string& error, bool muted, const Node* iframe) {
     std::fprintf(stderr, "[js%s] %s: %s\n", iframe ? "-iframe" : "", label.c_str(), error.c_str());
     log_console("[error] " + label + ": " + error);
     _js.report_script_error(muted, iframe);
 }
 
 // HTML 8.1.4.3, muted errors: of a script from elsewhere that did not come with CORS
-bool Browser::script_error_readable(const Node* script, const std::string& url, const Url& client) const {
+bool Page::script_error_readable(const Node* script, const std::string& url, const Url& client) const {
     const Url u = Url::parse(url);
     return (u.scheme != "http" && u.scheme != "https") || (script && script->has_attr("crossorigin")) || u.origin() == client.origin();
 }
 
-bool Browser::script_allowed(const Node& script, std::string_view url, std::string_view text) {
+bool Page::script_allowed(const Node& script, std::string_view url, std::string_view text) {
     const DocumentCsp& csp = csp_of(script);
     const std::string nonce = _js.element_nonce(script);
     if (url.empty() ? csp.allows_inline("script-src-elem", nonce, text) : csp.allows("script-src-elem", url, nonce, script.parser_inserted)) return true;
@@ -5696,7 +5701,7 @@ bool Browser::script_allowed(const Node& script, std::string_view url, std::stri
 }
 
 // One that a script inserted, while that script goes on. False if no window shows its document
-bool Browser::run_inline_script(Node* script) {
+bool Page::run_inline_script(Node* script) {
     if (!_doc) return false;
     Node* frame = nullptr;
     const IframeState* shown = nullptr;
@@ -5744,19 +5749,19 @@ static void take_base(const Document& doc, const Url& url, Url& base_url) {
     base_url.query_encoding = doc.encoding;
 }
 
-Browser::IframeState* Browser::frame_state(const Document& doc) {
+Page::IframeState* Page::frame_state(const Document& doc) {
     for (auto& [id, state] : _iframes)
         if (state.doc_keepalive.get() == &doc) return &state;
     return nullptr;
 }
 
-std::shared_ptr<DocumentParser> Browser::parser_of(const Document& doc) {
+std::shared_ptr<DocumentParser> Page::parser_of(const Document& doc) {
     if (&doc == _doc.get()) return _parser;
     const IframeState* const frame = frame_state(doc);
     return frame ? frame->parser : nullptr;
 }
 
-void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
+void Page::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
     _doc = std::move(doc);
     _doc->encoding = encoding;
     _doc->referrer = _referrer;
@@ -5823,7 +5828,7 @@ void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
 }
 
 // A window shows the page before its scripts run, which then have a document of their own that grows with the parser
-void Browser::show_preview(std::string_view html, Encoding encoding) {
+void Page::show_preview(std::string_view html, Encoding encoding) {
     const DocumentPolicies policies = _csp;
     auto whole = parse_html(html, true);
     const bool final = whole->inserted_scripts.empty();
@@ -5848,7 +5853,7 @@ void Browser::show_preview(std::string_view html, Encoding encoding) {
     _image_loads.clear();
 }
 
-void Browser::read_meta(const Node& meta) {
+void Page::read_meta(const Node& meta) {
     if (!meta.has_attr("content")) return;
     const std::string_view content = meta.attr("content");
     if (!_viewport_meta.present && ascii_ieq(meta.attr("name"), "viewport")) {
@@ -5870,7 +5875,7 @@ void Browser::read_meta(const Node& meta) {
 }
 
 // Takes in what the parser has added
-void Browser::note_markup(Document& doc, DocumentParser& parser) {
+void Page::note_markup(Document& doc, DocumentParser& parser) {
     const ParsedNodes parsed = parser.take_added();
     IframeState* const frame = &doc == _doc.get() ? nullptr : frame_state(doc);
     bool base = false;
@@ -5895,7 +5900,7 @@ void Browser::note_markup(Document& doc, DocumentParser& parser) {
 }
 
 // Each script of the markup runs with the document as it is up to there (HTML 13.2.6.4.8)
-void Browser::run_markup(bool more) {
+void Page::run_markup(bool more) {
     bool runs = true; // a page that is being left reads the rest without them
     while (more) {
         runs = runs && !(_is_cancelled && _is_cancelled()) && !has_pending_navigation();
@@ -5908,7 +5913,7 @@ void Browser::run_markup(bool more) {
 }
 
 // The same in a frame. Scripts may remove it or open another document in it
-void Browser::run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allow_remote) {
+void Page::run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allow_remote) {
     const auto state = [&] { auto it = _iframes.find(frame_id); return it == _iframes.end() ? nullptr : &it->second; };
     if (!state()) return;
     const std::shared_ptr<Document> doc = state()->doc_keepalive;
@@ -5937,7 +5942,7 @@ void Browser::run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allo
 }
 
 // What scripts have written, up to a script with an address: that one runs when they have ended, and the text behind it waits
-void Browser::read_written(Document& doc, const std::shared_ptr<DocumentParser>& parser) {
+void Page::read_written(Document& doc, const std::shared_ptr<DocumentParser>& parser) {
     auto& noted = doc.inserted_scripts;
     while (std::none_of(noted.begin(), noted.end(), blocks_parser)) {
         const bool more = parser->next_written();
@@ -5955,7 +5960,7 @@ void Browser::read_written(Document& doc, const std::shared_ptr<DocumentParser>&
 }
 
 // document.write(): true if the parser took the text
-bool Browser::write_markup(Document& doc, std::string_view text) {
+bool Page::write_markup(Document& doc, std::string_view text) {
     const std::shared_ptr<DocumentParser> parser = parser_of(doc);
     if (!parser || !parser->takes_text()) return false;
     parser->write(text);
@@ -5964,7 +5969,7 @@ bool Browser::write_markup(Document& doc, std::string_view text) {
 }
 
 // document.open() (HTML 8.4.1). False if the document is not shown, or its own markup is still read
-bool Browser::open_markup(Document& doc) {
+bool Page::open_markup(Document& doc) {
     if (const auto parser = parser_of(doc); parser && (!parser->opened() || parser->in_script())) return false;
     Node* frame = nullptr;
     std::shared_ptr<Document> keep;
@@ -5994,7 +5999,7 @@ bool Browser::open_markup(Document& doc) {
 }
 
 // document.close(): what is not complete yet is the end of the document
-void Browser::close_markup(Document& doc) {
+void Page::close_markup(Document& doc) {
     const std::shared_ptr<DocumentParser> parser = parser_of(doc);
     if (!parser || !parser->opened()) return;
     parser->close();
@@ -6002,7 +6007,7 @@ void Browser::close_markup(Document& doc) {
 }
 
 // Goes on with a document that scripts opened, 0 = the page. True if all but its load event is done
-bool Browser::run_opened_document(uint32_t frame_id, int64_t deadline_ms) {
+bool Page::run_opened_document(uint32_t frame_id, int64_t deadline_ms) {
     const auto parser_now = [&] {
         const auto it = _iframes.find(frame_id);
         return !frame_id ? _parser : it != _iframes.end() ? it->second.parser : nullptr;
@@ -6041,12 +6046,12 @@ bool Browser::run_opened_document(uint32_t frame_id, int64_t deadline_ms) {
 }
 
 // The scripts that wait in the page, and the rest of its markup if scripts have opened it again
-void Browser::run_page_scripts(int64_t budget_ms) {
+void Page::run_page_scripts(int64_t budget_ms) {
     if (!_parser) return run_scripts(_doc->root.get());
     if (run_opened_document(0, mono_ms() + budget_ms)) _load_event_pending = true;
 }
 
-void Browser::run_scripts(Node* root, bool blocking_only) {
+void Page::run_scripts(Node* root, bool blocking_only) {
     if (!root || !_js.available()) return;
 
     constexpr size_t kExtFetchBatchSize = 128;
@@ -6284,7 +6289,7 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
     }
 }
 
-bool Browser::same_document(const Url& u) const {
+bool Page::same_document(const Url& u) const {
     // Scripts send addresses with these characters encoded
     const auto key = [](const Url& url) {
         const std::string s = url.str();
@@ -6303,7 +6308,7 @@ bool Browser::same_document(const Url& u) const {
     return _doc && _current_url.valid && u.valid && key(_current_url) == key(u);
 }
 
-void Browser::go_to_fragment(const Url& u, bool replace) {
+void Page::go_to_fragment(const Url& u, bool replace) {
     const Url to = u; // may be an entry of the history
     if (_js.available()) { // sends hashchange
         std::string quoted;
@@ -6320,7 +6325,7 @@ void Browser::go_to_fragment(const Url& u, bool replace) {
     document_url_changed(to.str(), replace, true, 0);
 }
 
-void Browser::document_url_changed(std::string_view url, bool replace, bool fragment, uint32_t state_key) {
+void Page::document_url_changed(std::string_view url, bool replace, bool fragment, uint32_t state_key) {
     Url u = Url::parse(url);
     if (!u.valid || u.origin() != _current_url.origin()) return;
     if (_history_idx < 0) {
@@ -6347,7 +6352,7 @@ void Browser::document_url_changed(std::string_view url, bool replace, bool frag
     if (fragment) _scroll_to_fragment = true;
 }
 
-bool Browser::find_fragment(const Document& doc, const LayoutBox& layout, const Node*& target) {
+bool Page::find_fragment(const Document& doc, const LayoutBox& layout, const Node*& target) {
     const std::string name = Url::percent_decode(doc.url_hash);
     const Node* n = doc.get_element_by_id(doc.url_hash);
     if (!n) n = doc.get_element_by_id(name);
@@ -6360,7 +6365,7 @@ bool Browser::find_fragment(const Document& doc, const LayoutBox& layout, const 
     return n || top;
 }
 
-void Browser::scroll_to_fragment() {
+void Page::scroll_to_fragment() {
     if (_initial_load_done) _scroll_to_fragment = false;
     const Node* target = nullptr;
     if (!_layout || !find_fragment(*_doc, *_layout, target)) return;
@@ -6369,22 +6374,22 @@ void Browser::scroll_to_fragment() {
     else scroll_view_to(0.0f);
 }
 
-void Browser::scroll_view_to(float y) {
+void Page::scroll_view_to(float y) {
     set_scroll_y(std::max(0.0f, y));
     _scroll_request_smooth = false;
     ++_scroll_requests;
 }
 
-void Browser::go_back() { traverse_history(-1, false); }
+void Page::go_back() { traverse_history(-1, false); }
 
-void Browser::go_forward() { traverse_history(1, false); }
+void Page::go_forward() { traverse_history(1, false); }
 
-bool Browser::leaves_document(int64_t index) const {
+bool Page::leaves_document(int64_t index) const {
     const uint64_t shown = in_history(_history_idx) ? _history[static_cast<size_t>(_history_idx)].document : 0;
     return !_doc || !shown || _history[static_cast<size_t>(index)].document != shown;
 }
 
-bool Browser::has_pending_navigation() const {
+bool Page::has_pending_navigation() const {
     if (_pending_nav.kind != PendingNavigation::Kind::Traverse) return _pending_nav.kind != PendingNavigation::Kind::None;
     int64_t at = _history_idx;
     for (int step : _pending_nav.steps) {
@@ -6395,7 +6400,7 @@ bool Browser::has_pending_navigation() const {
     return false;
 }
 
-void Browser::traverse_history(int delta, bool from_page) {
+void Page::traverse_history(int delta, bool from_page) {
     const int64_t to = static_cast<int64_t>(_history_idx) + delta;
     if (!in_history(_history_idx) || !in_history(to)) return;
     const bool leaves = leaves_document(to);
@@ -6430,14 +6435,14 @@ void Browser::traverse_history(int delta, bool from_page) {
 }
 
 // A request of the browser itself, which repeats the referrer of the entry it goes to
-RequestPolicy Browser::history_policy() const {
+RequestPolicy Page::history_policy() const {
     RequestPolicy pol;
     if (in_history(_history_idx)) pol.referrer = _history[static_cast<size_t>(_history_idx)].referrer;
     pol.referrer_policy = ReferrerPolicy::UnsafeUrl; // it is trimmed already
     return pol;
 }
 
-void Browser::reload(bool from_page) {
+void Page::reload(bool from_page) {
     if (_current_url.valid && may_leave()) {
         if (from_page && _on_begin_navigation) _on_begin_navigation(_current_url.str());
         _http.clear_cache();
@@ -6449,7 +6454,7 @@ void Browser::reload(bool from_page) {
     }
 }
 
-void Browser::resize(int width, int height) {
+void Page::resize(int width, int height) {
     _w = std::max(1, width);
     _h = std::max(1, height);
     _sw.resize(_w, _h);
@@ -6465,7 +6470,7 @@ void Browser::resize(int width, int height) {
     _js.dispatch_window_event("resize");
 }
 
-void Browser::clamp_scroll(bool allow_overscroll) {
+void Page::clamp_scroll(bool allow_overscroll) {
     const float z = std::max(0.1f, _zoom);
     const float vis_w = static_cast<float>(std::max(1, _w)) / z;
     const float vis_h = std::max(1.0f, static_cast<float>(_h) - chrome_height()) / z;
@@ -6493,7 +6498,7 @@ void Browser::clamp_scroll(bool allow_overscroll) {
     }
 }
 
-void Browser::set_scroll_x(float x) {
+void Page::set_scroll_x(float x) {
     float prev = _scroll_x;
     _scroll_x = _target_scroll_x = x;
     _vel_x = 0.0f;
@@ -6505,7 +6510,7 @@ void Browser::set_scroll_x(float x) {
     }
 }
 
-void Browser::set_scroll_y(float y) {
+void Page::set_scroll_y(float y) {
     float prev = _scroll_y;
     if (y > prev) _scroll_dir = 1;
     else if (y < prev) _scroll_dir = -1;
@@ -6521,11 +6526,11 @@ void Browser::set_scroll_y(float y) {
     }
 }
 
-void Browser::scroll_by(float dy, bool smooth) {
+void Page::scroll_by(float dy, bool smooth) {
     scroll_by_2d(0.0f, dy, smooth);
 }
 
-void Browser::scroll_by_2d(float dx, float dy, bool smooth) {
+void Page::scroll_by_2d(float dx, float dy, bool smooth) {
     if (dy > 0.0f) _scroll_dir = 1;
     else if (dy < 0.0f) _scroll_dir = -1;
     float prev_tx = _target_scroll_x, prev_ty = _target_scroll_y;
@@ -6542,13 +6547,13 @@ void Browser::scroll_by_2d(float dx, float dy, bool smooth) {
     }
 }
 
-void Browser::set_zoom(float scale, bool smooth) {
+void Page::set_zoom(float scale, bool smooth) {
     const float cx = static_cast<float>(_w) * 0.5f;
     const float cy = chrome_height() + (static_cast<float>(_h) - chrome_height()) * 0.5f;
     zoom_at(scale, cx, cy, smooth);
 }
 
-void Browser::zoom_at(float new_scale, float focal_screen_x, float focal_screen_y, bool smooth) {
+void Page::zoom_at(float new_scale, float focal_screen_x, float focal_screen_y, bool smooth) {
     if (!_user_scalable) return;
     const float clamped = std::clamp(new_scale, _zoom_min, _zoom_max);
     float doc_x = 0.0f, doc_y = 0.0f;
@@ -6582,13 +6587,13 @@ void Browser::zoom_at(float new_scale, float focal_screen_x, float focal_screen_
     sync_js_visual_viewport();
 }
 
-void Browser::reset_zoom(bool smooth) {
+void Page::reset_zoom(bool smooth) {
     const float cx = static_cast<float>(_w) * 0.5f;
     const float cy = chrome_height() + (static_cast<float>(_h) - chrome_height()) * 0.5f;
     zoom_at(_base_zoom, cx, cy, smooth);
 }
 
-bool Browser::needs_redraw() const {
+bool Page::needs_redraw() const {
     if (_dirty_present || _dirty_chrome) return true;
     if (_address.scrolling_selection()) return true;
     if (!_smooth_scrolls.empty() || !_scrolling.empty()) return true;
@@ -6604,7 +6609,7 @@ bool Browser::needs_redraw() const {
     return false;
 }
 
-bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
+bool Page::tick_frame(bool allow_idle_prerender, float dt_sec) {
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
     _effect_watch.tick(dt);
     if (_effect_watch.rested() && _doc) _doc->dirty_paint = true;
@@ -6810,7 +6815,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     return false;
 }
 
-bool Browser::wants_images(const Node* n, const ComputedStyle* old_style, const ComputedStyle& st, const ImageCache& images, const std::unordered_set<std::string>& tried) {
+bool Page::wants_images(const Node* n, const ComputedStyle* old_style, const ComputedStyle& st, const ImageCache& images, const std::unordered_set<std::string>& tried) {
     if (st.display == Display::None) return false;
     if ((!old_style || old_style->display == Display::None) && (n->tag == "img" || n->tag == "video" || n->tag == "use")) return true;
     const auto missing = [&](const std::string& url) { return !url.empty() && !images.count(url) && !tried.count(url); };
@@ -6827,7 +6832,7 @@ bool Browser::wants_images(const Node* n, const ComputedStyle* old_style, const 
 }
 
 // Whether the boxes stay as they are; adds the node to `repaint` when its box or text runs must be repainted.
-bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
+bool Page::can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                               std::vector<const Node*>& repaint) const {
     const StyleChange change = compare_styles(old_style, new_style);
     if (change == StyleChange::None) return true;
@@ -6898,7 +6903,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
 }
 
 // Copies paint-only changes to the boxes and text runs; false when the text of a node is not where it is expected.
-bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
+bool Page::repaint_in_place(const std::vector<const Node*>& nodes) {
     std::unordered_map<const Node*, const ComputedStyle*> runs_of;
     std::unordered_set<LayoutBox*> boxes;
     auto box_of = [&](const Node* n) { return const_cast<LayoutBox*>(_layout->find_box(n)); };
@@ -6981,7 +6986,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
     return found.size() == runs_of.size();
 }
 
-void Browser::recompute_styles() {
+void Page::recompute_styles() {
     _hidden_styles.clear();
     _boxless_styles.clear();
     if (!_doc) return;
@@ -7064,7 +7069,7 @@ void Browser::recompute_styles() {
 }
 
 // Sets a color that is not the computed one, also where the previous one was inherited, and lists the elements
-void Browser::set_animated_color(const Node* n, Color color, Recolored& changed, StyleMap& styles) {
+void Page::set_animated_color(const Node* n, Color color, Recolored& changed, StyleMap& styles) {
     const auto it = styles.find(n);
     if (it == styles.end() || color_eq(it->second.color, color)) return;
     const Color before = it->second.color;
@@ -7098,7 +7103,7 @@ void Browser::set_animated_color(const Node* n, Color color, Recolored& changed,
 }
 
 // Moves the boxes and texts, generated ones included, to the new color; false when that needs a layout
-bool Browser::recolor_boxes(const Recolored& changed) {
+bool Page::recolor_boxes(const Recolored& changed) {
     if (changed.empty()) return true;
     for (const auto& [n, c] : changed)
         if (n->tag == "input" || n->tag == "select" || n->tag == "textarea" || n->tag == "svg") return false;
@@ -7125,7 +7130,7 @@ bool Browser::recolor_boxes(const Recolored& changed) {
 }
 
 // Shows an animated opacity or background; false when that needs a layout
-bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint, std::vector<BoxMove>& moves) {
+bool Page::show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint, std::vector<BoxMove>& moves) {
     const ComputedStyle& st = _styles.find(n)->second;
     if (!same_transform(old_style, st)) {
         if (!show_effects(n, old_style, st, *_layout, moves)) return false;
@@ -7148,14 +7153,14 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
 }
 
 // From now on there is no time limit, so what it left out is fetched.
-void Browser::finish_initial_load() {
+void Page::finish_initial_load() {
     apply_autofocus();
     _initial_load_done = true;
     if (!std::exchange(_images_left_out, false)) return;
     for (const ResourceScope& scope : resource_scopes()) scope.doc->resources_dirty = true;
 }
 
-void Browser::update() {
+void Page::update() {
     update_page(/*load_page_iframes=*/true);
     note_first_paint();
     trim_images();
@@ -7163,7 +7168,7 @@ void Browser::update() {
 }
 
 // Paint Timing 4.1: the first picture of the page that is not blank, and the first with a text or an image
-void Browser::note_first_paint() {
+void Page::note_first_paint() {
     if (_first_content || !_page_dl || _page_dl == _paint_seen) return;
     _paint_seen = _page_dl;
     bool any = false;
@@ -7180,7 +7185,7 @@ void Browser::note_first_paint() {
 }
 
 // Tells the page about each <img> whose picture came or failed (HTML 4.8.4.3.5). new Image() reports by itself.
-bool Browser::fire_image_events(std::optional<uint32_t> only) {
+bool Page::fire_image_events(std::optional<uint32_t> only) {
     if (!_image_events_due || !_doc || !_doc->root) return false;
     if (!only) _image_events_due = false;
     std::set<std::pair<uint32_t, std::string_view>> pending;
@@ -7233,20 +7238,20 @@ bool Browser::fire_image_events(std::optional<uint32_t> only) {
     return changed || !events.empty();
 }
 
-bool Browser::wants_update() const {
+bool Page::wants_update() const {
     auto dirty = [](const Document& d) { return d.needs_style_recompute() || d.dirty_layout || d.dirty_paint || d.resources_dirty; };
     if (!_doc) return false;
     return dirty(*_doc) || std::any_of(_iframes.begin(), _iframes.end(), [&](const auto& f) { return f.second.doc_keepalive && dirty(*f.second.doc_keepalive); });
 }
 
-bool Browser::new_frames_possible() const {
+bool Page::new_frames_possible() const {
     return _doc->resources_dirty || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& f) {
         const Document* d = f.second.doc_keepalive.get();
         return d && d->_has_iframes && (d->resources_dirty || d->dirty_layout || d->dirty_style);
     });
 }
 
-void Browser::update_page(bool load_page_iframes) {
+void Page::update_page(bool load_page_iframes) {
     drain_async_fetches();
     if (!_doc) return;
     if (load_page_iframes && (_headless || new_frames_possible())) {
@@ -7379,7 +7384,7 @@ void Browser::update_page(bool load_page_iframes) {
     }
 }
 
-void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
+void Page::paint_chrome(std::vector<DrawCmd>& dst) {
     const float ch = chrome_height();
     const float tbh = tab_bar_height();
     const float tlh = toolbar_height();
@@ -7404,7 +7409,7 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
                 DisplayList::fill_rect_into(dst, {tx + 4.0f, 3.0f, std::max(0.0f, tab_w - 8.0f), 2.0f},
                                             Color::rgb(56, 189, 248));
             }
-            std::string label = tab_label(static_cast<size_t>(i));
+            std::string label = _browser.tab_label(static_cast<size_t>(i));
             DisplayList::push_clip_into(dst, {tx + 6.0f, 4.0f, std::max(0.0f, tab_w - 24.0f), tbh - 6.0f});
             DrawCmd tt;
             tt.op = DrawOp::Text;
@@ -7482,7 +7487,7 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
 
     float rx = bar_x + bar_w + 6.0f;
     if (show_star) {
-        bool bm = is_current_bookmarked();
+        bool bm = _browser.is_current_bookmarked();
         draw_btn(rx, "*", true, bm ? Color::rgb(250, 204, 21) : Color::rgb(148, 163, 184));
         rx += 34.0f;
     }
@@ -7567,12 +7572,12 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
     }
 }
 
-std::string Browser::font_document(uint32_t frame) {
+std::string Page::font_document(uint32_t frame) {
     const ResourceScope scope = resource_scope(frame);
     return scope.doc && scope.doc->root ? std::to_string(_font_page) + '.' + std::to_string(_page_number) + '.' + std::to_string(scope.doc->root->id) + ' ' : std::string();
 }
 
-FontFaceDecl Browser::font_decl(const FontFaceRule& rule, const Url& base, const DocumentCsp& csp, uint32_t frame) {
+FontFaceDecl Page::font_decl(const FontFaceRule& rule, const Url& base, const DocumentCsp& csp, uint32_t frame) {
     FontFaceDecl d;
     const std::string document = font_document(frame);
     if (document.empty()) return d;
@@ -7603,7 +7608,7 @@ FontFaceDecl Browser::font_decl(const FontFaceRule& rule, const Url& base, const
     return d;
 }
 
-void Browser::declare_web_fonts() {
+void Page::declare_web_fonts() {
     std::vector<FontFaceDecl> decls;
     _font_sources.clear();
     _css_fonts.clear();
@@ -7628,7 +7633,7 @@ void Browser::declare_web_fonts() {
 }
 
 // Takes the fonts that text needs, with their requests
-void Browser::take_wanted_fonts(std::vector<FontLoad>& loads) {
+void Page::take_wanted_fonts(std::vector<FontLoad>& loads) {
     if (!_initial_load_done && initial_load_remaining_ms() < 3000) return;
     while (_fonts.wants_fonts(_font_page)) { // a refused one is replaced by the next of its rule
         for (std::string& key : _fonts.take_wanted_fonts(_font_page)) {
@@ -7642,7 +7647,7 @@ void Browser::take_wanted_fonts(std::vector<FontLoad>& loads) {
 }
 
 // A layout for a script starts the requests and does not wait for them
-void Browser::request_wanted_fonts() {
+void Page::request_wanted_fonts() {
 #ifndef BRWSR_KRNL
     if (!_headless) {
         load_wanted_fonts();
@@ -7655,14 +7660,14 @@ void Browser::request_wanted_fonts() {
 }
 
 // Those whose requests have ended are for the next script, as they are in a window
-void Browser::take_arrived_fonts() {
+void Page::take_arrived_fonts() {
     std::vector<FontLoad> arrived, rest;
     for (FontLoad& l : _requested_fonts) (l.done && l.done->load(std::memory_order_acquire) ? arrived : rest).push_back(std::move(l));
     _requested_fonts = std::move(rest);
     if (!arrived.empty()) load_fonts(arrived);
 }
 
-bool Browser::load_wanted_fonts() {
+bool Page::load_wanted_fonts() {
     std::vector<FontLoad> loads = std::exchange(_requested_fonts, {});
     take_wanted_fonts(loads);
     if (!_headless) {
@@ -7675,7 +7680,7 @@ bool Browser::load_wanted_fonts() {
     return true;
 }
 
-void Browser::load_fonts(std::vector<FontLoad>& loads) {
+void Page::load_fonts(std::vector<FontLoad>& loads) {
     std::vector<HttpRequest> reqs;
     for (FontLoad& l : loads) reqs.push_back(std::move(l.req));
     const auto fetched = _http.fetch_batch_shared(reqs, 8);
@@ -7698,13 +7703,13 @@ constexpr float kFrameSideMax = 16384.0f; // a frame is drawn as one texture
 }
 
 // Of the document that the node is in
-const LayoutBox* Browser::layout_around(const Node& n) const {
+const LayoutBox* Page::layout_around(const Node& n) const {
     if (!n.owner_doc || n.owner_doc == _doc.get()) return _layout.get();
     for (const auto& kv : _iframes) if (kv.second.doc_keepalive.get() == n.owner_doc) return kv.second.layout.get();
     return nullptr;
 }
 
-void Browser::frame_size(const Node& frame, int& w, int& h) const {
+void Page::frame_size(const Node& frame, int& w, int& h) const {
     const LayoutBox* layout = layout_around(frame);
     const LayoutBox* box = layout ? layout->find_box(&frame) : nullptr;
     if (!box) return;
@@ -7713,7 +7718,7 @@ void Browser::frame_size(const Node& frame, int& w, int& h) const {
     if (fh >= 32.0f) h = static_cast<int>(std::min(fh, kFrameSideMax));
 }
 
-bool Browser::fit_frame(Node& frame, IframeState& st) {
+bool Page::fit_frame(Node& frame, IframeState& st) {
     int w = st.width, h = st.height;
     frame_size(frame, w, h);
     if (w == st.width && h == st.height) return false;
@@ -7725,7 +7730,7 @@ bool Browser::fit_frame(Node& frame, IframeState& st) {
     return true;
 }
 
-bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms) {
+bool Page::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms) {
     if (!iframe_node || !iframe_node->iframe_doc || !iframe_node->iframe_doc->root) return false;
     Document* sdoc = iframe_node->iframe_doc.get();
     if (!sdoc->stylesheets_dirty && st.sheets_synced) return false;
@@ -7842,7 +7847,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     return true;
 }
 
-size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only) {
+size_t Page::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only) {
     if (!_doc || !_js.available()) return 0;
     const int64_t per_iframe_start = mono_ms();
     const auto phase = [](const Document::InsertedScript& s) { // as in run_scripts()
@@ -7990,7 +7995,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
 }
 
 // HTML 4.8.5: a frame without an address keeps the blank document that it starts with; scripts may fill it
-bool Browser::adopt_blank_frame(Node* frame) {
+bool Page::adopt_blank_frame(Node* frame) {
     if (!frame->iframe_doc || !frame->iframe_doc->root || _iframes.count(frame->id) || _frame_navs.count(frame->id) || frame->has_attr("srcdoc")) return false;
     const std::string_view src = trim_view(frame->attr("src"));
     const Url base = document_base(*frame), address = Url::resolve(base, src);
@@ -8001,7 +8006,7 @@ bool Browser::adopt_blank_frame(Node* frame) {
 }
 
 // As if what the element asks for had loaded already
-void Browser::show_blank_frame(Node& frame) {
+void Page::show_blank_frame(Node& frame) {
     const Url base = document_base(frame);
     IframeState st;
     if (frame.has_attr("srcdoc")) st.loaded_key = "srcdoc:" + std::string(frame.attr("srcdoc"));
@@ -8017,7 +8022,7 @@ void Browser::show_blank_frame(Node& frame) {
 }
 
 // styles_only: a layout waits for who needs it, unless the styles depend on the sizes of containers
-void Browser::flush_iframe_layout_if_dirty(Node* target_node, bool styles_only) {
+void Page::flush_iframe_layout_if_dirty(Node* target_node, bool styles_only) {
     if (!target_node || !target_node->owner_doc || target_node->owner_doc == _doc.get() || !_doc) return;
     Document* target_doc = target_node->owner_doc;
     if (Node* around = containing_frame(target_doc); around && around->owner_doc != _doc.get()) flush_iframe_layout_if_dirty(around); // its size comes from there
@@ -8058,7 +8063,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node, bool styles_only) 
 // A frame that is to load
 static constexpr const char* kBlank = "<!doctype html><html><head></head><body></body></html>";
 
-struct Browser::PendingFrame {
+struct Page::PendingFrame {
     NodeRef node;
     std::string key;
     uint32_t nav_gen = 0;
@@ -8084,7 +8089,7 @@ struct Browser::PendingFrame {
     void refuse(); // for an address that fails or is refused: an empty document of no origin, which has a load event
 };
 
-void Browser::PendingFrame::show(const BlobFile* file) {
+void Page::PendingFrame::show(const BlobFile* file) {
     if (!file) return refuse();
     auto res = std::make_shared<HttpResponse>();
     res->status = 200;
@@ -8095,13 +8100,13 @@ void Browser::PendingFrame::show(const BlobFile* file) {
     response = std::move(res);
 }
 
-void Browser::PendingFrame::refuse() {
+void Page::PendingFrame::refuse() {
     html = kBlank;
     sandbox = {true, {}};
 }
 
 // A document whose frames load now
-struct Browser::FrameHost {
+struct Page::FrameHost {
     uint32_t frame = 0; // the element around it, 0 = the page
     std::shared_ptr<Document> doc; // not for the page
     bool loads = false; // its load event follows those of its frames
@@ -8111,7 +8116,7 @@ struct Browser::FrameHost {
 };
 
 // HTML 4.8.5: no frame for the address of a document around it
-bool Browser::shown_around(uint32_t frame, const Url& url) const {
+bool Page::shown_around(uint32_t frame, const Url& url) const {
     const std::string address = url.str(false);
     const auto same = [&](const Url& other) { return other.str(false) == address; };
     for (const Node* n = frame ? _doc->find_by_node_id(frame) : nullptr; n; n = containing_frame(n->owner_doc))
@@ -8119,7 +8124,7 @@ bool Browser::shown_around(uint32_t frame, const Url& url) const {
     return same(_current_url);
 }
 
-std::vector<std::string> Browser::frame_ancestors(const Node& frame) const {
+std::vector<std::string> Page::frame_ancestors(const Node& frame) const {
     std::vector<std::string> origins;
     const Document* doc = frame.owner_doc;
     for (const Node* n = containing_frame(doc); n; doc = n->owner_doc, n = containing_frame(doc))
@@ -8129,7 +8134,7 @@ std::vector<std::string> Browser::frame_ancestors(const Node& frame) const {
 }
 
 // Finds the frames of a document that are to load, and asks for them
-void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remote) {
+void Page::collect_frames(FrameHost& host, int64_t deadline, bool allow_remote) {
     const ResourceScope scope = resource_scope(host.frame);
     if (!scope.doc || !scope.doc->root || !scope.doc->_has_iframes) return;
     const Url client = client_url(scope.client), address = host.frame ? _iframes.at(host.frame).url : _current_url;
@@ -8257,7 +8262,7 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
     }
 }
 
-std::shared_ptr<const BlobFile> Browser::take_frame_blob(Node& frame, const Url& url) {
+std::shared_ptr<const BlobFile> Page::take_frame_blob(Node& frame, const Url& url) {
     std::shared_ptr<const BlobFile> file;
     std::erase_if(frame.owner_doc->blob_frames, [&](const Document::BlobFrame& b) {
         if (b.frame != &frame) return false;
@@ -8268,7 +8273,7 @@ std::shared_ptr<const BlobFile> Browser::take_frame_blob(Node& frame, const Url&
 }
 
 // The document around it says which frames it holds, and about:blank is asked for nowhere
-bool Browser::may_frame(const Node& frame, const Url& client, const Url& url) {
+bool Page::may_frame(const Node& frame, const Url& client, const Url& url) {
     if (!url.valid || !is_url_allowed_from(client, url) || !is_pna_allowed(_current_url, url) || is_tracker_host(url.host)) return false;
     if (url.scheme == "about" || csp_of(frame).allows("frame-src", url.str())) return true;
     log_console("[security] Blocked iframe by CSP frame-src: " + url.str());
@@ -8276,7 +8281,7 @@ bool Browser::may_frame(const Node& frame, const Url& client, const Url& url) {
 }
 
 // HTML 7.4.2.3.2: a javascript: address runs in the document that the frame shows; a string is the next document
-bool Browser::start_script_frame(PendingFrame& item, int64_t deadline, bool allow_remote) {
+bool Page::start_script_frame(PendingFrame& item, int64_t deadline, bool allow_remote) {
     Node* n = item.node;
     if (!n) return false;
     const uint32_t id = static_cast<uint32_t>(n->id);
@@ -8317,7 +8322,7 @@ bool Browser::start_script_frame(PendingFrame& item, int64_t deadline, bool allo
 }
 
 // What came for a frame, as markup. False if there is no document in it
-bool Browser::read_frame(PendingFrame& item) {
+bool Page::read_frame(PendingFrame& item) {
     if (!item.need_fetch && !item.response) return true;
     const HttpResponse* res = item.response.get();
     if (!item.node || (res && (res->status == 204 || res->status == 205))) return false;
@@ -8339,7 +8344,7 @@ bool Browser::read_frame(PendingFrame& item) {
 }
 
 // Shows the document of a frame and runs its scripts. False if there is none, or its scripts took the frame away
-bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remote) {
+bool Page::start_frame(PendingFrame& item, int64_t deadline, bool allow_remote) {
     if (item.need_fetch) {
         if (!item.response && mono_ms() >= deadline) {
             _frames_left = true;
@@ -8428,16 +8433,16 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
 }
 
 // The element of a frame, if that still shows this document. One that a script took out of the page shows none
-Node* Browser::shown_frame(uint32_t id, const Document* doc) const {
+Node* Page::shown_frame(uint32_t id, const Document* doc) const {
     Node* n = _doc ? _doc->find_by_node_id(id) : nullptr;
     return n && n->iframe_doc.get() == doc && doc->root && _iframes.count(id) && in_page(*n) ? n : nullptr;
 }
 
-void Browser::become_interactive(uint32_t frame, const Document* doc) {
+void Page::become_interactive(uint32_t frame, const Document* doc) {
     if (Node* n = shown_frame(frame, doc)) _js.page_step("domInteractive", n), _js.set_ready_state(n, "interactive");
 }
 
-void Browser::dispatch_content_loaded(uint32_t frame, const Document* doc) {
+void Page::dispatch_content_loaded(uint32_t frame, const Document* doc) {
     Node* n = shown_frame(frame, doc);
     if (!n) return;
     _js.page_step("domContentLoadedEventStart", n);
@@ -8445,7 +8450,7 @@ void Browser::dispatch_content_loaded(uint32_t frame, const Document* doc) {
     if ((n = shown_frame(frame, doc))) _js.page_step("domContentLoadedEventEnd", n);
 }
 
-void Browser::finish_frame(const FrameHost& host) {
+void Page::finish_frame(const FrameHost& host) {
     const auto shown = [&] { return shown_frame(host.frame, host.doc.get()); };
     if (Node* n = shown()) _js.page_step("domComplete", n), _js.set_ready_state(n, "complete");
     if (Node* n = shown()) _js.page_step("loadEventStart", n), _js.dispatch_iframe_window_event(n, "load");
@@ -8460,7 +8465,7 @@ void Browser::finish_frame(const FrameHost& host) {
 }
 
 // Loads the frames of the page, and of its frames: depth is a list here, not stack
-void Browser::load_iframes(bool allow_remote) {
+void Page::load_iframes(bool allow_remote) {
     if (!_doc || !_doc->root || (!_doc->_has_iframes && _iframes.empty())) return;
     const int64_t start = mono_ms();
     int64_t budget = (_headless || _initial_load_done) ? 6000 : 1500;
@@ -8508,7 +8513,7 @@ void Browser::load_iframes(bool allow_remote) {
 }
 
 // The load event of a frame comes after those of its images and frames
-void Browser::finish_frames() {
+void Page::finish_frames() {
     const auto waits = [&] {
         std::vector<uint32_t> ids;
         for (const auto& [id, st] : _iframes) if (st.load_waits) ids.push_back(id);
@@ -8544,7 +8549,7 @@ void Browser::finish_frames() {
 }
 
 // Lays out from the page inwards, for the sizes, and draws from the inside outwards: a frame is a picture in what is around it
-void Browser::render_dirty_iframes() {
+void Page::render_dirty_iframes() {
     if (!_doc || !_doc->root || _iframes.empty()) return;
     std::vector<std::pair<size_t, uint32_t>> order;
     for (auto it = _iframes.begin(); it != _iframes.end();) {
@@ -8570,7 +8575,7 @@ void Browser::render_dirty_iframes() {
     for (auto it = order.rbegin(); it != order.rend(); ++it) each(*it, [&](Node& n, IframeState& st) { draw_frame(n, st); });
 }
 
-void Browser::lay_out_frame(Node& n, IframeState& st) {
+void Page::lay_out_frame(Node& n, IframeState& st) {
     Document* sdoc = n.iframe_doc.get();
     const bool size_changed = fit_frame(n, st);
     if (sdoc->stylesheets_dirty || !st.sheets_synced) sync_iframe_stylesheets(&n, st, mono_ms() + 2000);
@@ -8614,7 +8619,7 @@ void Browser::lay_out_frame(Node& n, IframeState& st) {
 }
 
 // Three quarters of what the renderer keeps are for all documents, and for one texture as much as four windows
-OwnLayer Browser::own_layers(EffectWatch& watch) {
+OwnLayer Page::own_layers(EffectWatch& watch) {
     if (!_on_gpu) return {};
     const double per_px = static_cast<double>(_tile_scale) * static_cast<double>(_tile_scale), window = static_cast<double>(_w) * static_cast<double>(_h);
     double others = _effect_watch.used() - watch.used();
@@ -8622,7 +8627,7 @@ OwnLayer Browser::own_layers(EffectWatch& watch) {
     return watch.start(static_cast<double>(GlRenderer::kMaxLayerBytes / 4u * 3u / 4u) / per_px - others, 4.0 * window / per_px);
 }
 
-void Browser::draw_frame(Node& n, IframeState& st) {
+void Page::draw_frame(Node& n, IframeState& st) {
     Document* sdoc = n.iframe_doc.get();
     if (!st.layout || (sdoc->shown && (st.animated || !sdoc->dirty_paint))) return;
     auto list = std::make_shared<DisplayList>();
@@ -8637,7 +8642,7 @@ void Browser::draw_frame(Node& n, IframeState& st) {
     n.owner_doc->dirty_paint = _doc->dirty_paint = true;
 }
 
-void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
+void Page::busy_nodes(std::vector<uint32_t>& ids) const {
     ids = _loading_nodes;
     const auto add = [&](const NodeRef& n) { if (n) ids.push_back(n->id); };
     const auto add_waiting = [&](const Document& d) {
@@ -8663,7 +8668,7 @@ void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
     if (_scrubbing_media) ids.push_back(_scrubbing_media->id);
 }
 
-MediaElementPlayer* Browser::ensure_media_player(Node* node) {
+MediaElementPlayer* Page::ensure_media_player(Node* node) {
     if (!node || !node->is_element() || (node->tag != "audio" && node->tag != "video")) return nullptr;
     auto& slot = _media_players[node->id];
     if (!slot) {
@@ -8675,7 +8680,7 @@ MediaElementPlayer* Browser::ensure_media_player(Node* node) {
 }
 
 // What the element plays: its src or the first <source> that may work
-std::string Browser::media_source(const Node& node, const MediaElementPlayer& player, const Url& base, std::string& mime_hint) const {
+std::string Page::media_source(const Node& node, const MediaElementPlayer& player, const Url& base, std::string& mime_hint) const {
     if (!node.attr("src").empty()) return std::string(node.attr("src"));
     const auto& failed = player.failed_sources;
     for (const auto& ch : node.children) {
@@ -8689,7 +8694,7 @@ std::string Browser::media_source(const Node& node, const MediaElementPlayer& pl
     return {};
 }
 
-void Browser::start_media_element(NodeRef node, bool allow_async, bool allow_remote) {
+void Page::start_media_element(NodeRef node, bool allow_async, bool allow_remote) {
     if (ascii_ieq(trim_view(node->attr("preload")), "none")) {
         const auto it = _media_players.find(node->id);
         const MediaElementPlayer* mp = it == _media_players.end() ? nullptr : it->second.get();
@@ -8700,7 +8705,7 @@ void Browser::start_media_element(NodeRef node, bool allow_async, bool allow_rem
 }
 
 // HTML 4.8.11.5, "waiting state": the element has chosen what it will play and asks for nothing
-void Browser::hold_media_element(NodeRef node) {
+void Page::hold_media_element(NodeRef node) {
     MediaElementPlayer* mp = ensure_media_player(node);
     if (!mp) return;
     std::string mime_hint;
@@ -8716,7 +8721,7 @@ void Browser::hold_media_element(NodeRef node) {
     _held_media.push_back(node);
 }
 
-void Browser::load_media_element(NodeRef node, std::string_view override_src, bool allow_async,
+void Page::load_media_element(NodeRef node, std::string_view override_src, bool allow_async,
                                  bool allow_remote) {
     MediaElementPlayer* mp = ensure_media_player(node);
     if (!mp) return;
@@ -8854,7 +8859,7 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
 }
 
 // The user starts or pauses it
-void Browser::toggle_playback(NodeRef media) {
+void Page::toggle_playback(NodeRef media) {
     MediaElementPlayer* mp = ensure_media_player(media);
     if (!mp) return;
     const bool start = mp->paused && !mp->play_waiting;
@@ -8878,12 +8883,12 @@ static void take_media(std::vector<NodeRef>& from, std::vector<NodeRef>& to) {
     from.clear();
 }
 
-void Browser::run_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
+void Page::run_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
     pause_removed_media(); // a timer may look whether it has
     _js.tick_timers(advance_ms, budget_ms, run_frames);
 }
 
-void Browser::pause_removed_media() {
+void Page::pause_removed_media() {
     if (!_doc) return;
     std::vector<NodeRef> removed;
     take_media(_doc->removed_media, removed);
@@ -8900,7 +8905,7 @@ void Browser::pause_removed_media() {
 }
 
 // What scripts put into a document since the last step
-void Browser::load_inserted_media() {
+void Page::load_inserted_media() {
     if (!_doc) return;
     for (const ResourceScope& scope : resource_scopes()) take_media(scope.doc->inserted_media, _media_to_load);
     const int64_t deadline = _headless ? mono_ms() + 4000 : 0; // there each load waits for its data
@@ -8915,12 +8920,12 @@ void Browser::load_inserted_media() {
     _media_to_load.erase(_media_to_load.begin(), _media_to_load.begin() + static_cast<std::ptrdiff_t>(std::min(done, _media_to_load.size())));
 }
 
-void Browser::tell_held_media() {
+void Page::tell_held_media() {
     for (const NodeRef& n : std::exchange(_held_media, {}))
         for (const char* type : {"loadstart", "suspend"}) if (n) _js.dispatch_event(n, type);
 }
 
-void Browser::collect_media_elements(bool allow_remote) {
+void Page::collect_media_elements(bool allow_remote) {
     if (!_doc || !_doc->root) return;
     const int64_t media_pass_deadline = (_headless && allow_remote) ? (mono_ms() + 6000) : 0;
     // Loading runs event handlers: collect first
@@ -8938,7 +8943,7 @@ void Browser::collect_media_elements(bool allow_remote) {
     if (allow_remote) tell_held_media();
 }
 
-AudioOutput* Browser::audio_output() {
+AudioOutput* BrowserShared::audio_output() {
     if (!_audio && !_headless && mono_ms() >= _audio_retry_ms) {
         _audio = AudioOutput::open();
         _audio_retry_ms = mono_ms() + 5000; // a device may be plugged in
@@ -8946,7 +8951,7 @@ AudioOutput* Browser::audio_output() {
     return _audio.get();
 }
 
-bool Browser::tick_media_players(float dt_sec) {
+bool Page::tick_media_players(float dt_sec) {
     if (!_doc || (_media_players.empty() && _attached_streams.empty())) return false;
     bool any_dirty = false;
     // Handlers may destroy nodes and create or drop players: look the player up again after every event
@@ -8991,7 +8996,7 @@ bool Browser::tick_media_players(float dt_sec) {
         if (!(player = player_of(n))) continue;
         const int prev_ready = player->ready_state;
         bool timeupdate = false, ended = false;
-        if (player->tick(static_cast<double>(dt_sec), player->paused ? nullptr : audio_output(), n, timeupdate, ended)) {
+        if (player->tick(static_cast<double>(dt_sec), player->paused ? nullptr : _shared.audio_output(), n, timeupdate, ended)) {
             any_dirty = true;
         }
         const bool starts = player->play_waiting && player->ready_state > 0;
@@ -9034,7 +9039,7 @@ bool Browser::tick_media_players(float dt_sec) {
     return any_dirty;
 }
 
-bool Browser::tick_animated_images(float dt_sec) {
+bool Page::tick_animated_images(float dt_sec) {
     if (!_doc || !_has_animated_images) return false;
     const double dt_ms = static_cast<double>(dt_sec) * 1000.0;
     bool any_changed = false;
@@ -9058,7 +9063,7 @@ bool Browser::tick_animated_images(float dt_sec) {
     return any_changed;
 }
 
-void Browser::paint_select_popup(std::vector<DrawCmd>& dst) const {
+void Page::paint_select_popup(std::vector<DrawCmd>& dst) const {
     Rect pr;
     std::vector<Node*> opts;
     if (!select_popup_rect(pr, opts) || opts.empty()) return;
@@ -9096,7 +9101,7 @@ void Browser::paint_select_popup(std::vector<DrawCmd>& dst) const {
     DisplayList::pop_clip_into(dst);
 }
 
-void Browser::paint_autocomplete_popup(std::vector<DrawCmd>& dst) const {
+void Page::paint_autocomplete_popup(std::vector<DrawCmd>& dst) const {
     if (_headless || !_url_focused || _autocomplete_items.empty()) return;
     const float tbh = tab_bar_height();
     const float tlh = toolbar_height();
@@ -9139,7 +9144,7 @@ void Browser::paint_autocomplete_popup(std::vector<DrawCmd>& dst) const {
     DisplayList::pop_clip_into(dst);
 }
 
-void Browser::paint_context_menu(std::vector<DrawCmd>& dst) const {
+void Page::paint_context_menu(std::vector<DrawCmd>& dst) const {
     if (!_ctx_open || _ctx_items.empty()) return;
     const float menu_w = 196.0f;
     const float row_h = 26.0f;
@@ -9177,7 +9182,7 @@ void Browser::paint_context_menu(std::vector<DrawCmd>& dst) const {
     }
 }
 
-void Browser::paint_devtools_drawer(std::vector<DrawCmd>& dst) const {
+void Page::paint_devtools_drawer(std::vector<DrawCmd>& dst) const {
     if (!_devtools_open) return;
     const float dh = std::clamp(static_cast<float>(_h) * 0.28f, 120.0f, 220.0f);
     const float dy = std::max(chrome_height(), static_cast<float>(_h) - dh);
@@ -9253,7 +9258,7 @@ void Browser::paint_devtools_drawer(std::vector<DrawCmd>& dst) const {
     DisplayList::pop_clip_into(dst);
 }
 
-void Browser::paint_status_banner(std::vector<DrawCmd>& dst) const {
+void Page::paint_status_banner(std::vector<DrawCmd>& dst) const {
     if (_banner_text.empty()) return;
     const float bh = 28.0f;
     const float bw = std::clamp(static_cast<float>(_banner_text.size()) * 7.6f + 24.0f, 140.0f,
@@ -9284,7 +9289,7 @@ void Browser::paint_status_banner(std::vector<DrawCmd>& dst) const {
     DisplayList::pop_clip_into(dst);
 }
 
-void Browser::paint_overlays(std::vector<DrawCmd>& dst) const {
+void Page::paint_overlays(std::vector<DrawCmd>& dst) const {
     paint_select_popup(dst);
     paint_datalist_popup(dst);
     paint_picker_popup(dst);
@@ -9296,7 +9301,7 @@ void Browser::paint_overlays(std::vector<DrawCmd>& dst) const {
     _address.paint_menu(dst);
 }
 
-void Browser::copy_overlay_cmds(std::vector<DrawCmd>& out) const {
+void Page::copy_overlay_cmds(std::vector<DrawCmd>& out) const {
     out = _overlay_cmds;
 }
 
@@ -9464,7 +9469,7 @@ Node* common_ancestor(Node* a, Node* b) {
 
 } // namespace
 
-bool Browser::select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const {
+bool Page::select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const {
     out_opts.clear();
     if (!_open_select || !_layout) return false;
     out_opts = _open_select->select_options();
@@ -9490,7 +9495,7 @@ bool Browser::select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) co
 // Text Run Mapping, Multi-Node Text Selection & Contenteditable Editing
 // ---------------------------------------------------------------------------
 
-void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const Node* scope, const LayoutBox* from) const {
+void Page::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const Node* scope, const LayoutBox* from) const {
     out.clear();
     if (!from) from = _layout.get();
     if (!from || !_doc) return;
@@ -9618,12 +9623,12 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
 }
 
 // The place in the run for one in the text
-size_t Browser::run_byte(const MappedTextRun& m, size_t at) {
+size_t Page::run_byte(const MappedTextRun& m, size_t at) {
     return m.run_byte_start + map_text_byte_to_run_byte(m.text_node->text, m.text_byte_start, m.text_byte_end,
                                                         std::string_view(m.run->text).substr(m.run_byte_start, m.run_byte_end - m.run_byte_start), at);
 }
 
-void Browser::text_rects(const LayoutBox& layout, const Node& text, size_t from, size_t to, std::vector<Rect>& out) const {
+void Page::text_rects(const LayoutBox& layout, const Node& text, size_t from, size_t to, std::vector<Rect>& out) const {
     const LayoutBox* block = nullptr;
     for (const Node* up = text.parent; up; up = up->parent ? up->parent : up->shadow_host)
         if ((block = layout.find_box(up)) && !block->inline_fragment) break;
@@ -9645,7 +9650,7 @@ void Browser::text_rects(const LayoutBox& layout, const Node& text, size_t from,
     }
 }
 
-bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const Node* scope) {
+bool Page::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const Node* scope) {
     if (layout_has_dead_nodes()) flush_layout(); // a handler may have removed them
     std::vector<MappedTextRun> runs;
     collect_mapped_text_runs(runs, scope);
@@ -9678,14 +9683,14 @@ bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const
     return true;
 }
 
-const StyleMap* Browser::styles_of(const Node& n) const {
+const StyleMap* Page::styles_of(const Node& n) const {
     if (!n.owner_doc || n.owner_doc == _doc.get()) return &_styles;
     for (const auto& [id, frame] : _iframes)
         if (frame.doc_keepalive.get() == n.owner_doc) return &frame.styles;
     return nullptr;
 }
 
-std::string Browser::selected_text() const {
+std::string Page::selected_text() const {
     if (!_doc || !_selection.active) return {};
     Node* an = _selection.anchor.node();
     Node* fn = _selection.focus.node();
@@ -9704,7 +9709,7 @@ std::string Browser::selected_text() const {
     return out;
 }
 
-void Browser::sync_selection_to_js(bool fire_selectionchange) {
+void Page::sync_selection_to_js(bool fire_selectionchange) {
     if (!_doc) return;
     if (!_selection.active || !_selection.anchor.node() || !_selection.focus.node()) {
         _js.clear_selection(fire_selectionchange);
@@ -9715,7 +9720,7 @@ void Browser::sync_selection_to_js(bool fire_selectionchange) {
                       fire_selectionchange);
 }
 
-void Browser::clear_page_selection(bool fire_selectionchange) {
+void Page::clear_page_selection(bool fire_selectionchange) {
     const bool had = _selection.active || !_selection_rects.empty();
     _selection = {};
     _selection_rects.clear();
@@ -9728,7 +9733,7 @@ void Browser::clear_page_selection(bool fire_selectionchange) {
     }
 }
 
-void Browser::recompute_selection_visuals() {
+void Page::recompute_selection_visuals() {
     _selection_rects.clear();
     if (!_doc || !_layout || !_selection.active) return;
     Node* an = _selection.anchor.node();
@@ -9764,7 +9769,7 @@ void Browser::recompute_selection_visuals() {
     }
 }
 
-bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) const {
+bool Page::compute_contenteditable_caret(Rect& out_rect, Color& out_color) const {
     if (!_doc || !_layout || !_doc->focused_node || !_selection.active) return false;
     Node* host = editable_host(_doc->focused_node);
     if (!host) return false;
@@ -9830,13 +9835,13 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
     return false;
 }
 
-bool Browser::contenteditable_caret_rect(Rect& out) const {
+bool Page::contenteditable_caret_rect(Rect& out) const {
     if (!_has_ce_caret) return false;
     out = _ce_caret_rect;
     return true;
 }
 
-void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_selection) {
+void Page::move_contenteditable_caret(Node* host, KeyCode key, bool extend_selection) {
     if (!host || !_doc) return;
     std::vector<Node*> tnodes;
     collect_editable_text_nodes(host, tnodes);
@@ -9951,7 +9956,7 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
     _dirty_present = true;
 }
 
-bool Browser::delete_selection_in_host(Node* host) {
+bool Page::delete_selection_in_host(Node* host) {
     if (!host || !_doc || !_selection.active) return false;
     Node* an = _selection.anchor.node();
     Node* fn = _selection.focus.node();
@@ -10020,7 +10025,7 @@ bool Browser::delete_selection_in_host(Node* host) {
     return true;
 }
 
-bool Browser::handle_contenteditable_text_input(NodeRef host, std::string_view text, std::string_view input_type) {
+bool Page::handle_contenteditable_text_input(NodeRef host, std::string_view text, std::string_view input_type) {
     if (!host || !_doc || text.empty()) return false;
     DomInputEvent bi{std::string(text), std::string(input_type)};
     if (!_js.dispatch_input_event(host, "beforeinput", bi) || !host) return false;
@@ -10066,7 +10071,7 @@ bool Browser::handle_contenteditable_text_input(NodeRef host, std::string_view t
     return true;
 }
 
-bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
+bool Page::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
     if (!host || !_doc) return false;
 
     if (ev.ctrl && ev.key == KeyCode::CharA) {
@@ -10363,7 +10368,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
 // Interactive <datalist> Dropdown & Modern Form Inputs (color, date, time)
 // ---------------------------------------------------------------------------
 
-bool Browser::datalist_popup_rect(Rect& out_rect, std::vector<DatalistOption>& out_opts) const {
+bool Page::datalist_popup_rect(Rect& out_rect, std::vector<DatalistOption>& out_opts) const {
     out_opts.clear();
     if (!_open_datalist || !_layout || !_open_datalist->owner_doc) return false;
     std::string_view list_id = _open_datalist->attr("list");
@@ -10403,7 +10408,7 @@ bool Browser::datalist_popup_rect(Rect& out_rect, std::vector<DatalistOption>& o
     return true;
 }
 
-void Browser::refresh_datalist_popup(Node* input) {
+void Page::refresh_datalist_popup(Node* input) {
     if (!input || !input->is_element() || input->tag != "input" || !input->has_attr("list") ||
         input->has_attr("disabled") || input->has_attr("readonly")) {
         if (_open_datalist) {
@@ -10426,7 +10431,7 @@ void Browser::refresh_datalist_popup(Node* input) {
     _dirty_present = true;
 }
 
-void Browser::paint_datalist_popup(std::vector<DrawCmd>& dst) const {
+void Page::paint_datalist_popup(std::vector<DrawCmd>& dst) const {
     Rect pr;
     std::vector<DatalistOption> opts;
     if (!datalist_popup_rect(pr, opts) || opts.empty()) return;
@@ -10463,7 +10468,7 @@ void Browser::paint_datalist_popup(std::vector<DrawCmd>& dst) const {
     DisplayList::pop_clip_into(dst);
 }
 
-void Browser::show_validation_message(NodeRef control, const std::string& message) {
+void Page::show_validation_message(NodeRef control, const std::string& message) {
     _invalid_control = message.empty() ? NodeRef() : control;
     _invalid_message = message;
     _invalid_shown_s = 0.0f;
@@ -10477,7 +10482,7 @@ void Browser::show_validation_message(NodeRef control, const std::string& messag
     _dirty_chrome = _dirty_present = true;
 }
 
-void Browser::paint_validation_message(std::vector<DrawCmd>& dst) const {
+void Page::paint_validation_message(std::vector<DrawCmd>& dst) const {
     if (!_invalid_control || !_layout) return;
     float ox = 0.0f, oy = 0.0f;
     const LayoutBox* box = box_of(_invalid_control.get(), ox, oy);
@@ -10524,7 +10529,7 @@ void Browser::paint_validation_message(std::vector<DrawCmd>& dst) const {
     }
 }
 
-bool Browser::picker_popup_rect(Rect& out_rect) const {
+bool Page::picker_popup_rect(Rect& out_rect) const {
     if (!_open_picker || !_layout || !is_modern_picker_input(_open_picker)) return false;
     float ox = 0.0f, oy = 0.0f;
     const LayoutBox* box = box_of(_open_picker, ox, oy);
@@ -10546,7 +10551,7 @@ bool Browser::picker_popup_rect(Rect& out_rect) const {
     return true;
 }
 
-void Browser::paint_picker_popup(std::vector<DrawCmd>& dst) const {
+void Page::paint_picker_popup(std::vector<DrawCmd>& dst) const {
     Rect pr;
     if (!picker_popup_rect(pr)) return;
     DisplayList::fill_rect_into(dst, {pr.x + 2.0f, pr.y + 2.0f, pr.w, pr.h}, Color::rgba(0, 0, 0, 64), 6.0f);
@@ -10642,7 +10647,7 @@ void Browser::paint_picker_popup(std::vector<DrawCmd>& dst) const {
     }
 }
 
-bool Browser::handle_picker_click(float mx, float my) {
+bool Page::handle_picker_click(float mx, float my) {
     Rect pr;
     if (!picker_popup_rect(pr) || !pr.contains(mx, my)) return false;
     const NodeRef inp = _open_picker;
@@ -10713,7 +10718,7 @@ bool Browser::handle_picker_click(float mx, float my) {
     return true;
 }
 
-void Browser::paint_modern_input_widgets(std::vector<DrawCmd>& dst) const {
+void Page::paint_modern_input_widgets(std::vector<DrawCmd>& dst) const {
     if (!_layout) return;
     std::vector<const LayoutBox*> stack;
     stack.push_back(_layout.get());
@@ -10763,7 +10768,7 @@ void Browser::paint_modern_input_widgets(std::vector<DrawCmd>& dst) const {
     }
 }
 
-bool Browser::apply_modern_input_value(NodeRef input, std::string_view next_val, bool fire_change) {
+bool Page::apply_modern_input_value(NodeRef input, std::string_view next_val, bool fire_change) {
     if (!input || !input->is_element() || input->has_attr("disabled") || input->has_attr("readonly")) return false;
     std::string_view type = input->attr("type");
     std::string final_val(next_val);
@@ -10811,7 +10816,7 @@ bool Browser::apply_modern_input_value(NodeRef input, std::string_view next_val,
     return true;
 }
 
-bool Browser::handle_modern_input_key(NodeRef input, const InputEvent& ev) {
+bool Page::handle_modern_input_key(NodeRef input, const InputEvent& ev) {
     if (!input || !is_modern_picker_input(input)) return false;
     if (input->has_attr("disabled") || input->has_attr("readonly")) return true;
     std::string_view type = input->attr("type");
@@ -10923,7 +10928,7 @@ bool Browser::handle_modern_input_key(NodeRef input, const InputEvent& ev) {
     return false;
 }
 
-bool Browser::handle_modern_input_text(NodeRef input, std::string_view text) {
+bool Page::handle_modern_input_text(NodeRef input, std::string_view text) {
     if (!input || !is_modern_picker_input(input) || text.empty()) return false;
     if (input->has_attr("disabled") || input->has_attr("readonly")) return true;
     std::string_view type = input->attr("type");
@@ -10986,7 +10991,7 @@ bool Browser::handle_modern_input_text(NodeRef input, std::string_view text) {
     return true;
 }
 
-DomPointerEvent Browser::make_pointer_event(const Node* target, float sx, float sy, float dx, float dy, int button,
+DomPointerEvent Page::make_pointer_event(const Node* target, float sx, float sy, float dx, float dy, int button,
                                             uint32_t buttons, int64_t pid, const char* ptype,
                                             bool ctrl, bool shift, bool alt, bool meta,
                                             int detail, Node* related) const {
@@ -11013,7 +11018,7 @@ DomPointerEvent Browser::make_pointer_event(const Node* target, float sx, float 
     return pe;
 }
 
-DomKeyboardEvent Browser::make_keyboard_event(const InputEvent& ev) const {
+DomKeyboardEvent Page::make_keyboard_event(const InputEvent& ev) const {
     DomKeyboardEvent ke;
     ke.key = ev.key_name;
     ke.code = ev.key_code;
@@ -11064,7 +11069,7 @@ DomKeyboardEvent Browser::make_keyboard_event(const InputEvent& ev) const {
 }
 
 // HTML 6.6.7: not if something has the focus already, or if the address points to a place in the page
-void Browser::apply_autofocus() {
+void Page::apply_autofocus() {
     if (_autofocus_done || !_doc || !_doc->root) return;
     if (_doc->focused_node || !_doc->url_hash.empty()) {
         _autofocus_done = true;
@@ -11090,7 +11095,7 @@ void Browser::apply_autofocus() {
 }
 
 // HTML 6.6.3: the first one inside that asks for the focus, or else that can have it. In dialogs also in all shadow trees
-Node* Browser::focus_delegate(Node& root, bool dialog) {
+Node* Page::focus_delegate(Node& root, bool dialog) {
     for (const bool asked : {true, false}) {
         std::vector<Node*> todo(1, &root);
         while (!todo.empty()) {
@@ -11104,7 +11109,7 @@ Node* Browser::focus_delegate(Node& root, bool dialog) {
     return nullptr;
 }
 
-bool Browser::can_focus(const Node* n) {
+bool Page::can_focus(const Node* n) {
     if (!_doc || !is_focusable_node(n) || !n->connected || !n->owner_doc) return false;
     const Node* modal = nullptr; // all outside of it is inert
     for (const NodeRef& d : n->owner_doc->modal_dialogs) if (d && d->connected && d->top_layer) modal = d;
@@ -11126,7 +11131,7 @@ bool Browser::can_focus(const Node* n) {
     return it != styles->end() && it->second.display != Display::None && it->second.display != Display::Contents && it->second.visible;
 }
 
-void Browser::focus_node(NodeRef target) {
+void Page::focus_node(NodeRef target) {
     if (!_doc) return;
     if (target && !is_focusable_node(target)) target = nullptr;
     NodeRef prev = _doc->focused_node;
@@ -11204,11 +11209,11 @@ void Browser::focus_node(NodeRef target) {
     }
 }
 
-void Browser::clear_active_state() {
+void Page::clear_active_state() {
     set_active_state(nullptr);
 }
 
-void Browser::set_active_state(Node* node) {
+void Page::set_active_state(Node* node) {
     if (_active_node == node && (node || _active_path.empty())) return;
     move_path_state(_active_path, node_path(node), StyleState::Active);
     _active_node = node;
@@ -11241,7 +11246,7 @@ bool is_password(const Node& field) { return field.tag == "input" && input_type(
 
 } // namespace
 
-std::string Browser::selected_field_text() const {
+std::string Page::selected_field_text() const {
     const Node* field = _doc ? _doc->focused_node : nullptr;
     if (!field || !is_text_editable_input(field) || is_password(*field)) return {};
     const size_t from = std::min(field->selection_anchor, field->caret), to = std::max(field->selection_anchor, field->caret);
@@ -11249,7 +11254,7 @@ std::string Browser::selected_field_text() const {
     return from < value.size() ? value.substr(from, to - from) : std::string();
 }
 
-size_t Browser::field_position(Node* field, float x, float y) {
+size_t Page::field_position(Node* field, float x, float y) {
     const LayoutBox* box = field && _layout ? box_of(field, x, y) : nullptr;
     if (!box) return 0;
     const Rect& at = box->content_box;
@@ -11257,7 +11262,7 @@ size_t Browser::field_position(Node* field, float x, float y) {
 }
 
 // Scrolls a field so that its caret is in view
-void Browser::reveal_caret(Node& field) {
+void Page::reveal_caret(Node& field) {
     float x = 0.0f, y = 0.0f;
     const LayoutBox* box = _layout ? box_of(&field, x, y) : nullptr;
     if (!box) return;
@@ -11273,7 +11278,7 @@ void Browser::reveal_caret(Node& field) {
     field.scroll_left = std::clamp(std::clamp(field.scroll_left, std::min(caret.x, caret.x + caret.w - w), std::max(0.0f, caret.x)), 0.0f, most);
 }
 
-void Browser::select_in_field(NodeRef field, size_t anchor, size_t caret) {
+void Page::select_in_field(NodeRef field, size_t anchor, size_t caret) {
     const auto before = std::pair(field->selection_anchor, field->caret);
     field->select_text(anchor, caret);
     reveal_caret(*field);
@@ -11282,7 +11287,7 @@ void Browser::select_in_field(NodeRef field, size_t anchor, size_t caret) {
 }
 
 // What a click or drag selects there: nothing yet, a word or a line
-std::pair<size_t, size_t> Browser::field_unit_at(Node* field, float x, float y) {
+std::pair<size_t, size_t> Page::field_unit_at(Node* field, float x, float y) {
     const size_t pos = field_position(field, x, y);
     if (_field_unit == SelectBy::Character) return {pos, pos};
     const std::string value = field->get_control_value();
@@ -11294,7 +11299,7 @@ std::pair<size_t, size_t> Browser::field_unit_at(Node* field, float x, float y) 
     return {pos ? value.rfind('\n', pos - 1) + 1 : 0, std::min(value.find('\n', pos), value.size() - 1) + 1};
 }
 
-void Browser::drag_in_field(float x, float y) {
+void Page::drag_in_field(float x, float y) {
     const NodeRef field = _dragging_field;
     const auto [from, to] = field_unit_at(field, x, y);
     if (from < _field_from) select_in_field(field, _field_to, from);
@@ -11302,7 +11307,7 @@ void Browser::drag_in_field(float x, float y) {
 }
 
 // Replaces a part of a field's value; false if the page does not want it
-bool Browser::edit_field(NodeRef field, size_t from, size_t to, std::string_view text, const char* input_type) {
+bool Page::edit_field(NodeRef field, size_t from, size_t to, std::string_view text, const char* input_type) {
     const DomInputEvent event{std::string(text), input_type};
     if (!_js.dispatch_input_event(field, "beforeinput", event) || !field) return false;
     std::string value = field->get_control_value();
@@ -11330,7 +11335,7 @@ bool Browser::edit_field(NodeRef field, size_t from, size_t to, std::string_view
     return true;
 }
 
-void Browser::handle_field_key(NodeRef foc, const InputEvent& ev) {
+void Page::handle_field_key(NodeRef foc, const InputEvent& ev) {
     const bool editable = !foc->has_attr("disabled") && !foc->has_attr("readonly"), area = foc->tag == "textarea";
     const std::string val = foc->get_control_value();
     const size_t pos = std::min<size_t>(foc->caret, val.size()), anchor = std::min<size_t>(foc->selection_anchor, val.size());
@@ -11410,7 +11415,7 @@ void Browser::handle_field_key(NodeRef foc, const InputEvent& ev) {
     }
 }
 
-bool Browser::update_range_from_pointer(NodeRef n, float doc_x, float doc_y, bool fire_change) {
+bool Page::update_range_from_pointer(NodeRef n, float doc_x, float doc_y, bool fire_change) {
     if (!n || !n->is_element() || n->tag != "input" || !ascii_ieq(n->attr("type"), "range") || !_layout || !_doc)
         return false;
     const LayoutBox* lb = box_of(n, doc_x, doc_y);
@@ -11457,7 +11462,7 @@ bool Browser::update_range_from_pointer(NodeRef n, float doc_x, float doc_y, boo
     return changed;
 }
 
-void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
+void Page::update_hover(int mx, int my, const InputEvent* src_ev) {
     _last_mouse_x = mx;
     _last_mouse_y = my;
     if (_ctx_open && !_ctx_items.empty()) {
@@ -11658,7 +11663,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
     }
 }
 
-void Browser::handle_mouse_down(const InputEvent& ev) {
+void Page::handle_mouse_down(const InputEvent& ev) {
     if (_doc) _doc->pointer_input = true;
     _last_mouse_x = ev.x;
     _last_mouse_y = ev.y;
@@ -11805,9 +11810,9 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                     float tx = 6.0f + static_cast<float>(i) * (tab_w + 3.0f);
                     if (ev.x >= static_cast<int>(tx) && ev.x < static_cast<int>(tx + tab_w)) {
                         if (ev.button == 1 || ev.x >= static_cast<int>(tx + tab_w - 18.0f)) {
-                            close_tab(i);
+                            _browser.close_tab(i);
                         } else {
-                            switch_tab(i);
+                            _browser.switch_tab(i);
                         }
                         return;
                     }
@@ -11815,7 +11820,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                 float px = std::min(static_cast<float>(_w) - plus_w - 4.0f,
                                     6.0f + static_cast<float>(ntabs) * (tab_w + 3.0f));
                 if (ev.button == 0 && ev.x >= static_cast<int>(px) && ev.x <= static_cast<int>(px + plus_w)) {
-                    new_tab(kHomePage, true);
+                    _browser.new_tab(kHomePage, true);
                 }
             }
             return;
@@ -11860,14 +11865,14 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
             float rx = bar_x + bar_w + 6.0f;
             if (show_star) {
                 if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
-                    toggle_bookmark();
+                    _browser.toggle_bookmark();
                     return;
                 }
                 rx += 34.0f;
             }
             if (show_inline_plus) {
                 if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
-                    new_tab(kHomePage, true);
+                    _browser.new_tab(kHomePage, true);
                     return;
                 }
                 rx += 34.0f;
@@ -12038,7 +12043,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
     }
 }
 
-void Browser::handle_mouse_up(const InputEvent& ev) {
+void Page::handle_mouse_up(const InputEvent& ev) {
     _last_mouse_x = ev.x;
     _last_mouse_y = ev.y;
     const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 2 ? 2u : 4u);
@@ -12138,7 +12143,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
                 const uint32_t client_id = node_document_id(*cur);
                 const Url& client = client_url(client_id);
                 if (next.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(client, next)) {
-                    new_tab(next.str(), false, navigation_policy(client, element_referrer_policy(*cur, client_referrer_policy(client_id))));
+                    _browser.new_tab(next.str(), false, navigation_policy(client, element_referrer_policy(*cur, client_referrer_policy(client_id))));
                 }
                 break;
             }
@@ -12158,7 +12163,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     }
 }
 
-void Browser::handle_click(int mx, int my, bool from_touch) {
+void Page::handle_click(int mx, int my, bool from_touch) {
     InputEvent md{};
     md.from_touch = from_touch;
     md.type = EventType::MouseDown; md.x = mx; md.y = my; md.button = 0; md.buttons_mask = 1;
@@ -12172,7 +12177,7 @@ void Browser::handle_click(int mx, int my, bool from_touch) {
     flush_pending_navigation();
 }
 
-const Browser::IframeState* Browser::frame_of(const Node* n, Node** element, float* x, float* y) const {
+const Page::IframeState* Page::frame_of(const Node* n, Node** element, float* x, float* y) const {
     const Document* d = n ? static_cast<const Document*>(n->owner_doc) : nullptr;
     if (!d || !_doc || d == _doc.get()) return nullptr;
     for (const auto& [id, st] : _iframes) {
@@ -12199,19 +12204,19 @@ const Browser::IframeState* Browser::frame_of(const Node* n, Node** element, flo
     return nullptr;
 }
 
-const LayoutBox* Browser::box_of(const Node* n, float& x, float& y) const {
+const LayoutBox* Page::box_of(const Node* n, float& x, float& y) const {
     if (!n || !_doc || !_layout) return nullptr;
     if (n->owner_doc == _doc.get()) return _layout->find_box(n);
     const IframeState* fr = frame_of(n, nullptr, &x, &y);
     return fr && fr->layout ? fr->layout->find_box(n) : nullptr;
 }
 
-Node* Browser::related_for(const Node* target, Node* related) const {
+Node* Page::related_for(const Node* target, Node* related) const {
     while (target && related && target->owner_doc != related->owner_doc) related = containing_frame(related->owner_doc);
     return related;
 }
 
-std::vector<NodeRef> Browser::hover_path(Node* n) const {
+std::vector<NodeRef> Page::hover_path(Node* n) const {
     std::vector<NodeRef> path;
     while (n) {
         path.emplace_back(n);
@@ -12222,7 +12227,7 @@ std::vector<NodeRef> Browser::hover_path(Node* n) const {
     return path;
 }
 
-Node* Browser::hit_test_page(float dx, float dy) {
+Node* Page::hit_test_page(float dx, float dy) {
     Node* hit = hit_node(dx, dy);
     while (hit && hit->iframe_doc && hit->iframe_doc->root && hit->tag == "iframe") {
         // The frame's layout holds raw node pointers, too: bring it up to date first
@@ -12241,7 +12246,7 @@ Node* Browser::hit_test_page(float dx, float dy) {
     return hit;
 }
 
-void Browser::follow_link(NodeRef link, bool by_script) {
+void Page::follow_link(NodeRef link, bool by_script) {
     if (!link || !_doc) return;
     const std::string_view raw_href = link->attr("href");
     if (is_javascript_url(raw_href)) {
@@ -12272,7 +12277,7 @@ void Browser::follow_link(NodeRef link, bool by_script) {
 }
 
 // The element that a click on `hit` activates (DOM 2.9). A checkbox and a radio button change before the event.
-ClickActivation Browser::begin_activation(Node* hit, bool bubbles, bool composed) {
+ClickActivation Page::begin_activation(Node* hit, bool bubbles, bool composed) {
     ClickActivation act;
     for (Node* cur = hit; cur; cur = !bubbles || (!cur->parent && !composed) ? nullptr : cur->event_parent()) {
         if (!cur->is_element()) continue;
@@ -12302,7 +12307,7 @@ ClickActivation Browser::begin_activation(Node* hit, bool bubbles, bool composed
 }
 
 // After the event of the click. In a script navigations wait until it has ended
-void Browser::end_activation(ClickActivation& act, bool prevented, bool by_script) {
+void Page::end_activation(ClickActivation& act, bool prevented, bool by_script) {
     const NodeRef cur = act.target;
     if (!cur || !_doc) return;
     const bool input = cur->tag == "input";
@@ -12343,7 +12348,7 @@ void Browser::end_activation(ClickActivation& act, bool prevented, bool by_scrip
     }
 }
 
-void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, float dy) {
+void Page::activate_element(NodeRef hit, const InputEvent& ev, float dx, float dy) {
     if (!hit || !_doc || (hit->is_disabled() && hit->tag != "fieldset")) return;
     struct Activation {
         bool& on;
@@ -12369,7 +12374,7 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
 }
 
 // What only the user can open: the pickers, lists, and the controls of a player
-void Browser::open_control(NodeRef cur, float dx, float dy) {
+void Page::open_control(NodeRef cur, float dx, float dy) {
     if (cur->tag == "input") {
         if (is_modern_picker_input(cur)) {
             if (ascii_ieq(cur->attr("type"), "date")) {
@@ -12418,7 +12423,7 @@ void Browser::open_control(NodeRef cur, float dx, float dy) {
     }
 }
 
-void Browser::cycle_focus(bool backwards) {
+void Page::cycle_focus(bool backwards) {
     if (!_doc || !_doc->root) return;
     struct FocusCand {
         Node* node = nullptr;
@@ -12478,7 +12483,7 @@ void Browser::cycle_focus(bool backwards) {
     }
 }
 
-void Browser::reset_form(NodeRef form) {
+void Page::reset_form(NodeRef form) {
     if (!form || !_doc) return;
     bool dp = false;
     _js.dispatch_event(form, "reset", &dp);
@@ -12494,7 +12499,7 @@ void Browser::reset_form(NodeRef form) {
 }
 
 // The user takes another option of a <select>
-void Browser::choose_option(NodeRef select, int index) {
+void Page::choose_option(NodeRef select, int index) {
     select->select_option_index(index);
     select->owner_doc->mark_dirty();
     _js.choice_changed(select);
@@ -12503,13 +12508,13 @@ void Browser::choose_option(NodeRef select, int index) {
 }
 
 // The user is done with a new value
-void Browser::commit_change(NodeRef control) {
+void Page::commit_change(NodeRef control) {
     if (!control) return;
     control->set_user_interacted();
     _js.dispatch_event(control, "change");
 }
 
-void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer) {
+void Page::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer) {
     if (!form || !_doc || !in_page(*form)) return; // HTML 4.10.21.3: it cannot navigate
     if (!frame_allows(containing_frame(static_cast<const Document*>(form->owner_doc)), "allow-forms"))
         return log_console("[security] Blocked form submission in a sandboxed frame");
@@ -12559,7 +12564,7 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
     if (!defer) flush_pending_navigation();
 }
 
-bool Browser::flush_pending_navigation() {
+bool Page::flush_pending_navigation() {
     if (_pending_nav.kind == PendingNavigation::Kind::None) return false;
     PendingNavigation nav = std::move(_pending_nav);
     _pending_nav = {};
@@ -12581,7 +12586,7 @@ bool Browser::flush_pending_navigation() {
     if (nav.kind == PendingNavigation::Kind::Get) {
         if (!is_url_allowed_from(client, nav.url)) return true;
         if (nav.new_tab) {
-            new_tab(nav.url.str(), true, navigation_policy(client, referrer_policy));
+            _browser.new_tab(nav.url.str(), true, navigation_policy(client, referrer_policy));
             return true;
         }
         if (!may_leave()) return false;
@@ -12637,7 +12642,7 @@ bool Browser::flush_pending_navigation() {
     return false;
 }
 
-void Browser::handle_text_input(const InputEvent& ev) {
+void Page::handle_text_input(const InputEvent& ev) {
     if (ev.text.empty()) return;
     if (_find_focused) {
         set_find_query(_find_query + ev.text);
@@ -12666,7 +12671,7 @@ void Browser::handle_text_input(const InputEvent& ev) {
     edit_field(foc, std::min(foc->selection_anchor, foc->caret), std::max(foc->selection_anchor, foc->caret), ev.text, "insertText");
 }
 
-void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
+void Page::handle_key_event(const InputEvent& ev, bool is_down) {
     if (_doc && is_down) _doc->pointer_input = false;
     // Browser-level shortcuts always handled first on KeyDown
     if (is_down) {
@@ -12679,15 +12684,15 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::CharT) {
-            new_tab(kHomePage, true);
+            _browser.new_tab(kHomePage, true);
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::CharW) {
-            close_tab(_active_tab);
+            _browser.close_tab(_active_tab);
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::Tab) {
-            cycle_tab(ev.shift);
+            _browser.cycle_tab(ev.shift);
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::CharF) {
@@ -12695,7 +12700,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::CharD) {
-            toggle_bookmark();
+            _browser.toggle_bookmark();
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::CharL) {
@@ -12966,13 +12971,13 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
     else if (ev.key == KeyCode::End) { _scroll_dir = 1; _target_scroll_y = _content_h; clamp_scroll(); _dirty_present = true; }
 }
 
-Browser::ActiveTouch* Browser::find_touch(int64_t id) {
+Page::ActiveTouch* Page::find_touch(int64_t id) {
     auto it = std::find_if(_touches.begin(), _touches.end(), [&](const ActiveTouch& t) { return t.id == id; });
     return it == _touches.end() ? nullptr : &*it;
 }
 
 // The pointer and the touch event of a finger, to where it came down. Handlers may change _touches.
-bool Browser::send_touch(int64_t id, std::string_view type, std::string_view pointer_type, const InputEvent& ev, bool cancelable) {
+bool Page::send_touch(int64_t id, std::string_view type, std::string_view pointer_type, const InputEvent& ev, bool cancelable) {
     const ActiveTouch* touch = find_touch(id);
     if (!touch) return true;
     const NodeRef target = touch->target;
@@ -13011,7 +13016,7 @@ bool Browser::send_touch(int64_t id, std::string_view type, std::string_view poi
     return allowed && (!now || !now->stopped);
 }
 
-void Browser::start_panning(int64_t id, const InputEvent& ev) {
+void Page::start_panning(int64_t id, const InputEvent& ev) {
     ActiveTouch* t = find_touch(id);
     if (!t || t->panning) return;
     t->panning = true;
@@ -13024,7 +13029,7 @@ void Browser::start_panning(int64_t id, const InputEvent& ev) {
     _js.pointer_up(pe);
 }
 
-bool Browser::track_touch(const InputEvent& ev, bool cancelable, bool panning) {
+bool Page::track_touch(const InputEvent& ev, bool cancelable, bool panning) {
     ActiveTouch* t = find_touch(ev.finger_id);
     if (ev.type == EventType::TouchDown) {
         if (!t) t = &_touches.emplace_back();
@@ -13050,17 +13055,17 @@ bool Browser::track_touch(const InputEvent& ev, bool cancelable, bool panning) {
     return allowed;
 }
 
-bool Browser::pan_container(float dx, float dy) {
+bool Page::pan_container(float dx, float dy) {
     if (!_pan_target || !_layout || !scroll_from(_pan_target, dx, dy, 0.0f)) return false;
     _dirty_present = true;
     return true;
 }
 
-void Browser::tap(float x, float y) {
+void Page::tap(float x, float y) {
     handle_click(static_cast<int>(std::round(x)), static_cast<int>(std::round(y)), true);
 }
 
-void Browser::handle_touch_down(const InputEvent& ev) {
+void Page::handle_touch_down(const InputEvent& ev) {
     const uint64_t ts = ev.timestamp_ms ? ev.timestamp_ms : (_synthetic_ms += 16);
     const float sx = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fx : static_cast<float>(ev.x);
     const float sy = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fy : static_cast<float>(ev.y);
@@ -13106,7 +13111,7 @@ void Browser::handle_touch_down(const InputEvent& ev) {
     send_touch(ev.finger_id, "touchstart", "pointerdown", ev, true);
 }
 
-void Browser::handle_touch_move(const InputEvent& ev) {
+void Page::handle_touch_move(const InputEvent& ev) {
     const uint64_t ts = ev.timestamp_ms ? ev.timestamp_ms : (_synthetic_ms += 16);
     const float sx = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fx : static_cast<float>(ev.x);
     const float sy = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fy : static_cast<float>(ev.y);
@@ -13194,7 +13199,7 @@ void Browser::handle_touch_move(const InputEvent& ev) {
     }
 }
 
-void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
+void Page::handle_touch_up(const InputEvent& ev, bool cancelled) {
     const uint64_t ts = ev.timestamp_ms ? ev.timestamp_ms : (_synthetic_ms += 16);
     const float sx = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fx : static_cast<float>(ev.x);
     const float sy = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fy : static_cast<float>(ev.y);
@@ -13248,7 +13253,7 @@ void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
     }
 }
 
-bool Browser::handle_event(const InputEvent& ev) {
+bool Page::handle_event(const InputEvent& ev) {
     if (_doc && _doc->focused_node && !in_page(*_doc->focused_node)) _doc->focused_node = nullptr; // its frame is gone
     if (_address.handle_drag(_fonts, ev)) {
         _dirty_chrome = _dirty_present = true;
@@ -13337,20 +13342,20 @@ bool Browser::handle_event(const InputEvent& ev) {
     return true;
 }
 
-void Browser::render_software() {
+void Page::render_software() {
     update();
     _sw.render_tiled(_tiles, *_page_dl, _fonts, view_transform(), &_chrome_cmds);
     _dirty_present = false;
 }
 
-void Browser::render_gl(GlRenderer& gl) {
+void Page::render_gl(GlRenderer& gl) {
     _on_gpu = true;
     update();
     gl.render_tiled(_tiles, *_page_dl, _fonts, view_transform(), _w, _h, &_chrome_cmds);
     _dirty_present = false;
 }
 
-void Browser::sync_scroll_from_compositor(float sx, float sy, float zoom) {
+void Page::sync_scroll_from_compositor(float sx, float sy, float zoom) {
     _scroll_x = _target_scroll_x = sx;
     _scroll_y = _target_scroll_y = sy;
     if (zoom > 0.0f) {
@@ -13361,7 +13366,7 @@ void Browser::sync_scroll_from_compositor(float sx, float sy, float zoom) {
     view_moved();
 }
 
-void Browser::copy_page_display_list(DisplayList& out) const {
+void Page::copy_page_display_list(DisplayList& out) const {
     if (_page_dl) {
         out = *_page_dl;
         out.chrome_cmds.clear();
@@ -13375,51 +13380,51 @@ void Browser::copy_page_display_list(DisplayList& out) const {
 // ---------------------------------------------------------------------------
 
 std::string Browser::tab_label(size_t index) const {
-    const TabState& t = _tabs[index];
-    const bool active = static_cast<int>(index) == _active_tab;
-    const std::string title = active && _doc ? _doc->title() : t.title;
+    const TabState& t = _shared._tabs[index];
+    const bool active = static_cast<int>(index) == _shared._active_tab;
+    const std::string title = active && _page->_doc ? _page->_doc->title() : t.title;
     if (!title.empty()) return title;
-    const Url& u = active ? _current_url : t.url;
+    const Url& u = active ? _page->_current_url : t.url;
     return !u.valid ? kNewTabTitle : u.host.empty() ? u.str() : u.host;
 }
 
 void Browser::save_active_tab_state() {
-    if (_tabs.empty()) {
-        _tabs.push_back(TabState{});
-        _active_tab = 0;
+    if (_shared._tabs.empty()) {
+        _shared._tabs.push_back(TabState{});
+        _shared._active_tab = 0;
     }
-    _active_tab = std::clamp(_active_tab, 0, static_cast<int>(_tabs.size()) - 1);
-    TabState& t = _tabs[static_cast<size_t>(_active_tab)];
-    t.url = _current_url;
-    t.title = tab_label(static_cast<size_t>(_active_tab));
-    t.html_cache = _active_html_source;
-    t.encoding = _doc ? _doc->encoding : Encoding::Utf8;
-    t.history = _history;
-    t.history_idx = _history_idx;
-    t.scroll_x = _scroll_x;
-    t.scroll_y = _scroll_y;
-    t.zoom = _zoom;
+    _shared._active_tab = std::clamp(_shared._active_tab, 0, static_cast<int>(_shared._tabs.size()) - 1);
+    TabState& t = _shared._tabs[static_cast<size_t>(_shared._active_tab)];
+    t.url = _page->_current_url;
+    t.title = tab_label(static_cast<size_t>(_shared._active_tab));
+    t.html_cache = _page->_active_html_source;
+    t.encoding = _page->_doc ? _page->_doc->encoding : Encoding::Utf8;
+    t.history = _page->_history;
+    t.history_idx = _page->_history_idx;
+    t.scroll_x = _page->_scroll_x;
+    t.scroll_y = _page->_scroll_y;
+    t.zoom = _page->_zoom;
     t.nav_policy = {};
 }
 
 void Browser::sync_active_tab_meta() {
-    if (_tabs.empty()) {
-        _tabs.push_back(TabState{});
-        _active_tab = 0;
+    if (_shared._tabs.empty()) {
+        _shared._tabs.push_back(TabState{});
+        _shared._active_tab = 0;
     }
-    _active_tab = std::clamp(_active_tab, 0, static_cast<int>(_tabs.size()) - 1);
-    TabState& t = _tabs[static_cast<size_t>(_active_tab)];
-    t.url = _current_url;
-    t.title = tab_label(static_cast<size_t>(_active_tab));
-    t.html_cache = _active_html_source;
-    t.encoding = _doc ? _doc->encoding : Encoding::Utf8;
-    t.history = _history;
-    t.history_idx = _history_idx;
+    _shared._active_tab = std::clamp(_shared._active_tab, 0, static_cast<int>(_shared._tabs.size()) - 1);
+    TabState& t = _shared._tabs[static_cast<size_t>(_shared._active_tab)];
+    t.url = _page->_current_url;
+    t.title = tab_label(static_cast<size_t>(_shared._active_tab));
+    t.html_cache = _page->_active_html_source;
+    t.encoding = _page->_doc ? _page->_doc->encoding : Encoding::Utf8;
+    t.history = _page->_history;
+    t.history_idx = _page->_history_idx;
 }
 
 int Browser::new_tab(std::string_view url, bool switch_to, const RequestPolicy& policy) {
     save_active_tab_state();
-    const bool had_bar = show_tab_bar();
+    const bool had_bar = _page->show_tab_bar();
     std::string target = trim(url);
     if (target.empty()) target = kHomePage;
     Url u = Url::parse(target);
@@ -13430,103 +13435,103 @@ int Browser::new_tab(std::string_view url, bool switch_to, const RequestPolicy& 
     nt.title = u.host.empty() ? u.str() : u.host;
     nt.history.push_back(u);
     nt.history_idx = 0;
-    nt.zoom = _base_zoom;
+    nt.zoom = _page->_base_zoom;
     if (!switch_to) nt.nav_policy = policy;
-    _tabs.push_back(std::move(nt));
-    const int new_idx = static_cast<int>(_tabs.size()) - 1;
+    _shared._tabs.push_back(std::move(nt));
+    const int new_idx = static_cast<int>(_shared._tabs.size()) - 1;
 
     if (switch_to) {
-        _active_tab = new_idx;
-        _history.clear();
-        _history_idx = -1;
-        if (had_bar != show_tab_bar()) update_viewport_metrics();
-        navigate(u.str(), true, policy, false);
+        _shared._active_tab = new_idx;
+        _page->_history.clear();
+        _page->_history_idx = -1;
+        if (had_bar != _page->show_tab_bar()) _page->update_viewport_metrics();
+        _page->navigate(u.str(), true, policy, false);
     } else {
-        if (had_bar != show_tab_bar()) {
-            update_viewport_metrics();
-            if (_doc) _doc->mark_dirty();
+        if (had_bar != _page->show_tab_bar()) {
+            _page->update_viewport_metrics();
+            if (_page->_doc) _page->_doc->mark_dirty();
         }
         show_banner("Opened in new tab: " + u.str(), 2.5f);
     }
-    _dirty_chrome = true;
-    _dirty_present = true;
+    _shared._dirty_chrome = true;
+    _shared._dirty_present = true;
     return new_idx;
 }
 
 void Browser::close_tab(int index) {
-    if (_tabs.empty()) return;
-    if (index < 0) index = _active_tab;
-    if (index < 0 || index >= static_cast<int>(_tabs.size())) return;
-    if (index == _active_tab && !may_leave()) return;
+    if (_shared._tabs.empty()) return;
+    if (index < 0) index = _shared._active_tab;
+    if (index < 0 || index >= static_cast<int>(_shared._tabs.size())) return;
+    if (index == _shared._active_tab && !_page->may_leave()) return;
 
-    if (_tabs.size() == 1) {
-        _tabs[0] = TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, _base_zoom};
-        _active_tab = 0;
-        _history.clear();
-        _history_idx = -1;
-        navigate(kHomePage, true, {}, false);
-        _dirty_chrome = true;
+    if (_shared._tabs.size() == 1) {
+        _shared._tabs[0] = TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, _page->_base_zoom};
+        _shared._active_tab = 0;
+        _page->_history.clear();
+        _page->_history_idx = -1;
+        _page->navigate(kHomePage, true, {}, false);
+        _shared._dirty_chrome = true;
         return;
     }
 
-    const bool had_bar = show_tab_bar();
-    const bool closing_active = (index == _active_tab);
-    _tabs.erase(_tabs.begin() + index);
-    if (index < _active_tab) {
-        --_active_tab;
-    } else if (_active_tab >= static_cast<int>(_tabs.size())) {
-        _active_tab = static_cast<int>(_tabs.size()) - 1;
+    const bool had_bar = _page->show_tab_bar();
+    const bool closing_active = (index == _shared._active_tab);
+    _shared._tabs.erase(_shared._tabs.begin() + index);
+    if (index < _shared._active_tab) {
+        --_shared._active_tab;
+    } else if (_shared._active_tab >= static_cast<int>(_shared._tabs.size())) {
+        _shared._active_tab = static_cast<int>(_shared._tabs.size()) - 1;
     }
 
-    if (had_bar != show_tab_bar()) {
-        update_viewport_metrics();
-        if (_doc) _doc->mark_dirty();
+    if (had_bar != _page->show_tab_bar()) {
+        _page->update_viewport_metrics();
+        if (_page->_doc) _page->_doc->mark_dirty();
     }
 
     if (closing_active) {
-        const TabState target = _tabs[static_cast<size_t>(_active_tab)];
-        _history = target.history;
-        _history_idx = target.history_idx;
+        const TabState target = _shared._tabs[static_cast<size_t>(_shared._active_tab)];
+        _page->_history = target.history;
+        _page->_history_idx = target.history_idx;
         if (!target.html_cache.empty()) {
-            load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, history_policy().referrer);
+            _page->load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, _page->history_policy().referrer);
         } else {
-            navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
+            _page->navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
         }
         if (target.zoom > 0.0f) {
-            _zoom = _target_zoom = std::clamp(target.zoom, _zoom_min, _zoom_max);
+            _page->_zoom = _page->_target_zoom = std::clamp(target.zoom, _page->_zoom_min, _page->_zoom_max);
         }
-        set_scroll_x(target.scroll_x);
-        set_scroll_y(target.scroll_y);
+        _page->set_scroll_x(target.scroll_x);
+        _page->set_scroll_y(target.scroll_y);
     }
-    _dirty_chrome = true;
-    _dirty_present = true;
+    _shared._dirty_chrome = true;
+    _shared._dirty_present = true;
 }
 
 void Browser::switch_tab(int index) {
-    if (index < 0 || index >= static_cast<int>(_tabs.size()) || index == _active_tab) return;
+    if (index < 0 || index >= static_cast<int>(_shared._tabs.size()) || index == _shared._active_tab) return;
     save_active_tab_state();
-    _active_tab = index;
-    const TabState target = _tabs[static_cast<size_t>(_active_tab)];
-    _history = target.history;
-    _history_idx = target.history_idx;
+    _shared._active_tab = index;
+    const TabState target = _shared._tabs[static_cast<size_t>(_shared._active_tab)];
+    _page->_history = target.history;
+    _page->_history_idx = target.history_idx;
     if (!target.html_cache.empty()) {
-        load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, history_policy().referrer);
+        _page->load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, _page->history_policy().referrer);
     } else {
-        navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
+        _page->navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
     }
     if (target.zoom > 0.0f) {
-        _zoom = _target_zoom = std::clamp(target.zoom, _zoom_min, _zoom_max);
+        _page->_zoom = _page->_target_zoom = std::clamp(target.zoom, _page->_zoom_min, _page->_zoom_max);
     }
-    set_scroll_x(target.scroll_x);
-    set_scroll_y(target.scroll_y);
-    _dirty_chrome = true;
-    _dirty_present = true;
+    _page->set_scroll_x(target.scroll_x);
+    _page->set_scroll_y(target.scroll_y);
+    _shared._dirty_chrome = true;
+    _shared._dirty_present = true;
 }
 
 void Browser::cycle_tab(bool backwards) {
-    if (_tabs.size() <= 1) return;
-    const int n = static_cast<int>(_tabs.size());
-    const int next = (_active_tab + (backwards ? (n - 1) : 1)) % n;
+    if (_shared._tabs.size() <= 1) return;
+    const int n = static_cast<int>(_shared._tabs.size());
+    const int next = (_shared._active_tab + (backwards ? (n - 1) : 1)) % n;
     switch_tab(next);
 }
 
@@ -13534,7 +13539,7 @@ void Browser::cycle_tab(bool backwards) {
 // Find-in-Page (Ctrl+F)
 // ---------------------------------------------------------------------------
 
-void Browser::open_find() {
+void Page::open_find() {
     const bool was_open = _find_open;
     _find_open = true;
     _find_focused = true;
@@ -13549,7 +13554,7 @@ void Browser::open_find() {
     _dirty_present = true;
 }
 
-void Browser::close_find() {
+void Page::close_find() {
     if (!_find_open && !_find_focused) return;
     _find_open = false;
     _find_focused = false;
@@ -13561,14 +13566,14 @@ void Browser::close_find() {
     _dirty_present = true;
 }
 
-void Browser::set_find_query(std::string_view query) {
+void Page::set_find_query(std::string_view query) {
     _find_query.assign(query.data(), query.size());
     update_find_matches(true);
     _dirty_chrome = true;
     _dirty_present = true;
 }
 
-void Browser::update_find_matches(bool scroll_to_first) {
+void Page::update_find_matches(bool scroll_to_first) {
     _find_matches.clear();
     if (_find_query.empty() || !_layout) {
         _find_active = -1;
@@ -13623,7 +13628,7 @@ void Browser::update_find_matches(bool scroll_to_first) {
     if (_doc) _doc->dirty_paint = true;
 }
 
-void Browser::find_next(bool backwards) {
+void Page::find_next(bool backwards) {
     if (_find_matches.empty()) {
         _find_active = -1;
         return;
@@ -13646,20 +13651,20 @@ void Browser::find_next(bool backwards) {
 // ---------------------------------------------------------------------------
 
 void Browser::set_config_dir(std::string_view dir) {
-    _config_dir.assign(dir.data(), dir.size());
-    _config_dir_explicit = !_config_dir.empty();
+    _shared._config_dir.assign(dir.data(), dir.size());
+    _shared._config_dir_explicit = !_shared._config_dir.empty();
     load_persistent_data();
 }
 
 void Browser::load_persistent_data() {
 #ifndef BRWSR_KRNL
-    if (_config_dir.empty()) return;
-    _bookmarks.clear();
-    _browsing_history.clear();
+    if (_shared._config_dir.empty()) return;
+    _shared._bookmarks.clear();
+    _shared._browsing_history.clear();
 
     // Load bookmarks.tsv (url \t title)
     {
-        std::string path = _config_dir + "/bookmarks.tsv";
+        std::string path = _shared._config_dir + "/bookmarks.tsv";
         if (FILE* f = std::fopen(path.c_str(), "rb")) {
             char buf[2048];
             while (std::fgets(buf, sizeof(buf), f)) {
@@ -13675,7 +13680,7 @@ void Browser::load_persistent_data() {
                     bm.title = std::string(line.substr(tab + 1));
                 }
                 if (!bm.url.empty() && !is_bookmarked(bm.url)) {
-                    _bookmarks.push_back(std::move(bm));
+                    _shared._bookmarks.push_back(std::move(bm));
                 }
             }
             std::fclose(f);
@@ -13684,7 +13689,7 @@ void Browser::load_persistent_data() {
 
     // Load history.tsv (timestamp \t url \t title)
     {
-        std::string path = _config_dir + "/history.tsv";
+        std::string path = _shared._config_dir + "/history.tsv";
         if (FILE* f = std::fopen(path.c_str(), "rb")) {
             char buf[2048];
             while (std::fgets(buf, sizeof(buf), f)) {
@@ -13703,30 +13708,30 @@ void Browser::load_persistent_data() {
                     he.url = std::string(line.substr(t1 + 1, t2 - t1 - 1));
                     he.title = std::string(line.substr(t2 + 1));
                 }
-                if (!he.url.empty()) _browsing_history.push_back(std::move(he));
+                if (!he.url.empty()) _shared._browsing_history.push_back(std::move(he));
             }
             std::fclose(f);
         }
     }
-    _http.load_cookies(_config_dir + "/cookies.tsv");
-    _handlers.load(_config_dir + "/handlers.tsv");
+    _shared._http.load_cookies(_shared._config_dir + "/cookies.tsv");
+    _shared._handlers.load(_shared._config_dir + "/handlers.tsv");
 #endif
 }
 
 void Browser::save_handlers() const {
 #ifndef BRWSR_KRNL
-    if (_config_dir.empty() || (_headless && !_config_dir_explicit) || !ensure_dir_recursive(_config_dir)) return;
-    _handlers.save(_config_dir + "/handlers.tsv");
+    if (_shared._config_dir.empty() || (_shared._headless && !_shared._config_dir_explicit) || !ensure_dir_recursive(_shared._config_dir)) return;
+    _shared._handlers.save(_shared._config_dir + "/handlers.tsv");
 #endif
 }
 
 void Browser::save_bookmarks() const {
 #ifndef BRWSR_KRNL
-    if (_config_dir.empty() || (_headless && !_config_dir_explicit)) return;
-    if (!ensure_dir_recursive(_config_dir)) return;
-    std::string path = _config_dir + "/bookmarks.tsv";
+    if (_shared._config_dir.empty() || (_shared._headless && !_shared._config_dir_explicit)) return;
+    if (!ensure_dir_recursive(_shared._config_dir)) return;
+    std::string path = _shared._config_dir + "/bookmarks.tsv";
     if (FILE* f = std::fopen(path.c_str(), "wb")) {
-        for (const auto& bm : _bookmarks) {
+        for (const auto& bm : _shared._bookmarks) {
             std::string u = sanitize_tsv_field(bm.url);
             std::string t = sanitize_tsv_field(bm.title);
             std::fprintf(f, "%s\t%s\n", u.c_str(), t.c_str());
@@ -13738,11 +13743,11 @@ void Browser::save_bookmarks() const {
 
 void Browser::save_history() const {
 #ifndef BRWSR_KRNL
-    if (_config_dir.empty() || (_headless && !_config_dir_explicit)) return;
-    std::string dir = _config_dir;
+    if (_shared._config_dir.empty() || (_shared._headless && !_shared._config_dir_explicit)) return;
+    std::string dir = _shared._config_dir;
     std::string payload;
-    payload.reserve(_browsing_history.size() * 64u);
-    for (const auto& he : _browsing_history) {
+    payload.reserve(_shared._browsing_history.size() * 64u);
+    for (const auto& he : _shared._browsing_history) {
         std::string u = sanitize_tsv_field(he.url);
         std::string t = sanitize_tsv_field(he.title);
         payload += std::to_string(static_cast<long long>(he.timestamp));
@@ -13752,7 +13757,7 @@ void Browser::save_history() const {
         payload += t;
         payload.push_back('\n');
     }
-    auto writer = _bg_history;
+    auto writer = _shared._bg_history;
     if (!writer) return;
     uint64_t gen = 0;
     {
@@ -13793,9 +13798,9 @@ void Browser::record_history(const Url& url, std::string_view title) {
     if (url.scheme == "about" && url.path == "error") return;
     const std::string ustr = url.str();
     if (ustr.empty()) return;
-    for (auto it = _browsing_history.begin(); it != _browsing_history.end(); ++it) {
+    for (auto it = _shared._browsing_history.begin(); it != _shared._browsing_history.end(); ++it) {
         if (it->url == ustr) {
-            _browsing_history.erase(it);
+            _shared._browsing_history.erase(it);
             break;
         }
     }
@@ -13803,44 +13808,44 @@ void Browser::record_history(const Url& url, std::string_view title) {
     he.url = ustr;
     he.title = std::string(title);
     he.timestamp = static_cast<int64_t>(std::time(nullptr));
-    _browsing_history.insert(_browsing_history.begin(), std::move(he));
-    if (_browsing_history.size() > 2000u) _browsing_history.resize(2000u);
+    _shared._browsing_history.insert(_shared._browsing_history.begin(), std::move(he));
+    if (_shared._browsing_history.size() > 2000u) _shared._browsing_history.resize(2000u);
     save_history();
 }
 
 bool Browser::is_bookmarked(std::string_view url) const {
-    for (const auto& bm : _bookmarks) {
+    for (const auto& bm : _shared._bookmarks) {
         if (bm.url == url) return true;
     }
     return false;
 }
 
 bool Browser::is_current_bookmarked() const {
-    return _current_url.valid && is_bookmarked(_current_url.str());
+    return _page->_current_url.valid && is_bookmarked(_page->_current_url.str());
 }
 
 bool Browser::toggle_bookmark() {
-    if (!_current_url.valid) return false;
-    const std::string ustr = _current_url.str();
-    for (auto it = _bookmarks.begin(); it != _bookmarks.end(); ++it) {
+    if (!_page->_current_url.valid) return false;
+    const std::string ustr = _page->_current_url.str();
+    for (auto it = _shared._bookmarks.begin(); it != _shared._bookmarks.end(); ++it) {
         if (it->url == ustr) {
-            _bookmarks.erase(it);
+            _shared._bookmarks.erase(it);
             save_bookmarks();
             show_banner("Bookmark removed", 2.5f);
-            _dirty_chrome = true;
-            _dirty_present = true;
+            _shared._dirty_chrome = true;
+            _shared._dirty_present = true;
             return false;
         }
     }
     BookmarkEntry bm;
     bm.url = ustr;
-    bm.title = _doc ? _doc->title() : std::string();
+    bm.title = _page->_doc ? _page->_doc->title() : std::string();
     if (bm.title.empty()) bm.title = ustr;
-    _bookmarks.insert(_bookmarks.begin(), std::move(bm));
+    _shared._bookmarks.insert(_shared._bookmarks.begin(), std::move(bm));
     save_bookmarks();
-    show_banner("Bookmarked: " + _bookmarks.front().title, 2.5f);
-    _dirty_chrome = true;
-    _dirty_present = true;
+    show_banner("Bookmarked: " + _shared._bookmarks.front().title, 2.5f);
+    _shared._dirty_chrome = true;
+    _shared._dirty_present = true;
     return true;
 }
 
@@ -13872,8 +13877,8 @@ std::vector<AutocompleteItem> Browser::autocomplete_suggestions(std::string_view
         scored.push_back({AutocompleteItem{url, title, is_bm}, sc});
     };
 
-    for (const auto& bm : _bookmarks) score_match(bm.url, bm.title, true);
-    for (const auto& he : _browsing_history) score_match(he.url, he.title, false);
+    for (const auto& bm : _shared._bookmarks) score_match(bm.url, bm.title, true);
+    for (const auto& he : _shared._browsing_history) score_match(he.url, he.title, false);
 
     std::stable_sort(scored.begin(), scored.end(),
                      [](const Scored& a, const Scored& b) { return a.score > b.score; });
@@ -13884,13 +13889,13 @@ std::vector<AutocompleteItem> Browser::autocomplete_suggestions(std::string_view
     return out;
 }
 
-void Browser::update_autocomplete() {
+void Page::update_autocomplete() {
     if (!_url_focused) {
         _autocomplete_items.clear();
         _autocomplete_idx = -1;
         return;
     }
-    _autocomplete_items = autocomplete_suggestions(_address.text(), 6);
+    _autocomplete_items = _browser.autocomplete_suggestions(_address.text(), 6);
     if (_autocomplete_idx >= static_cast<int>(_autocomplete_items.size())) {
         _autocomplete_idx = -1;
     }
@@ -13900,7 +13905,7 @@ void Browser::update_autocomplete() {
 // Floating Right-Click Context Menu
 // ---------------------------------------------------------------------------
 
-void Browser::open_context_menu(int mx, int my, Node* hit) {
+void Page::open_context_menu(int mx, int my, Node* hit) {
     _ctx_items.clear();
     _ctx_link_url.clear();
     _ctx_image_url.clear();
@@ -13958,7 +13963,7 @@ void Browser::open_context_menu(int mx, int my, Node* hit) {
     _dirty_present = true;
 }
 
-void Browser::close_context_menu() {
+void Page::close_context_menu() {
     if (!_ctx_open) return;
     _ctx_open = false;
     _ctx_hover = -1;
@@ -13966,7 +13971,7 @@ void Browser::close_context_menu() {
     _dirty_present = true;
 }
 
-bool Browser::execute_context_action(ContextAction action) {
+bool Page::execute_context_action(ContextAction action) {
     switch (action) {
     case ContextAction::Back:
         go_back();
@@ -13980,7 +13985,7 @@ bool Browser::execute_context_action(ContextAction action) {
     case ContextAction::Copy:
         if (!_ctx_copy_text.empty()) {
             PlatformWindow::set_clipboard_text(_ctx_copy_text);
-            show_banner("Copied to clipboard", 2.0f);
+            _browser.show_banner("Copied to clipboard", 2.0f);
             return true;
         }
         return false;
@@ -13995,7 +14000,7 @@ bool Browser::execute_context_action(ContextAction action) {
     }
     case ContextAction::OpenLinkInNewTab:
         if (!_ctx_link_url.empty()) {
-            new_tab(_ctx_link_url, false, navigation_policy(_current_url, _referrer_policy));
+            _browser.new_tab(_ctx_link_url, false, navigation_policy(_current_url, _referrer_policy));
             return true;
         }
         return false;
@@ -14023,11 +14028,11 @@ bool Browser::execute_context_action(ContextAction action) {
 // Minimal DevTools / Console Drawer
 // ---------------------------------------------------------------------------
 
-void Browser::toggle_devtools() {
+void Page::toggle_devtools() {
     set_devtools_open(!_devtools_open);
 }
 
-void Browser::set_devtools_open(bool open) {
+void Page::set_devtools_open(bool open) {
     if (_devtools_open == open) return;
     _devtools_open = open;
     if (_devtools_open) sync_js_console();
@@ -14035,7 +14040,7 @@ void Browser::set_devtools_open(bool open) {
     _dirty_present = true;
 }
 
-size_t Browser::dom_node_count() const {
+size_t Page::dom_node_count() const {
     if (!_doc || !_doc->root) return 0;
     size_t count = 0;
     walk_nodes(_doc->root.get(), true, [&](const Node*) {
@@ -14045,7 +14050,7 @@ size_t Browser::dom_node_count() const {
     return count;
 }
 
-size_t Browser::layout_box_count() const {
+size_t Page::layout_box_count() const {
     if (!_layout) return 0;
     size_t count = 0;
     std::function<void(const LayoutBox*)> walk = [&](const LayoutBox* b) {
@@ -14057,7 +14062,7 @@ size_t Browser::layout_box_count() const {
     return count;
 }
 
-void Browser::log_console(std::string msg) {
+void Page::log_console(std::string msg) {
     if (msg.empty()) return;
     if (std::getenv("BRWSR_TRACE") && ascii_istarts_with(msg, "[security]")) {
         std::fprintf(stderr, "%s\n", msg.c_str());
@@ -14073,7 +14078,7 @@ void Browser::log_console(std::string msg) {
     }
 }
 
-void Browser::sync_js_console() {
+void Page::sync_js_console() {
     if (!_js.available()) return;
     std::vector<std::string> lines;
     _js.drain_console_logs(lines);
@@ -14082,7 +14087,7 @@ void Browser::sync_js_console() {
     }
 }
 
-std::string Browser::inspector_summary() const {
+std::string Page::inspector_summary() const {
     const Node* target = _hovered_node ? _hovered_node : (_doc ? _doc->focused_node : nullptr);
     if (!target) return "(hover or focus an element to inspect)";
     std::string s;
@@ -14114,17 +14119,17 @@ std::string Browser::inspector_summary() const {
 // ---------------------------------------------------------------------------
 
 void Browser::set_download_dir(std::string_view dir) {
-    _download_dir.assign(dir.data(), dir.size());
+    _shared._download_dir.assign(dir.data(), dir.size());
 }
 
 void Browser::show_banner(std::string msg, float seconds) {
-    _banner_text = std::move(msg);
-    _banner_timer_sec = std::max(0.5f, seconds);
-    _dirty_chrome = true;
-    _dirty_present = true;
+    _shared._banner_text = std::move(msg);
+    _shared._banner_timer_sec = std::max(0.5f, seconds);
+    _shared._dirty_chrome = true;
+    _shared._dirty_present = true;
 }
 
-bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name,
+bool Page::save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name,
                                     const std::vector<uint8_t>& data) {
     std::string fname = safe_file_name(suggested_name);
     DownloadRecord rec;
@@ -14137,7 +14142,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
     if (!ensure_dir_recursive(dir)) {
         rec.failed = true;
         _downloads.push_back(rec);
-        show_banner("Download failed (cannot create dir): " + fname, 4.0f);
+        _browser.show_banner("Download failed (cannot create dir): " + fname, 4.0f);
         log_console("[download] Failed to create dir: " + dir);
         return false;
     }
@@ -14146,7 +14151,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
     if (!f) {
         rec.failed = true;
         _downloads.push_back(rec);
-        show_banner("Download failed: " + fname, 4.0f);
+        _browser.show_banner("Download failed: " + fname, 4.0f);
         log_console("[download] Failed to write: " + full_path);
         return false;
     }
@@ -14158,7 +14163,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
     if (!write_ok) {
         rec.failed = true;
         _downloads.push_back(rec);
-        show_banner("Download write error: " + fname, 4.0f);
+        _browser.show_banner("Download write error: " + fname, 4.0f);
         return false;
     }
     rec.saved_path = std::move(full_path);
@@ -14176,12 +14181,12 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
     } else {
         std::snprintf(size_buf, sizeof(size_buf), "%zu B", data.size());
     }
-    show_banner("Downloaded " + fname + " (" + size_buf + ")", 4.0f);
+    _browser.show_banner("Downloaded " + fname + " (" + size_buf + ")", 4.0f);
     log_console("[download] Saved " + fname + " (" + size_buf + ") -> " + rec.saved_path);
     return true;
 }
 
-bool Browser::has_active_work() const {
+bool Page::has_active_work() const {
     if (_effect_watch.waits() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& f) { return f.second.watch.waits(); }) || needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
     if (_doc && (!_doc->image_changes.empty() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& kv) { return kv.second.doc_keepalive && !kv.second.doc_keepalive->image_changes.empty(); }))) return true;
     if ((_fonts.wants_fonts(_font_page) || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
@@ -14199,7 +14204,7 @@ bool Browser::has_active_work() const {
     return false;
 }
 
-bool Browser::start_download(const Url& url, std::string_view suggested_name, const RequestPolicy& policy) {
+bool Page::start_download(const Url& url, std::string_view suggested_name, const RequestPolicy& policy) {
     if (!url.valid) return false;
     HttpRequest req;
     req.url = url;
@@ -14219,7 +14224,7 @@ bool Browser::start_download(const Url& url, std::string_view suggested_name, co
                 std::string init_fname = fname;
                 std::string dl_dir = dir;
                 state->active_count.fetch_add(1, std::memory_order_relaxed);
-                show_banner("Downloading " + fname + "...", 4.0f);
+                _browser.show_banner("Downloading " + fname + "...", 4.0f);
                 log_console("[download] Streaming in background: " + url_str);
                 global_io_pool().submit([state, expected_gen, req = std::move(req), url_str = std::move(url_str),
                                          init_fname = std::move(init_fname), dl_dir = std::move(dl_dir)]() mutable {
@@ -14343,7 +14348,7 @@ bool Browser::start_download(const Url& url, std::string_view suggested_name, co
     if (!_headless && (url.scheme == "http" || url.scheme == "https")) {
         uint64_t fid = _http.fetch_async_shared(req, 8, AsyncCancelGroup::Download);
         _pending_async_downloads[fid] = {url.str(), fname};
-        show_banner("Downloading " + fname + "...", 4.0f);
+        _browser.show_banner("Downloading " + fname + "...", 4.0f);
         log_console("[download] Started: " + url.str());
         return true;
     }
@@ -14354,7 +14359,7 @@ bool Browser::start_download(const Url& url, std::string_view suggested_name, co
         rec.filename = fname;
         rec.failed = true;
         _downloads.push_back(std::move(rec));
-        show_banner("Download failed: " + fname, 4.0f);
+        _browser.show_banner("Download failed: " + fname, 4.0f);
         log_console("[download] Failed: " + url.str());
         return false;
     }

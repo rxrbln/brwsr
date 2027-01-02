@@ -8,7 +8,7 @@
 
 namespace brwsr {
 
-bool Browser::svg_query(Node& n, int what, float at, std::vector<float>& out) {
+bool Page::svg_query(Node& n, int what, float at, std::vector<float>& out) {
     const SvgAsk ask = static_cast<SvgAsk>(what);
     SvgView view;
     for (const Node* p = &n; p && p->is_element() && (p == &n || in_svg(p)); p = p->parent) if (p->tag == "svg") view.svg = p;

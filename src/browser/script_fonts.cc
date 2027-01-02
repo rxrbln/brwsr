@@ -27,7 +27,7 @@ FontFaceDecl scoped(FontFaceDecl d, uint32_t frame, bool used) {
 
 } // namespace
 
-void Browser::declare_script_fonts(std::vector<FontFaceDecl>& decls) {
+void Page::declare_script_fonts(std::vector<FontFaceDecl>& decls) {
     std::erase_if(_script_fonts, [&](const auto& f) { return f.second.document != font_document(f.second.frame); }); // of documents that left
     // Rules that scripts know already keep their number
     if (!_css_font_numbers.empty())
@@ -41,7 +41,7 @@ void Browser::declare_script_fonts(std::vector<FontFaceDecl>& decls) {
     }
 }
 
-uint64_t Browser::script_font(Document& doc, JsEngine::FontQuery& q) {
+uint64_t Page::script_font(Document& doc, JsEngine::FontQuery& q) {
     using Op = JsEngine::FontQuery::Op;
     const ResourceScope scope = resource_scope(doc.root.get());
     if (scope.doc != &doc) return 0;
@@ -138,7 +138,7 @@ uint64_t Browser::script_font(Document& doc, JsEngine::FontQuery& q) {
     return 0;
 }
 
-void Browser::step_script_fonts() {
+void Page::step_script_fonts() {
     if (_font_watch.empty() || !_doc) return;
     if (load_wanted_fonts()) _doc->dirty_layout = true;
     const uint64_t now = _fonts.web_font_generation();

@@ -43,7 +43,7 @@ void frames_below(const Document* doc, std::vector<NodeRef>& out) {
 
 } // namespace
 
-Node* Browser::frame_of_document(uint32_t document_id) const {
+Node* Page::frame_of_document(uint32_t document_id) const {
     if (!document_id || !_doc) return nullptr;
     for (const auto& kv : _iframes) {
         Node* n = _doc->find_by_node_id(kv.first);
@@ -53,7 +53,7 @@ Node* Browser::frame_of_document(uint32_t document_id) const {
 }
 
 // Nothing of the page goes on meanwhile, and the limits for its load do not count the time
-DialogAnswer Browser::ask(Dialog d) {
+DialogAnswer Page::ask(Dialog d) {
     if (!_dialogs || _page_dialogs.blocked) return {};
     d.may_block = _page_dialogs.shown > 0 && d.kind != Dialog::Kind::Leave;
     ++_page_dialogs.shown;
@@ -65,7 +65,7 @@ DialogAnswer Browser::ask(Dialog d) {
 }
 
 // HTML "cannot show simple dialogs"; a frame of another origin does not speak for the page, as in Chromium
-JsEngine::DialogResult Browser::script_dialog(const JsEngine::DialogCall& call) {
+JsEngine::DialogResult Page::script_dialog(const JsEngine::DialogCall& call) {
     const Node* frame = frame_of_document(call.document);
     if ((call.document && !frame) || _unloading || !frame_allows(frame, "allow-modals")) return {};
     if (const Url& own = client_url(call.document); frame && (!own.valid || own.origin() != _current_url.origin())) return {};
@@ -79,7 +79,7 @@ JsEngine::DialogResult Browser::script_dialog(const JsEngine::DialogCall& call) 
 }
 
 // HTML "fire beforeunload" for all documents in it; one question at most, and only if the user was active there
-bool Browser::may_leave(Node* frame) {
+bool Page::may_leave(Node* frame) {
     const std::shared_ptr<Document> inner = frame ? frame->iframe_doc : nullptr;
     const Document* doc = frame ? inner.get() : _doc.get();
     if (!doc || !doc->root || !_js.available() || _unloading) return true;
@@ -109,16 +109,16 @@ bool Browser::may_leave(Node* frame) {
 }
 
 // HTML 8.10.1.4. Without anybody to ask the request is cancelled
-void Browser::protocol_handler(std::string scheme, std::string url, bool add) {
+void Page::protocol_handler(std::string scheme, std::string url, bool add) {
     if (!add) {
         _asked_handlers.erase(std::remove_if(_asked_handlers.begin(), _asked_handlers.end(), [&](const auto& e) { return e.scheme == scheme && e.url == url; }), _asked_handlers.end());
-        if (_handlers.remove(scheme, url)) save_handlers();
+        if (_handlers.remove(scheme, url)) _browser.save_handlers();
     } else if (_dialogs && !_handlers.find(scheme, url)) {
         _asked_handlers.push_back({std::move(scheme), std::move(url), false});
     }
 }
 
-void Browser::ask_for_handlers() {
+void Page::ask_for_handlers() {
     for (ProtocolHandlers::Entry& e : std::exchange(_asked_handlers, {})) {
         if (!_dialogs || _page_dialogs.blocked || _handlers.find(e.scheme, e.url)) continue;
         const std::string site = Url::parse(e.url).host;
@@ -128,23 +128,23 @@ void Browser::ask_for_handlers() {
         d.message = site + " will then see the address of each such link that you follow, on any page.";
         e.allowed = ask(std::move(d)).accepted;
         _handlers.add(std::move(e));
-        save_handlers();
+        _browser.save_handlers();
     }
 }
 
-Url Browser::openable(Url url, std::string_view written) const {
+Url Page::openable(Url url, std::string_view written) const {
     if (url.valid) return url;
     const std::string page = _handlers.page_for(written);
     return page.empty() ? url : Url::parse(page);
 }
 
-bool Browser::close_page() {
+bool Page::close_page() {
     if (!may_leave()) return false;
     leave_document(nullptr);
     return true;
 }
 
-void Browser::print(uint32_t document_id) {
+void Page::print(uint32_t document_id) {
     Node* frame = frame_of_document(document_id);
     if ((document_id && !frame) || _unloading) return;
     const auto state = frame ? _iframes.find(frame->id) : _iframes.end();
@@ -171,7 +171,7 @@ void Browser::print(uint32_t document_id) {
     tell("afterprint");
 }
 
-void Browser::print_loaded(uint32_t document_id) {
+void Page::print_loaded(uint32_t document_id) {
     auto& waiting = _page_dialogs.print_when_loaded;
     const auto it = std::find(waiting.begin(), waiting.end(), document_id);
     if (it == waiting.end()) return;
