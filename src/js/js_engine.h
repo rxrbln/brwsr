@@ -162,7 +162,7 @@ public:
     using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
     // The page changed its address without a load; `fragment`: it went to a place in the page
     // Returns whether the browser accepts it; nothing changes otherwise
-    using UrlHandler = std::function<bool(std::string_view url, bool replace, bool fragment, uint32_t state_key)>;
+    using UrlHandler = std::function<bool(std::string_view url, bool replace, bool fragment, std::string state)>;
     // A script gives the document in a frame another address: its own one, or one of another origin that sees the window
     using FrameNavigateHandler = std::function<void(Node& frame, std::string_view url, bool replace, bool reload)>;
     using FrameUrlHandler = std::function<void(Node& frame, std::string_view url)>; // history.pushState(), location.hash
@@ -194,6 +194,8 @@ public:
     struct HistoryHandlers {
         std::function<void(int delta)> go; // later, not in the call
         std::function<int()> length;
+        std::function<std::string()> state;          // of the entry that is shown, serialized; empty = null
+        std::function<bool(const bool* set)> manual; // the page restores the scroll position of this entry itself
     };
     using MediaOpHandler = std::function<std::string(Node* media_node, std::string_view op, std::string_view arg)>;
     using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len, std::string_view mime_type)>;
@@ -340,9 +342,8 @@ public:
     void set_activation_handlers(ActivationHandlers handlers);
     void set_eval_policy(EvalPolicy fn);
     void set_frame_fragment_handler(FrameFragmentHandler fn);
-    // The address becomes that of another entry of this document. Sends popstate and hashchange;
-    // false if the page restores its scroll position itself
-    bool traverse_history(std::string_view url, uint32_t state_key);
+    // The address became that of another entry of this document. Sends popstate and hashchange
+    void traverse_history(std::string_view url);
     // Asks for the ids of nodes that the browser still works for: they stay although no script refers to them
     using BusyNodesHandler = std::function<void(std::vector<uint32_t>& ids)>;
     using TaskHandler = std::function<void()>; // before each timer of a page or frame

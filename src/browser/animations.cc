@@ -804,6 +804,8 @@ void Page::pass_load_time(double ms, int64_t budget_ms) {
     tick_css_transitions();
     send_animation_events();
     _js.tick_timers(ms, budget_ms);
+    // A step of the history within the document does not wait for the end of the load
+    if (_pending_nav.kind == PendingNavigation::Kind::Traverse && !has_pending_navigation()) flush_pending_navigation();
 }
 
 void Page::note_transition_event(const Node* n, size_t field, const char* type, double elapsed, double due) {

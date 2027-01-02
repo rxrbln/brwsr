@@ -23,6 +23,11 @@ var out = [];
   await t('of body', () => { const b = document.body; b.setAttribute('onfocus', 'ran.push(event.target === window)'); b.setAttribute('onclick', 'ran.push(this === document.body)');
     for (const k of ['focus', 'click']) { b.dispatchEvent(new Event(k)); window.dispatchEvent(new Event(k)); } b.removeAttribute('onfocus'); b.removeAttribute('onclick'); return ran.splice(0); });
   await t('order', () => { const d = div('<b onclick="ran.push(1)"></b>').firstChild; d.addEventListener('click', () => ran.push(2)); d.onclick = () => ran.push(3); d.click(); d.onclick = null; d.onclick = () => ran.push(4); d.click(); return ran.splice(0); });
+  await t('touch', () => { const b = div('<b ontouchstart="ran.push(1)" ontouchmove="ran.push(2)" onmousewheel="ran.push(3)"></b>').firstChild;
+    for (const k of ['touchstart', 'touchmove', 'mousewheel']) b.dispatchEvent(new Event(k)); return ['ontouchstart' in window, 'onmousewheel' in window, ran.splice(0)]; });
+  await t('of window', () => { Object.defineProperty(window, 'onpointermove', { configurable: true, get() { ran.push('asked'); return () => ran.push('of getter'); } });
+    window.dispatchEvent(new Event('pointermove')); delete window.onpointermove; const b = document.body; b.setAttribute('onblur', 'ran.push(1)'); window.dispatchEvent(new Event('blur')); window.onblur = null;
+    window.dispatchEvent(new Event('blur')); b.setAttribute('onblur', 'ran.push(2)'); window.dispatchEvent(new Event('blur')); b.removeAttribute('onblur'); b.onhashchange = () => ran.push(3); window.dispatchEvent(new Event('hashchange')); return ran.splice(0); });
   // The older names of events, for who does not listen for the present ones
   const style = document.createElement('style'); style.textContent = '@keyframes k { to { left: 1px } } .k { animation: k 40ms 2 }'; document.head.append(style);
   const run = (f) => new Promise((done) => { const d = div('<b></b>'), b = d.firstChild, l = []; f(d, b, (x) => (e) => l.push(x + ' ' + e.type + ' ' + e.eventPhase)); b.className = 'k'; setTimeout(() => { d.remove(); done(l); }, 400); });

@@ -2987,7 +2987,7 @@ void test_frame_location() {
               await loaded(b, w => { w.location = '/inner?not'; w.location = '/inner?last'; }); show('last', b);
               await loaded(c, w => { w.location = '/inner?c'; }); show('text', c);
               let loads = 0; const w = b.contentWindow; b.onload = () => ++loads; b.contentDocument.body.append('!');
-              w.addEventListener('hashchange', () => console.log('hashchange ' + w.location.hash));
+              w.addEventListener('hashchange', (e) => console.log('hashchange ' + new URL(e.newURL).hash));
               w.location = w.location.href + '#x'; w.location.hash = 'y'; w.location.hash = '';
               try { w.location = 'http://['; } catch (e) { console.log('bad ' + e.name); }
               w.location = 'javascript:void(0)';

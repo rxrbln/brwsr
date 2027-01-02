@@ -7267,7 +7267,7 @@ void test_timeout_and_network_loader_regressions() {
             CHECK(js.eval("Object.defineProperty(document, 'onmousemove', {get() {"
                           "window.probed = true; throw new Error('listener lookup'); }});"));
             CHECK(js.dispatch_mouse_event(browser.document()->body(), "mousemove", {}));
-            CHECK(js.eval("window.probed && 6 * 7", &result) && result == "42");
+            CHECK(js.eval("window.probed + ' ' + 6 * 7", &result) && result == "undefined 42"); // a property of the document itself is no handler
         }
     }
     CHECK(urls_same_site(Url::parse("https://www.dailymotion.com/"),

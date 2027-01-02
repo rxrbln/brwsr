@@ -124,7 +124,7 @@ R"JS(
       postMessage(message, transfer) { port.postMessage([message], transfer); },
       close() { _H.__brwsr_worker_close(); }
     };
-    for (const type of ['message', 'messageerror', 'error', 'languagechange', 'offline', 'online', 'rejectionhandled', 'unhandledrejection']) own['on' + type] = null;
+    for (const type of ['message', 'messageerror', 'error', 'languagechange', 'offline', 'online', 'rejectionhandled', 'unhandledrejection']) _workerNames.add('on' + type); // as windows have them
     for (const name in own) _workerNames.add(name);
     _trimWorkerScope();
     for (const name in own) Object.defineProperty(G, name, { value: own[name], writable: true, enumerable: !/^[A-Z]/.test(name), configurable: true });

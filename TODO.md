@@ -236,7 +236,7 @@ From 31 December and the night after it. Some of them are probably solved.
 - [ ] aws.amazon.com: a scrollbar in the dark bar at the top, an empty area beside the headline.
 - [ ] A Worker's POST fails now and then under load (3 of 48 runs of `test_net.cc`), cause unknown.
 - [ ] "sound in pieces" (`test_sound.cc`) failed once in a full run under load, with "other sound from frame 1 on"; cause unknown.
-- [ ] `history.state` is lost when its document was left; the address of `pushState()` in a frame is lost at the next script.
+- [ ] The address of `pushState()` in a frame is lost at the next script.
 - [ ] Touch: a second finger on an element that blocks stops nothing if the first is not on one; an element that only listens to `touchend` does not stop the zoom by a double tap.
 - [ ] When the page is painted anew, the commands of all its frames are copied into its list, also of those out of sight; one command that refers to the list of the frame would save that.
 - [ ] No focus ring in frames. OpenGL: clips with round corners or other shapes have rough edges in and around content that is rotated or skewed, rotated fixed content differs from the software drawing.

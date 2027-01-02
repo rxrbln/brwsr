@@ -1368,6 +1368,8 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
         return false;
     }
 
+    // HTML 7.4.2.2: to the address that is shown already, without another entry
+    if (push_history && _doc && in_history(_history_idx) && u.str() == _current_url.str()) push_history = false;
     if (_on_progress) _on_progress(0.08f, false);
     if (_is_cancelled && _is_cancelled()) return false;
 
@@ -1418,7 +1420,17 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
         _history.push_back(final_u);
         _history_idx = static_cast<int>(_history.size()) - 1;
     } else if (_history_idx >= 0 && static_cast<size_t>(_history_idx) < _history.size()) {
-        _history[static_cast<size_t>(_history_idx)] = final_u;
+        SessionEntry& entry = _history[static_cast<size_t>(_history_idx)];
+        // HTML 7.4.6: an entry that is loaded again keeps what the page stored in it, but for another site
+        const bool again = _nav_kind != std::string_view("navigate") && entry.url.origin() == final_u.origin();
+        SessionEntry fresh = final_u;
+        if (again) {
+            fresh.state = std::move(entry.state);
+            fresh.manual_scroll = entry.manual_scroll;
+            fresh.scroll_y = entry.scroll_y;
+            fresh.document = entry.document;
+        }
+        entry = std::move(fresh);
     }
     const std::string referrer = final_u.scheme == "data" ? local_document_referrer(policy.referrer, policy.referrer_policy) : res.referrer;
 
@@ -1781,7 +1793,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         // tearing down _js/_doc synchronously inside rivr would UAF the active JSRuntime.
         if (!is_leaving(form->owner_doc)) submit_form(form, submitter, false, true);
     });
-    _js.set_url_handler([this](std::string_view url, bool replace, bool fragment, uint32_t state_key) {
+    _js.set_url_handler([this](std::string_view url, bool replace, bool fragment, std::string state) {
         const Url to = Url::parse(url);
         const std::string own = document_origin(_current_url);
         const uint32_t id = _js.active_document_id();
@@ -1793,7 +1805,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             log_console("[security] Blocked change of the page's address to " + std::string(url));
             return false;
         }
-        document_url_changed(url, replace, fragment, state_key);
+        document_url_changed(url, replace, fragment, std::move(state));
         return true;
     });
     _js.set_frame_handlers([this](Node& frame, std::string_view url, bool, bool reload) {
@@ -1833,7 +1845,14 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         _pending_nav.url = _current_url;
         if (delta == 0) _pending_nav.kind = PendingNavigation::Kind::Reload;
         else _pending_nav.steps.push_back(delta);
-    }, [this]() { return std::max(1, static_cast<int>(_history.size())); }});
+    }, [this]() { return std::max(1, static_cast<int>(_history.size())); },
+       [this]() { return in_history(_history_idx) ? _history[static_cast<size_t>(_history_idx)].state : std::string(); },
+       [this](const bool* set) {
+        if (!in_history(_history_idx)) return false;
+        bool& manual = _history[static_cast<size_t>(_history_idx)].manual_scroll;
+        if (set) manual = *set;
+        return manual;
+    }});
     _js.set_navigate_handler([this](std::string_view url, bool replace, bool reload_flag) {
         if (is_leaving(_doc.get())) return;
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
@@ -2831,11 +2850,8 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
 
     auto try_flush_initial_nav = [&]() -> bool {
         if (!has_pending_navigation()) return false;
-        if (_pending_nav_depth >= kMaxInitialNavHops) {
-            _pending_nav = {};
-            return false;
-        }
         _js.set_bootstrap_gc_mode(false);
+        if (_pending_nav_depth >= kMaxInitialNavHops) return true; // the next step of the page goes there, this load is over
         ++_pending_nav_depth;
         struct DepthGuard {
             int& d;
@@ -5786,9 +5802,13 @@ void Page::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
     _autofocus_done = false;
     _restore_scroll_y = -1.0f;
     if (_history_idx >= 0 && static_cast<size_t>(_history_idx) < _history.size()) {
-        _history[static_cast<size_t>(_history_idx)].document = ++_last_document;
-        _history[static_cast<size_t>(_history_idx)].state_key = 0;
-        _history[static_cast<size_t>(_history_idx)].referrer = _referrer;
+        // What is loaded again is the document of all its entries
+        const uint64_t was = std::exchange(_history[static_cast<size_t>(_history_idx)].document, ++_last_document);
+        if (was && _nav_kind != std::string_view("navigate"))
+            for (SessionEntry& e : _history) if (e.document == was) e.document = _last_document;
+        SessionEntry& entry = _history[static_cast<size_t>(_history_idx)];
+        entry.referrer = _referrer;
+        if (_nav_kind != std::string_view("navigate") && !entry.manual_scroll) restore_scroll_to(entry.scroll_y);
     }
     _doc->on_node_destroyed = [this](Node* n) {
         if (_destroying) return;
@@ -6338,10 +6358,10 @@ void Page::go_to_fragment(const Url& u, bool replace) {
     }
     _doc->url_hash = to.fragment;
     _doc->mark_dirty();
-    document_url_changed(to.str(), replace, true, 0);
+    document_url_changed(to.str(), replace, true, {});
 }
 
-void Page::document_url_changed(std::string_view url, bool replace, bool fragment, uint32_t state_key) {
+void Page::document_url_changed(std::string_view url, bool replace, bool fragment, std::string state) {
     Url u = Url::parse(url);
     if (!u.valid || u.origin() != _current_url.origin()) return;
     if (_history_idx < 0) {
@@ -6353,7 +6373,8 @@ void Page::document_url_changed(std::string_view url, bool replace, bool fragmen
     SessionEntry& shown = _history[static_cast<size_t>(_history_idx)];
     SessionEntry entry = u;
     entry.document = shown.document;
-    entry.state_key = state_key;
+    entry.state = std::move(state);
+    entry.manual_scroll = shown.manual_scroll;
     entry.referrer = shown.referrer;
     if (!replace) {
         shown.scroll_y = _scroll_y;
@@ -6396,6 +6417,24 @@ void Page::scroll_view_to(float y) {
     ++_scroll_requests;
 }
 
+void Page::restore_scroll_to(float y) {
+    _restore_scroll_y = y;
+    _restored_scroll_y = _scroll_y;
+    _restore_requests = _scroll_requests;
+    _scroll_to_fragment = false;
+    _doc->dirty_layout = true;
+}
+
+// A page that still loads may not be long enough yet; who scrolls meanwhile goes first
+void Page::restore_scroll() {
+    const bool moved = _scroll_requests != _restore_requests || _scroll_y > _restored_scroll_y;
+    const float y = _restore_scroll_y;
+    if (!moved) scroll_view_to(y);
+    _restored_scroll_y = _scroll_y;
+    _restore_requests = _scroll_requests;
+    if (moved || _scroll_y >= y || _initial_load_done) _restore_scroll_y = -1.0f;
+}
+
 void Page::go_back() { traverse_history(-1, false); }
 
 void Page::go_forward() { traverse_history(1, false); }
@@ -6427,12 +6466,8 @@ void Page::traverse_history(int delta, bool from_page) {
     if (leaves) {
         if (from_page && _on_begin_navigation) _on_begin_navigation(entry.url.str());
         _nav_kind = "back_forward";
-        const bool ok = navigate(entry.url.str(), false, history_policy(), false);
+        navigate(entry.url.str(), false, history_policy(), false);
         _nav_kind = "navigate";
-        if (ok && _history_idx == to && _current_url.str() == entry.url.str()) {
-            _scroll_to_fragment = false;
-            scroll_view_to(entry.scroll_y);
-        }
         return;
     }
     if (_doc->url_hash != entry.url.fragment) {
@@ -6443,10 +6478,9 @@ void Page::traverse_history(int delta, bool from_page) {
     _dirty_chrome = true;
     _scroll_to_fragment = false;
     // Its handlers may navigate or load another document
-    const bool restore = _js.traverse_history(entry.url.str(), entry.state_key);
-    if (restore && _history_idx == to && _history[static_cast<size_t>(to)].document == entry.document) {
-        _restore_scroll_y = entry.scroll_y;
-        _doc->dirty_layout = true;
+    _js.traverse_history(entry.url.str());
+    if (_history_idx == to && _history[static_cast<size_t>(to)].document == entry.document && !_history[static_cast<size_t>(to)].manual_scroll) {
+        restore_scroll_to(entry.scroll_y);
     }
 }
 
@@ -6465,6 +6499,7 @@ void Page::reload(bool from_page) {
         sheet_cache_clear();
         cross_nav_img_clear();
         _nav_kind = "reload";
+        if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
         navigate(_current_url.str(), false, from_page ? navigation_policy(_current_url, _referrer_policy) : history_policy(), false);
         _nav_kind = "navigate";
     }
@@ -7350,7 +7385,7 @@ void Page::update_page(bool load_page_iframes) {
         }
     }
     sync_scroll_regions();
-    if (_restore_scroll_y >= 0.0f) scroll_view_to(std::exchange(_restore_scroll_y, -1.0f));
+    if (_restore_scroll_y >= 0.0f) restore_scroll();
     if (_scroll_to_fragment) scroll_to_fragment();
     if (draw_marked_svgs()) _doc->dirty_paint = true;
     if (_doc->dirty_paint) {

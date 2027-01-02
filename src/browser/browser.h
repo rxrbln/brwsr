@@ -68,7 +68,8 @@ struct SessionEntry {
     SessionEntry(Url u) : url(std::move(u)) {}
     Url url;
     uint64_t document = 0;
-    uint32_t state_key = 0; // of the page's script
+    std::string state;        // history.state, serialized; empty = null
+    bool manual_scroll = false; // history.scrollRestoration
     float scroll_y = 0.0f;
     std::string referrer; // as its document shows it
 };
@@ -668,7 +669,7 @@ private:
     void go_to_fragment(const Url& u, bool replace);
     void follow_link(NodeRef link, bool by_script);
     std::vector<NodeRef> _script_links; // javascript: links that scripts clicked
-    void document_url_changed(std::string_view url, bool replace, bool fragment, uint32_t state_key);
+    void document_url_changed(std::string_view url, bool replace, bool fragment, std::string state);
     void traverse_history(int delta, bool from_page);
     bool in_history(int64_t index) const { return index >= 0 && index < static_cast<int64_t>(_history.size()); }
     bool leaves_document(int64_t index) const; // the entry belongs to another one
@@ -1162,7 +1163,11 @@ private:
     std::vector<SessionEntry> _history;
     int _history_idx = -1;
     uint64_t _last_document = 0;
-    float _restore_scroll_y = -1.0f; // at the next layout
+    float _restore_scroll_y = -1.0f;  // at the next layout that is long enough
+    float _restored_scroll_y = 0.0f;  // what it came to so far
+    uint64_t _restore_requests = 0;   // _scroll_requests then
+    void restore_scroll_to(float y);
+    void restore_scroll();
 
     std::unique_ptr<Document> _doc;
     std::vector<Stylesheet> _author_sheets;

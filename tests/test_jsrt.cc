@@ -247,9 +247,9 @@ void test_event_dispatch() {
                    "s.dispatchEvent(new Event('inf')); window.removeEventListener('error', h); return m + (n > 60); })()", "RangeErrortrue"));
 
     // Inline handlers are compiled once per source and follow attribute changes
-    CHECK(p.expect("(() => { window.hits = []; s.setAttribute('onfoo', 'hits.push(this.id + event.type)'); pp.setAttribute('onfoo', 'hits.push(this.id + event.type)');"
-                   "s.dispatchEvent(new Event('foo', { bubbles: true })); s.setAttribute('onfoo', 'hits.push(2); return false');"
-                   "hits.push(s.dispatchEvent(new Event('foo', { cancelable: true }))); return hits.join(); })()", "sfoo,pfoo,2,false"));
+    CHECK(p.expect("(() => { window.hits = []; s.setAttribute('ondrop', 'hits.push(this.id + event.type)'); pp.setAttribute('ondrop', 'hits.push(this.id + event.type)');"
+                   "s.dispatchEvent(new Event('drop', { bubbles: true })); s.setAttribute('ondrop', 'hits.push(2); return false');"
+                   "hits.push(s.dispatchEvent(new Event('drop', { cancelable: true }))); return hits.join(); })()", "sdrop,pdrop,2,false"));
     CHECK(p.expect("(() => { s.setAttribute('onclick', 'return false'); const f = s.onclick, e = () => new Event('click', { cancelable: true });"
                    "const r = [f === s.onclick, s.dispatchEvent(e())]; s.onclick = () => false; r.push(s.dispatchEvent(e()));"
                    "s.onclick = null; r.push(s.dispatchEvent(e())); return r.join(); })()", "true,false,false,true"));
@@ -814,7 +814,7 @@ void test_hostile_error_reports() {
     p.eval("log = []; [window.ErrorEvent, window.PromiseRejectionEvent] = real;"
            "Object.defineProperty(window, 'onerror', { configurable: true, get() { log.push('onerror'); throw 1; } })");
     throws();
-    CHECK(p.expect("log.join()", "onerror"));
+    CHECK(p.expect("log.join()", "")); // what replaced the property is no handler
     p.eval("log = []; delete window.onerror; window.addEventListener('error', e => { log.push(e.error); e.preventDefault(); });"
            "window.addEventListener('unhandledrejection', e => { log.push(e.reason); e.preventDefault(); })");
     throws();

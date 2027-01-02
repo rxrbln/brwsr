@@ -935,8 +935,8 @@ void test_deep_layout_on_engine_thread() {
 // Errors that scripts throw into a call of the host stay in the page; none of them ends the process.
 void test_errors_in_host_calls() {
     const struct { const char* script; const char* n; } cases[] = {
-        {"Object.defineProperty(window, 'onpointermove', {get() { ++n; throw 1; }})", "true"},
-        {"Object.defineProperty(document, 'onmousemove', {get() { ++n; throw 2; }})", "true"},
+        {"Object.defineProperty(window, 'onpointermove', {get() { ++n; throw 1; }})", "false"}, // is no handler
+        {"Object.defineProperty(document, 'onmousemove', {get() { ++n; throw 2; }})", "false"},
         {"Object.defineProperty(Event.prototype, 'view', {set() { ++n; throw 3; }}); onmousemove = onkeydown = function() {}", "false"}, // not asked
         {"Object.defineProperty(visualViewport, 'scale', {get() { ++n; throw 4; }})", "false"},
         {"onmousemove = function() { ++n; throw 5; }", "true"},
@@ -1062,6 +1062,7 @@ void test_fragment_navigation() {
     b.update();
     CHECK(b.scroll_y() == 2120.0f);
     b.set_scroll_y(0.0f);
+    b.tick_frame(true, 0.016f); // hashchange is a task of its own
     eval("log = ''; location.hash = 'ä'"); // the same one is no navigation, but a link to it is
     b.update();
     CHECK(b.scroll_y() == 0.0f);
@@ -1184,6 +1185,172 @@ void test_document_scroll_reset() {
     CHECK(b.scroll_y() == 2000);
 }
 
+#ifndef BRWSR_KRNL
+// Going to a place of the document: popstate at once, hashchange in a task. The answers are those of Chromium,
+// but for history.state after going to the same place: it keeps the state, by HTML 7.4.2.3.3 the new entry has none
+void test_place_events() {
+    PageServer server(R"HTML(<!doctype html><body style="height:5000px"><a id=l href="#link">l</a><script>
+var out = [];
+const watch = (w, n) => { for (const t of ['popstate', 'hashchange']) w.addEventListener(t, (e) => out.push(n + ' ' + t + ' ' + ('state' in e ? JSON.stringify(e.state) : e.oldURL.split('/').pop() + '>' + e.newURL.split('/').pop()) + ' ' + w.history.length + w.location.hash + ' ' + JSON.stringify(w.history.state) + ' ' + e.isTrusted + e.bubbles)); };
+const act = (n, f) => new Promise((r) => { out.push('- ' + n); f(); out.push('done'); Promise.resolve().then(() => out.push('micro')); setTimeout(r, 80); });
+onload = async () => {
+  await new Promise((r) => setTimeout(r, 100));
+  watch(window, 'page');
+  await act('hash', () => { history.replaceState(1, ''); location.hash = 'a'; });
+  await act('same hash', () => { history.replaceState(2, ''); location.hash = 'a'; });
+  await act('same href', () => { location.href = '#a'; });
+  await act('replace', () => { history.replaceState(3, ''); location.replace('#b'); });
+  await act('two', () => { location.hash = 'c'; location.hash = 'd'; });
+  await act('link', () => l.click());
+  await act('link again', () => { history.replaceState(4, ''); l.click(); });
+  await act('push', () => history.pushState(5, '', '#p'));
+  await act('empty', () => { location.hash = ''; });
+  out.push('end');
+};
+</script></body>)HTML");
+    Browser b(400, 300, true);
+    CHECK(b.navigate("http://127.0.0.1:" + server.port + "/place.html"));
+    const auto eval = [&](const char* code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (eval("out[out.length - 1]") != "end" && std::chrono::steady_clock::now() < end) { b.tick_frame(true, 0.016f); b.update(); }
+    const std::string got = eval("out.join('\\n')"), want = R"LOG(- hash
+page popstate null 2#a null truefalse
+done
+micro
+page hashchange place.html>place.html#a 2#a null truefalse
+- same hash
+done
+micro
+- same href
+page popstate null 2#a null truefalse
+done
+micro
+- replace
+page popstate null 2#b null truefalse
+done
+micro
+page hashchange place.html#a>place.html#b 2#b null truefalse
+- two
+page popstate null 3#c null truefalse
+page popstate null 4#d null truefalse
+done
+micro
+page hashchange place.html#b>place.html#c 4#d null truefalse
+page hashchange place.html#c>place.html#d 4#d null truefalse
+- link
+page popstate null 5#link null truefalse
+done
+micro
+page hashchange place.html#d>place.html#link 5#link null truefalse
+- link again
+page popstate null 5#link null truefalse
+done
+micro
+- push
+done
+micro
+- empty
+page popstate null 7 null truefalse
+done
+micro
+page hashchange place.html#p>place.html# 7 null truefalse
+end)LOG";
+    CHECK(got == want);
+    if (got != want) std::printf("  %s\n", got.c_str());
+}
+
+// What an entry of the history keeps, when its document is loaded again too. The answers are those of Chromium
+void test_history_entries() {
+    PageServer server(R"HTML(<!doctype html><body style="height:5000px"><script>
+var out = JSON.parse(sessionStorage.out || '[]');
+addEventListener('unload', () => {}); // never kept as it is
+const step = +(sessionStorage.step || 0), t = (n, v) => out.push(step + ' ' + n + ' ' + (v === undefined ? 'undefined' : JSON.stringify(v)));
+const next = (f) => { sessionStorage.out = JSON.stringify(out); sessionStorage.step = step + 1; setTimeout(f, 150); };
+const show = () => { const s = history.state; t('state', s && s.d instanceof Date ? ['date', +s.d, [...s.m]] : s); t('same', history.state === s); t('scroll', [history.length, history.scrollRestoration, location.pathname + location.search + location.hash]); };
+onload = () => setTimeout(() => {
+  t('kind', performance.getEntriesByType('navigation')[0].type); show();
+  if (step === 0) { const o = { a: 1 }; history.replaceState(o, ''); t('copied', history.state === o); history.scrollRestoration = 'manual'; history.pushState({ d: new Date(5), m: new Map([[1, 2]]) }, '', '?p'); show(); next(() => location.href = 'hs.html?two'); }
+  if (step === 1) { history.replaceState('two', ''); next(() => history.back()); }
+  if (step === 2) next(() => location.reload());
+  if (step === 3) { onpopstate = (e) => { onpopstate = null; t('pop', [e.state, location.search]); show(); next(() => location.href = 'hs.html?four'); }; history.go(-1); }
+  if (step === 4) { onpopstate = (e) => { onpopstate = null; t('pop', [e.state, location.search]); }; location.hash = 'x'; show(); history.scrollRestoration = 'auto'; setTimeout(() => { history.back(); setTimeout(() => { show(); next(() => location.replace('hs.html?replaced')); }, 150); }, 50); }
+  if (step === 5) { next(() => location.href = location.href); }
+  if (step === 6) { history.replaceState(8, ''); scrollTo(0, 900); next(() => location.reload()); }
+  if (step === 7) { setTimeout(() => { t('y', scrollY); history.scrollRestoration = 'manual'; next(() => location.reload()); }, 300); }
+  if (step === 8) setTimeout(() => { t('y', scrollY); out.push('end'); sessionStorage.clear(); }, 300);
+}, 50);
+</script></body>
+)HTML");
+    Browser b(400, 300, true);
+    CHECK(b.navigate("http://127.0.0.1:" + server.port + "/hs.html"));
+    const auto eval = [&](const char* code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (eval("out[out.length - 1]") != "end" && std::chrono::steady_clock::now() < end) { b.tick_frame(true, 0.016f); b.update(); }
+    const std::string got = eval("out.join('\\n')"), want = R"LOG(0 kind "navigate"
+0 state null
+0 same true
+0 scroll [1,"auto","/hs.html"]
+0 copied false
+0 state ["date",5,[[1,2]]]
+0 same true
+0 scroll [2,"manual","/hs.html?p"]
+1 kind "navigate"
+1 state null
+1 same true
+1 scroll [3,"auto","/hs.html?two"]
+2 kind "back_forward"
+2 state ["date",5,[[1,2]]]
+2 same true
+2 scroll [3,"manual","/hs.html?p"]
+3 kind "reload"
+3 state ["date",5,[[1,2]]]
+3 same true
+3 scroll [3,"manual","/hs.html?p"]
+3 pop [{"a":1},""]
+3 state {"a":1}
+3 same true
+3 scroll [3,"manual","/hs.html"]
+4 kind "navigate"
+4 state null
+4 same true
+4 scroll [2,"auto","/hs.html?four"]
+4 pop [null,"?four"]
+4 state null
+4 same true
+4 scroll [3,"auto","/hs.html?four#x"]
+4 state null
+4 same true
+4 scroll [3,"auto","/hs.html?four"]
+5 kind "navigate"
+5 state null
+5 same true
+5 scroll [3,"auto","/hs.html?replaced"]
+6 kind "navigate"
+6 state null
+6 same true
+6 scroll [3,"auto","/hs.html?replaced"]
+7 kind "reload"
+7 state 8
+7 same true
+7 scroll [3,"auto","/hs.html?replaced"]
+7 y 900
+8 kind "reload"
+8 state 8
+8 same true
+8 scroll [3,"manual","/hs.html?replaced"]
+8 y 0
+end)LOG";
+    CHECK(got == want);
+    if (got != want) std::printf("  %s\n", got.c_str());
+}
+#endif
+
 // history.back(), forward() and go() of a page: popstate inside the document, a load across documents.
 void test_history_traversal() {
     Browser b(400, 300, true);
@@ -1247,7 +1414,7 @@ void test_history_traversal() {
     CHECK(at("loaded + location.pathname") == "/one/one" && n.can_go_forward() && !n.can_go_back());
     at("history.forward()"); // made by a document that is gone
     settle();
-    CHECK(at("loaded + location.pathname + history.state") == "/pushed/pushednull");
+    CHECK(at("loaded + location.pathname + history.state") == "/one/pushed5"); // the document that /one got belongs to this entry too
     at("history.go(1)");
     settle();
     CHECK(at("loaded + history.length") == "/two3");
@@ -1487,6 +1654,14 @@ void test_wheel_events() {
         CHECK(p.eval("before") == "0" && p.box_top() == 192.0f);
         CHECK(p.eval("old") == "-230,-115,-230"); // as in Chromium against the sign of deltaY, 120 for 100 pixels
         CHECK(p.eval("var w = new WheelEvent('wheel', { deltaY: 100, deltaX: -20 }); [w.wheelDelta, w.wheelDeltaX, w.wheelDeltaY, Object.keys(w)].join()") == "100,-20,100,isTrusted");
+        // mousewheel is the older name: for an element that does not listen for wheel (Blink, WebKit)
+        {
+            Page q(page);
+            q.eval("var log = []; const box = document.getElementById('box'); for (const k of ['wheel', 'mousewheel']) addEventListener(k, e => log.push('window ' + e.type));"
+                   "box.addEventListener('mousewheel', e => log.push('box ' + e.type + ' ' + e.wheelDelta + e.cancelable)); document.body.onmousewheel = e => log.push('body ' + e.type);");
+            q.b.handle_event(wheel_event(20, static_cast<int>(q.b.chrome_height()) + 30, -1));
+            CHECK(q.eval("log.join()") == "box mousewheel -115true,body mousewheel,window wheel");
+        }
         // In a frame: its own coordinates, and nothing for the page
         p.eval("log = []");
         p.wheel(140, -1);
@@ -1762,7 +1937,9 @@ void test_frame_location_changes() {
     }
     CHECK(f->iframe_doc.get() == doc && b.current_url().str() == at && b.scroll_y() == 0.0f && !b.can_go_back());
     // Handlers may move on, and remove the frame
-    eval("w.location.hash = ''; log = ''; w.addEventListener('hashchange', function() { if (w.location.hash === '#b') w.location.hash = 'top'; })");
+    eval("w.location.hash = ''");
+    settle();
+    eval("log = ''; w.addEventListener('hashchange', function() { if (w.location.hash === '#b') w.location.hash = 'top'; })");
     eval("w.location.hash = 'b'");
     settle();
     CHECK(eval("w.location.hash + w.scrollY + log") == "#top0true#>#b true#b>#top ");
@@ -2486,6 +2663,10 @@ void run_life_tests() {
     test_frame_location_changes();
     test_document_scroll_reset();
     test_history_traversal();
+#ifndef BRWSR_KRNL
+    test_history_entries();
+    test_place_events();
+#endif
     test_script_clicks_follow_links();
     test_refused_address_changes();
     test_wheel_in_frames();

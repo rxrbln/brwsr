@@ -499,7 +499,7 @@ struct DomBridge {
     std::unordered_set<uint32_t> scroll_handler_nodes; // on<type> was set by a script
     struct HandlerName { // the on… attribute of an event (HTML 8.1.8.2)
         std::string attr;                     // "onclick"
-        u32 prop = UINT32_MAX, slot = UINT32_MAX; // of the window, and the hidden one of elements and documents
+        u32 slot = UINT32_MAX, window_slot = UINT32_MAX; // of an element or document, and of the window, which its document has
         bool content = false, window = false; // elements have it in their markup; windows have it
     };
     std::unordered_map<std::string, HandlerName> handler_names; // by type of the event; other on… properties are just properties
@@ -4415,10 +4415,21 @@ bool has_handler_attr(const Node& n, const DomBridge::HandlerName* name) {
            !((n.tag == "body" || n.tag == "frameset") && is_body_window_event(std::string_view(name->attr).substr(2)));
 }
 
+// The same of window.on<type>; `body` if the attribute there is what counts
+JSVal get_window_handler(DomBridge* b, const DomBridge::HandlerName* name, Node*& body) {
+    body = nullptr;
+    if (!name || !name->window || !b->doc_obj) return JS_UNDEF;
+    const JSVal v = b->rt->getObjProp(b->doc_obj, name->window_slot);
+    if (v == JS_UNDEF && b->doc && is_body_window_event(std::string_view(name->attr).substr(2)))
+        if (Node* const n = b->doc->body(); n && n->has_attr(name->attr)) body = n;
+    return v;
+}
+
 // DOM 2.9: the older name of an event, for listeners of an element that has none for the present one
 const std::string* legacy_type(const std::string& type) {
     static const std::unordered_map<std::string, std::string> kTypes = {{"animationend", "webkitAnimationEnd"},
-        {"animationiteration", "webkitAnimationIteration"}, {"animationstart", "webkitAnimationStart"}, {"transitionend", "webkitTransitionEnd"}};
+        {"animationiteration", "webkitAnimationIteration"}, {"animationstart", "webkitAnimationStart"}, {"transitionend", "webkitTransitionEnd"},
+        {"wheel", "mousewheel"}}; // this one as Blink and WebKit have it
     const auto it = kTypes.find(type);
     return it == kTypes.end() ? nullptr : &it->second;
 }
@@ -4790,7 +4801,10 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         if (const auto it = b->listener_type_counts.find(type); it != b->listener_type_counts.end() && it->second > 0) return true;
         const DomBridge::HandlerName* const name = handler_name(*b, type);
         return name && std::any_of(path.begin(), path.end(), [&](uint32_t id) {
-            if (id == kWinNodeId) return name->window && is_callable(rt->getProp(rt->globalThisVal, name->prop));
+            if (id == kWinNodeId) {
+                Node* body = nullptr;
+                return is_callable(get_window_handler(b, name, body)) || body;
+            }
             if (id == kDocNodeId) return b->doc_obj && is_callable(get_idl_handler(b, b->doc_obj, name));
             if (const auto it = b->node_wrappers.find(id); it != b->node_wrappers.end() && it->second && is_callable(get_idl_handler(b, it->second, name))) return true;
             const Node* const n = find_node(b, id);
@@ -4912,10 +4926,12 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         const auto find_handler = [&] {
             idl_fn = JS_UNDEF;
             attr_code.clear();
+            attr_node = nullptr;
             if (!name || !isTag(this_val, TAG_OBJ)) return false;
             if (nid == kWinNodeId) {
-                const JSVal v = name->window ? rt->getProp(this_val, name->prop) : JS_UNDEF;
+                const JSVal v = get_window_handler(b, name, attr_node);
                 if (is_callable(v)) idl_fn = v;
+                else if (attr_node) attr_code = std::string(attr_node->attr(name->attr));
             } else if (const JSVal v = get_idl_handler(b, asPtr<JSObject>(this_val), name); v != JS_UNDEF) {
                 idl_fn = is_callable(v) ? v : JS_NULL; // cleared, or an object that cannot be called
             } else if (nid != kDocNodeId) {
@@ -9511,14 +9527,17 @@ R"JS(
   function _fireWindow(ev) {
     if (typeof G.dispatchEvent === 'function') G.dispatchEvent(ev);
   }
+  // HTML 7.4.6.1: popstate at once, hashchange in a task of its own
+  function _atPlace(fire, state, oldURL, newURL) {
+    fire(_own('PopStateEvent', 'popstate', { state }));
+    if (oldURL !== newURL) _sys.setTimeout(() => fire(_own('HashChangeEvent', 'hashchange', { oldURL, newURL })), 0);
+  }
   function _navTo(target, replace) {
     const prev = _loc;
     const next = parseUrlParts(String(target), (G.document && G.document.baseURI) || prev.href);
-    const sameDoc = prev.href.split('#')[0] === next.href.split('#')[0];
+    const sameDoc = next.href.includes('#') && prev.href.split('#')[0] === next.href.split('#')[0]; // without a place it is loaded (HTML 7.4.2.2)
     if (sameDoc) {
-      if (_changeUrl(next, null, !!replace || prev.href === next.href, true) && prev.href !== next.href) {
-        _fireWindow(_own('HashChangeEvent', 'hashchange', { oldURL: prev.href, newURL: next.href }));
-      }
+      if (_changeUrl(next, null, !!replace || prev.href === next.href, true)) _atPlace(_fireWindow, null, prev.href, next.href);
       return;
     }
     if (next.protocol === 'javascript:') return;
@@ -9543,9 +9562,7 @@ R"JS(
     set hash(v) {
       const prev = _loc.href;
       const next = parseUrlParts(_urlWith(prev, 'hash', String(v) || '#'));
-      if (next.hash !== _loc.hash && _changeUrl(next, null, false, true)) { // the same place: no scrolling
-        _fireWindow(_own('HashChangeEvent', 'hashchange', { oldURL: prev, newURL: _loc.href }));
-      }
+      if (next.hash !== _loc.hash && _changeUrl(next, null, false, true)) _atPlace(_fireWindow, null, prev, next.href); // the same place: no scrolling
     },
     get origin() { return _loc.origin; },
     get ancestorOrigins() { return _ancestorOrigins(_loc); },
@@ -9605,16 +9622,15 @@ R"JS(
     G.Window.prototype.postMessage = G.postMessage;
   }
 
-  let _histState = null;
-  let _histKey = 0, _histLast = 0; // number of the entry shown and of the newest one made here
-  const _histStates = new Map();   // by entry; those of other documents are not in it
+  let _histState; // undefined: still in the entry of the browser
+  const _shownState = () => _histState === undefined ? (_histState = _H.__brwsr_history_state()) : _histState;
   function _histGo(delta) {
     if (typeof _H.__brwsr_history_go === 'function') _H.__brwsr_history_go(Math.trunc(+delta) || 0);
   }
   Object.defineProperties(History.prototype, Object.getOwnPropertyDescriptors({
     get length() { return this._ops.length(); },
-    get scrollRestoration() { return this._scroll; },
-    set scrollRestoration(v) { v = String(v); if (v === 'auto' || v === 'manual') this._scroll = v; },
+    get scrollRestoration() { return this._ops.scroll() ? 'manual' : 'auto'; },
+    set scrollRestoration(v) { v = `${v}`; if (v === 'auto' || v === 'manual') this._ops.scroll(v === 'manual'); },
     get state() { return this._ops.state(); },
     go(delta) { void this._ops.state; _histGo(delta); },
     back() { void this._ops.state; _histGo(-1); },
@@ -9622,33 +9638,24 @@ R"JS(
     pushState(state, unused, url) { this._ops.push.call(this, state, unused, url); },
     replaceState(state, unused, url) { this._ops.replace.call(this, state, unused, url); }
   }));
-  function _makeHistory(length, state, push, replace) {
+  function _makeHistory(length, state, push, replace, scroll) {
     const h = Object.create(History.prototype);
-    h._ops = { length, state, push, replace };
-    h._scroll = 'auto';
+    h._ops = { length, state, push, replace, scroll };
     return h;
   }
   // The browser decides: without its consent nothing changes here
   function _changeUrl(next, state, replace, fragment) {
-    const key = replace ? _histKey : _histLast + 1;
-    if (typeof _H.__brwsr_url_changed === 'function' && !_H.__brwsr_url_changed(next.href, next.hash, replace, fragment, key)) return false;
+    if (typeof _H.__brwsr_url_changed === 'function' && !_H.__brwsr_url_changed(next.href, next.hash, replace, fragment, state)) return false;
     _loc = next;
-    _histKey = key;
-    if (!replace) _histLast = key;
     _histState = state;
-    _histStates.set(key, state);
     return true;
   }
-  // The browser goes to an entry of this document; returns whether it restores the scroll position
-  _H.__brwsr_traverse = function(href, key) {
+  // The browser went to an entry of this document
+  _H.__brwsr_traverse = function(href) {
     const prev = _loc;
     _loc = parseUrlParts(href);
-    _histKey = key;
-    _histState = _histStates.has(key) ? _histStates.get(key) : null;
-    const manual = G.history.scrollRestoration === 'manual', state = _histState;
-    _fireWindow(_own('PopStateEvent', 'popstate', { state }));
-    if (prev.hash !== _loc.hash) _fireWindow(_own('HashChangeEvent', 'hashchange', { oldURL: prev.href, newURL: href }));
-    return !manual;
+    _histState = undefined;
+    _atPlace(_fireWindow, _shownState(), prev.hash === _loc.hash ? href : prev.href, href);
   };
   function _setState(state, url, replace) {
     state = state === undefined ? null : G.structuredClone(state);
@@ -9664,10 +9671,11 @@ R"JS(
       throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
   }
   G.history = _makeHistory(
-    () => typeof _H.__brwsr_history_length === 'function' ? _H.__brwsr_history_length() : _histStates.size + 1,
-    () => _histState,
+    () => _H.__brwsr_history_length(),
+    _shownState,
     function pushState(state, _unused, url) { _setState(state, url, false); },
-    function replaceState(state, _unused, url) { _setState(state, url, true); }
+    function replaceState(state, _unused, url) { _setState(state, url, true); },
+    (manual) => _H.__brwsr_history_manual(manual)
   );
 
   // --- navigator ---
@@ -10058,7 +10066,7 @@ R"JS(
     'beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow',
     'popstate','rejectionhandled','storage','unhandledrejection','unload']);
   const _windowHandlers = new Map(); // type of an event -> name of its handler
-  const _legacyTypes = { animationend: 'webkitAnimationEnd', animationiteration: 'webkitAnimationIteration', animationstart: 'webkitAnimationStart', transitionend: 'webkitTransitionEnd' };
+  const _legacyTypes = { animationend: 'webkitAnimationEnd', animationiteration: 'webkitAnimationIteration', animationstart: 'webkitAnimationStart', transitionend: 'webkitTransitionEnd', wheel: 'mousewheel' };
   _H.__brwsr_frame_missing = (own, name) => own._missing(name); // value of a name that the global object of a frame does not have
   // ECMA-262 9.3 and WebAssembly: what each window has of its own. Made when a script runs in the frame or the page asks for one of them
   const _intrinsics = ('AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array Boolean DataView Date DisposableStack Error EvalError ' +
@@ -10130,8 +10138,7 @@ R"JS(
       const prev = iloc, next = parseUrlParts(_navigationUrl(url));
       if (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0]) return _navigateWindow(_windowNumber(iframe), next.href, replace);
       iloc = next;
-      if (_H.__brwsr_frame_fragment(iframe, next.hash) && next.href !== prev.href)
-        iwinProxy.dispatchEvent(_own('HashChangeEvent', 'hashchange', { oldURL: prev.href, newURL: next.href }));
+      if (_H.__brwsr_frame_fragment(iframe, next.hash)) _atPlace((e) => iwinProxy.dispatchEvent(e), null, prev.href, next.href);
     };
     const ilocObj = {
       get href() { return iloc.href; },
@@ -10156,12 +10163,13 @@ R"JS(
       reload() { if (iloc.protocol !== 'about:') _windowNavigate(_windowNumber(iframe), iloc.href, true, true); },
       toString() { return iloc.href; }
     };
-    let iHistLen = 1, iHistState = null;
+    let iHistLen = 1, iHistState = null, iManual = false;
     const iHist = _makeHistory(
       () => iHistLen,
       () => iHistState,
-      function pushState(st, _u, url) { iHistState = st === undefined ? null : st; iHistLen++; if (url) iloc = parseUrlParts(String(url), iloc.href); },
-      function replaceState(st, _u, url) { iHistState = st === undefined ? null : st; if (url) iloc = parseUrlParts(String(url), iloc.href); }
+      function pushState(st, _u, url) { iHistState = st === undefined ? null : G.structuredClone(st); iHistLen++; if (url) iloc = parseUrlParts(String(url), iloc.href); },
+      function replaceState(st, _u, url) { iHistState = st === undefined ? null : G.structuredClone(st); if (url) iloc = parseUrlParts(String(url), iloc.href); },
+      (manual) => manual === undefined ? iManual : (iManual = manual)
     );
     const iListeners = new Map();
     _frameListeners.set(d, () => { for (const [type, list] of iListeners) for (const entry of list.slice()) own.removeEventListener(type, entry.fn, entry.capture); });
@@ -13843,7 +13851,7 @@ R"JS(    // --- Picture-in-Picture API on Document ---
       'emptied','ended','error','focus','formdata',
       'gotpointercapture','input','invalid','keydown','keypress','keyup','load',
       'loadeddata','loadedmetadata','loadstart','lostpointercapture','mousedown',
-      'mouseenter','mouseleave','mousemove','mouseout','mouseover','mouseup',
+      'mouseenter','mouseleave','mousemove','mouseout','mouseover','mouseup','mousewheel',
       'paste','pause','play','playing','pointercancel','pointerdown','pointerenter',
       'pointerleave','pointermove','pointerout','pointerover','pointerup','progress',
       'ratechange','reset','resize','scroll','scrollend','securitypolicyviolation',
@@ -13891,7 +13899,7 @@ R"JS(    // --- Picture-in-Picture API on Document ---
           v = typeof v === 'function' || (typeof v === 'object' && v) ? v : null; // an object is kept, though never called
           if (v && !(was === undefined ? of && _getAttribute(of, prop) !== null : was)) on[since] = _H.__brwsr_listener_number();
           on[slot] = v;
-          if (ev === 'wheel' || ev === 'touchstart' || ev === 'touchmove') _H.__brwsr_scroll_listener(_nodeId(this), ev);
+          if (ev === 'wheel' || ev === 'mousewheel' || ev === 'touchstart' || ev === 'touchmove') _H.__brwsr_scroll_listener(_nodeId(this), ev);
         },
         enumerable: true,
         configurable: true
@@ -13912,7 +13920,7 @@ R"JS(    // --- Picture-in-Picture API on Document ---
       _defEvProp(Element.prototype, ev, false); // not in the markup (Fullscreen API 6)
       _defEvProp(Document.prototype, ev, false);
     }
-    for (const ev of ['focusin', 'focusout']) _H.__brwsr_handler_name(ev, ev, true, false); // in the markup only, as Blink has them
+    for (const ev of ['focusin', 'focusout', 'touchcancel', 'touchend', 'touchmove', 'touchstart']) _H.__brwsr_handler_name(ev, ev, true, false); // in the markup only, as Blink has them
     for (let i = 0; i < _windowExtraEventNames.length; i++) {
       _defEvProp(Window.prototype, _windowExtraEventNames[i], false);
     }
@@ -21956,8 +21964,15 @@ void init_dom_bindings(DomBridge* b) {
             const std::string hash = r->toString(a[1]);
             if (isTruthy(a[3]) && br->frame_fragment_handler && *br->frame_fragment_handler)
                 (*br->frame_fragment_handler)(*frame, hash.empty() ? hash : hash.substr(1));
-        } else if (!br->window && br->url_handler && *br->url_handler &&
-            !(*br->url_handler)(url, isTruthy(a[2]), isTruthy(a[3]), static_cast<uint32_t>(toNumber(a[4])))) return JS_FALSE;
+        } else if (!br->window && br->url_handler && *br->url_handler) {
+            bool written = true;
+            {
+                std::string state;
+                if (a[4] != JS_NULL) written = clone_write(*r, a[4], get_hook(br, r, "__brwsr_clone_out"), state);
+                if (written && !(*br->url_handler)(url, isTruthy(a[2]), isTruthy(a[3]), std::move(state))) return JS_FALSE;
+            }
+            if (!written) r->throwVal(r->thrownVal);
+        }
         br->url = std::move(url);
         std::string h = r->toString(a[1]);
         if (!h.empty() && h[0] == '#') h.erase(0, 1);
@@ -21976,6 +21991,23 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         return fromNum(br && br->history && br->history->length ? br->history->length() : 1);
     }, "__brwsr_history_length"));
+    set_hook(b, rt, "__brwsr_history_state", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        JSVal state = JS_NULL;
+        if (!br || br->window || !br->history || !br->history->state) return state;
+        bool ok = true;
+        {
+            const std::string bytes = br->history->state();
+            if (!bytes.empty()) ok = clone_read(*r, bytes, get_hook(br, r, "__brwsr_clone_in"), state);
+        }
+        return ok ? state : JS_NULL; // HTML 7.4.6.1: what cannot be read is null
+    }, "__brwsr_history_state"));
+    set_hook(b, rt, "__brwsr_history_manual", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->history || !br->history->manual) return JS_FALSE;
+        const bool set = argc > 0 && isTruthy(a[0]);
+        return br->history->manual(argc > 0 && a[0] != JS_UNDEF ? &set : nullptr) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_history_manual"));
 
     auto def_acc = [&](JSObject* obj, const char* name, JSNativeFn get_fn, JSNativeFn set_fn) {
         u32 pid = rt->internProp(name);
@@ -24806,8 +24838,8 @@ void init_dom_bindings(DomBridge* b) {
         const std::string name = r->toString(a[1]);
         DomBridge::HandlerName& h = br->handler_names[r->toString(a[0])];
         h.attr = "on" + name;
-        h.prop = r->internProp(h.attr);
         h.slot = hidden_prop(*r, "on_" + name);
+        h.window_slot = hidden_prop(*r, "window_on_" + name);
         h.content = h.content || isTruthy(a[2]);
         h.window = h.window || isTruthy(a[3]);
         return JS_UNDEF;
@@ -27601,7 +27633,7 @@ namespace {
 
 // Fast zero-allocation pre-check for mouse/pointer events: skips JSObject allocation
 // and 25+ property writes when no addEventListener, inline on* attr, or IDL on* handler exists.
-bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type) {
+bool lookup_mouse_or_pointer_listener(DomBridge& br, Node* target, std::string_view event_type) {
     if (!br.listener_type_counts.empty()) {
         std::string key(event_type);
         if (auto cit = br.listener_type_counts.find(key);
@@ -27614,7 +27646,8 @@ bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target
     if (target && target->owner_doc && target->owner_doc != br.doc) return true; // listeners of the frame's window are not known here
 
     const DomBridge::HandlerName* const name = handler_name(br, std::string(event_type));
-    if (name && name->window && is_callable(rt.getProp(rt.globalThisVal, name->prop))) return true;
+    Node* body = nullptr;
+    if (is_callable(get_window_handler(&br, name, body)) || body) return true;
     if (br.doc_obj && is_callable(get_idl_handler(&br, br.doc_obj, name))) return true;
 
     const Node* doc_root = (br.doc && br.doc->root) ? br.doc->root.get() : nullptr;
@@ -27644,7 +27677,8 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
         report_uncaught_error(rt, rt.thrownVal);
         return false;
     }
-    bool found = lookup_mouse_or_pointer_listener(br, rt, target, event_type);
+    const std::string* const legacy = legacy_type(std::string(event_type));
+    const bool found = lookup_mouse_or_pointer_listener(br, target, event_type) || (legacy && lookup_mouse_or_pointer_listener(br, target, *legacy));
     rt.errTop = frame.prev;
     return found;
 }
@@ -28160,18 +28194,18 @@ Node* JsEngine::current_script() const { return _impl->state.current_script; }
 
 void JsEngine::set_current_script(Node* script) { _impl->state.current_script = script; }
 
-bool JsEngine::traverse_history(std::string_view url, uint32_t state_key) {
-    return host_call(_impl->runtimes.page(), true, [&](DomBridge& br, JSRuntime& rt) {
+void JsEngine::traverse_history(std::string_view url) {
+    host_call(_impl->runtimes.page(), true, [&](DomBridge& br, JSRuntime& rt) {
         br.url = std::string(url);
-        JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_traverse"), JS_UNDEF, fromNum(state_key)};
+        JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_traverse"), JS_UNDEF};
         if (!isTag(roots[0], TAG_FUNC)) return true;
-        GcFrame gf{rt.gcTop, roots, 3};
+        GcFrame gf{rt.gcTop, roots, 2};
         rt.gcTop = &gf;
         roots[1] = fromPtr(TAG_STR, rt.newString(url));
-        const bool restore = isTruthy(rt.call(roots[0], rt.globalThisVal, &roots[1], 2));
+        rt.call(roots[0], rt.globalThisVal, &roots[1], 1);
         rt.drainMicrotasks();
         rt.gcTop = gf.prev;
-        return restore;
+        return true;
     });
 }
 
@@ -28273,7 +28307,9 @@ static bool blocking_listeners_of(const std::shared_ptr<State>& state, std::stri
 bool JsEngine::blocking_listeners(std::string_view type, std::vector<Node*>& nodes) {
     bool page = false;
     for (const auto& state : _impl->runtimes.all()) {
-        if (!blocking_listeners_of(state, type, nodes)) continue;
+        const std::string* const legacy = legacy_type(std::string(type));
+        const bool now = blocking_listeners_of(state, type, nodes), before = legacy && blocking_listeners_of(state, *legacy, nodes);
+        if (!now && !before) continue;
         if (state->bridge.root_document == 0) page = true;
         else nodes.push_back(state->bridge.doc->root.get());
     }
@@ -29402,7 +29438,7 @@ void JsEngine::change_attribute(Node* n, std::string_view name, const std::strin
 }
 void JsEngine::set_eval_policy(EvalPolicy) {}
 void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
-bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
+void JsEngine::traverse_history(std::string_view) {}
 void JsEngine::set_media_op_handler(MediaOpHandler) {}
 void JsEngine::set_busy_nodes_handler(BusyNodesHandler) {}
 void JsEngine::set_task_handler(TaskHandler) {}
