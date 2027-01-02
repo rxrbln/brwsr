@@ -21347,6 +21347,7 @@ void init_dom_bindings(DomBridge* b) {
             const u32 realm = r->scriptScopes[scope].realm;
             JSClosure* eval = r->newClosure(nullptr, eval_of_frame, 1);
             eval->nativeName = "eval";
+            eval->nativeLen = 1;
             eval->realm = realm;
             r->realms[realm]->own.evalFnVal = fromPtr(TAG_FUNC, eval); // keeps it
             eval->upvals[0] = r->newUpval(a[1]);
