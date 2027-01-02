@@ -909,7 +909,11 @@ struct LayoutCtx {
 
     const ComputedStyle& style_of(const Node* n) const { return *shared_style(n); }
     const StyleRef& shared_style(const Node* n) const {
-        static const StyleRef kDefault;
+        static const StyleRef kDefault = [] { // of a text that is an item alone
+            StyleRef st;
+            st.edit().min_width = st.edit().min_height = Length::auto_len();
+            return st;
+        }();
         for (const Trying* t = trying; t; t = t->outer) if (t->node == n) return t->style;
         auto it = styles.find(n);
         if (it != styles.end()) return it.ref();
@@ -1965,7 +1969,7 @@ struct LayoutCtx {
             if (atomic && d != Display::Inline && is_flex_or_grid(b.style->display)) add(find_baseline(*ch, last, v) ? v : ch->border_box.y + ch->border_box.h); // blocks there
             else if (atomic) add(ch->border_box.y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
             else if (ch->node && ch->node->is_element() && replaced(ch->node)) continue;
-            else if (last && has_scroll_overflow(ch->style)) add(ch->border_box.y + ch->border_box.h + ch->mar_b); // CSS Align 9.1
+            else if (last && has_scroll_overflow(ch->style) && !is_flex_or_grid(d)) add(ch->border_box.y + ch->border_box.h + ch->mar_b); // CSS Align 9.1
             else if (find_baseline(*ch, last, v)) add(seen_baseline(*ch, v));
         }
         return found;
@@ -5289,8 +5293,8 @@ struct LayoutCtx {
                     iy = cur_y + (line_cross_h - item_h) + fi.laid->mar_t;
                 } else if (al == AlignItems::Stretch && fi.laid->style->height.is_auto()) {
                     float dh = line_cross_h - item_h;
-                    if (has_definite_h(fi.laid->style->max_height, line_cross_h)) {
-                        float mh = height_of(*fi.laid, fi.laid->style->max_height, line_cross_h);
+                    if (has_definite_h(fi.laid->style->max_height, base_h)) {
+                        float mh = height_of(*fi.laid, fi.laid->style->max_height, std::max(0.0f, base_h));
                         if (fi.laid->style->box_sizing == BoxSizing::ContentBox)
                             mh += fi.laid->pad_t + fi.laid->pad_b + fi.laid->style->border_top + fi.laid->style->border_bottom;
                         dh = std::min(dh, mh - fi.laid->border_box.h);
@@ -5300,8 +5304,8 @@ struct LayoutCtx {
                         const ComputedStyle& ist = fi.laid->style;
                         const float ipb = fi.laid->pad_t + fi.laid->pad_b + ist.border_top + ist.border_bottom;
                         float least = ipb;
-                        if (has_definite_h(ist.min_height, line_cross_h))
-                            least = std::max(least, height_of(*fi.laid, ist.min_height, line_cross_h) + (ist.box_sizing == BoxSizing::ContentBox ? ipb : 0.0f));
+                        if (has_definite_h(ist.min_height, base_h))
+                            least = std::max(least, height_of(*fi.laid, ist.min_height, std::max(0.0f, base_h)) + (ist.box_sizing == BoxSizing::ContentBox ? ipb : 0.0f));
                         dh = std::min(0.0f, std::max(dh, least - fi.laid->border_box.h));
                     }
                     if (fi.node->is_text()) {
@@ -5334,7 +5338,7 @@ struct LayoutCtx {
 
     // repeat(auto-fill | auto-fit): as many tracks as fit; auto-fit drops the columns after those that the items need
     static bool has_grid_repeats(const ComputedStyle& st) { return !st.grid->cols_repeat.tracks.empty() || !st.grid->rows_repeat.tracks.empty(); }
-    void fit_grid_repeats(ComputedStyle& st, const std::vector<const Node*>& items, float w, float h) const {
+    void fit_grid_repeats(ComputedStyle& st, const std::vector<const Node*>& items, float w, float h, bool at_least = false) const {
         size_t spans = 0, last = 0;
         bool limit = !items.empty();
         const GridAxisLines no_lines{nullptr, nullptr, true, 0};
@@ -5349,7 +5353,7 @@ struct LayoutCtx {
         }
         GridStyle& g = st.grid.edit();
         fit_grid_repeat(g.cols, g.cols_repeat, w, gap_of(st.col_gap, w, st), limit ? std::max(spans, last) : 0,
-                        st.font_size, root_font, vw, vh, &g.col_lines);
+                        st.font_size, root_font, vw, vh, &g.col_lines, at_least);
         fit_grid_repeat(g.rows, g.rows_repeat, h, gap_of(st.row_gap, h, st), 0,
                         st.font_size, root_font, vw, vh, &g.row_lines);
     }
@@ -5873,10 +5877,20 @@ struct LayoutCtx {
     }
 
     // Without padding and border
-    float grid_content_width(const ComputedStyle& st, const Node* node, float max_w, bool tight, int depth) {
+    float grid_content_width(const ComputedStyle& st, const Node* node, float max_w, bool tight, int depth, bool repeats_set = false) {
         std::vector<const Node*> kids;
         collect_flow_children(node, kids);
-        const GridPlan plan = plan_grid(st, grid_items(kids));
+        const std::vector<const Node*> items = grid_items(kids);
+        // CSS Grid 7.2.3.2: with limits alone it repeats up to the largest or at least as wide as the smallest
+        const bool most = !st.max_width.is_auto() && !st.max_width.is_intrinsic() && !is_pct_len(st.max_width), least = !st.min_width.is_auto() && !st.min_width.is_intrinsic() && !is_pct_len(st.min_width) && len(st.min_width, 0.0f, st.font_size) > 0.0f;
+        if (!st.grid->cols_repeat.tracks.empty() && (most || least) && !repeats_set) {
+            const Length& l = most ? st.max_width : st.min_width;
+            const float sides = st.box_sizing == BoxSizing::BorderBox ? paddings_w(st, 0.0f) + st.border_left + st.border_right : 0.0f;
+            ComputedStyle own = st;
+            fit_grid_repeats(own, items, std::max(0.0f, len(l, 0.0f, st.font_size) - sides), -1.0f, !most);
+            return grid_content_width(own, node, max_w, tight, depth, true);
+        }
+        const GridPlan plan = plan_grid(st, items);
         float sum = gap_of(st.col_gap, 0.0f, st) * static_cast<float>(plan.ncols - 1);
         for (float w : size_grid_columns(st, plan, -1.0f, max_w, tight, depth)) sum += w;
         return sum;
@@ -6092,7 +6106,7 @@ struct LayoutCtx {
                         if (bounded) room += len(rows[r].max_len, std::max(0.0f, content_h), st.font_size);
                     }
                     if (has_definite_h(cst.min_height, -1.0f)) least = std::max(edges, len(cst.min_height, 0.0f, cst.font_size) + (cst.box_sizing == BoxSizing::ContentBox ? edges : 0.0f));
-                    else if (has_scroll_overflow(cst) || (span > 1 && flexible)) least = edges;
+                    else if (has_scroll_overflow(cst) || (span > 1 && flexible) || is_pct_len(cst.min_height)) least = edges;
                     else if (bounded) least = std::max(edges, std::min(least, room - mar));
                 }
                 const float h = std::max(0.0f, ib.border_box.h + mar + pl.shim);

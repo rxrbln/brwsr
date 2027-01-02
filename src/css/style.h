@@ -1271,7 +1271,7 @@ using StyleObserver = std::function<void(const Node*, const ComputedStyle* old_s
 // Repeats the auto-fill or auto-fit tracks in `tracks` as often as they fit into `size`, at least once; a size below 0
 // is not known. `needed` limits auto-fit: the number of tracks that the items take, 0 for no limit.
 void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float size, float gap, size_t needed,
-                     float font_px, float root_px, float vw, float vh, GridLineNameList* line_names = nullptr);
+                     float font_px, float root_px, float vw, float vh, GridLineNameList* line_names = nullptr, bool at_least = false);
 
 // Counter value or symbol in a list style; a marker also has the separator behind a number.
 std::string format_counter(int value, ListStyle style);

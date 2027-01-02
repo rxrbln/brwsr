@@ -6975,10 +6975,25 @@ ifl: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0
 }
 
 // CSS Sizing 4, 6.1: `stretch` as width, height, limit and flex basis. The boxes are those of Chromium, from the corner of the parent
+// What a script says about a page, line by line to name those that differ
+void check_lines(const std::string& page, std::string_view script, const std::string& want) {
+    Browser b(1265, 744, true);
+    b.load_html(page, Url{});
+    std::string got, e;
+    b.js_engine().eval(script, &got, &e);
+    size_t from = 0;
+    for (size_t at = 0; at < want.size(); at = from) {
+        from = std::min(want.find('\n', at), want.size()) + 1;
+        const std::string line = want.substr(at, from - at - 1);
+        const bool there = ("\n" + got + "\n").find("\n" + line + "\n") != std::string::npos;
+        CHECK(there);
+        if (!there) std::printf("  not there: %s\n", line.c_str());
+    }
+}
+
 // CSS Sizing 4, 5, CSS Flexbox 4.5 and 9.2, CSS Grid 6.2: what Chromium 140 makes of these
 void test_ratio_sizes() {
-    Browser b(1280, 744, true);
-    b.load_html(R"_(<!DOCTYPE html><body style="margin:0"><style>#a .r{display:flex;width:200px;font:16px/20px monospace;margin-bottom:5px}#a .r>*{box-sizing:content-box}#a p{margin:0}#a i{display:block;height:10px}
+    check_lines(R"_(<!DOCTYPE html><body style="margin:0"><style>#a .r{display:flex;width:200px;font:16px/20px monospace;margin-bottom:5px}#a .r>*{box-sizing:content-box}#a p{margin:0}#a i{display:block;height:10px}
 #b .r{width:200px;font:16px/20px monospace;margin-bottom:5px;position:relative}#b p{margin:0}#b i{display:block;height:10px;width:30px}#b .r>*{height:80px;aspect-ratio:1}
 #c .r{width:200px;font:16px/20px monospace;margin-bottom:5px;position:relative;height:100px}#c i{display:block;height:50px;width:30px}#c .c{display:flex;flex-direction:column}#c .c>*{height:80px}#c .a>*{position:absolute;inset:0;height:80px;aspect-ratio:1}
 #d .r{width:200px;font:16px/20px monospace;margin-bottom:5px;position:relative;height:100px}#d .a>*{position:absolute;inset:0;aspect-ratio:1}#d i{display:block;height:10px;width:30px}</style>
@@ -7042,10 +7057,7 @@ void test_ratio_sizes() {
 <div class="r" style="display:flex"><div style="aspect-ratio:1;max-height:50px"></div><div style="aspect-ratio:1;max-height:50px;align-self:start"><i></i></div><div style="aspect-ratio:1;align-self:start"><i></i></div><div style="aspect-ratio:1;min-height:50px;align-self:start"><i></i></div></div>
 <div class="r" style="display:grid;justify-items:start"><div style="aspect-ratio:1;max-height:50px"><i style="width:100px"></i></div><div style="aspect-ratio:1;min-height:50px"><i></i></div></div>
 <div class="r" style="display:grid;"><div style="aspect-ratio:1;max-height:50px"><i style="width:100px"></i></div><div style="aspect-ratio:1;min-height:50px"><i></i></div></div>
-</div>)_", Url{});
-    std::string got, e;
-    b.js_engine().eval(R"_([...document.querySelectorAll('.r')].map((r,i)=>i+': '+[...r.querySelectorAll('*')].filter(e=>e.tagName!='I').map(e=>{const c=e.getBoundingClientRect();return Math.round(c.width)+'x'+Math.round(c.height)}).join(' ')).join('\n'))_", &got, &e);
-    const std::string want = R"_(0: 75x75 125x100
+</div>)_", R"_([...document.querySelectorAll('.r')].map((r,i)=>i+': '+[...r.querySelectorAll('*')].filter(e=>e.tagName!='I').map(e=>{const c=e.getBoundingClientRect();return Math.round(c.width)+'x'+Math.round(c.height)}).join(' ')).join('\n'))_", R"_(0: 75x75 125x100
 1: 110x85 90x120
 2: 75x75 125x100
 3: 26x75 174x75
@@ -7097,15 +7109,43 @@ void test_ratio_sizes() {
 49: 50x50 250x250 50x50 10x20 30x20 30x30 20x20 100x100 200x100 200x200 20x100 100x100 30x30 200x200 50x50 50x50 10x30 10x10
 50: 50x50 30x30 30x30 50x50
 51: 50x50 50x50
-52: 50x50 200x200)_";
-    size_t from = 0;
-    for (size_t at = 0; at < want.size(); at = from) { // line by line, to name the one that differs
-        from = std::min(want.find('\n', at), want.size()) + 1;
-        const std::string line = want.substr(at, from - at - 1);
-        const bool there = ("\n" + got + "\n").find("\n" + line + "\n") != std::string::npos;
-        CHECK(there);
-        if (!there) std::printf("  not there: %s\n", line.c_str());
-    }
+52: 50x50 200x200)_");
+}
+
+// CSS Grid 7.2.3.2, 11.5 and 12, CSS Flexbox 9.4, CSS Align 9.1: what Chromium 140 makes of these
+void test_item_sizes() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:60px}</style>
+<section><div style="display:grid;grid-template-columns:50px 1fr;height:20px">a<div style="grid-column:span 2">b</div></div></section>
+<section><div style="display:grid;grid-template-columns:50px 1fr;height:20px"><p style="margin:0">a</p><div style="grid-column:span 2">b</div></div></section>
+<section><div style="display:grid;grid-template-columns:50px 1fr;height:20px">a<div style="grid-column:span 2;height:35px">b</div></div></section>
+<section><div style="display:grid;grid-template-columns:50px 1fr;height:20px"><p style="margin:0">a</p><div style="grid-column:span 2;height:35px">b</div></div></section>
+<section><div style="display:flex"><div style="max-height:40%"><div style="height:50px;width:20px"></div></div></div></section>
+<section><div style="display:inline-block">aa<div style="overflow:hidden">bb</div></div></section>
+<section><div style="display:inline-block">aa<div style="overflow:hidden;display:grid">bb</div></div></section>
+<section><div style="display:inline-block">aa<div style="overflow:hidden;display:flex">bb</div></div></section>
+<section><div style="display:inline-block">aa<div style="display:flex">bb</div></div></section>
+<section><div style="display:inline-block"><div style="display:inline-block">aa<div style="overflow:hidden;display:flex">bb</div></div></div></section>
+<section><div style="display:inline-grid;height:20px"><div style="margin:4px;height:60px"></div></div></section>
+<section><div style="display:inline-grid;height:20px"><div style="margin:4px;height:60px;min-height:40%"></div></div></section>
+<section><div style="display:inline-grid;height:20px"><div style="margin:4px;min-height:40%">dd<br>dd<br>dd</div></div></section>
+<section><div style="display:inline-grid;height:20px;align-items:center"><div style="margin:4px;">dd<br>dd<br>dd</div></div></section>
+<section><div style="display:inline-grid;height:20px;align-items:center"><div style="margin:4px;grid-row:span 2">dd<br>dd<br>dd</div></div></section>
+<section><div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(40px,1fr));width:max-content;min-width:50px;padding:3px">cccc</div></section>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,20 0,0,200,20 0,12,200,12
+1: 0,0,200,20 0,0,200,20 0,0,50,12 0,12,200,12
+2: 0,0,200,20 0,0,200,20 0,12,200,35
+3: 0,0,200,20 0,0,200,20 0,0,50,12 0,12,200,35
+4: 0,0,200,50 0,0,200,50 0,0,20,50 0,0,20,50
+5: 0,0,200,27 0,0,12,24 0,12,12,12
+6: 0,0,200,24 0,0,12,24 0,12,12,12
+7: 0,0,200,24 0,0,12,24 0,12,12,12
+8: 0,0,200,24 0,0,12,24 0,12,12,12
+9: 0,0,200,24 0,0,12,24 0,0,12,24 0,12,12,12
+10: 0,0,200,67 0,0,8,20 4,4,0,60
+11: 0,0,200,67 0,0,8,20 4,4,0,60
+12: 0,0,200,20 0,0,20,20 4,4,12,12
+13: 0,0,200,20 0,0,20,20 4,4,12,36
+14: 0,0,200,20 0,0,20,20 4,4,12,36
+15: 0,0,200,18 0,0,86,18)_");
 }
 
 void test_stretch_sizes() {
@@ -13343,6 +13383,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_item_sizes();
     test_ratio_sizes();
     test_timing_functions();
     test_css_animations();

@@ -8180,7 +8180,7 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
 }
 
 void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float size, float gap, size_t needed,
-                     float font_px, float root_px, float vw, float vh, GridLineNameList* line_names) {
+                     float font_px, float root_px, float vw, float vh, GridLineNameList* line_names, bool at_least) {
     if (rep.tracks.empty()) return;
     auto width = [&](const GridTrack& t) {
         auto fixed = [&](const Length& l) {
@@ -8197,7 +8197,8 @@ void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float 
         for (size_t i = 0; i < old_tracks; ++i)
             if (i < rep.at || i >= rep.at + old_count * m) others += width(tracks[i]) + gap;
         for (const GridTrack& t : rep.tracks) once += width(t) + gap;
-        const float n = (size + gap - others + 0.01f) / std::max(1.0f, once);
+        float n = (size + gap - others + 0.01f) / std::max(1.0f, once);
+        if (at_least) n = std::ceil(n - 0.02f / std::max(1.0f, once));
         count = static_cast<size_t>(std::clamp(n, 1.0f, static_cast<float>(std::max<size_t>(1, kMaxRepeatTracks / m))));
     }
     if (rep.fit && needed > 0) {
