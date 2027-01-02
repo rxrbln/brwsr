@@ -69,7 +69,7 @@ CORE_SRC := \
 	src/gfx/gl_gpu_accel.cc \
 	src/gfx/gl_renderer.cc \
 	src/media/media_types.cc \
-	src/media/player.cc \
+	src/media/player.cc src/media/audio_output.cc \
 	src/media/live_stream.cc \
 	src/media/web_audio.cc \
 	src/browser/animations.cc \

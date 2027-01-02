@@ -280,27 +280,10 @@ void PlatformWindow::set_clipboard_text(std::string_view text) {
     g_krnl_clipboard = utf8::well_formed(text);
 }
 
-struct PlatformAudio::Impl {
-    uint32_t rate = 48000;
-    uint32_t ch = 2;
-    bool open_ok = false;
-};
-
+struct PlatformAudio::Impl {};
 PlatformAudio::PlatformAudio() : _impl(std::make_unique<Impl>()) {}
-PlatformAudio::~PlatformAudio() { close(); }
-bool PlatformAudio::open(uint32_t sample_rate, uint32_t channels) {
-    _impl->rate = sample_rate ? sample_rate : 48000;
-    _impl->ch = (channels >= 1 && channels <= 2) ? channels : 2;
-    _impl->open_ok = false;
-    return false;
-}
-void PlatformAudio::close() { _impl->open_ok = false; }
-bool PlatformAudio::is_open() const { return _impl->open_ok; }
-uint32_t PlatformAudio::sample_rate() const { return _impl->rate; }
-uint32_t PlatformAudio::channels() const { return _impl->ch; }
-void PlatformAudio::queue_s16(const int16_t*, size_t) {}
-void PlatformAudio::queue_f32(const float*, size_t) {}
-size_t PlatformAudio::queued_bytes() const { return 0; }
-void PlatformAudio::clear() {}
+PlatformAudio::~PlatformAudio() = default;
+bool PlatformAudio::open(uint32_t, Fill) { return false; }
+void PlatformAudio::close() {}
 
 } // namespace brwsr

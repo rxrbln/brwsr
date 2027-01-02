@@ -6,7 +6,8 @@
 
 #include "gfx/image.h"
 #include "html/dom.h"
-#include "platform/platform.h"
+#include "media/audio_mix.h"
+#include "media/audio_output.h"
 
 #include <cstdint>
 #include <deque>
@@ -125,8 +126,8 @@ public:
     void pause();
     void seek(double seconds, Node* target_node);
 
-    // Advances playback clock, feeds PlatformAudio, and updates target_node->media_image / media_ui.
-    bool tick(double dt_sec, PlatformAudio* audio_out, Node* target_node,
+    // Keeps the output filled and takes the time from what is heard; without an output or sound the time is that of `dt_sec`
+    bool tick(double dt_sec, AudioOutput* audio_out, Node* target_node,
               bool& out_timeupdate, bool& out_ended);
 
     void sync_node_ui(Node* target_node) const;
@@ -156,6 +157,7 @@ public:
     size_t decoded_video_frames() const;
 
 private:
+    struct AudioPipe;
     struct AsyncAudioState;
     struct AsyncVideoState;
     struct LiveStreamState;
@@ -176,8 +178,12 @@ private:
 
     // Incremental streaming audio decode helpers (bounded PCM deque + async prefetch)
     const std::vector<uint8_t>& active_audio_buf() const;
-    bool open_audio_pipe_locked(std::unique_ptr<media::MediaPipeline>& pipe,
-                                const std::vector<uint8_t>& buf, int64_t seek_us_pos);
+    bool refresh_audio_pipe(); // opens it on the present data, if that is more than it knows; false: no sound in there
+    struct AudioStepResult;
+    size_t take_decoded_audio(const AudioStepResult& res);
+    bool feed_voice(AudioOutput* audio_out); // false: nothing there to be heard
+    void stop_voice();
+    double audio_time() const { return static_cast<double>(_audio_cursor_frame) / static_cast<double>(std::max<uint32_t>(1u, _audio_rate)); }
     size_t step_audio_sync(size_t target_ahead_frames, int64_t max_ms);
     void kick_audio_prefetch_if_needed();
     void harvest_audio_worker();
@@ -206,16 +212,18 @@ private:
     size_t                    _audio_cursor_frame = 0;         // current playback cursor (global frames)
     size_t                    _audio_decoded_total_frames = 0; // highest decoded frame count
     int64_t                   _audio_decoded_end_us = 0;       // timestamp end of decoded audio
-    int64_t                   _audio_last_pkt_pts_us = -1;     // last decoded packet pts_us (<0 if none)
-    size_t                    _audio_packets_decoded = 0;      // packets consumed (fallback when pts == kNoPts)
-    std::unique_ptr<media::MediaPipeline> _audio_pipe;
+    std::unique_ptr<AudioPipe> _audio_pipe;
     const uint8_t*            _audio_pipe_data = nullptr;
     size_t                    _audio_pipe_size = 0;
     bool                      _audio_eof = false;
     bool                      _audio_buf_dirty = false;
     bool                      _audio_has_track = false;
     std::shared_ptr<AsyncAudioState> _audio_async;
-    std::vector<float>        _audio_gain_scratch; // reusable per-tick gain-scaled PCM buffer
+    std::unique_ptr<AudioVoice> _voice;
+    size_t                    _audio_pushed_frame = 0; // up to which the voice has it
+    double                    _voice_speed = 1.0;
+    media::TempoStretch       _stretch;
+    std::vector<float>        _voice_scratch;
 
     // Bounded sliding video frame window governed by active_memory_profile()
     std::deque<DecodedVideo>  _video_frames;
