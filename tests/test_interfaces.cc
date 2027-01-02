@@ -592,6 +592,18 @@ empty again => 2
 insert => "xxone two"4 "xxone two"7 Range 1 false forward "e t" / "xxon"4 "e two"3 Range 1 false forward "e t" / "xxone two"4 "xxone two"7 Range 1 false forward "e t"
 )_";
 
+// HTML 4.13.4: names of custom elements
+constexpr const char* k_element_names = R"_(<!doctype html><body><script>var lines = [], r = customElements;
+(async () => { const a = r.whenDefined('x-a'); class A extends HTMLElement {} lines.push('same ' + (a === r.whenDefined('x-a'))); r.define('x-a', A); lines.push('defined ' + [await a === A, r.get('x-a') === A, r.get('X-A')]);
+for (const name of ['1', 'X-A', 'a', 'font-face']) lines.push(name + ' ' + await Promise.race([r.whenDefined(name).catch(e => e.name), new Promise(s => setTimeout(s, 50, 'open'))])); })();</script>)_";
+constexpr const char* k_element_names_lines = R"_(same true
+defined true,true,
+1 SyntaxError
+X-A SyntaxError
+a SyntaxError
+font-face SyntaxError
+)_";
+
 // What scripts select is shown and can be copied, and they hear of what the user selects
 void test_selection_and_browser() {
     Browser b(400, 300, true);
@@ -652,6 +664,7 @@ void run_interface_tests() {
     compare_lines("filters", k_filters, k_filters_lines); // Filter Effects Module
     compare_lines("xpath", k_xpath, k_xpath_lines); // XPath 1.0 and DOM 8
     compare_lines("modules", k_modules, k_modules_lines); // Modules, JSON and CSS as modules
+    compare_lines("element names", k_element_names, k_element_names_lines);
     compare_lines("selection", k_selection, k_selection_lines); // Selection API
     test_selection_and_browser();
 }
