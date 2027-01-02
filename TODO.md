@@ -77,9 +77,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lists `__rv_defGetter` and `__rv_exportStar`, which nothing uses any more (rivr, reported).
 - [ ] What a module script of the page imports statically is loaded while the page stands still, and 45 s after the start not at all (`kInitialLoadScriptBudgetMs`).
 - [ ] Workers lack `Notification`, `scheduler` and `webkitRequestFileSystem`; `location = 'javascript:…'` is ignored.
-- [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
-- [ ] [checked] `crypto.subtle` has no HKDF: outlook.com stops with "NotSupportedError: Unrecognized name: HKDF".
-- [ ] [checked] `crypto.subtle` has no AES-CBC: amazon.com and aliexpress.com report "NotSupportedError: Unrecognized name: AES-CBC".
+- [ ] [checked] `crypto.subtle` has no public-key algorithms: ECDSA and ECDH (P-256, P-384, P-521), RSA-OAEP, RSA-PSS, RSASSA-PKCS1-v1_5, Ed25519, X25519, with the formats `spki` and `pkcs8`.
 - [ ] [checked] The block list stops `securepubads.g.doubleclick.net`, which brings the consent dialog of gsmarena.com; cnet.com and techcrunch.com show a notice about ad blockers.
 - [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
 - [ ] Without a window a timer of the page that runs during the load still sees the old document of a frame that was navigated.

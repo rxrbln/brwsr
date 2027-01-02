@@ -514,6 +514,7 @@ struct DomBridge {
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::unordered_map<uint64_t, FetchWaiter> fetch_waiters; // by handle of the transport
     std::map<uint32_t, std::shared_ptr<std::atomic<bool>>> thread_jobs; // true = done, __brwsr_job_done is due
+    std::unordered_map<uint32_t, std::shared_ptr<CryptoWork>> crypto_work; // of those jobs
     uint32_t next_thread_job = 1;
     std::unordered_map<uint32_t, SseParser> sse_parsers;     // of the EventSources
     uint32_t next_sse_id = 1;
@@ -9137,107 +9138,6 @@ R"JS(
 
   // IndexedDB 2.0 lazy-loaded on first access via kLazyIndexedDB
 
-  // --- W3C Web Cryptography API (crypto.getRandomValues / randomUUID / crypto.subtle) ---
-  class CryptoKey {
-    constructor(type, extractable, algorithm, usages, rawBytes) {
-      this._type = type;
-      this._extractable = !!extractable;
-      this._algorithm = algorithm;
-      this._usages = Array.isArray(usages) ? usages.slice() : [];
-      this._raw = rawBytes;
-    }
-  }
-  _members(CryptoKey, 'type extractable algorithm usages');
-  function _algName(alg) { return (typeof alg === 'string') ? alg : String((alg && alg.name) || ''); }
-  const _subtleKeys = /^(?:AES-GCM|AES-CTR|HMAC)$/i; // what the functions below can do
-  const _subtle = {
-    digest(alg, data) {
-      const res = _H.__brwsr_crypto_digest(_algName(alg), data);
-      return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('Unsupported digest algorithm', 'NotSupportedError'));
-    },
-    generateKey(alg, extractable, usages) {
-      const name = _algName(alg).toUpperCase();
-      if (!_subtleKeys.test(name)) return Promise.reject(new G.DOMException('Unrecognized name: ' + _algName(alg), 'NotSupportedError'));
-      let byteLen = 32;
-      if (name === 'AES-GCM' || name === 'AES-CTR') {
-        byteLen = ((alg && alg.length) === 128) ? 16 : 32;
-      } else if (name === 'HMAC') {
-        const h = _algName(alg && alg.hash).toUpperCase();
-        byteLen = (alg && alg.length) ? ((alg.length + 7) >> 3) : (h === 'SHA-512' ? 64 : 32);
-      }
-      const raw = new Uint8Array(byteLen);
-      _H.__brwsr_crypto_random(raw);
-      return Promise.resolve(new CryptoKey('secret', extractable, typeof alg === 'string' ? { name: alg } : Object.assign({}, alg), usages, raw));
-    },
-    importKey(fmt, keyData, alg, extractable, usages) {
-      if (fmt !== 'raw') return Promise.reject(new G.DOMException('Unsupported key format: ' + fmt, 'NotSupportedError'));
-      if (!_subtleKeys.test(_algName(alg)) && !/^PBKDF2$/i.test(_algName(alg))) return Promise.reject(new G.DOMException('Unrecognized name: ' + _algName(alg), 'NotSupportedError'));
-      const raw = (keyData instanceof Uint8Array) ? new Uint8Array(keyData) : new Uint8Array(keyData);
-      const aobj = (typeof alg === 'string') ? { name: alg } : Object.assign({}, alg);
-      return Promise.resolve(new CryptoKey('secret', extractable, aobj, usages, raw));
-    },
-    exportKey(fmt, key) {
-      if (fmt !== 'raw' || !(key instanceof CryptoKey) || !key.extractable)
-        return Promise.reject(new G.DOMException('The key is not extractable', 'InvalidAccessError'));
-      const out = _H.__brwsr_crypto_copy_ab(key._raw);
-      return Promise.resolve(out);
-    },
-    encrypt(alg, key, data) {
-      if (!(key instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
-      const name = _algName(alg).toUpperCase();
-      if (name === 'AES-GCM') {
-        const res = _H.__brwsr_crypto_aes_gcm(true, key._raw, alg.iv, alg.additionalData || null, data);
-        return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('AES-GCM encrypt failed', 'OperationError'));
-      }
-      if (name === 'AES-CTR') {
-        const res = _H.__brwsr_crypto_aes_ctr(key._raw, alg.counter, alg.length || 64, data);
-        return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('AES-CTR encrypt failed', 'OperationError'));
-      }
-      return Promise.reject(new G.DOMException('Unsupported encrypt algorithm: ' + name, 'NotSupportedError'));
-    },
-    decrypt(alg, key, data) {
-      if (!(key instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
-      const name = _algName(alg).toUpperCase();
-      if (name === 'AES-GCM') {
-        const res = _H.__brwsr_crypto_aes_gcm(false, key._raw, alg.iv, alg.additionalData || null, data);
-        return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('AES-GCM decrypt/auth failed', 'OperationError'));
-      }
-      if (name === 'AES-CTR') {
-        const res = _H.__brwsr_crypto_aes_ctr(key._raw, alg.counter, alg.length || 64, data);
-        return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('AES-CTR decrypt failed', 'OperationError'));
-      }
-      return Promise.reject(new G.DOMException('Unsupported decrypt algorithm: ' + name, 'NotSupportedError'));
-    },
-    sign(alg, key, data) {
-      if (!(key instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
-      const hash = _algName((key.algorithm && key.algorithm.hash) || (alg && alg.hash) || 'SHA-256');
-      const res = _H.__brwsr_crypto_hmac_sign(hash, key._raw, data);
-      return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('HMAC sign failed', 'OperationError'));
-    },
-    verify(alg, key, sig, data) {
-      if (!(key instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
-      const hash = _algName((key.algorithm && key.algorithm.hash) || (alg && alg.hash) || 'SHA-256');
-      return Promise.resolve(!!_H.__brwsr_crypto_hmac_verify(hash, key._raw, sig, data));
-    },
-    deriveBits(alg, baseKey, lengthBits) {
-      if (!(baseKey instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
-      if (!/^PBKDF2$/i.test(_algName(alg))) return Promise.reject(new G.DOMException('Unrecognized name: ' + _algName(alg), 'NotSupportedError'));
-      const hash = _algName((alg && alg.hash) || 'SHA-256');
-      const res = _H.__brwsr_crypto_pbkdf2(hash, baseKey._raw, alg.salt, alg.iterations || 1000, (lengthBits | 0) >> 3);
-      return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('PBKDF2 failed', 'OperationError'));
-    }
-  };
-  G.CryptoKey = CryptoKey;
-  class Crypto {
-    getRandomValues(arr) { _H.__brwsr_crypto_random(arr); return arr; }
-    randomUUID() { return _H.__brwsr_crypto_uuid(); }
-  }
-  class SubtleCrypto {}
-  for (const name in _subtle) Object.defineProperty(SubtleCrypto.prototype, name, { value: _subtle[name], writable: true, enumerable: true, configurable: true });
-  const _subtleCrypto = Object.create(SubtleCrypto.prototype);
-  Object.defineProperty(Crypto.prototype, 'subtle', { get() { return _subtleCrypto; }, enumerable: true, configurable: true });
-  Object.assign(G, { Crypto, SubtleCrypto, crypto: Object.create(Crypto.prototype) });
-
   _H.__brwsr_new_canvas = () => _rawCreateElement.call(_mainDoc, 'canvas');
   _H.__brwsr_canvas_blob = (canvas, hasPixels, done) => {
     const url = hasPixels ? _H.__brwsr_canvas_op(canvas, 'toDataURL') : null, text = typeof url === 'string' ? G.atob(url.slice(url.indexOf(',') + 1)) : '';
@@ -9928,6 +9828,7 @@ R"JS(
 #include "navigator.js.h"
 #include "navigator_media.js.h"
 #include "navigator_requests.js.h"
+#include "web_crypto.js.h"
 R"JS(
   G.navigator = Object.create(Navigator.prototype);
 
@@ -13931,7 +13832,7 @@ R"JS(
     const state = (names) => names.split(' ').map((n) => _hidden + n), blob = 'u8 ab text size type';
     _H.__brwsr_cloneable(G.Blob, state(blob));
     _H.__brwsr_cloneable(G.File, state(blob + ' name lastModified webkitRelativePath'));
-    _H.__brwsr_cloneable(G.CryptoKey, state('type extractable algorithm usages raw'));
+    _H.__brwsr_cloneable(G.CryptoKey, state('own type extractable algorithm usages'));
     for (const c of [G.DOMRectReadOnly, G.DOMRect]) _H.__brwsr_cloneable(c, state('x y width height'));
     for (const c of [G.DOMPointReadOnly, G.DOMPoint]) _H.__brwsr_cloneable(c, state('x y z w'));
     for (const c of [G.DOMMatrixReadOnly, G.DOMMatrix]) _H.__brwsr_cloneable(c, (v) => v.toJSON(), (v) => c.fromMatrix(v));
@@ -25434,8 +25335,6 @@ void init_dom_bindings(DomBridge* b) {
         if (argc >= 1 && isTag(a[0], TAG_TYPED)) {
             uint8_t* p = nullptr; size_t n = 0;
             if (ta_valid_bytes(asPtr<JSTypedArray>(a[0]), p, n)) {
-                // W3C WebCrypto §10.1: QuotaExceededError above 65536 bytes
-                if (n > 65536u) n = 65536u;
                 webcrypto_random(p, n);
             }
         }
@@ -25452,69 +25351,39 @@ void init_dom_bindings(DomBridge* b) {
         return make_array_buffer(r, bytes.data(), bytes.size());
     }, "__brwsr_crypto_copy_ab"));
 
-    set_hook(b, rt, "__brwsr_crypto_digest", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 2) return JS_NULL;
-        std::string alg = r->toString(a[0]);
-        std::vector<uint8_t> in, out;
-        if (!extract_bytes_val(r, a[1], in)) return JS_NULL;
-        if (!webcrypto_digest(alg, in.data(), in.size(), out)) return JS_NULL;
-        return make_array_buffer(r, out.data(), out.size());
-    }, "__brwsr_crypto_digest"));
-
-    set_hook(b, rt, "__brwsr_crypto_aes_gcm", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 5) return JS_NULL;
-        bool enc = isTruthy(a[0]);
-        std::vector<uint8_t> key, iv, aad, data, out;
-        if (!extract_bytes_val(r, a[1], key) || !extract_bytes_val(r, a[2], iv) || !extract_bytes_val(r, a[4], data))
-            return JS_NULL;
-        if (a[3] != JS_NULL && a[3] != JS_UNDEF) extract_bytes_val(r, a[3], aad);
-        bool ok = enc
-            ? webcrypto_aes_gcm_encrypt(key.data(), key.size(), iv.data(), iv.size(), aad.data(), aad.size(), data.data(), data.size(), out)
-            : webcrypto_aes_gcm_decrypt(key.data(), key.size(), iv.data(), iv.size(), aad.data(), aad.size(), data.data(), data.size(), out);
-        return ok ? make_array_buffer(r, out.data(), out.size()) : JS_NULL;
-    }, "__brwsr_crypto_aes_gcm"));
-
-    set_hook(b, rt, "__brwsr_crypto_aes_ctr", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 4) return JS_NULL;
-        std::vector<uint8_t> key, ctr, data, out;
-        if (!extract_bytes_val(r, a[0], key) || !extract_bytes_val(r, a[1], ctr) || ctr.size() != 16 || !extract_bytes_val(r, a[3], data))
-            return JS_NULL;
-        size_t bits = static_cast<size_t>(std::clamp(static_cast<int>(toNumber(a[2])), 1, 128));
-        if (!webcrypto_aes_ctr_crypt(key.data(), key.size(), ctr.data(), bits, data.data(), data.size(), out))
-            return JS_NULL;
-        return make_array_buffer(r, out.data(), out.size());
-    }, "__brwsr_crypto_aes_ctr"));
-
-    set_hook(b, rt, "__brwsr_crypto_hmac_sign", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 3) return JS_NULL;
-        std::string hash = r->toString(a[0]);
-        std::vector<uint8_t> key, data, out;
-        if (!extract_bytes_val(r, a[1], key) || !extract_bytes_val(r, a[2], data)) return JS_NULL;
-        if (!webcrypto_hmac_sign(hash, key.data(), key.size(), data.data(), data.size(), out)) return JS_NULL;
-        return make_array_buffer(r, out.data(), out.size());
-    }, "__brwsr_crypto_hmac_sign"));
-
-    set_hook(b, rt, "__brwsr_crypto_hmac_verify", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 4) return JS_FALSE;
-        std::string hash = r->toString(a[0]);
-        std::vector<uint8_t> key, sig, data;
-        if (!extract_bytes_val(r, a[1], key) || !extract_bytes_val(r, a[2], sig) || !extract_bytes_val(r, a[3], data))
-            return JS_FALSE;
-        return webcrypto_hmac_verify(hash, key.data(), key.size(), sig.data(), sig.size(), data.data(), data.size())
-            ? JS_TRUE : JS_FALSE;
-    }, "__brwsr_crypto_hmac_verify"));
-
-    set_hook(b, rt, "__brwsr_crypto_pbkdf2", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 5) return JS_NULL;
-        std::string hash = r->toString(a[0]);
-        std::vector<uint8_t> pass, salt, out;
-        if (!extract_bytes_val(r, a[1], pass) || !extract_bytes_val(r, a[2], salt)) return JS_NULL;
-        uint32_t iters = static_cast<uint32_t>(std::max(1.0, toNumber(a[3])));
-        size_t out_len = static_cast<size_t>(std::clamp(static_cast<int>(toNumber(a[4])), 1, 4096));
-        if (!webcrypto_pbkdf2(hash, pass.data(), pass.size(), salt.data(), salt.size(), iters, out_len, out))
-            return JS_NULL;
-        return make_array_buffer(r, out.data(), out.size());
-    }, "__brwsr_crypto_pbkdf2"));
+    // (operation, hash, key, parameter, extra, data, number, length), see CryptoWork: the result, null if it failed, or the number of a job
+    set_hook(b, rt, "__brwsr_crypto_run", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        if (argc < 8 || !br) return JS_NULL;
+        auto work = std::make_shared<CryptoWork>();
+        work->op = r->toString(a[0]);
+        if (isTag(a[1], TAG_STR)) work->hash = r->toString(a[1]);
+        extract_bytes_val(r, a[2], work->key);
+        extract_bytes_val(r, a[3], work->param);
+        extract_bytes_val(r, a[4], work->extra);
+        extract_bytes_val(r, a[5], work->data);
+        if (isNum(a[6])) work->number = static_cast<uint32_t>(asNum(a[6]));
+        if (isNum(a[7])) work->length = static_cast<size_t>(asNum(a[7]));
+        if (!work->is_long()) return work->run() ? make_array_buffer(r, work->out.data(), work->out.size()) : JS_NULL;
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        const uint32_t id = br->next_thread_job++;
+        br->thread_jobs.emplace(id, done);
+        br->crypto_work.emplace(id, work);
+        ThreadJobs::start([done, work] {
+            work->ok = work->run();
+            done->store(true, std::memory_order_release);
+        });
+        return fromNum(static_cast<double>(id));
+    }, "__brwsr_crypto_run"));
+    set_hook(b, rt, "__brwsr_crypto_take", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        if (!br || !argc || !isNum(a[0])) return JS_NULL;
+        const auto it = br->crypto_work.find(static_cast<uint32_t>(asNum(a[0])));
+        if (it == br->crypto_work.end()) return JS_NULL;
+        const std::shared_ptr<CryptoWork> work = std::move(it->second);
+        br->crypto_work.erase(it);
+        return work->ok ? make_array_buffer(r, work->out.data(), work->out.size()) : JS_NULL;
+    }, "__brwsr_crypto_take"));
 
     init_worker_hooks(b);
     init_navigator(b);
@@ -26884,6 +26753,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
                                                                      float dpr, bool coarse_pointer, std::shared_ptr<FontEngine> fonts) {
     auto st = std::make_shared<RuntimeState>();
     st->rt = std::make_unique<JSRuntime>();
+    st->rt->hostLimitsTime = true;
     st->rt->hiddenPrefix = hidden_prefix();
     st->rt->jitEnabled = js_jit_enabled();
     sandbox_js_runtime(st->rt.get());

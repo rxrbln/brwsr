@@ -1525,9 +1525,9 @@ void test_dom_exceptions() {
     CHECK(p.expect("const g = c.getContext('2d'); g.fillStyle = '#010203'; g.fillRect(0, 0, 9, 9); const d = g.getImageData(3, 3, -2, -2); [why(() => g.getImageData(0, 0, 0, 1), () => new ImageData(0, 1), () => new ImageData(new Uint8ClampedArray(12), 2)),"
                    "d.width, d.data[0], d.data[3], new ImageData(new Uint8ClampedArray(16), 2).height].join()", "IndexSizeError,IndexSizeError,IndexSizeError,2,1,255,2"));
     p.eval("var got = []; const s = crypto.subtle, note = (q) => q.then(() => got.push('done'), (e) => got.push(e instanceof DOMException ? e.name : String(e)));"
-           "note(s.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign'])); note(s.importKey('jwk', {}, 'HMAC', true, [])); note(s.digest('MD5', new Uint8Array(1))); note(s.digest('SHA-256', new Uint8Array(1)));");
+           "note(s.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign'])); note(s.importKey('jwk', {}, { name: 'HMAC', hash: 'SHA-1' }, true, [])); note(s.digest('MD5', new Uint8Array(1))); note(s.digest('SHA-256', new Uint8Array(1)));");
     for (int i = 0; i < 3; ++i) p.js.tick_timers(20.0);
-    CHECK(p.expect("got.join()", "NotSupportedError,NotSupportedError,NotSupportedError,done"));
+    CHECK(p.expect("got.join()", "NotSupportedError,DataError,NotSupportedError,done"));
 }
 
 void test_geometry() {

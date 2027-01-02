@@ -36,30 +36,59 @@ bool webcrypto_hmac_verify(std::string_view hash_alg,
                            const uint8_t* sig, size_t sig_len,
                            const uint8_t* data, size_t len);
 
-// AES-128-GCM / AES-256-GCM (W3C Web Crypto format: ciphertext || 16-byte tag)
+// AES keys have 16, 24 or 32 bytes. GCM gives the ciphertext and behind it the tag of `tag_len` bytes.
 bool webcrypto_aes_gcm_encrypt(const uint8_t* key, size_t key_len,
                                const uint8_t* iv, size_t iv_len,
                                const uint8_t* aad, size_t aad_len,
                                const uint8_t* plain, size_t plain_len,
-                               std::vector<uint8_t>& out_ct_and_tag);
+                               std::vector<uint8_t>& out_ct_and_tag, size_t tag_len = 16);
 
 bool webcrypto_aes_gcm_decrypt(const uint8_t* key, size_t key_len,
                                const uint8_t* iv, size_t iv_len,
                                const uint8_t* aad, size_t aad_len,
                                const uint8_t* ct_and_tag, size_t ct_and_tag_len,
-                               std::vector<uint8_t>& out_plain);
+                               std::vector<uint8_t>& out_plain, size_t tag_len = 16);
 
-// AES-128-CTR / AES-256-CTR (NIST SP 800-38A; symmetric encrypt/decrypt)
+// NIST SP 800-38A; the same in both directions. The last `counter_bits` bits count.
 bool webcrypto_aes_ctr_crypt(const uint8_t* key, size_t key_len,
                              const uint8_t* counter16, size_t counter_bits,
                              const uint8_t* in, size_t len,
                              std::vector<uint8_t>& out);
 
-// PBKDF2-HMAC-SHA256 / SHA-512
+// CBC with the padding of PKCS #7
+bool webcrypto_aes_cbc_encrypt(const uint8_t* key, size_t key_len, const uint8_t iv[16],
+                               const uint8_t* plain, size_t len, std::vector<uint8_t>& out);
+bool webcrypto_aes_cbc_decrypt(const uint8_t* key, size_t key_len, const uint8_t iv[16],
+                               const uint8_t* in, size_t len, std::vector<uint8_t>& out);
+
+// AES-KW (RFC 3394)
+bool webcrypto_aes_wrap(const uint8_t* key, size_t key_len, const uint8_t* in, size_t len, std::vector<uint8_t>& out);
+bool webcrypto_aes_unwrap(const uint8_t* key, size_t key_len, const uint8_t* in, size_t len, std::vector<uint8_t>& out);
+
+bool webcrypto_hkdf(std::string_view hash_alg,
+                    const uint8_t* key, size_t key_len,
+                    const uint8_t* salt, size_t salt_len,
+                    const uint8_t* info, size_t info_len,
+                    size_t out_len, std::vector<uint8_t>& out);
+
 bool webcrypto_pbkdf2(std::string_view hash_alg,
                       const uint8_t* pass, size_t pass_len,
                       const uint8_t* salt, size_t salt_len,
                       uint32_t iterations, size_t out_len,
                       std::vector<uint8_t>& out);
+
+// One operation of crypto.subtle, with copies of all it needs so that any thread can do it
+struct CryptoWork {
+    std::string op, hash;
+    uint32_t number = 0;                    // bits of the tag or the counter, or rounds
+    size_t length = 0;                      // of a derived key, in bytes
+    std::vector<uint8_t> key, param, extra; // `param`: iv, counter, salt or signature; `extra`: additional data or info
+    std::vector<uint8_t> data, out;
+    bool ok = false;
+
+    ~CryptoWork();
+    bool run();
+    bool is_long() const;
+};
 
 } // namespace brwsr
