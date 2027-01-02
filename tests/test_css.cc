@@ -7683,6 +7683,32 @@ void test_flex_without_height() {
 25: 0,0,200.0,0 0,0,200.0,0)_");
 }
 
+// CSS Grid 10.5: align-content by a height that max-height limits: what Chromium 140 makes of these
+void test_rows_over_max_height() {
+    check_lines(R"_(<!DOCTYPE html><style>body{margin:0}section{font:10px/12px monospace;width:200px;height:60px;position:relative}section>div{display:grid}</style>
+<section><div style="max-height:10px;align-content:end"><div>a</div><div>b</div></div></section>
+<section><div style="max-height:10px;align-content:center"><div>a</div><div>b</div></div></section>
+<section><div style="max-height:10px;align-content:space-between"><div>a</div><div>b</div></div></section>
+<section><div style="max-height:10px;align-content:space-around"><div>a</div><div>b</div></div></section>
+<section><div style="min-height:50px;align-content:end"><div>a</div><div>b</div></div></section>
+<section><div style="min-height:50px;max-height:40px;align-content:end"><div>a</div><div>b</div></div></section>
+<section><div style="height:50px;max-height:10px;align-content:end"><div>a</div><div>b</div></div></section>
+<section><div style="max-height:10px;align-content:end;padding:2px;box-sizing:border-box"><div>a</div><div>b</div></div></section>
+<section><div style="max-height:10px;align-content:end;grid-template-rows:20px 20px;row-gap:3px"><div>a</div><div>b</div></div></section>
+<section><div style="max-height:10px;align-content:end;grid-template-rows:20px 1fr"><div>a</div><div>b</div></div></section>
+<section><div style="max-height:10px;align-content:safe end"><div>a</div><div>b</div></div></section>)_", R"_((()=>[...document.querySelectorAll('section')].map((s,i)=>i+': '+[...s.querySelectorAll('div,img,table')].map(e=>{const r=e.getBoundingClientRect();return [r.x,Math.round((r.y-s.offsetTop)*10)/10,r.width.toFixed(1),r.height]}).join(' ')).join('\n'))())_", R"_(0: 0,0,200.0,10 0,-14,200.0,12 0,-2,200.0,12
+1: 0,0,200.0,10 0,-7,200.0,12 0,5,200.0,12
+2: 0,0,200.0,10 0,0,200.0,12 0,12,200.0,12
+3: 0,0,200.0,10 0,0,200.0,12 0,12,200.0,12
+4: 0,0,200.0,50 0,26,200.0,12 0,38,200.0,12
+5: 0,0,200.0,50 0,26,200.0,12 0,38,200.0,12
+6: 0,0,200.0,10 0,-14,200.0,12 0,-2,200.0,12
+7: 0,0,200.0,10 2,-16,196.0,12 2,-4,196.0,12
+8: 0,0,200.0,10 0,-33,200.0,20 0,-10,200.0,20
+9: 0,0,200.0,10 0,-22,200.0,20 0,-2,200.0,12
+10: 0,0,200.0,10 0,0,200.0,12 0,12,200.0,12)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13918,6 +13944,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_rows_over_max_height();
     test_flex_without_height();
     test_place_between_directions();
     test_place_after_long_lines();

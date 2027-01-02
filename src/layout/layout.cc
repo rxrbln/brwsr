@@ -6187,7 +6187,7 @@ struct LayoutCtx {
         const float own_h = total_rows_h;
         // A percentage in the gap counts once the rows have given the height, which stays
         if (!sg_rows && content_h < 0.0f && gap_of(st.row_gap, 100.0f, st) != eff_row_gap) {
-            content_h = std::max(min_content_h, total_rows_h);
+            content_h = std::max(min_content_h, std::min(max_content_h, total_rows_h));
             eff_row_gap = gap_of(st.row_gap, content_h, st);
             row_h = size_tracks(rows, eff_row_gap, content_h, min_content_h, st.font_size, st.align_content == JustifyContent::Stretch, false, needs, max_content_h);
             total_rows_h = rows_sum();
@@ -6196,7 +6196,7 @@ struct LayoutCtx {
         float extra_rgap = 0.0f;
         if (!sg_rows) {
             float before = 0.0f;
-            const float free_h = (content_h >= 0.0f ? content_h : std::max(min_content_h, total_rows_h)) - total_rows_h;
+            const float free_h = (content_h >= 0.0f ? content_h : std::max(min_content_h, std::min(max_content_h, total_rows_h))) - total_rows_h;
             share_free_space(used_content(st.align_content, free_h, nrows, false, false), free_h, nrows, before, extra_rgap);
             row_start_y += before;
         }
