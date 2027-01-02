@@ -933,6 +933,7 @@ private:
     void start_stream(const NodeRef& n, MediaElementPlayer& mp, const std::string& stream);
     bool draw_stream(const NodeRef& n, const std::string& stream, MediaElementPlayer* mp);
     void send_video_frames();
+    void send_cues();
     std::string media_operation(Node* node, std::string_view op, std::string_view arg);
     void clamp_scroll(bool allow_overscroll = false);
     void focus_node(NodeRef target);

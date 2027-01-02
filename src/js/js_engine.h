@@ -538,6 +538,8 @@ public:
     void settle_play(Node* media, std::string_view error, uint64_t up_to); // the promises of play(); without a name of an error they resolve
     bool attach_media_source(Node& media, std::string_view url); // false: there is no MediaSource of that address
     void detach_media_source(Node& media);
+    void track_changed(Node& n); // a <track> that came or has another address, or a media element that one has left
+    void time_marches(Node& media, double now); // for the cues of its text tracks
     void send_video_frame(Node& media, double shown, uint64_t frames, uint32_t width, uint32_t height); // `shown`: its time in the video
     std::string element_nonce(const Node& element) const; // its [[CryptographicNonce]]
     void notify_node_destroyed(const Node* n);

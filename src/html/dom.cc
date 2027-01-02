@@ -466,6 +466,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     if (owner_doc && (key == "preload" || key == "src") && is_media(this)) (key == "src" ? owner_doc->media_sources : owner_doc->inserted_media).emplace_back(this); // it may load now
+    if (owner_doc && tag == "track" && (key == "src" || key == "default") && parent) owner_doc->track_changes.emplace_back(this);
     style_bits = 0;
     if (key == "style") style_is_plain = false;
     if (key.starts_with("on") && owner_doc && tag != "script") owner_doc->script_places.erase(id); // that was of another text
@@ -623,6 +624,7 @@ static void note_media(Node* n, bool came) {
     if (!n->owner_doc) return;
     if (came && n->tag == "iframe") n->owner_doc->note_blob_frame(*n, n->attr("src"));
     if (is_media(n)) (came ? n->owner_doc->inserted_media : n->owner_doc->removed_media).emplace_back(n);
+    else if (n->tag == "track") { if (came || is_media(n->parent)) n->owner_doc->track_changes.emplace_back(came ? n : n->parent); }
     else if (came && n->tag == "source" && is_media(n->parent) && !n->parent->has_attr("src")) n->owner_doc->inserted_media.emplace_back(n->parent);
 }
 

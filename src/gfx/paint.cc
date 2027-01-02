@@ -952,6 +952,46 @@ void paint_frame(const LayoutBox& box, const DisplayList& shown, const CornerRad
     DisplayList::pop_clip_into(out);
 }
 
+thread_local FontEngine* caption_fonts = nullptr;
+
+// The cues that show now: in the middle, above the lower edge or the controls (WebVTT 7.1, where no cue asks for a place)
+void paint_captions(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
+    if (!caption_fonts) return;
+    const Rect& area = box.content_box;
+    const float size = area.h * 0.05f, line_h = size * 1.3f, room = area.w * 0.9f;
+    if (size < 1.0f) return;
+    const auto width = [&](std::string_view s) { return caption_fonts->measure_text(s, FontFamily::Sans, size, 400, false); };
+    std::vector<std::string> lines;
+    for (std::string_view left = box.node->media_ui.captions; !left.empty();) {
+        std::string_view row = left.substr(0, left.find('\n'));
+        left.remove_prefix(std::min(left.size(), row.size() + 1));
+        std::string line;
+        while (!row.empty()) {
+            const std::string_view word = row.substr(0, row.find(' '));
+            row.remove_prefix(std::min(row.size(), word.size() + 1));
+            std::string longer = line.empty() ? std::string(word) : line + " " + std::string(word);
+            if (!line.empty() && width(longer) > room) lines.push_back(std::exchange(line, std::string(word)));
+            else line = std::move(longer);
+        }
+        if (!line.empty()) lines.push_back(std::move(line));
+    }
+    const float foot = box.node->has_attr("controls") ? MediaBar(box.border_box, true).bar.h : area.h * 0.05f;
+    float y = area.y + area.h - foot - line_h * static_cast<float>(lines.size());
+    for (std::string& line : lines) {
+        const float w = width(line), x = area.x + (area.w - w) * 0.5f;
+        DisplayList::fill_rect_into(out, {x - size * 0.2f, y, w + size * 0.4f, line_h}, Color::rgba(0, 0, 0, 204), 0.0f, op);
+        DrawCmd text;
+        text.op = DrawOp::Text;
+        text.rect = {x, y, w + 1.0f, line_h};
+        text.text = std::move(line);
+        text.color = Color::white();
+        text.font_size = size;
+        text.opacity = op;
+        out.push_back(std::move(text));
+        y += line_h;
+    }
+}
+
 void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip, PlanePart part = PlanePart::Whole) {
     const auto& st = *box.style;
     if (op <= 0.001f) return;
@@ -1153,6 +1193,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
 
     // 7. Focused text input / textarea caret
     if (st.visible && box.marks && box.marks->caret.w > 0.0f) DisplayList::fill_rect_into(out, box.marks->caret, color_or(st, "caret-color", st.color), 0.0f, op);
+
+    if (st.visible && box.node && box.node->tag == "video" && !box.node->media_ui.captions.empty()) paint_captions(box, out, op);
 
     // 8. Built-in <video controls> / <audio controls> overlay bar
     if (st.visible && box.node && box.node->is_element() &&
@@ -1725,9 +1767,11 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
 
     PaintScratch scratch;
     own_layers = &own_layer;
+    caption_fonts = fonts;
     paint_stacking_context(*root, out.cmds, 1.0f, {}, true, scratch, 0);
     for (const LayoutBox* b : root->top_layer_boxes()) paint_stacking_context(*b, out.cmds, 1.0f, {}, false, scratch, 0);
     own_layers = nullptr;
+    caption_fonts = nullptr;
     split_moving_layers(std::move(out.cmds), out);
     canvas_background = nullptr;
     if (!fonts) return;

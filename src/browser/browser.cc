@@ -8768,7 +8768,7 @@ void Page::busy_nodes(std::vector<uint32_t>& ids) const {
     const auto add = [&](const NodeRef& n) { if (n) ids.push_back(n->id); };
     const auto add_waiting = [&](const Document& d) {
         for (const auto& s : d.inserted_scripts) add(s.node);
-        for (const auto* list : {&d.inserted_media, &d.media_sources, &d.removed_media, &d.image_changes}) for (const NodeRef& n : *list) add(n);
+        for (const auto* list : {&d.inserted_media, &d.media_sources, &d.track_changes, &d.removed_media, &d.image_changes}) for (const NodeRef& n : *list) add(n);
     };
     if (_doc) add_waiting(*_doc);
     for (const auto& kv : _iframes)

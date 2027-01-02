@@ -149,6 +149,8 @@ public:
     bool   seeking = false, seek_waits = false; // it waits for data of that place
     double seek_to = 0.0;      // where it goes, or starts once there is data
     bool   wants_frames = false; // requestVideoFrameCallback()
+    bool   watches_cues = false; // a text track is on
+    double cues_at = -1.0;       // the place for which they were looked at
     float  default_rate = 1.0f;
     std::vector<TimeRange> played;
     std::shared_ptr<const BlobFile> blob; // what its address stood for when it was set

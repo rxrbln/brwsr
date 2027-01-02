@@ -2768,6 +2768,41 @@ steps().catch((e) => { out.push('!! ' + e); out.done = true; });
     std::fprintf(stderr, "  got: %s\n", got.c_str());
 }
 
+// As Chromium, but for the settings of cues, where it does not know `line:80%,end`
+void test_text_tracks() {
+    InputPage p(R"HTML(<video id=v style="display:block;width:400px;height:200px"></video><script>
+var out = []; const say = (...x) => out.push(x.join(' ')), err = (f) => { try { return String(f()); } catch (e) { return e.name; } };
+const wav = (sec) => { const n = 8000 * sec | 0, w = new Uint8Array(44 + n).fill(128), d = new DataView(w.buffer), s = (at, t) => [...t].forEach((c, i) => w[at + i] = c.charCodeAt(0));
+  s(0, 'RIFF'); d.setUint32(4, 36 + n, true); s(8, 'WAVEfmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, 8000, true); d.setUint32(28, 8000, true); d.setUint16(32, 1, true); d.setUint16(34, 8, true); s(36, 'data'); d.setUint32(40, n, true); return URL.createObjectURL(new Blob([w], { type: 'audio/wav' })); };
+const file = `WEBVTT - some text\n\nNOTE a comment\nover two lines\n\nSTYLE\n::cue { color: red }\n\none\n00:00.000 --> 00:00.200 align:start position:10%,line-left size:50% line:2\n<v Ann>Hello <b>you</b> &amp; me</v>\n\n` +
+  `00:00:00.100 --> 00:00:00.300 line:80%,end vertical:rl\nsecond\nline\n\nbad --> time\ndropped\n\n00:00.400 --> 00:00.500\n<c.red.big>last</c> <00:00:00.450>word <i>it</i> <lang en>x</lang> <ruby>a<rt>b</rt></ruby>\n`;
+const steps = async () => {
+  const t = v.textTracks; say(t, t.length, err(() => t.getTrackById('x')), t === v.textTracks);
+  t.onaddtrack = (e) => say('add', e.constructor.name, e.track.label, e.target === t); t.onremovetrack = (e) => say('remove', e.track.label); t.onchange = () => say('change');
+  const a = v.addTextTrack('captions', 'mine', 'en'); say(a, a.kind, a.label, a.language, a.mode, a.cues, a.cues.length, a.activeCues.length, t.length, t[0] === a, a.cues === a.cues, err(() => v.addTextTrack('bogus')), err(() => new TextTrack()), err(() => new VTTCue(1)), err(() => new VTTCue('x', 1, '')), new VTTCue(1, Infinity, '').endTime);
+  a.mode = 'bogus'; say(a.mode); a.mode = 'disabled'; say(a.cues, a.activeCues); a.mode = 'hidden';
+  const q = new VTTCue(0.05, 0.25, '<b>hi</b> there'), q2 = new VTTCue(0, 1, 'x'); say(['id', 'startTime', 'endTime', 'pauseOnExit', 'vertical', 'snapToLines', 'line', 'position', 'size', 'align', 'text', 'track'].map((k) => q[k]), err(() => q.size = 101), err(() => q.position = -1), err(() => q.line = 'x'), q.getCueAsHTML().firstChild.outerHTML);
+  a.addCue(q); a.addCue(q2); a.addCue(new VTTCue(0, 2, 'y')); say([...a.cues].map((c) => c.text), q.track === a, err(() => a.removeCue(new VTTCue(0, 1, '')))); a.removeCue(a.cues[0]); q2.id = 'k'; say(a.cues.getCueById('k') === q2, a.cues.getCueById(''), a.cues.length); a.removeCue(q2); say(q2.track);
+  q.onenter = () => say('enter', v.currentTime >= 0.05, a.activeCues.length); q.onexit = () => say('exit', a.activeCues.length); a.oncuechange = (e) => say('cuechange', a.activeCues.length, e.constructor.name);
+  const el = document.createElement('track'); el.src = 'data:text/vtt,' + encodeURIComponent(file); el.label = 'file'; el.default = true; say(el.kind, el.readyState, el.track, el.track.mode, el.track.cues);
+  const loaded = new Promise((f) => el.onload = () => { say('load', el.readyState, el.track.mode); f(); }); v.append(el); say(t.length, [...t].map((x) => x.label));
+  const none = document.createElement('track'); none.src = 'data:text/vtt,none'; const failed = new Promise((f) => none.onerror = () => { say('no file', none.readyState); f(); }); v.append(none); none.track.mode = 'hidden'; await loaded; await failed;
+  v.src = wav(0.7); await new Promise((f) => v.oncanplay = f);
+  for (const c of el.track.cues) say(JSON.stringify(['id', 'startTime', 'endTime', 'vertical', 'snapToLines', 'line', 'lineAlign', 'position', 'positionAlign', 'size', 'align'].map((k) => c[k])), (() => { const d = document.createElement('div'); d.append(c.getCueAsHTML()); return d.innerHTML; })());
+  el.track.oncuechange = () => say('file', [...el.track.activeCues].map((c) => c.id + '/' + c.text.length)); el.oncuechange = () => say('element hears it');
+  const end = new Promise((f) => v.onended = f); await v.play(); await end; say('ended', el.track.activeCues.length); el.remove(); say(t.length); await new Promise((f) => setTimeout(f, 50)); out.done = true;
+};
+steps().catch((e) => { out.push('!! ' + e); out.done = true; });
+</script>)HTML");
+    if (!p.b.js_engine().available()) return;
+    std::string seen;
+    for (int i = 0; i < 1000 && p.eval("!!out.done") != "true"; ++i) {
+        p.b.tick_frame(true, 0.016f);
+        if (const std::string& now = p.b.document()->get_element_by_id("v")->media_ui.captions; !seen.ends_with(now + "|")) seen += now + "|";
+    }
+    std::fprintf(stderr, "%s\n%s\n", p.eval("out.join('\\n')").c_str(), seen.c_str());
+}
+
 // Pointer Events 4.1: an element that captured the pointer gets its events until the button is released
 void test_pointer_capture() {
     InputPage p("<body style='margin:0'><div id=a style='height:50px'>a</div><div id=b style='height:50px'>b</div><script>var log = [], a = document.getElementById('a'), b = document.getElementById('b');"
@@ -2827,6 +2862,7 @@ void test_image_size() {
 void run_life_tests() {
     test_media_leaves_the_page();
     test_media_events();
+    test_text_tracks();
     test_adopt_invariant();
     test_frame_documents();
     test_node_ref_follows_join();

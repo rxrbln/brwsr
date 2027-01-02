@@ -6084,6 +6084,12 @@ R"JS(
     _sourceOf.delete(el);
     if (source) source._detach();
   };
+  const _textTracks = () => { // what text_tracks.js.h has for elements
+    if (!_H.__brwsr_text_tracks) G.TextTrackList;
+    if (!_H.__brwsr_text_tracks) _H.__brwsr_load_lazy(14); // the page has a name of its own there
+    return _H.__brwsr_text_tracks;
+  };
+  _H.__brwsr_track_look = (el) => { _textTracks(); _H.__brwsr_track_changed(el); };
   class HTMLMediaElement extends HTMLElement {
     _mop(op, arg) { return _H.__brwsr_media_op(this, op, arg === undefined ? '' : String(arg)); }
     load() { this._mop('load'); }
@@ -6142,28 +6148,10 @@ R"JS(
     get buffered() { return _timeRanges(this, 'getBuffered'); }
     get seekable() { return _timeRanges(this, 'getSeekable'); }
     get played() { return _timeRanges(this, 'getPlayed'); }
-    get textTracks() {
-      if (!this._textTracks) {
-        const list = new G.EventTarget();
-        list.length = 0;
-        list[Symbol.iterator] = function*() {};
-        this._textTracks = list;
-      }
-      return this._textTracks;
-    }
+    get textTracks() { return _textTracks().of(this); }
     addTextTrack(kind, label, language) {
-      const tr = new G.EventTarget();
-      tr.kind = String(kind || 'subtitles');
-      tr.label = String(label || '');
-      tr.language = String(language || '');
-      tr.mode = 'hidden';
-      tr.cues = [];
-      tr.activeCues = [];
-      tr.addCue = function(c) { this.cues.push(c); };
-      tr.removeCue = function(c) { const i = this.cues.indexOf(c); if (i >= 0) this.cues.splice(i, 1); };
-      const tt = this.textTracks;
-      tt[tt.length++] = tr;
-      return tr;
+      if (!arguments.length) throw new TypeError("Failed to execute 'addTextTrack' on 'HTMLMediaElement': 1 argument required, but only 0 present.");
+      return _textTracks().add(this, kind, label, language);
     }
     setMediaKeys() { return Promise.resolve(); }
   }
@@ -8162,6 +8150,9 @@ R"JS(
     'HTMLTableColElement','HTMLLegendElement','HTMLFontElement','HTMLParamElement','HTMLDirectoryElement','HTMLFrameSetElement']) {
     if (!G[nm]) Object.defineProperty(G[nm] = class extends HTMLElement {}, 'name', { value: nm, configurable: true });
   }
+  for (const [name, get] of [['readyState', function readyState() { return _textTracks().ready(this); }], ['track', function track() { return _textTracks().track(this); }]])
+    Object.defineProperty(G.HTMLTrackElement.prototype, name, { get, enumerable: true, configurable: true });
+  ['NONE', 'LOADING', 'LOADED', 'ERROR'].forEach((name, value) => { for (const o of [G.HTMLTrackElement, G.HTMLTrackElement.prototype]) Object.defineProperty(o, name, { value, enumerable: true }); });
   for (const [base, names] of [
     ['SVGElement', 'SVGGraphicsElement SVGGradientElement SVGClipPathElement SVGStopElement SVGSymbolElement SVGMaskElement SVGFilterElement SVGStyleElement SVGMarkerElement SVGPatternElement SVGTitleElement SVGDescElement SVGMetadataElement SVGScriptElement SVGViewElement'],
     ['SVGGraphicsElement', 'SVGGeometryElement SVGTextContentElement SVGGElement SVGUseElement SVGDefsElement SVGImageElement SVGForeignObjectElement SVGAElement SVGSwitchElement'],
@@ -14364,6 +14355,7 @@ R"JS(    // --- Picture-in-Picture API on Document ---
       'SVGAnimatedRect', 'SVGAnimatedPreserveAspectRatio', 'SVGAnimatedTransformList', 'SVGAnimatedLengthList', 'SVGAnimatedNumberList', 'SVGAnimatedNumber', 'SVGAnimatedInteger', 'SVGAnimatedBoolean', 'SVGAnimatedEnumeration', 'SVGAnimatedString']);
     regLazy(8, ['SVGComponentTransferFunctionElement', 'SVGFEBlendElement', 'SVGFEColorMatrixElement', 'SVGFEComponentTransferElement', 'SVGFECompositeElement', 'SVGFEConvolveMatrixElement', 'SVGFEDiffuseLightingElement', 'SVGFEDisplacementMapElement', 'SVGFEDistantLightElement', 'SVGFEDropShadowElement', 'SVGFEFloodElement', 'SVGFEFuncAElement', 'SVGFEFuncBElement', 'SVGFEFuncGElement', 'SVGFEFuncRElement', 'SVGFEGaussianBlurElement', 'SVGFEImageElement', 'SVGFEMergeElement', 'SVGFEMergeNodeElement', 'SVGFEMorphologyElement', 'SVGFEOffsetElement', 'SVGFEPointLightElement', 'SVGFESpecularLightingElement', 'SVGFESpotLightElement', 'SVGFETileElement', 'SVGFETurbulenceElement']);
     _H.__brwsr_filter_interfaces = () => { void G.SVGFEBlendElement; _H.__brwsr_load_lazy(8); };
+    if (!_H.__brwsr_worker_port) regLazy(14, ['TextTrack', 'TextTrackCue', 'VTTCue', 'TextTrackCueList', 'TextTrackList', 'TrackEvent']);
     regLazy(7, ['XPathResult', 'XPathExpression', 'XPathEvaluator']);
     regLazyOwn(9, ['Scheduler', 'TaskController', 'TaskSignal', 'TaskPriorityChangeEvent', 'scheduler']);
     regLazyOwn(10, ['URLPattern']);
@@ -17995,6 +17987,10 @@ constexpr const char* kLazyNavigation =
 #include "navigation.js.h"
 ;
 
+constexpr const char* kLazyTextTracks =
+#include "text_tracks.js.h"
+;
+
 constexpr const char* kLazyTrustedTypes =
 #include "trusted_types.js.h"
 ;
@@ -18901,7 +18897,7 @@ struct CachedPreludeAst {
     const Ast* prog = nullptr;
 };
 
-constexpr int kLazyParts = 14;
+constexpr int kLazyParts = 15;
 
 const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
     static constexpr const char* kSources[kLazyParts + 1] = { // the core prelude, then the lazy parts from 0 on
@@ -18920,6 +18916,7 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
         kLazyCookieStore,
         kLazyTrustedTypes,
         kLazyNavigation,
+        kLazyTextTracks,
     };
     constexpr int kNumSlots = kLazyParts + 1;
 #ifndef BRWSR_KRNL
@@ -28304,6 +28301,10 @@ bool JsEngine::attach_media_source(Node& media, std::string_view url) { return m
 
 void JsEngine::detach_media_source(Node& media) { media_call(_impl->of(&media), &media, "__brwsr_detach_source", {}); }
 
+void JsEngine::track_changed(Node& n) { media_call(_impl->of(&n), &n, "__brwsr_track_look", {}); }
+
+void JsEngine::time_marches(Node& media, double now) { media_call(_impl->of(&media), &media, "__brwsr_time_marches", {now}); }
+
 void JsEngine::send_video_frame(Node& media, double shown, uint64_t frames, uint32_t width, uint32_t height) {
     media_call(_impl->of(&media), &media, "__brwsr_video_frame", {shown, static_cast<double>(frames), static_cast<double>(width), static_cast<double>(height)});
 }
@@ -29802,6 +29803,8 @@ void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_vie
 void JsEngine::settle_play(Node*, std::string_view, uint64_t) {}
 bool JsEngine::attach_media_source(Node&, std::string_view) { return false; }
 void JsEngine::detach_media_source(Node&) {}
+void JsEngine::track_changed(Node&) {}
+void JsEngine::time_marches(Node&, double) {}
 void JsEngine::send_video_frame(Node&, double, uint64_t, uint32_t, uint32_t) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}

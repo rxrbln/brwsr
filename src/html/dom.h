@@ -333,6 +333,7 @@ struct Node {
         float progress = 0.0f;
         float current_sec = 0.0f;
         float duration_sec = 0.0f;
+        std::string captions; // the lines of the cues that show now
     } media_ui;
 
     Node()
@@ -620,6 +621,7 @@ struct Document {
     };
     std::vector<BlobFrame> blob_frames;  // <iframe> that asked for a blob: address and did not load it yet
     void note_blob_frame(Node& frame, std::string_view src);
+    std::vector<NodeRef> track_changes;  // <track> that came or got another address, and media elements that one has left
     std::vector<NodeRef> media_sources;  // <audio> and <video> whose src was set
     std::vector<NodeRef> inserted_media; // <audio> and <video> that came in, or got a <source>, and have to load
     std::vector<NodeRef> removed_media;  // that have to pause

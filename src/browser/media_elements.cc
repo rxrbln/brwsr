@@ -139,6 +139,8 @@ void Page::reset_media(const NodeRef& n) {
     mp->sources_told = 0;
     mp->told = {};
     mp->played.clear();
+    n->media_ui.captions.clear();
+    mp->cues_at = -1.0;
     mp->seeking = mp->seek_waits = false;
     mp->autoplays = true;
     mp->blob.reset();
@@ -497,7 +499,9 @@ void Page::load_inserted_media() {
     if (!_doc) return;
     take_media_sources();
     std::vector<NodeRef> inserted;
-    for (const ResourceScope& scope : resource_scopes()) take_media(scope.doc->inserted_media, inserted);
+    std::vector<NodeRef> tracks;
+    for (const ResourceScope& scope : resource_scopes()) take_media(scope.doc->inserted_media, inserted), take_media(scope.doc->track_changes, tracks);
+    for (const NodeRef& n : tracks) if (n) _js.track_changed(*n);
     for (const NodeRef& n : inserted) if (n) consider_media(n);
     run_media_tasks();
 }
@@ -590,8 +594,17 @@ bool Page::tick_media_players(float dt_sec) {
         if (mp && !mp->paused && draw_stream(n, stream, mp)) any_dirty = true;
     }
     if (any_dirty) _doc->dirty_paint = _dirty_present = true;
+    send_cues();
     run_media_tasks();
     return any_dirty;
+}
+
+// "Time marches on"
+void Page::send_cues() {
+    std::vector<NodeRef> due;
+    for (const auto& [id, mp] : _media_players)
+        if (mp && mp->watches_cues && !mp->seeking && !mp->selecting && (!mp->paused || mp->current_time > 0.0) && std::exchange(mp->cues_at, mp->current_time) != mp->current_time) due.emplace_back(_doc->find_by_node_id(id));
+    for (const NodeRef& n : due) if (const MediaElementPlayer* mp = player_of(n)) _js.time_marches(*n, mp->current_time);
 }
 
 // HTMLVideoElement.requestVideoFrameCallback(): before the callbacks of the frame that shows the new picture
@@ -637,6 +650,15 @@ std::string Page::media_operation(Node* node, std::string_view op, std::string_v
     if (op == "setLoop") return mp->loop = arg == "1", "";
     if (op == "wantFrames") {
         if (!std::exchange(mp->wants_frames, true)) mp->told.frames = mp->video_frames_shown;
+        return {};
+    }
+    if (op == "watchCues") return mp->watches_cues = arg == "1", "";
+    if (op == "hasShown") return !mp->selecting && mp->ready_state > 0 && (!mp->paused || mp->current_time > 0.0 || mp->ended) ? "1" : "0";
+    if (op == "setCaptions") {
+        if (std::string& now = node->media_ui.captions; now != arg) {
+            now = arg;
+            if (_doc) _doc->dirty_paint = _dirty_present = true;
+        }
         return {};
     }
     if (op == "currentSrc") return mp->current_src;
