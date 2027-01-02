@@ -74,7 +74,7 @@ CORE_SRC := \
 	src/media/web_audio.cc \
 	src/browser/animations.cc \
 	src/browser/script_fonts.cc src/browser/svg_query.cc \
-	src/browser/rendered_text.cc \
+	src/browser/rendered_text.cc src/browser/typed_address.cc \
 	src/browser/browser.cc
 
 EXTRA_CXXFLAGS ?=

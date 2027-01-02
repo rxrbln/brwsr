@@ -189,7 +189,9 @@ public:
     void note_glyph_units();
 
     // The default policy is a navigation by the browser UI; pages navigate with navigation_policy().
-    bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {});
+    // `search` is loaded in its place when the server can not be reached
+    bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {}, std::string_view search = {});
+    bool open_typed(std::string_view text); // of the address bar
     bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {},
                    ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin,
                    Encoding encoding = Encoding::Utf8, // what the bytes had, `html` is UTF-8

@@ -47,6 +47,10 @@ inline constexpr const char* kUserAgentTablet = BRWSR_USER_AGENT(BRWSR_MOBILE_OS
 inline constexpr const char* kUserAgentMobile = BRWSR_USER_AGENT(BRWSR_MOBILE_OS "; Mobile", "Mobile ");
 
 inline constexpr const char* kHomePage = "about:home"; // of a new window or tab
+// What the address bar makes of words, and of a name without a dot
+inline constexpr const char* kSearchPage = "https://duckduckgo.com/";
+inline constexpr const char* kSearchField = "q";
+inline constexpr const char* kDefaultTopDomain = ".com";
 inline constexpr const char* kNewTabTitle = "New Tab";
 inline constexpr int kWindowWidth = 1280, kWindowHeight = 800;
 

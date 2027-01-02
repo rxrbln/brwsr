@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/async_host.h"
+#include "browser/typed_address.h"
 
 #include "core/str.h"
 #include "core/text.h"
@@ -154,9 +155,9 @@ void AsyncBrowserHost::set_initial_zoom(float zoom) {
     enqueue(std::move(c));
 }
 
-void AsyncBrowserHost::navigate(std::string_view url) {
+void AsyncBrowserHost::navigate(std::string_view url, bool typed) {
     uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
-    _address.set(shown_address(url));
+    _address.set(shown_address(typed ? typed_address(url).url : std::string(url)));
     _url_focused = false;
     _local_loading = true;
     _local_progress = 0.06f;
@@ -167,6 +168,7 @@ void AsyncBrowserHost::navigate(std::string_view url) {
     UiCmd c;
     c.kind = CmdKind::Navigate;
     c.text = std::string(url);
+    c.typed = typed;
     c.gen = g;
     enqueue(std::move(c));
 }
@@ -415,7 +417,7 @@ void AsyncBrowserHost::engine_loop() {
                 last_pub_loading = true;
                 last_pub_nav_gen = active_nav_gen;
                 publish_snapshot(*browser, snap_cache, true, 0.08f, active_nav_gen);
-                browser->navigate(cmd.text);
+                cmd.typed ? browser->open_typed(cmd.text) : browser->navigate(cmd.text);
                 finish_nav_publish();
                 if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
                     batch_needs_update = false;
@@ -1303,13 +1305,11 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
             return true;
         }
         if (ev.key == KeyCode::Return) {
-            std::string target = _address.text();
-            if (_autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size())) {
-                target = _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url;
-            }
+            const bool chosen = _autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size());
+            const std::string target = chosen ? _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url : _address.text();
             _autocomplete_items.clear();
             _autocomplete_idx = -1;
-            navigate(target);
+            if (chosen || !trim_view(target).empty()) navigate(target, !chosen);
             return true;
         }
         if (ev.key == KeyCode::Escape) {

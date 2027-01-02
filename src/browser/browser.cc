@@ -4,6 +4,7 @@
 
 #include "browser/browser.h"
 #include "browser/rendered_text.h"
+#include "browser/typed_address.h"
 #include "layout/field_text.h"
 #include "layout/space3d.h"
 #include "core/bytes.h"
@@ -1305,7 +1306,12 @@ bool Browser::convert_page_response(HttpResponse&& res, JsHttpResponse& out) {
     return true;
 }
 
-bool Browser::navigate(std::string_view url_str, bool push_history, const RequestPolicy& policy) {
+bool Browser::open_typed(std::string_view text) {
+    const TypedAddress to = typed_address(text);
+    return navigate(to.url, true, {}, to.search);
+}
+
+bool Browser::navigate(std::string_view url_str, bool push_history, const RequestPolicy& policy, std::string_view search) {
     std::string trimmed = trim(url_str);
     if (trimmed.empty()) return false;
     if (is_javascript_url(trimmed)) {
@@ -1332,6 +1338,12 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
     req.policy = policy;
     HttpResponse res = _http.send(req, 8);
     if (_is_cancelled && _is_cancelled()) return false;
+    if (!search.empty() && !res.error.empty() && res.body.empty() && !res.tls_failed) {
+        req.url = Url::parse(search);
+        HttpResponse found = _http.send(req, 8);
+        if (_is_cancelled && _is_cancelled()) return false;
+        if (found.error.empty()) res = std::move(found), u = req.url;
+    }
     if (_on_progress) _on_progress(0.24f, false);
     if (!res.error.empty() && res.body.empty()) {
         std::string err_html =
@@ -12676,15 +12688,13 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     ? static_cast<int>(_autocomplete_items.size()) - 1 : (_autocomplete_idx - 1);
                 _dirty_chrome = true;
             } else if (ev.key == KeyCode::Return) {
-                std::string target_url = _address.text();
-                if (_autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size())) {
-                    target_url = _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url;
-                }
+                const bool chosen = _autocomplete_idx >= 0 && _autocomplete_idx < static_cast<int>(_autocomplete_items.size());
+                const std::string target = chosen ? _autocomplete_items[static_cast<size_t>(_autocomplete_idx)].url : _address.text();
                 _url_focused = false;
                 _autocomplete_items.clear();
                 _autocomplete_idx = -1;
                 _dirty_chrome = true;
-                navigate(target_url, true);
+                chosen ? navigate(target) : open_typed(target);
             } else if (ev.key == KeyCode::Escape) {
                 _url_focused = false;
                 _autocomplete_items.clear();
