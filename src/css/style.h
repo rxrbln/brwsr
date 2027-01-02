@@ -1112,6 +1112,12 @@ std::string unzoomed_text(std::string_view text, float zoom); // with the length
 enum class PropertyRegistration { Done, Invalid, Known };
 PropertyRegistration register_property(Document& doc, PropertyRule rule);
 // The font of text in an <svg>
+// What `mask-image` of an element in an <svg> names, for each layer
+struct SvgMaskPictures {
+    std::vector<std::string> urls; // empty for a layer without a picture
+    std::vector<std::shared_ptr<Image>> images; // null until they are there
+};
+
 struct SvgFont {
     FontFamily family = FontFamily::Serif;
     std::shared_ptr<const FontFamilyList> families;

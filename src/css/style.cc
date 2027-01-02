@@ -1049,6 +1049,17 @@ bool draws_svg(PropId id) {
 
 namespace {
 
+void note_svg_mask(const Node& node, const ComputedStyle& st) {
+    std::vector<std::string> urls;
+    if (st.in_svg && st.mask) for (const FillImage& i : st.mask->images) urls.push_back(i.url);
+    if (std::all_of(urls.begin(), urls.end(), [](const std::string& u) { return u.empty(); })) { node.svg_mask.reset(); return; }
+    if (node.svg_mask && node.svg_mask->urls == urls) return;
+    node.svg_mask = std::make_shared<SvgMaskPictures>();
+    node.svg_mask->images.resize(urls.size());
+    node.svg_mask->urls = std::move(urls);
+    if (node.owner_doc) node.owner_doc->_svg_masks.push_back(node.svg_mask);
+}
+
 // Notes on an element of an <svg> what the page's rules say about its drawing. Returns their hash.
 template <class Matched>
 uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPropMap* props, bool inner) {
@@ -7066,6 +7077,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         set_animation_tree(st, matched);
         if (st.anchor && !st.anchor->tries.empty()) set_position_tries(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
+        if (node->svg_mask || (st.in_svg && st.mask)) note_svg_mask(*node, st);
         if ((st.display != Display::None || boxless_too) && !sprites) {
             if (rule_index.has_counters || !st.counters->reset.empty() || !st.counters->increment.empty() || !st.counters->set.empty())
                 apply_counters(st, counters, parent_saves);

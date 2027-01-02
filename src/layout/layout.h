@@ -252,6 +252,9 @@ void clear_svg_raster_cache();
 // Draws the picture of the box of an <svg>: now, now and not to be kept, or when it gets visible
 enum class SvgDrawing : uint8_t { Now, Once, Later };
 void draw_svg_box(LayoutBox& b, FontEngine& fonts, SvgDrawing how);
+
+// Gives the elements in <svg>s the pictures of their masks; true if something changed
+bool attach_svg_masks(const Document& doc, const ImageCache& images);
 const Node* outer_svg(const Node* n); // the outermost one around it, or itself
 // Which <svg> show parts of another one, and those with a <mask> of a box
 struct SvgUsers {

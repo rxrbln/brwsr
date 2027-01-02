@@ -1084,6 +1084,35 @@ void test_svg_filter_functions() {
     for (const auto& e : is) CHECK(p.is(e.x, e.y, e.r, e.g, e.b, 4));
 }
 
+// CSS Masking 1, 6.1: pictures, gradients and <mask>s together on elements in an <svg>. As in Chromium
+void test_svg_mask_pictures() {
+    Page p(R"_(<style>svg,img{position:absolute;left:0;top:0;--p:url(data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%2230%22%20height=%2240%22%3E%3Crect%20width=%2215%22%20height=%2240%22%20fill=%22lime%22/%3E%3C/svg%3E)}</style>
+<svg width=800 height=300><defs><mask id=m><rect width=800 height=30 fill="#fff" /></mask></defs>
+<g transform="translate(0,0)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:var(--p)"/></g>
+<g transform="translate(100,0)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask:var(--p) 10px 10px/20px 20px no-repeat"/></g>
+<g transform="translate(200,0)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:url(data:image/png;base64,AAAA)"/></g>
+<g transform="translate(300,0)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:var(--p);mask-mode:luminance"/></g>
+<g transform="translate(400,0)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:linear-gradient(90deg,#000 30px,transparent 30px),var(--p);mask-size:auto,20px 20px;mask-repeat:repeat,no-repeat;mask-position:0 0,40px 0"/></g>
+<g transform="translate(500,0)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:var(--p),linear-gradient(#000,#000);mask-size:20px 20px,auto;mask-composite:exclude"/></g>
+<g transform="translate(0,100)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:url(#nothing)"/></g>
+<g transform="translate(100,100)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:url(#nothing),var(--p);mask-composite:intersect"/></g>
+<g transform="translate(200,100)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:url(#m),var(--p);mask-composite:intersect"/></g>
+<g transform="translate(300,100)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:var(--p),url(#m);mask-composite:exclude"/></g>
+<g transform="translate(400,100)"><rect x=10 y=10 width=60 height=40 fill="#00f" style="mask-image:url(#m),url(#nothing)"/></g>
+<rect x=510 y=110 width=60 height=40 fill="#00f" mask="url(data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%2230%22%20height=%2240%22%3E%3Crect%20width=%2215%22%20height=%2240%22%20fill=%22lime%22/%3E%3C/svg%3E)"/>
+<g style="mask:var(--p) center/contain no-repeat" transform="translate(0 200) scale(2)"><rect x=5 y=5 width=30 height=20 fill="#00f"/><circle cx=35 cy=15 r=5 fill="#0a0" /></g>
+</svg><svg width=60 height=40 style="left:110px;top:210px;mask-image:var(--p)"><rect width=60 height=40 fill="#00f"/></svg><img style="left:210px;top:210px" src="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%2260%22%20height=%2240%22%3E%3Crect%20width=%2260%22%20height=%2240%22%20fill=%22blue%22%20style=%22mask-image:url%28data:image/svg%2Bxml%2C%253Csvg%2520xmlns=%2522http://www.w3.org/2000/svg%2522%2520width=%252230%2522%2520height=%252240%2522%253E%253Crect%2520width=%252215%2522%2520height=%252240%2522%2520fill=%2522lime%2522/%253E%253C/svg%253E%29%22/%3E%3C/svg%3E">)_");
+    const int red[6][24] = { // in the cells of 100 x 100, at two heights
+        {0, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 73, 255, 73, 255, 0, 0, 255, 255, 255, 255, 0, 0},
+        {0, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 73, 255, 73, 255, 0, 0, 255, 255, 255, 255, 0, 0},
+        {0, 0, 0, 0, 0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 255},
+        {0, 0, 0, 0, 0, 255, 0, 255, 255, 255, 255, 255, 0, 255, 0, 255, 255, 255, 255, 255, 0, 255, 0, 255},
+        {255, 0, 255, 255, 0, 255, 0, 255, 0, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
+        {255, 0, 255, 255, 0, 255, 0, 255, 0, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255}};
+    for (int row = 0; row < 6; ++row)
+        for (int i = 0; i < 24; ++i) CHECK(p.is(i / 4 * 100 + std::array{14, 32, 46, 62}[static_cast<size_t>(i % 4)], row / 2 * 100 + (row % 2 ? 42 : 18), red[row][i], red[row][i], 255));
+}
+
 // Shapes that come after a <foreignObject> are over its boxes
 void test_foreign_under_shapes() {
     Page p(R"_(<svg width=200 height=100 style="position:absolute;left:0;top:0"><foreignObject x=10 y=10 width=60 height=60><div style="height:60px;background:#0c0"></div></foreignObject>
@@ -4084,6 +4113,7 @@ void run_gfx_tests() {
     test_svg_filter_functions();
     test_filter_references();
     test_foreign_under_shapes();
+    test_svg_mask_pictures();
     test_svg_hits();
     test_clip_path_references();
     test_svg_gradient_masks();

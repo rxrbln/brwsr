@@ -178,6 +178,10 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
                 h = (h ^ reinterpret_cast<uintptr_t>(n->media_image.get())) * 1099511628211ull;
                 fixed = false;
             }
+            if (n->svg_mask) {
+                for (const auto& image : n->svg_mask->images) h = (h ^ reinterpret_cast<uintptr_t>(image.get())) * 1099511628211ull;
+                fixed = false;
+            }
             collect_svg_refs(n, file, refs);
             if (const SvgFont* f = n->svg_font.get()) {
                 for (const float v : {f->size, f->spacing.letter, f->spacing.word, static_cast<float>(f->weight), static_cast<float>(f->italic), static_cast<float>(f->family)})
@@ -461,6 +465,7 @@ private:
         if (src->is_element()) {
             collect_svg_refs(src, file, _refs);
             dst->svg_font = src->svg_font;
+            if (src->svg_mask) dst->svg_mask = std::make_shared<SvgMaskPictures>(*src->svg_mask);
             if (takes_svg_picture(src) || src->tag == "foreignobject") dst->media_image = src->media_image;
             if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
             if (src->svg_shown) dst->svg_shown = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_shown);
@@ -10019,6 +10024,22 @@ std::string layout_difference(const LayoutBox& a, const LayoutBox& b) {
     return {};
 }
 
+bool attach_svg_masks(const Document& doc, const ImageCache& images) {
+    bool changed = false;
+    std::erase_if(doc._svg_masks, [&](const std::weak_ptr<SvgMaskPictures>& ref) {
+        const auto mask = ref.lock();
+        if (!mask) return true;
+        for (size_t i = 0; i < mask->urls.size(); ++i) {
+            const auto it = images.find(mask->urls[i]);
+            auto image = it != images.end() && it->second && it->second->has_content() ? it->second : nullptr;
+            changed = changed || image != mask->images[i];
+            mask->images[i] = std::move(image);
+        }
+        return false;
+    });
+    return changed;
+}
+
 void LayoutBox::attach_fill_images(const ImageCache& images) {
     auto attach = [&](const FillStyleRef& fill, std::vector<std::shared_ptr<Image>>& to) {
         if (!fill) { to.clear(); return; }
@@ -10241,6 +10262,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
 
     ctx.root_font = ctx.style_of(root_elem).root_size();
     ctx.doc = &doc;
+    attach_svg_masks(doc, images);
     if (last && last->box_index && !last->truncated && last->origin.w == viewport_w && last->origin.h == viewport_h && last->style->root_size() == ctx.root_font) ctx.last = last;
     ctx.page_x = doc.page_x;
     ctx.page_y = doc.page_y;

@@ -274,6 +274,7 @@ struct Node {
     // In an <svg>: what the style sheets of the page and `style` say, in cascade order
     mutable std::unique_ptr<std::vector<std::pair<std::string, std::string>>> svg_css;
     mutable std::shared_ptr<const struct SvgFont> svg_font; // and the font of its text
+    mutable std::shared_ptr<struct SvgMaskPictures> svg_mask; // and the pictures that mask it
     mutable std::unique_ptr<std::vector<std::pair<std::string, std::string>>> svg_shown; // what its animations and transitions show at the moment
     mutable bool shows_image = false; // instead of its children: content: url(), <object>
     mutable bool shows_alt = false;   // an <img> without a picture that is a box with ordinary content
@@ -479,6 +480,7 @@ struct Document {
         std::unordered_map<uint32_t, uint64_t> of;
     };
     mutable SvgHashes _svg_hashes;
+    mutable std::vector<std::weak_ptr<struct SvgMaskPictures>> _svg_masks; // of its nodes, for attach_svg_masks()
     mutable std::unordered_map<std::string, Node*, StringViewHash, StringViewEq> _id_map;
     mutable std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq> _id_counts;
     // HTML 3.1.5: connected elements that may be a property of the document, by name, in no order

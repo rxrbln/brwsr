@@ -4786,6 +4786,7 @@ bool Page::image_request(const ResourceScope& scope, std::string_view raw, const
 
 // Gives decoded images to the <img> nodes, for layout and drawImage()
 void Page::attach_images(const ResourceScope& scope) {
+    if (attach_svg_masks(*scope.doc, *scope.images)) scope.doc->dirty_layout = true;
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
         if (!node->is_element()) return true;
         if (takes_svg_picture(node) && in_svg(node)) {
@@ -5657,6 +5658,7 @@ bool Page::take_arrived_fetches() {
     if ((any_new || any_font_loaded || any_media_loaded) && _doc && _doc->root) {
         bool need_relayout = any_font_loaded || any_media_loaded || !_layout || layout_has_dead_nodes();
         if (any_new) {
+            need_relayout = attach_svg_masks(*_doc, _images) || need_relayout;
             auto has_explicit_layout_size = [&](const Node* n) -> bool {
                 float aw = 0.0f, ah = 0.0f;
                 const bool has_attr_w = n->has_attr("width") && parse_float(n->attr("width"), aw) && aw > 0.0f;
@@ -7023,6 +7025,7 @@ bool Page::repaint_in_place(const std::vector<const Node*>& nodes) {
         }
         return out;
     };
+    attach_svg_masks(*_doc, _images);
     for (const Node* n : nodes) {
         const auto it = _styles.find(n);
         if (it == _styles.end()) return false;

@@ -139,7 +139,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] No line breaks by dictionary for Thai, Lao, Khmer and Burmese; `text-transform` ignores `lang`.
 
 ### Drawing, SVG and forms
-- [ ] `mask-image: url(picture)` on the elements inside of an `<svg>` is ignored; gradients and `<mask>` work.
 - [ ] `backdrop-filter`: `drop-shadow()` draws nothing; at the outer edge of a blur Chromium fades into the page, ours repeats the last pixels.
 - [ ] Canvas 2D: no `fontVariantCaps`, no `lang`; text with "A " or " T" is 1 to 2 px narrower than in Chromium, as we kern with the space.
 - [ ] `<foreignObject>` is not drawn inside `<use>` or SVG files of `<img>`.

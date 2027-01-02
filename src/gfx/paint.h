@@ -30,7 +30,13 @@ std::shared_ptr<Image> draw_box_picture(const LayoutBox& box, const Rect& area, 
 // What a box leaves visible of its children, in the coordinates of the layout; false if that is all
 bool visible_part(const LayoutBox& box, Rect& out);
 
-// The layers of a mask without loaded pictures, on w x h transparent pixels: for an element of an <svg> with these boxes; `all` is for mask-clip: no-clip
-void draw_gradient_mask(const FillStyle& m, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, FontEngine& fonts, uint8_t* rgba, int w, int h);
+// A picture of a mask; that of a <mask> has its place in pixels. Without effect is a reference to nothing
+struct MaskPicture {
+    std::shared_ptr<Image> image;
+    Rect at;
+};
+
+// The layers of a mask on w x h transparent pixels: for an element of an <svg> with these boxes; `all` is for mask-clip: no-clip
+void draw_svg_mask_layers(const FillStyle& m, const std::vector<MaskPicture>& pictures, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, FontEngine& fonts, uint8_t* rgba, int w, int h);
 
 } // namespace brwsr

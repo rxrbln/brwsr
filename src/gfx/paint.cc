@@ -566,12 +566,23 @@ void open_composite(std::vector<DrawCmd>& out, LayerComposite how, bool luminanc
     out.push_back(DisplayList::push_layer_cmd(std::move(lp)));
 }
 
-// Paints the layers of a mask, each by paint(number, whether it is a <mask>), and combines them.
-template <class Paint>
-void paint_mask_layers(const FillStyle& m, std::vector<DrawCmd>& out, Paint&& paint) {
+void paint_mask_picture(std::vector<DrawCmd>& out, const std::shared_ptr<Image>& image, const Rect& at) {
+    DrawCmd cmd;
+    cmd.op = DrawOp::Image;
+    cmd.rect = at;
+    cmd.image = image;
+    out.push_back(std::move(cmd));
+}
+
+// Paints the layers of a mask, each by paint(number, whether it is a <mask>), and combines them. Those of skip(number) are not there
+template <class Paint, class Skip>
+void paint_mask_layers(const FillStyle& m, std::vector<DrawCmd>& out, Paint&& paint, Skip&& skip) {
+    bool below = false;
     for (size_t i = m.images.size(); i-- > 0;) {
+        if (skip(i)) continue;
         // The operator of a layer combines it with those below; there are none below the last one
-        const MaskComposite op = i + 1 < m.images.size() ? FillStyle::at(m.composites, i, MaskComposite::Add) : MaskComposite::Add;
+        const MaskComposite op = below ? FillStyle::at(m.composites, i, MaskComposite::Add) : MaskComposite::Add;
+        below = true;
         const bool element = !m.images[i].element.empty(); // has its mode already
         const bool luminance = !element && FillStyle::at(m.modes, i, MaskMode::MatchSource) == MaskMode::Luminance;
         const bool own_layer = op != MaskComposite::Add || luminance;
@@ -594,15 +605,10 @@ void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
             const Rect all = FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? compute_subtree_bounds(box, false) : Rect{};
             paint_fill_layer(out, area, m, i, image, 1.0f, FillBox::Border, all.empty() ? nullptr : &all);
         } else if (image && i < box.mask_areas.size()) {
-            DrawCmd cmd;
-            cmd.op = DrawOp::Image;
-            cmd.rect = box.mask_areas[i];
-            cmd.rect.x += box.border_box.x;
-            cmd.rect.y += box.border_box.y;
-            cmd.image = image;
-            out.push_back(std::move(cmd));
+            const Rect& at = box.mask_areas[i];
+            paint_mask_picture(out, image, {at.x + box.border_box.x, at.y + box.border_box.y, at.w, at.h});
         }
-    });
+    }, [](size_t) { return false; });
     DisplayList::pop_layer_into(out);
 }
 
@@ -1741,15 +1747,21 @@ std::shared_ptr<Image> draw_box_picture(const LayoutBox& box, const Rect& area, 
     return canvas.image();
 }
 
-void draw_gradient_mask(const FillStyle& m, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, FontEngine& fonts, uint8_t* rgba, int w, int h) {
+void draw_svg_mask_layers(const FillStyle& m, const std::vector<MaskPicture>& pictures, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, FontEngine& fonts, uint8_t* rgba, int w, int h) {
     FillArea area(stroke, {});
     area.padding = area.content = fill;
     area.font_size = font_size;
     DisplayList dl;
     dl.clear_color = Color::clear();
-    DisplayList::push_transform_into(dl.cmds, to_px);
-    paint_mask_layers(m, dl.cmds, [&](size_t i, bool) { paint_fill_layer(dl.cmds, area, m, i, nullptr, 1.0f, FillBox::Border, FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? &all : nullptr); });
-    DisplayList::pop_transform_into(dl.cmds);
+    paint_mask_layers(m, dl.cmds, [&](size_t i, bool element) {
+        if (element) {
+            paint_mask_picture(dl.cmds, pictures[i].image, pictures[i].at);
+            return;
+        }
+        DisplayList::push_transform_into(dl.cmds, to_px);
+        paint_fill_layer(dl.cmds, area, m, i, pictures[i].image, 1.0f, FillBox::Border, FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? &all : nullptr);
+        DisplayList::pop_transform_into(dl.cmds);
+    }, [&](size_t i) { return !m.images[i].element.empty() && !pictures[i].image; });
     SoftwareRenderer::render_band(dl, fonts, rgba, w, h, 0.0f);
 }
 
