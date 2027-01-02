@@ -6055,6 +6055,11 @@ R"JS(
   MediaError.MEDIA_ERR_DECODE = MediaError.prototype.MEDIA_ERR_DECODE = 3;
   MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED = MediaError.prototype.MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
   G.MediaError = MediaError;
+  class VideoPlaybackQuality {
+    constructor() { throw new TypeError("Failed to construct 'VideoPlaybackQuality': Illegal constructor"); }
+  }
+  _members(VideoPlaybackQuality, 'creationTime totalVideoFrames droppedVideoFrames corruptedVideoFrames');
+  G.VideoPlaybackQuality = VideoPlaybackQuality;
 
   for (const names of ['HAVE_NOTHING HAVE_METADATA HAVE_CURRENT_DATA HAVE_FUTURE_DATA HAVE_ENOUGH_DATA', 'NETWORK_EMPTY NETWORK_IDLE NETWORK_LOADING NETWORK_NO_SOURCE'])
     names.split(' ').forEach((name, value) => { for (const o of [HTMLMediaElement, HTMLMediaElement.prototype]) Object.defineProperty(o, name, { value, enumerable: true }); });
@@ -6079,11 +6084,16 @@ R"JS(
       return Promise.resolve(win);
     }
     getVideoPlaybackQuality() {
-      return {
-        creationTime: (G.performance && G.performance.now) ? G.performance.now() : 0,
-        totalVideoFrames: 0, droppedVideoFrames: 0, corruptedVideoFrames: 0
-      };
+      const q = Object.create(VideoPlaybackQuality.prototype), [shown, dropped] = this._videoFrames();
+      q._creationTime = G.performance.now();
+      q._totalVideoFrames = shown + dropped;
+      q._droppedVideoFrames = dropped;
+      q._corruptedVideoFrames = 0;
+      return q;
     }
+    _videoFrames() { return (this._mop('getVideoFrames') || '0,0').split(',').map(Number); }
+    get webkitDecodedFrameCount() { const [shown, dropped] = this._videoFrames(); return shown + dropped; }
+    get webkitDroppedFrameCount() { return this._videoFrames()[1]; }
   }
   class HTMLAudioElement extends HTMLMediaElement {}
   class MathMLElement extends Element {}

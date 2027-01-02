@@ -1934,6 +1934,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         if (op == "getNetworkState") return std::to_string(mp->network_state);
         if (op == "getVideoWidth") return std::to_string(mp->video_width);
         if (op == "getVideoHeight") return std::to_string(mp->video_height);
+        if (op == "getVideoFrames") return std::to_string(mp->video_frames_shown) + "," + std::to_string(mp->video_frames_dropped);
         if (op == "mseAttach") {
             if (arg != "reopen") {
                 mp->pause();

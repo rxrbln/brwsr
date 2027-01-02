@@ -2180,6 +2180,16 @@ void test_rivr_media_jit_and_binary_streaming() {
     CHECK(mp.append_bytes(ogg_opus.data(), ogg_opus.size(), &vnode, "audio/ogg; codecs=\"opus\""));
     CHECK(mp.decoded_video_frames() >= 1 && mp.decoded_audio_frames() == 960);
     CHECK(vnode.media_image && vnode.media_image->valid() && vnode.media_image->width == 16 && vnode.media_image->rgba[0] >= 220);
+    CHECK(mp.video_frames_shown == 1 && mp.video_frames_dropped == 0);
+    mp.clear();
+    CHECK(mp.video_frames_shown == 0);
+
+    brwsr::Browser page(200, 100, true);
+    page.load_html("<!doctype html><video id=v></video>", brwsr::Url::parse("https://builtin.test/"));
+    std::string out, err;
+    CHECK(page.js_engine().eval(R"_((()=>{const q=v.getVideoPlaybackQuality();let e='';try{new VideoPlaybackQuality}catch(x){e=x.name}
+        return [q+'',JSON.stringify(q),q.totalVideoFrames,q.droppedVideoFrames,q.corruptedVideoFrames,q.creationTime>0,e,v.webkitDecodedFrameCount,v.webkitDroppedFrameCount].join(' ')})())_", &out, &err));
+    CHECK(out == "[object VideoPlaybackQuality] {} 0 0 0 true TypeError 0 0");
 }
 
 void test_hit_test_live_stream_webrtc_and_benchmarks() {

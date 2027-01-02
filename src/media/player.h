@@ -145,6 +145,7 @@ public:
     int    network_state = 0; // NETWORK_EMPTY(0)..NETWORK_NO_SOURCE(3)
     uint32_t video_width = 0;
     uint32_t video_height = 0;
+    uint64_t video_frames_shown = 0, video_frames_dropped = 0; // of this source; those are dropped whose time has passed
     std::string current_src;
     std::vector<std::string> failed_sources; // <source> addresses that gave nothing to play
     size_t sources_told = 0; // how many of them got their error event

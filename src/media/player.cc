@@ -2342,6 +2342,7 @@ void MediaElementPlayer::clear() {
     network_state = 0;
     video_width = 0;
     video_height = 0;
+    video_frames_shown = video_frames_dropped = 0;
     ended = false;
 }
 
@@ -2673,6 +2674,7 @@ void MediaElementPlayer::evict_old_video_frames(double keep_time) {
     while (best > 0 && _video_frames.size() > 1u) {
         const size_t sz = _video_frames.front().byte_size;
         _video_window_bytes = (_video_window_bytes >= sz) ? (_video_window_bytes - sz) : 0u;
+        video_frames_dropped += _video_frames.front().pts_sec > _last_presented_pts;
         _video_frames.pop_front();
         --best;
     }
@@ -3099,6 +3101,7 @@ bool MediaElementPlayer::present_video_frame(double time_sec, Node* target_node)
     // Zero-copy immutable Image pointer swap: when the old media_image refcount hits 0,
     // ~Image() automatically retires its GL texture handle via retire_gl_texture().
     target_node->media_image = vf.image;
+    video_frames_shown += vf.pts_sec != _last_presented_pts;
     _last_presented_pts = vf.pts_sec;
     return true;
 }
