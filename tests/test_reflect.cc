@@ -268,7 +268,7 @@ void test_no_own_properties() {
                    "[calls, location.hash, history.state.a, history.scrollRestoration, screen.width > 0, screen.orientation.angle, screen instanceof Screen, crypto instanceof Crypto, crypto.randomUUID().length].join()", "#k,#k,1,auto,true,0,true,true,36"));
     CHECK(p.expect("var w = new FileReader(), h = () => 1; w.onload = h; var was = w.onload === h; w.onload = 5; [was, w.onload, w.onerror, 'onload' in w, Object.hasOwn(w, 'onload')].join()", "true,,,true,false"));
     CHECK(p.expect("[document.readyState, f.contentDocument.doctype, f.contentDocument.defaultView === f.contentWindow, f.contentDocument.URL, f.contentDocument.hidden].join()",
-                   "interactive,,true,about:srcdoc,false"));
+                   "interactive,,true,about:blank,false")); // the page of srcdoc comes in a task of its own
 }
 
 } // namespace
