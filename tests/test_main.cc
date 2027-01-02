@@ -4207,21 +4207,24 @@ void test_agent5_browser_ux_transitions() {
                     b.handle_event(e);
                 }
                 b.flush_pending_navigation();
+                b.tick_frame(true, 0.016f); // brings a new window to the front
             };
             CHECK(b.js_engine().eval("var got = []; lnk.onauxclick = (e) => { got.push(e.type + e.button + e.isTrusted); e.preventDefault(); }; addEventListener('click', (e) => got.push(e.type + e.ctrlKey + e.shiftKey)); ''"));
             press(1, false, false);
             CHECK(b.tab_count() == 2);
-            // With Ctrl it opens behind the page, with Shift in front of it
+            // With Ctrl it opens behind the page, with Shift in front of it and next to it
             press(0, true, false);
             CHECK(b.tab_count() == 3 && b.active_tab_index() == 0);
             std::string got;
             CHECK(b.js_engine().eval("got.join()", &got) && got == "auxclick1true,clicktruefalse");
             press(0, false, true);
-            CHECK(b.tab_count() == 4 && b.active_tab_index() == 3);
+            CHECK(b.tab_count() == 4 && b.active_tab_index() == 1);
             brwsr::InputEvent close{}; close.type = brwsr::EventType::KeyDown; close.key = brwsr::KeyCode::CharW; close.ctrl = true;
-            b.handle_event(close);
-            b.handle_event(close);
             brwsr::InputEvent next{}; next.type = brwsr::EventType::KeyDown; next.key = brwsr::KeyCode::Tab; next.ctrl = true;
+            for (int i = 0; i < 2; ++i) {
+                while (b.active_tab_index() == 0) b.handle_event(next);
+                b.handle_event(close);
+            }
             while (b.active_tab_index() != 0) b.handle_event(next);
             CHECK(b.tab_count() == 2);
             b.update();
@@ -10761,9 +10764,13 @@ static void test_web_audio_dsp_and_mse_streaming() {
 
         // Start playback while MSE stream is STILL open: ticking 300ms (> 200ms duration) must NOT prematurely fire 'ended'
         CHECK(b.js_engine().eval("window.__aud.play(); 'ok'", &s) && s == "ok");
-        for (int i = 0; i < 6; ++i) b.tick_frame(false, 0.05f);
-        CHECK(b.js_engine().eval("String(window.__aud.ended) + ',' + Math.round(window.__aud.currentTime*1000)", &s) &&
-              s == "false,200");
+        // It waits where the data has a hole (Media Source Extensions 2.4.4), and goes on behind it
+        for (const char* want : {"false,50", "false,200"}) {
+            for (int i = 0; i < 6; ++i) b.tick_frame(false, 0.05f);
+            CHECK(b.js_engine().eval("String(window.__aud.ended) + ',' + Math.round(window.__aud.currentTime*1000)", &s) && s == want);
+            if (s != want) std::fprintf(stderr, "  played: %s instead of %s\n", s.c_str(), want);
+            b.js_engine().eval("if (window.__aud.currentTime < 0.12) window.__aud.currentTime = 0.12; 0");
+        }
 
         // Now call mediaSource.endOfStream(): sets readyState='ended', fires 'sourceended', and next tick fires 'ended' on <audio>!
         CHECK(b.js_engine().eval("window.__ms.endOfStream(); window.__ms.readyState", &s) && s == "ended");
@@ -10778,7 +10785,9 @@ static void test_web_audio_dsp_and_mse_streaming() {
             "const u2 = URL.createObjectURL(ms2);"
             "window.__aud.src = u2;"
             "[window.__aud.currentSrc === u2, window.__aud.currentTime, window.__aud.readyState, window.__aud.ended].join(',')", &s) &&
-              s == "true,0,0,false");
+              s == "false,0,0,false"); // as Chromium 140: the source is taken in a task
+        b.tick_frame(false, 0.05f);
+        CHECK(b.js_engine().eval("String(window.__aud.currentSrc === u2)", &s) && s == "true");
 
         // Verify 'media' reflected property only exists on link/style/source (not video/audio/div — required by hls.js attachMedia)
         CHECK(b.js_engine().eval(

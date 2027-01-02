@@ -80,7 +80,7 @@ constexpr const char* kLeftOut =
     "Image.controls Media.loading Input.alpha Input.colorSpace Button.command Button.commandForElement Template.shadowRootMode "
     "Template.shadowRootDelegatesFocus Template.shadowRootSlotAssignment Template.shadowRootClonable Template.shadowRootSerializable "
     "Template.shadowRootCustomElementRegistry .accessKeyLabel Object.contentDocument Object.contentWindow "
-    "Track.readyState Track.track Media.preservesPitch Media.audioTracks Media.videoTracks";
+    "Media.preservesPitch Media.audioTracks Media.videoTracks";
 
 void test_interfaces() {
     Page p("<html><body></body></html>");

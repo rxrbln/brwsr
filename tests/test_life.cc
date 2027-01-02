@@ -337,7 +337,8 @@ void test_frame_javascript_urls() {
             const auto frames = b.document()->get_elements_by_tag("iframe");
             const Node* frame = frames.empty() ? nullptr : frames[0];
             const bool ran = frame && frame->iframe_doc && frame->iframe_doc->body() && frame->iframe_doc->body()->id_attr() == "ran";
-            CHECK(ran == (c.scripts && (w == "click" || w == "key" || w == "link.click()")));
+            const bool form = (w == "button" || w.starts_with("form")) && !*c.attrs; // none of the sandboxes allows both
+            CHECK(ran == (c.scripts && (w == "click" || w == "key" || w == "link.click()" || form)));
         }
     }
     // The page's own addresses still run in the page
@@ -352,9 +353,9 @@ void test_frame_javascript_urls() {
         std::string mark;
         CHECK(b.js_engine().eval("mark", &mark) && mark == "1");
         for (const char* to : {"javascript:", " JavaScript:", "java\\nscript:", "\\x01javascript:"}) {
-            b.js_engine().eval("location.href = '" + std::string(to) + "void(window.mark=2)'");
+            CHECK(b.js_engine().eval("mark = 1; location.href = '" + std::string(to) + "void(window.mark=2)'; mark", &mark) && mark == "1");
             b.tick_frame(true, 0.016f);
-            CHECK(b.js_engine().eval("mark", &mark) && mark == "1");
+            CHECK(b.js_engine().eval("mark", &mark) && mark == "2");
         }
     }
 }

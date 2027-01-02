@@ -481,6 +481,8 @@ public:
     void run_observers();  // ResizeObserver and IntersectionObserver, if something changed since the last time
     bool eval(std::string_view code, std::string* out_result = nullptr, std::string* out_error = nullptr,
               std::string_view script_url = {});
+    // out_text: the value of the page's script, if that is a string
+    bool eval_text(std::string_view code, std::string_view script_url, std::string* out_error, std::optional<std::string>& out_text);
     // came_from: the address after redirects, if it is another one
     bool eval_module(std::string_view code, std::string_view module_url,
                      std::string* out_result = nullptr, std::string* out_error = nullptr, std::string_view came_from = {});

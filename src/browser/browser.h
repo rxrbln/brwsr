@@ -423,7 +423,7 @@ public:
     bool has_active_work() const;
     double next_js_wakeup_ms() const { return _js.next_wakeup_ms(); }
     // `source`: the activated element, which may belong to a frame
-    bool execute_javascript_url(std::string_view href, const Node* source = nullptr);
+    bool execute_javascript_url(std::string_view href);
 
     const DisplayList& display_list() const { return *_page_dl; }
     const SoftwareRenderer& software_renderer() const { return _sw; }
@@ -705,7 +705,14 @@ private:
     bool same_document(const Url& u) const;
     void go_to_fragment(const Url& u, bool replace, Node* source = nullptr, bool by_user = false);
     void follow_link(NodeRef link, bool by_script, ClickActivation::Tab tab);
-    std::vector<NodeRef> _script_links; // javascript: links that scripts clicked
+    struct ScriptAddress {
+        bool in_frame = false;
+        NodeRef frame;
+        std::string code, origin; // `origin`: of the document that asks
+        uint32_t client = 0;      // that document if it is in this page, else ~0
+    };
+    std::vector<ScriptAddress> _script_addresses; // javascript: addresses that are to run
+    bool _in_script_address = false;
     void document_url_changed(std::string_view url, bool replace, bool fragment, std::string state);
     void traverse_history(int delta, bool from_page, bool asked = false);
     bool in_history(int64_t index) const { return index >= 0 && index < static_cast<int64_t>(_history.size()); }
@@ -1214,6 +1221,9 @@ private:
         uint32_t client_document = 0;
         HttpRequest req;
         std::shared_ptr<const BlobFile> file; // of a blob: address
+        std::string markup;                   // that a javascript: address gave, with the policies of its document
+        std::optional<DocumentCsp> policies;
+        ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     };
     std::unordered_map<uint32_t, FrameNavigation> _frame_navs; // by iframe id
     struct FrameBase {
@@ -1237,7 +1247,7 @@ private:
     bool script_may_navigate_frame(uint32_t document_id, const Node& frame) const;
     bool script_may_navigate_page() const; // the script that runs now
     Url document_base(const Node& n, bool own = true) const; // `own` = with its <base>
-    Place choose_navigable(const Node& from, std::string_view target, bool noopener = false);
+    Place choose_navigable(const Node& from, std::string_view target);
     Place find_window(const Node& from, std::string_view name);
     bool knows_window(const Node& from, Page& other, Node* frame);
     bool may_open_window(const Node& from);
@@ -1245,6 +1255,9 @@ private:
     uint32_t open_window(const Node& from, const JsEngine::WindowAsk& ask);
     Page& new_window(const Node& from, std::string_view target, bool keeps_opener, bool front = true, const Url& blank = Url::parse("about:blank"));
     void start_blank(Page& maker, const Node& from, bool keeps_opener, const Url& url);
+    void ask_script_address(const Place& at, std::string_view url, uint32_t client, Page& source);
+    void run_script_addresses();
+    void run_script_address(const ScriptAddress& a);
     void go_to(const Place& at, PendingNavigation nav, Page& source, uint32_t client);
     void navigate_window(uint32_t page, Node* frame, std::string_view url, bool replace);
     void close_window(uint32_t number);
@@ -1562,7 +1575,7 @@ private:
     bool _loaded = false;             // after its load event
     bool _load_event_pending = false; // the document is parsed, its load event is still due
     struct PendingNavigation {
-        enum class Kind { None, Get, PostForm, Reload, Traverse };
+        enum class Kind { None, Get, PostForm, Reload, Traverse, Markup }; // Markup: `body` in place of this document
         Kind kind = Kind::None;
         struct Step {
             int delta = 0;

@@ -255,7 +255,7 @@ str=ok zz|ok 5|ok |ok 3|ok #b
 list=9 1 2|9 1 2 4
 )_";
 
-// Different: numbers as text have all digits, a character outside of the BMP counts once (XPath 1.0, 4.2), sets without an order come in that of the document; our XML parser drops instructions and has CDATA as text
+// Different: numbers as text have all digits, a character outside of the BMP counts once (XPath 1.0, 4.2), sets without an order come in that of the document; our XML parser has CDATA as text
 constexpr const char* k_xpath = R"_(<!doctype html><html lang=en><head><meta charset=utf-8><title>T</title></head><body><div id=a class="x y"><p id=p1>One <b>two</b></p><p id=p2 title=t>Three<!--c--></p><svg id=sv viewBox="0 0 1 1"><g id=gg /></svg></div><ul id=u><li>1</li><li class=k>2</li><li>3</li><li>x</li></ul><a id=l href="/q?a=1">  Link   text </a>
 <script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
 <script>
@@ -446,8 +446,8 @@ X //n:b => n:b
 X //n:* => n:b
 X //d => 
 X //*[local-name()="d"] => d
-X //processing-instruction() => 
-X //processing-instruction("pi") => 
+X //processing-instruction() => pi
+X //processing-instruction("pi") => pi
 X //processing-instruction("q") => 
 X string(/r) => cd
 X //n:b/@i => i

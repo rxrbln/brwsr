@@ -119,7 +119,7 @@ Page::Place Page::find_window(const Node& from, std::string_view name) {
 }
 
 // HTML 7.3.1.7 "the rules for choosing a navigable"
-Page::Place Page::choose_navigable(const Node& from, std::string_view target, bool noopener) {
+Page::Place Page::choose_navigable(const Node& from, std::string_view target) {
     const Document* doc = static_cast<const Document*>(from.owner_doc);
     const bool in_page = !doc || doc == _doc.get();
     Node* own = containing_frame(doc);
@@ -129,7 +129,7 @@ Page::Place Page::choose_navigable(const Node& from, std::string_view target, bo
     Node* parent = in_page ? nullptr : containing_frame(static_cast<const Document*>(own->owner_doc));
     if (keyword("_top") || (keyword("_parent") && !parent)) return in_page || may_navigate_top(own) ? Place{Navigable::Page, this} : Place{};
     if (keyword("_parent")) return loaded_sandbox(*own).active ? Place{} : Place{Navigable::Frame, this, parent};
-    if (!keyword("_blank") && !noopener)
+    if (!keyword("_blank"))
         if (const Place found = find_window(from, target); found.page) return found;
     return may_open_window(from) ? Place{Navigable::NewTab} : Place{};
 }
@@ -148,7 +148,7 @@ uint32_t Page::open_window(const Node& from, const JsEngine::WindowAsk& ask) {
     Node* const own = containing_frame(static_cast<const Document*>(from.owner_doc));
     const Url url = ask.url.empty() ? Url{} : openable(Url::parse(ask.url), ask.url);
     if (!ask.url.empty() && (!url.valid || !is_url_allowed_from(client_url(node_document_id(from)), url))) return 0;
-    Place at = ask.own ? Place{own ? Navigable::Frame : Navigable::Page, this, own} : choose_navigable(from, ask.name, ask.noopener);
+    Place at = ask.own ? Place{own ? Navigable::Frame : Navigable::Page, this, own} : choose_navigable(from, ask.name);
     if (at.to == Navigable::Blocked) return 0;
     if (ask.goes_itself && at.page == this && at.frame == own && at.to != Navigable::NewTab) return own ? _js.window_number(*own) : _js.window_number();
     PendingNavigation nav;

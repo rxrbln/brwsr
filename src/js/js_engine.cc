@@ -9852,7 +9852,7 @@ R"JS(
     const next = parseUrlParts(String(target), (G.document && G.document.baseURI) || prev.href);
     const kind = replace || (prev.href === next.href && !push) ? 'replace' : 'push';
     if (next.href.includes('#') && prev.href.split('#')[0] === next.href.split('#')[0]) return _toPlace(next, kind, how); // without a place it is loaded (HTML 7.4.2.2)
-    if (next.protocol === 'javascript:' || (_nav && !_nav.before(kind, next.href, false, how))) return;
+    if (_nav && next.protocol !== 'javascript:' && !_nav.before(kind, next.href, false, how)) return;
     if (typeof _H.__brwsr_navigate === 'function') _H.__brwsr_navigate(next.href, kind === 'replace', false, push);
   }
   function _reloadPage(how) {
@@ -10584,7 +10584,7 @@ R"JS(
       };
       const _evalHere = _inFrame((text) => { _enterRealm(own); return _H.__brwsr_eval_in(own, text); });
       const _job = (fn) => _inFrame(function() { try { return fn.apply(this, arguments); } catch (e) { _H.__brwsr_report(e); } });
-      const _task = (cb) => { if (typeof cb === 'function') return _job(function() { return cb.apply(own, arguments); }); const text = String(cb); return _job(() => { _evalHere(text); }); };
+      const _task = (cb) => { if (typeof cb === 'function') return _job(function() { return cb.apply(iwinProxy, arguments); }); const text = String(cb); return _job(() => { _evalHere(text); }); };
       const place = makeLocation(), replace = (name, value, enumerable) => _place(own, name, value, enumerable);
       Object.setPrototypeOf(d, HTMLDocument.prototype);
       Object.setPrototypeOf(Window.prototype, _newWinProps(() => _windowNumber(iframe), (prop, probe) => _H.__brwsr_window_named(prop, probe, d)));
@@ -10775,18 +10775,17 @@ R"JS(
   }
   G.devicePixelRatio = _dpr;
   // HTML 7.2.3.4 and 8.9.1.6: all bars are there in a window that is no popup
-  const _barKey = {};
-  class BarProp { constructor(key) { if (key !== _barKey) throw new TypeError('Illegal constructor'); } get visible() { return true; } }
-  class External { constructor(key) { if (key !== _barKey) throw new TypeError('Illegal constructor'); } AddSearchProvider() {} IsSearchProviderInstalled() {} }
-  for (const C of [BarProp, External]) {
-    for (const name of Object.getOwnPropertyNames(C.prototype)) if (name !== 'constructor') Object.defineProperty(C.prototype, name, { enumerable: true });
-    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
-    G[C.name] = C;
-  }
-  for (const name of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar', 'external']) { // [Replaceable]
-    const bar = new (name === 'external' ? External : BarProp)(_barKey);
-    Object.defineProperty(G, name, { enumerable: true, configurable: true, get() { return bar; }, set(value) { Object.defineProperty(G, name, { value, writable: true, enumerable: true, configurable: true }); } });
-  }
+  const _barNames = ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar', 'external']; // [Replaceable]
+  _perWindow((W) => {
+    const key = {};
+    W.BarProp = class BarProp { constructor(k) { if (k !== key) throw new TypeError('Illegal constructor'); } get visible() { return true; } };
+    W.External = class External { constructor(k) { if (k !== key) throw new TypeError('Illegal constructor'); } AddSearchProvider() {} IsSearchProviderInstalled() {} };
+    for (const C of [W.BarProp, W.External]) {
+      for (const name of Object.getOwnPropertyNames(C.prototype)) if (name !== 'constructor') Object.defineProperty(C.prototype, name, { enumerable: true });
+      Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    }
+    for (const name of _barNames) W[name] = new (name === 'external' ? W.External : W.BarProp)(key);
+  }, {}, _barNames);
   // Each origin has its own heap here, and document.domain changes nothing
   for (const [name, value] of [['originAgentCluster', true], ['crossOriginIsolated', false]]) Object.defineProperty(G, name, { enumerable: true, configurable: true, get() { return value; } });
   class VisualViewport extends G.EventTarget {
@@ -26945,6 +26944,14 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
     return Impl::eval(_impl->runtimes.page(), code, out_result, out_error, script_url);
 }
 
+bool JsEngine::eval_text(std::string_view code, std::string_view script_url, std::string* out_error, std::optional<std::string>& out_text) {
+    std::string value;
+    bool is_string = false;
+    if (!Impl::eval(_impl->runtimes.page(), code, &value, out_error, script_url, JS_UNDEF, &is_string)) return false;
+    if (is_string) out_text = std::move(value);
+    return true;
+}
+
 bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string_view code, std::string* out_result,
                           std::string* out_error, std::string_view script_url, JSVal own, bool* out_is_string) {
     if (!state || !state->rt || state->bridge.detached) return false;
@@ -29290,6 +29297,7 @@ void JsEngine::drain_console_logs(std::vector<std::string>&) {}
 void JsEngine::sync_visual_viewport(float, float, float, float, float, float, float) {}
 void JsEngine::page_resized(int, int) {}
 bool JsEngine::eval(std::string_view, std::string*, std::string*, std::string_view) { return false; }
+bool JsEngine::eval_text(std::string_view, std::string_view, std::string*, std::optional<std::string>&) { return false; }
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*, std::string_view) { return false; }
 bool JsEngine::eval_in_iframe(Node*, std::string_view, std::string_view, std::string*, bool, std::optional<std::string>*, std::string_view) { return false; }
 bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view, std::string_view, std::string_view) { return false; }

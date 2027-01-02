@@ -404,14 +404,14 @@ void test_detached_trees_are_collected() {
 void test_insertion_errors() {
     Page p("<html><body><div id=a><b id=b></b></div><div id=c><i id=i></i></div></body></html>");
     p.eval("var $ = s => document.getElementById(s), a = $('a'), b = $('b'), c = $('c'), i = $('i'), d = document.createElement('u');"
-           "var name = f => { try { f(); return 'none'; } catch (e) { return e.name + (e instanceof DOMException); } }; var html = document.body.innerHTML");
-    CHECK(p.expect("[() => a.insertBefore(d, i), () => a.replaceChild(d, i), () => a.removeChild(i), () => a.removeChild(d)].map(name).join()",
+           "var named = f => { try { f(); return 'none'; } catch (e) { return e.name + (e instanceof DOMException); } }; var html = document.body.innerHTML");
+    CHECK(p.expect("[() => a.insertBefore(d, i), () => a.replaceChild(d, i), () => a.removeChild(i), () => a.removeChild(d)].map(named).join()",
                    "NotFoundErrortrue,NotFoundErrortrue,NotFoundErrortrue,NotFoundErrortrue"));
-    CHECK(p.expect("[() => b.appendChild(a), () => b.insertBefore(a, null), () => a.replaceChild(a, b), () => a.appendChild(a)].map(name).join()",
+    CHECK(p.expect("[() => b.appendChild(a), () => b.insertBefore(a, null), () => a.replaceChild(a, b), () => a.appendChild(a)].map(named).join()",
                    "HierarchyRequestErrortrue,HierarchyRequestErrortrue,HierarchyRequestErrortrue,HierarchyRequestErrortrue"));
     CHECK(p.expect("document.body.innerHTML === html && d.parentNode === null", "true"));
     // Valid calls do not throw, also next to itself
-    CHECK(p.expect("[() => a.insertBefore(d, b), () => a.insertBefore(d, d), () => a.replaceChild(b, d), () => a.replaceChild(b, b), () => a.removeChild(b), () => a.insertBefore(b, null)].map(name).join()",
+    CHECK(p.expect("[() => a.insertBefore(d, b), () => a.insertBefore(d, d), () => a.replaceChild(b, d), () => a.replaceChild(b, b), () => a.removeChild(b), () => a.insertBefore(b, null)].map(named).join()",
                    "none,none,none,none,none,none"));
     CHECK(p.expect("a.innerHTML", "<b id=\"b\"></b>"));
 
@@ -419,19 +419,19 @@ void test_insertion_errors() {
     Page q("<html><body><div id=o><div id=h></div></div><template id=t><p><template id=u><i></i></template></p></template></body></html>");
     q.eval("var $ = s => document.getElementById(s), o = $('o'), h = $('h'), t = $('t'), sr = h.attachShadow({ mode: 'open' }); sr.innerHTML = '<b></b><s></s>';"
            "var b = sr.firstChild, inner = t.content.querySelector('template'), i = inner.content.firstChild, frag = document.createDocumentFragment();"
-           "var name = f => { try { f(); return 'none'; } catch (e) { return e.name; } }; var html = document.body.innerHTML;"
+           "var named = f => { try { f(); return 'none'; } catch (e) { return e.name; } }; var html = document.body.innerHTML;"
            "var all = x => [() => sr.appendChild(x), () => sr.insertBefore(x, b), () => sr.replaceChild(x, b), () => b.appendChild(x), () => b.append(x), () => b.prepend(x),"
            "  () => b.before(x), () => b.after(x), () => b.replaceWith(x), () => sr.append(x), () => sr.prepend(x), () => b.insertAdjacentElement('beforebegin', x),"
-           "  () => b.insertAdjacentElement('afterbegin', x), () => b.insertAdjacentElement('beforeend', x), () => b.insertAdjacentElement('afterend', x)].map(name);");
+           "  () => b.insertAdjacentElement('afterbegin', x), () => b.insertAdjacentElement('beforeend', x), () => b.insertAdjacentElement('afterend', x)].map(named);");
     CHECK(q.expect("[...new Set(all(h).concat(all(o)))].join()", "HierarchyRequestError"));
-    CHECK(q.expect("name(() => b.replaceChildren(h)) + name(() => b.replaceChildren(o))", "HierarchyRequestErrorHierarchyRequestError"));
-    CHECK(q.expect("[() => t.content.appendChild(t), () => i.append(t), () => inner.content.append(inner), () => inner.content.append(inner.parentNode)].map(name).join()",
+    CHECK(q.expect("named(() => b.replaceChildren(h)) + named(() => b.replaceChildren(o))", "HierarchyRequestErrorHierarchyRequestError"));
+    CHECK(q.expect("[() => t.content.appendChild(t), () => i.append(t), () => inner.content.append(inner), () => inner.content.append(inner.parentNode)].map(named).join()",
                    "HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,HierarchyRequestError"));
     CHECK(q.expect("document.body.innerHTML === html && h.isConnected && t.isConnected && sr.innerHTML", "<b></b><s></s>"));
     CHECK(q.expect("t.cloneNode(true).content.firstChild.localName", "p"));
     // Neighbours of the host, fragments and other templates stay allowed
     CHECK(q.expect("var x = document.createElement('u'), t2 = document.createElement('template');"
-                   "[() => sr.append(x), () => o.append(x), () => frag.append(x), () => sr.append(frag), () => t2.content.append(t), () => i.append(h), () => document.body.append(o)].map(name).join()",
+                   "[() => sr.append(x), () => o.append(x), () => frag.append(x), () => sr.append(frag), () => t2.content.append(t), () => i.append(h), () => document.body.append(o)].map(named).join()",
                    "none,none,none,none,none,none,none"));
 }
 
@@ -1506,12 +1506,12 @@ void test_listener_time() {
     p.js.set_task_limit(100.0);
     p.eval("var log = [], t = document.getElementById('t'), f = document.getElementById('f'), take = () => { const s = log.join(); log = []; return s; };"
            "var on = (o, type) => { for (const n of [1, 2, 3]) o.addEventListener(type, () => { log.push(n); if (n < 3) for (;;); Promise.resolve().then(() => log.push('then')); }); };"
-           "on(t, 'go'); on(f, 'go'); t.ongo = null; on(window, 'load'); on(t, 'animationend'); on(f, 'submit'); f.onsubmit = () => { log.push('on'); for (;;); };");
+           "on(t, 'change'); on(f, 'change'); t.onchange = null; on(window, 'load'); on(t, 'animationend'); on(f, 'submit'); f.onsubmit = () => { log.push('on'); for (;;); };");
     brwsr::Node* const t = p.doc->get_element_by_id("t");
-    p.js.dispatch_event(t, "go"); // goes on to the form
+    p.js.dispatch_event(t, "change"); // goes on to the form
     CHECK(p.expect("take()", "1,2,3,then,1,2,3,then"));
-    p.eval("for (const o of [t, f]) o.addEventListener('up', () => { log.push(o.id); for (;;); }); document.addEventListener('up', e => log.push(e.eventPhase))");
-    p.js.dispatch_event(t, "up");
+    p.eval("for (const o of [t, f]) o.addEventListener('reset', () => { log.push(o.id); for (;;); }); document.addEventListener('reset', e => log.push(e.eventPhase))");
+    p.js.dispatch_event(t, "reset");
     CHECK(p.expect("take()", "t,f,3"));
     p.js.dispatch_window_event("load");
     CHECK(p.expect("take()", "1,2,3,then"));
@@ -1520,7 +1520,7 @@ void test_listener_time() {
     p.js.dispatch_submit_event(p.doc->get_element_by_id("f"));
     CHECK(p.expect("take()", "1,2,3,then,on"));
     // What a listener fires itself belongs to its own time
-    p.eval("t.addEventListener('out', () => { t.dispatchEvent(new Event('go')); log.push('after'); for (;;); }); t.addEventListener('out', () => log.push('next'))");
+    p.eval("t.addEventListener('out', () => { t.dispatchEvent(new Event('change')); log.push('after'); for (;;); }); t.addEventListener('out', () => log.push('next'))");
     p.js.dispatch_event(t, "out");
     CHECK(p.expect("take()", "1,after,next"));
     p.js.set_task_limit(60000.0);

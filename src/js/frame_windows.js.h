@@ -97,9 +97,9 @@ R"JS(
   }
   function _navigateWindow(w, url, replace) {
     const next = _navigationUrl(url);
-    const realm = next.startsWith('javascript:') && _farReach(w);
-    if (realm) _farAsk(realm, ['set', FAR_PLACE, w, FAR_VALUE, 'href', FAR_VALUE, next]);
-    else if (realm === false) _windowNavigate(w, next, !!replace);
+    const script = next.startsWith('javascript:'), realm = script && _farReach(w);
+    if (!script || realm === _realm) _windowNavigate(w, next, !!replace);
+    else if (realm) _farAsk(realm, ['set', FAR_PLACE, w, FAR_VALUE, 'href', FAR_VALUE, next]);
   }
   function _farWindow(w) {
     let win = _farWindows.get(w);

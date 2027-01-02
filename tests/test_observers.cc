@@ -27,7 +27,7 @@ struct Page {
             var size = s => Array.from(s, b => num(b.inlineSize) + 'x' + num(b.blockSize)).join('+');
             var ro = e => rect(e.contentRect) + ' c' + size(e.contentBoxSize) + ' b' + size(e.borderBoxSize) + ' d' + size(e.devicePixelContentBoxSize);
             var io = e => (e.isIntersecting ? 'Y' : 'N') + num(e.intersectionRatio) + ' ' + rect(e.intersectionRect);
-            var at = id => document.getElementById(id), name = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+            var at = id => document.getElementById(id), named = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
             var put = html => { if (watcher) watcher.disconnect(); log = []; box.innerHTML = html; return at('t') || box.firstElementChild; };
             var sized = (html, opts) => { const t = put(html); watcher = new ResizeObserver(l => log.push(l.map(ro).join('/'))); watcher.observe(t, opts); };
             var seen = (html, opts, bounds) => { const t = put(html); watcher = new IntersectionObserver(l => log.push(l.map(e => io(e) + (bounds ? ' root ' + rect(e.rootBounds) : '')).join('/')), opts ? opts() : {}); watcher.observe(t); };
@@ -108,7 +108,7 @@ void test_resize_options() {
     }
     CHECK(p.expect("counts.join()", "1,1,2,3"));
     CHECK(p.expect("[() => new ResizeObserver(() => 1).observe(box, { box: 'x' }), () => new ResizeObserver(() => 1).observe(document), () => new ResizeObserver(() => 1).observe(),"
-                   " () => new ResizeObserver(() => 1).unobserve({}), () => ResizeObserver(() => 1)].map(name).join()", "TypeError,TypeError,TypeError,TypeError,TypeError"));
+                   " () => new ResizeObserver(() => 1).unobserve({}), () => ResizeObserver(() => 1)].map(named).join()", "TypeError,TypeError,TypeError,TypeError,TypeError"));
     CHECK(p.expect("typeof ResizeObserver.prototype.takeRecords", "undefined"));
 }
 
@@ -223,8 +223,8 @@ void test_intersection_thresholds() {
     CHECK(steps("{ threshold: 1 }", 40, {20, 39, 40, 60, 110, 300}, "N0 0,100,100,0 > Y1 0,60,100,40 > N0.75 0,0,100,30"));
 
     CHECK(p.expect("[{ threshold: 2 }, { threshold: [-1] }, { threshold: NaN }, { threshold: 'x' }, { rootMargin: '5' }, { rootMargin: '1em' }, { rootMargin: '1px 2px 3px 4px 5px' }, { root: {} }, { root: null }, { rootMargin: '' }]"
-                   ".map(o => name(() => new IntersectionObserver(() => 1, o))).join()", "RangeError,RangeError,TypeError,TypeError,SyntaxError,SyntaxError,SyntaxError,TypeError,ok,ok"));
-    CHECK(p.expect("[() => new IntersectionObserver(() => 1).observe(document), () => new IntersectionObserver(() => 1).observe()].map(name).join()", "TypeError,TypeError"));
+                   ".map(o => named(() => new IntersectionObserver(() => 1, o))).join()", "RangeError,RangeError,TypeError,TypeError,SyntaxError,SyntaxError,SyntaxError,TypeError,ok,ok"));
+    CHECK(p.expect("[() => new IntersectionObserver(() => 1).observe(document), () => new IntersectionObserver(() => 1).observe()].map(named).join()", "TypeError,TypeError"));
     CHECK(p.expect("[undefined, { rootMargin: '1px 2%' }, { root: document }, { rootMargin: ' 1px  2px 3px ' }, { threshold: [] }, { threshold: [1, 0.5], rootMargin: '-5px 1px 2.5px' }, { rootMargin: '-2.5px 2.5% 0.9px 1.2px' }]"
                    ".map(o => { const i = new IntersectionObserver(() => 1, o); return i.rootMargin + ' ' + i.thresholds.join('/') + ' ' + (i.root && i.root.nodeName); }).join('; ')",
                    "0px 0px 0px 0px 0 null; 1px 2% 1px 2% 0 null; 0px 0px 0px 0px 0 #document; 1px 2px 3px 2px 0 null; 0px 0px 0px 0px 0 null; -5px 1px 2px 1px 0.5/1 null; -3px 2% 0px 1px 0 null"));
