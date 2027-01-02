@@ -489,12 +489,10 @@ void AsyncBrowserHost::engine_loop() {
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 sync_view(cmd);
                 const bool waits = cmd.ticket && cmd.ticket->state.load(std::memory_order_acquire) == InputTicket::Waiting;
-                const bool allowed = browser->send_wheel(cmd.ev, waits);
+                const bool allowed = browser->send_wheel(cmd.ev, cmd.cancelable && waits);
                 bool container = false;
-                if (!cmd.ticket) {
-                    container = !cmd.scrolled;
-                    if (container) browser->scroll_wheel_container(cmd.ev);
-                } else if (cmd.ticket->take(InputTicket::Deciding)) {
+                if (!cmd.ticket) break; // already scrolled by the window
+                if (cmd.ticket->take(InputTicket::Deciding)) {
                     container = allowed && !cmd.ev.ctrl && browser->scroll_wheel_container(cmd.ev);
                     cmd.ticket->state.store(!allowed ? InputTicket::Stopped : container ? InputTicket::Container : InputTicket::Page,
                                             std::memory_order_release);
@@ -1367,7 +1365,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
     return false;
 }
 
-void AsyncBrowserHost::send_wheel(const InputEvent& ev, bool scrolled, std::shared_ptr<InputTicket> ticket) {
+void AsyncBrowserHost::send_wheel(const InputEvent& ev, bool cancelable, std::shared_ptr<InputTicket> ticket) {
     UiCmd c;
     c.kind = CmdKind::Wheel;
     c.ev = ev;
@@ -1375,7 +1373,8 @@ void AsyncBrowserHost::send_wheel(const InputEvent& ev, bool scrolled, std::shar
     c.fx = _scroll_x;
     c.fy = _scroll_y;
     c.fz = _zoom;
-    c.scrolled = scrolled;
+    c.scrolled = !ticket;
+    c.cancelable = cancelable;
     c.ticket = std::move(ticket);
     enqueue(std::move(c));
     _last_scroll_sync_ms = now_monotonic_ms();
@@ -1426,13 +1425,15 @@ void AsyncBrowserHost::handle_wheel(const InputEvent& ev) {
     const bool blocks = _active_snap && _active_snap->wheel_blocking &&
                         _active_snap->wheel_blocking->contains(_scroll_x + static_cast<float>(ev.x) / z,
                                                                _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z);
-    if (!_wheels.empty() || (blocks && !_wheel_flows && !busy)) {
-        _wheels.push_back({std::make_shared<InputTicket>(), ev, now});
-        return send_wheel(ev, false, _wheels.back().ticket);
+    // A scrollable rectangle may be covered by another element. Let the engine
+    // hit-test it and return the wheel to the window if nothing there scrolls.
+    const bool cancelable = (!_wheels.empty() && _wheels.back().cancelable) || (blocks && !_wheel_flows && !busy);
+    if (!_wheels.empty() || cancelable || container_takes_wheel(ev)) {
+        _wheels.push_back({std::make_shared<InputTicket>(), ev, now, cancelable});
+        return send_wheel(ev, cancelable, _wheels.back().ticket);
     }
-    const bool container = container_takes_wheel(ev);
-    send_wheel(ev, !container, nullptr);
-    if (!container) scroll_by_wheel(ev);
+    send_wheel(ev, false, nullptr);
+    scroll_by_wheel(ev);
 }
 
 // Scrolls for the answered events; a script that is too slow is not waited for any longer
@@ -1448,7 +1449,7 @@ void AsyncBrowserHost::settle_wheels() {
             state = InputTicket::Page;
         }
         if (state == InputTicket::Deciding) return;
-        _wheel_flows = state != InputTicket::Stopped;
+        if (w.cancelable) _wheel_flows = state != InputTicket::Stopped;
         if (state == InputTicket::Page) scroll_by_wheel(w.ev);
         _wheels.pop_front();
     }

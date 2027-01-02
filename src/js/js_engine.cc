@@ -25,6 +25,7 @@
 #include "media/media_types.h"
 #include "media/player.h"
 #include "media/web_audio.h"
+#include "platform/display_geometry.h"
 #ifndef RIVR_JS_WASM
 #include "js/wasm.h"
 #endif
@@ -270,6 +271,7 @@ struct DomBridge {
     int         vw = 1280, vh = 800;
     float       dpr = 1.0f;
     bool        coarse_pointer = false;
+    bool        headless = false;
     std::string user_agent;
     std::unordered_map<uint32_t, std::weak_ptr<AdoptedSheet>> adopted_sheets; // by the number the prelude gave them
     size_t      adopted_live = 64;
@@ -10247,15 +10249,21 @@ R"JS(
     lock() { return Promise.reject(new G.DOMException('screen.orientation.lock() is not available on this device.', 'NotSupportedError')); }
     unlock() {}
   }
-  _members(ScreenOrientation, 'type angle');
+  _members(ScreenOrientation, 'angle');
+  Object.defineProperty(ScreenOrientation.prototype, 'type', { enumerable: true, configurable: true,
+    get() { return _H.__brwsr_display('width') >= _H.__brwsr_display('height') ? 'landscape-primary' : 'portrait-primary'; }
+  });
   _handlers(ScreenOrientation, 'change');
-  _members(Screen, 'width height availWidth availHeight availLeft availTop colorDepth pixelDepth orientation');
+  _members(Screen, 'colorDepth pixelDepth orientation');
+  for (const name of ['width', 'height', 'availWidth', 'availHeight', 'availLeft', 'availTop'])
+    Object.defineProperty(Screen.prototype, name, { enumerable: true, configurable: true, get() { return _H.__brwsr_display(name); } });
+  for (const name of ['outerWidth', 'outerHeight', 'screenX', 'screenY', 'screenLeft', 'screenTop'])
+    Object.defineProperty(G, name, { enumerable: true, configurable: true, get() { return _H.__brwsr_display(name); } });
   G.ScreenOrientation = ScreenOrientation;
   G.screen = Object.create(Screen.prototype);
   {
     const orientation = new ScreenOrientation(), s = G.screen;
-    orientation._type = _vw >= _vh ? 'landscape-primary' : 'portrait-primary'; orientation._angle = 0;
-    s._width = s._availWidth = _vw; s._height = s._availHeight = _vh; s._availLeft = s._availTop = 0;
+    orientation._angle = 0;
     s._colorDepth = s._pixelDepth = 24; s._orientation = orientation;
   }
   G.devicePixelRatio = _dpr;
@@ -10289,7 +10297,6 @@ R"JS(
   _members(Touch, 'identifier target clientX clientY pageX pageY screenX screenY radiusX radiusY rotationAngle force');
   G.Touch = Touch;
   G.scrollX = 0; G.scrollY = 0; G.pageXOffset = 0; G.pageYOffset = 0;
-  G.screenX = 0; G.screenY = 0; G.screenLeft = 0; G.screenTop = 0;
   G.top = G; G.parent = G; G.frames = G; G.frameElement = null; G.opener = null; G.name = '';
 )JS"
 #include "frame_windows.js.h"
@@ -21883,8 +21890,28 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("event")] = JS_UNDEF;
     rt->globals[rt->internGlobal("innerWidth")] = fromNum(static_cast<double>(b->vw));
     rt->globals[rt->internGlobal("innerHeight")] = fromNum(static_cast<double>(b->vh));
-    rt->globals[rt->internGlobal("outerWidth")] = fromNum(static_cast<double>(b->vw));
-    rt->globals[rt->internGlobal("outerHeight")] = fromNum(static_cast<double>(b->vh));
+    set_hook(b, rt, "__brwsr_display", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* args, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !argc) return JS_UNDEF;
+        const auto key = r->toString(args[0]);
+        auto g = (br->coarse_pointer || br->headless) ? DisplayGeometry{} : display_geometry();
+        // Headless documents and emulated devices use a virtual screen.
+        if (!g.width || !g.height) {
+            g.width = g.avail_width = g.outer_width = br->vw;
+            g.height = g.avail_height = g.outer_height = br->vh;
+        }
+        if (key == "width") return fromNum(g.width);
+        if (key == "height") return fromNum(g.height);
+        if (key == "availWidth") return fromNum(g.avail_width);
+        if (key == "availHeight") return fromNum(g.avail_height);
+        if (key == "availLeft") return fromNum(g.avail_left);
+        if (key == "availTop") return fromNum(g.avail_top);
+        if (key == "outerWidth") return fromNum(g.outer_width);
+        if (key == "outerHeight") return fromNum(g.outer_height);
+        if (key == "screenX" || key == "screenLeft") return fromNum(g.x);
+        if (key == "screenY" || key == "screenTop") return fromNum(g.y);
+        return JS_UNDEF;
+    }, "__brwsr_display"));
 
     // (xml, markup): a document without a window
     set_hook(b, rt, "__brwsr_new_document", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -24081,6 +24108,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || argc == 0) return JS_FALSE;
         MediaEnv env{static_cast<float>(br->vw), static_cast<float>(br->vh), br->dpr, br->coarse_pointer};
+        env.virtual_screen = br->coarse_pointer || br->headless;
         return eval_media_query(r->toString(a[0]), env) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_match_media"));
     set_hook(b, rt, "__brwsr_mark_defined", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -26087,6 +26115,7 @@ struct JsEngine::Impl {
     JsEngine::ComputedStyleQuery computed_style_query;
     JsEngine::RenderedTextQuery rendered_text_query;
     bool virtual_time = true;
+    bool headless = false;
     JsEngine::EnumerateDevicesHandler enumerate_devices_handler;
     JsEngine::CaptureOpenHandler      capture_open_handler;
     JsEngine::AttachStreamHandler     attach_stream_handler;
@@ -26444,6 +26473,7 @@ void JsEngine::set_bootstrap_gc_mode(bool on) {
 }
 
 void JsEngine::set_user_agent(std::string ua) { _impl->user_agent = std::move(ua); }
+void JsEngine::set_headless(bool headless) { _impl->headless = headless; }
 
 std::shared_ptr<SessionAreas> JsEngine::new_session() { return std::make_shared<SessionAreas>(); }
 void JsEngine::set_session(std::shared_ptr<SessionAreas> session) { _impl->session = std::move(session); }
@@ -26772,6 +26802,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.vh = vh;
     st->bridge.dpr = (dpr > 0.1f) ? dpr : 1.0f;
     st->bridge.coarse_pointer = coarse_pointer;
+    st->bridge.headless = headless;
     st->bridge.user_agent = !user_agent.empty() ? user_agent : (coarse_pointer ? kUserAgentMobile : kUserAgentDesktop);
     st->bridge.rt = st->rt.get();
     st->bridge.canvas_fonts = std::move(fonts);
@@ -28409,8 +28440,8 @@ void JsEngine::page_resized(int vw, int vh) {
     host_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
         br.vw = vw;
         br.vh = vh;
-        for (const char* name : {"innerWidth", "outerWidth"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(vw));
-        for (const char* name : {"innerHeight", "outerHeight"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(vh));
+        storeGlobalSlot(&rt, rt.internGlobal("innerWidth"), fromNum(vw));
+        storeGlobalSlot(&rt, rt.internGlobal("innerHeight"), fromNum(vh));
         return true;
     });
 }
@@ -29056,6 +29087,7 @@ void JsEngine::set_module_batch_prefetcher(ModuleBatchPrefetcher) {}
 void JsEngine::set_bootstrap_gc_mode(bool) {}
 void JsEngine::set_http_fetcher(HttpFetcher) {}
 void JsEngine::set_user_agent(std::string) {}
+void JsEngine::set_headless(bool) {}
 std::shared_ptr<SessionAreas> JsEngine::new_session() { return nullptr; }
 void JsEngine::set_session(std::shared_ptr<SessionAreas>) {}
 void JsEngine::set_http_transport(JsHttpTransport) {}

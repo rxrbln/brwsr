@@ -303,6 +303,7 @@ public:
     void set_http_fetcher(HttpFetcher fn);
     void set_http_transport(JsHttpTransport t);
     void set_user_agent(std::string ua); // navigator.userAgent of documents attached afterwards
+    void set_headless(bool headless);    // headless documents always use virtual screen geometry
     // sessionStorage of a tab; that of documents attached afterwards. Without one, all documents of the engine share it.
     static std::shared_ptr<SessionAreas> new_session();
     void set_session(std::shared_ptr<SessionAreas> session);

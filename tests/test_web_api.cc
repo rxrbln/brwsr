@@ -1642,6 +1642,8 @@ void test_media_query_lists() {
     b.resize(800, 400);
     b.resize(900, 400);
     CHECK(run("[innerWidth, outerWidth].join()") == "900,900");
+    CHECK(run("[screen.width, screen.height, screen.availWidth, screen.availHeight, outerHeight].join()") == "900,400,900,400,400");
+    CHECK(run("screen.orientation.type") == "landscape-primary");
     const std::string got = run("m.matches + ' ' + got.join()");
     if (got != "true on true,(min-width: 700px),change,true,true") std::fprintf(stderr, "  got:  %s\n", got.c_str());
     CHECK(got == "true on true,(min-width: 700px),change,true,true");
