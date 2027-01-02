@@ -311,4 +311,26 @@ GrammarMatch match_property(std::string_view prop, std::string_view value, Gramm
     return Matcher(value, test).all(*n) ? GrammarMatch::Yes : GrammarMatch::No;
 }
 
+std::string words_in_grammar_order(std::string_view prop, std::string_view value) {
+    const size_t index = grammar_index(prop);
+    if (index == kGrammarCount) return std::string(value);
+    const std::string_view syntax = kGrammars[index].syntax;
+    const auto place = [&](std::string_view word) { // not within a longer word
+        size_t at = syntax.find(word);
+        const auto in_word = [&](size_t i) { return i < syntax.size() && (is_ascii_alpha(syntax[i]) || syntax[i] == '-'); };
+        while (at != std::string_view::npos && ((at && in_word(at - 1)) || in_word(at + word.size()))) at = syntax.find(word, at + 1);
+        return at;
+    };
+    std::vector<std::pair<size_t, std::string_view>> words;
+    for (size_t at = 0; (at = value.find_first_not_of(' ', at)) < value.size();) {
+        const std::string_view word = value.substr(at, std::min(value.find(' ', at), value.size()) - at);
+        words.emplace_back(place(word), word);
+        at += word.size();
+    }
+    std::stable_sort(words.begin(), words.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::string out;
+    for (const auto& w : words) out.append(out.empty() ? "" : " ").append(w.second);
+    return out;
+}
+
 } // namespace brwsr

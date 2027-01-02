@@ -916,7 +916,7 @@ private:
     void drop_media_tasks(const Node& n, MediaTask::Kind kind);
     void run_media_tasks();
     void take_media_sources();
-    void reset_media(const NodeRef& n);
+    void reset_media(const NodeRef& n, bool asked = false);
     void choose_source(const NodeRef& n, MediaElementPlayer& mp);
     void select_source(const NodeRef& n, MediaElementPlayer& mp);
     void consider_media(const NodeRef& n);

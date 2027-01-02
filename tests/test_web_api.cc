@@ -1662,7 +1662,7 @@ void test_document_mode_and_pageshow() {
     }
 }
 
-// Answers of Chromium, which also writes the XML declaration
+// Answers of Chromium, which also writes the XML declaration, and ?> in HTML where the standard has >
 void test_processing_instructions() {
     Page p("<body>");
     CHECK(p.expect(R"JS(var out = []; const t = (f) => { try { out.push(String(f())); } catch (e) { out.push(e.name); } };
@@ -1679,7 +1679,7 @@ t(() => new ProcessingInstruction); t(() => new Comment('abc').textContent); t((
 for (const x of ['', '"go"']) t(() => d.evaluate('count(//processing-instruction(' + x + '))', d, null, 1, null).numberValue);
 t(() => new DOMParser().parseFromString('<p>a<?go b?>c', 'text/html').body.innerHTML); out.join('|'))JS",
         "7xml-stylesheet[href=\"a\" ],1r[null],7end[]|3#text[a],7go[b c],7x[],8#comment[k],3#text[z]|<?xml-stylesheet href=\"a\" ?><r>a<?go b c?><?x ?><!--k-->z</r><?end ?>|az|[object ProcessingInstruction],go,b c,go,7,b c,b c,3,true,true|true|false|"
-        "x<?go b c?>yxy3|cdef!|7go |InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|\xC3\xA4|xml|TypeError|TypeError|abc|xml-stylesheet|4|1|<p>a<!--?go b?-->c</p>"));
+        "x<?go b c>yxy3|cdef!|7go |InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|\xC3\xA4|xml|TypeError|TypeError|abc|xml-stylesheet|4|1|<p>a<!--?go b?-->c</p>"));
 }
 
 } // namespace

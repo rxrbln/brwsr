@@ -7,6 +7,7 @@
 #include "css/animation.h"
 #include "css/css.h"
 #include "css/declaration_text.h"
+#include "css/grammar.h"
 #include "css/math_text.h"
 #include "css/shorthands.h"
 #include "css/style.h"
@@ -295,6 +296,7 @@ std::string shadow_text(std::string_view shadow) {
 std::string shortest_text(PropId id, std::string_view prop, std::string text) {
     const size_t space = text.find(' ');
     const std::string_view first = std::string_view(text).substr(0, space), rest = space == std::string::npos ? std::string_view() : std::string_view(text).substr(space + 1);
+    if (prop.starts_with("font-variant") && space != std::string::npos) return words_in_grammar_order(prop, text);
     if (id == PropId::BorderSpacing) return first == rest ? std::string(first) : text;
     if (id == PropId::AspectRatio) {
         if (const size_t at = text.starts_with("auto ") ? 5 : 0; text != "auto" && is_ascii_digit(text[at]) && text.find('/') == std::string::npos) text.insert(std::min(text.find(' ', at), text.size()), " / 1");

@@ -2718,7 +2718,7 @@ void test_media_leaves_the_page() {
     CHECK(run("log.includes('play') && log.includes('time') && !log.includes('unheld')") == "true");
 }
 
-// HTML 4.8.11, in the order of Chromium, but for `canplaythrough`, which the standard has before the events of `autoplay`
+// HTML 4.8.11, in the order of Chromium. By the standard `canplaythrough` comes before the events of `autoplay`, and load() sends `timeupdate` only from another place than 0
 void test_media_events() {
     InputPage p(R"HTML(<div id=box></div><script>
 var out = [];
@@ -2763,7 +2763,7 @@ steps().catch((e) => { out.push('!! ' + e); out.done = true; });
     const std::string want = "| src 0,3,NaN: loadstart" + loads + " | play false: play playing resolved | seek true,0.5: seeking waiting seeking" + sought +
         " | rate: ratechange ratechange | volume: volumechange volumechange | pause true: timeupdate pause | to the end: play playing timeupdate pause ended"
         " | again false,1,0.5: seeking play waiting" + sought + " | load 0,3,true,0,1.5: plays abort emptied timeupdate ratechange loadstart" + loads +
-        " | bad 0,: abort emptied timeupdate loadstart error | error 4,3: NotSupportedError | none 3: emptied timeupdate | empty 0: | autoplay: loadstart";
+        " | bad 0,: abort emptied loadstart error | error 4,3: NotSupportedError | none 3: emptied | empty 0: | autoplay: loadstart";
     CHECK(got.starts_with(want));
     if (!got.starts_with(want)) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
     std::fprintf(stderr, "  REST: %s\n", got.substr(std::min(got.size(), got.find("| autoplay"))).c_str());

@@ -1486,14 +1486,14 @@ void test_font_capitals() {
     const auto make = [](bool own) {
         FontOptions opt;
         auto numbers = [&](std::initializer_list<int> v) { for (const int i : v) u16(opt.gsub, i); };
-        if (own) { // smcp: glyph 1 is 6
+        if (own) { // smcp: glyph 5 is 7
             numbers({1, 0, 10, 30, 44, 1});
             add(opt.gsub, {'l', 'a', 't', 'n'});
             numbers({8, 4, 0, 0, 0xFFFF, 1, 0, 1});
             add(opt.gsub, {'s', 'm', 'c', 'p'});
-            numbers({8, 0, 1, 0, 1, 4, 1, 0, 1, 8, 2, 8, 1, 6, 1, 1, 1});
+            numbers({8, 0, 1, 0, 1, 4, 1, 0, 1, 8, 2, 8, 1, 7, 1, 1, 5});
         }
-        return make_font({{'a', 400, 400, 100}, {'1', 500, 500, 100}, {'A', 1000, 1000, 100}, {'B', 800, 800, 100}, {0xDF, 450, 450, 100}, {0xE000, 650, 650, 100}, {'S', 600, 600, 100}}, opt);
+        return make_font({{'1', 500, 500, 100}, {'A', 1000, 1000, 100}, {'B', 800, 800, 100}, {'S', 600, 600, 100}, {'a', 400, 400, 100}, {0xDF, 450, 450, 100}, {0xE000, 650, 650, 100}}, opt);
     };
     const auto page = [&](const std::string& body) {
         return "<!doctype html><meta charset=utf-8><style>@font-face{font-family:q;src:url(" + data_url(make(false)) + ")}@font-face{font-family:r;src:url(" + data_url(make(true)) +
@@ -1530,7 +1530,7 @@ void test_font_capitals() {
 // The font of a canvas is parsed as in a style sheet. Answers of Chromium
 void test_canvas_fonts() {
     Browser b(1280, 720, true);
-    b.load_html("<!doctype html><style>@font-face{font-family:q;src:url(" + data_url(make_font({{'a', 400, 400, 100}, {'A', 1000, 1000, 100}})) + ")}body{font:20px/2 serif}canvas{font:30px/3 sans-serif}</style><canvas id=c><a id=a href=x>x</a></canvas><p style='font-family:q'>a", Url{});
+    b.load_html("<!doctype html><style>@font-face{font-family:q;src:url(" + data_url(make_font({{'A', 1000, 1000, 100}, {'a', 400, 400, 100}})) + ")}body{font:20px/2 serif}canvas{font:30px/3 sans-serif}</style><canvas id=c><a id=a href=x>x</a></canvas><p style='font-family:q'>a", Url{});
     for (int i = 0; i < 5; ++i) { b.tick_frame(false, 0.016f); b.update(); }
     if (!b.js_engine().available()) return;
     const auto is = [&](const char* code, const std::string& want) {

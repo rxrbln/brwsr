@@ -145,6 +145,7 @@ public:
         uint64_t frames = 0;
     } told;
     bool   selecting = false;  // the next task chooses what it plays
+    bool   asked_to_load = false; // by load(): preload=none does not hold then
     bool   autoplays = true;   // until somebody calls play() or pause()
     bool   seeking = false, seek_waits = false; // it waits for data of that place
     double seek_to = 0.0;      // where it goes, or starts once there is data

@@ -109,7 +109,7 @@ void Page::take_media_sources() {
 }
 
 // The media element load algorithm
-void Page::reset_media(const NodeRef& n) {
+void Page::reset_media(const NodeRef& n, bool asked) {
     MediaElementPlayer* mp = ensure_media_player(n);
     if (!mp) return;
     std::vector<MediaTask> settled;
@@ -143,6 +143,7 @@ void Page::reset_media(const NodeRef& n) {
     mp->cues_at = -1.0;
     mp->seeking = mp->seek_waits = false;
     mp->autoplays = true;
+    mp->asked_to_load = asked;
     mp->blob.reset();
     // Its address may be given back right after this
     if (const std::string_view src = trim_view(n->attr("src")); ascii_istarts_with(src, "blob:")) mp->blob = _js.read_blob(node_document_id(*n), std::string(src));
@@ -166,7 +167,7 @@ void Page::select_source(const NodeRef& n, MediaElementPlayer& mp) {
         mp.network_state = 0;
         return;
     }
-    const bool held = wants_no_preload(*n) && !mp.play_waiting && !n->has_attr("autoplay");
+    const bool held = wants_no_preload(*n) && !mp.play_waiting && !mp.asked_to_load && !n->has_attr("autoplay");
     std::string mime_hint;
     const Url base = document_base(*n);
     const std::string raw = media_source(*n, mp, base, mime_hint);
@@ -639,7 +640,7 @@ std::string Page::media_operation(Node* node, std::string_view op, std::string_v
         if (_doc) _doc->dirty_paint = true;
     };
     if (op == "take") return {};
-    if (op == "load") return reset_media(n), "";
+    if (op == "load") return reset_media(n, true), "";
     if (op == "play") return play_media(n) ? std::to_string(_plays) : "failed";
     if (op == "pause") return pause_media(n), "";
     if (op == "setCurrentTime") return seek_media(n, number()), "";

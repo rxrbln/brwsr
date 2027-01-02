@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <string>
 #include <string_view>
 
 namespace brwsr {
@@ -21,5 +22,7 @@ enum class GrammarMatch : unsigned char { None, No, Yes }; // None: there is no 
 
 // Without the keywords for all properties, and without var()
 GrammarMatch match_property(std::string_view prop, std::string_view value, GrammarTest test);
+// Keywords in the order in which the grammar of the property names them
+std::string words_in_grammar_order(std::string_view prop, std::string_view value);
 
 } // namespace brwsr

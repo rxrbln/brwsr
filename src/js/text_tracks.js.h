@@ -10,13 +10,19 @@ R"JS(
   const op = (el, name, arg) => _H.__brwsr_media_op(el, name, arg === undefined ? '' : String(arg));
   const task = (run) => { _sys.setTimeout(run, 0); };
   const fail = (name) => { throw new TypeError("Failed to construct '" + name + "': Illegal constructor"); };
-  const indexed = (o, of) => new Proxy(o, {
-    get(t, key) { const i = typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) ? +key : -1; if (i >= 0) return of()[i]; const v = Reflect.get(t, key, t); return typeof v === 'function' && key !== 'constructor' ? v.bind(t) : v; },
-    set(t, key, v) { return Reflect.set(t, key, v, t); },
-    has(t, key) { return typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) ? +key < of().length : key in t; },
-    ownKeys(t) { return [...of().keys()].map(String).concat(Reflect.ownKeys(t)); },
-    getOwnPropertyDescriptor(t, key) { const i = typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) ? +key : -1; return i >= 0 ? i < of().length ? { value: of()[i], writable: false, enumerable: true, configurable: true } : undefined : Reflect.getOwnPropertyDescriptor(t, key); }
-  });
+  // A list whose members are found by number: what scripts get is the proxy, and `this` in its methods, too
+  const listed = new WeakMap(), numberOf = (key) => typeof key === 'string' && /^(0|[1-9][0-9]*)$/.test(key) ? +key : -1;
+  const member = (of, i) => i < of().length ? { value: of()[i], writable: false, enumerable: true, configurable: true } : undefined;
+  const indexed = (o, of) => {
+    const list = new Proxy(o, {
+      get(t, key, self) { const i = numberOf(key); return i >= 0 ? of()[i] : Reflect.get(t, key, self); },
+      has(t, key) { const i = numberOf(key); return i >= 0 ? i < of().length : key in t; },
+      ownKeys(t) { return [...of().keys()].map(String).concat(Reflect.ownKeys(t)); },
+      getOwnPropertyDescriptor(t, key) { const i = numberOf(key); return i >= 0 ? member(of, i) : Reflect.getOwnPropertyDescriptor(t, key); }
+    });
+    listed.set(list, of);
+    return list;
+  };
 
   // --- Cues
   const cues = new WeakMap(); // what is known of a cue: its track, its number and whether it is active
@@ -74,15 +80,13 @@ R"JS(
 
   // --- Lists and tracks
   class TextTrackCueList {
-    #of;
     constructor(key, of) {
       if (key !== secret) fail('TextTrackCueList');
-      this.#of = of;
       return indexed(this, of);
     }
-    get length() { return this.#of().length; }
-    getCueById(id) { id = `${id}`; return id ? this.#of().find((c) => c.id === id) || null : null; }
-    [Symbol.iterator]() { return this.#of()[Symbol.iterator](); }
+    get length() { return listed.get(this)().length; }
+    getCueById(id) { id = `${id}`; return id ? listed.get(this)().find((c) => c.id === id) || null : null; }
+    [Symbol.iterator]() { return listed.get(this)()[Symbol.iterator](); }
   }
   const tracks = new WeakMap(); // what is known of a track
   const kinds = ['subtitles', 'captions', 'descriptions', 'chapters', 'metadata'];
@@ -144,16 +148,14 @@ R"JS(
   }
   const lists = new WeakMap(); // media element -> what is known of its tracks
   class TextTrackList extends G.EventTarget {
-    #of;
     constructor(key, of) {
       if (key !== secret) fail('TextTrackList');
       super();
-      this.#of = of;
       return indexed(this, of);
     }
-    get length() { return this.#of().length; }
-    getTrackById(id) { id = `${id}`; return this.#of().find((t) => t.id === id) || null; }
-    [Symbol.iterator]() { return this.#of()[Symbol.iterator](); }
+    get length() { return listed.get(this)().length; }
+    getTrackById(id) { id = `${id}`; return listed.get(this)().find((t) => t.id === id) || null; }
+    [Symbol.iterator]() { return listed.get(this)()[Symbol.iterator](); }
   }
   _handlers(TextTrackList, 'change addtrack removetrack');
   _H.__brwsr_event_class('TrackEvent', { track: [null, (v) => v] });
@@ -161,7 +163,7 @@ R"JS(
     let m = lists.get(media);
     if (!m) {
       lists.set(media, m = { all: [], due: false, telling: false, at: 0 });
-      m.list = new TextTrackList(secret, () => m.all);
+      m.list = new TextTrackList(secret, () => sync(media).all);
     }
     return m;
   };

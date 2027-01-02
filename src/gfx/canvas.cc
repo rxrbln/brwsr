@@ -206,7 +206,7 @@ bool Canvas2D::set_font(std::string_view css_font, uint64_t scope, const Compute
         if (st.font_caps == FontCaps::Small) out += "small-caps ";
         if (st.font_weight == 700) out += "bold ";
         else if (st.font_weight != 400) out += std::to_string(st.font_weight) + " ";
-        out += computed_length_text(Length::px(st.font_size), 0.0f, 0.0f, 0.0f, 0.0f) + " " + (_state.named ? _state.named->text : std::string("sans-serif"));
+        out += computed_length_text(Length::px(st.font_size), 0.0f, 0.0f, 0.0f, 0.0f) + " " + (_state.named && !_state.named->text.empty() ? _state.named->text : std::string(st.font_family == FontFamily::Serif ? "serif" : st.font_family == FontFamily::Mono ? "monospace" : "sans-serif"));
     }
     // Lengths in em follow the font
     std::string length;
