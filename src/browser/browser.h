@@ -520,6 +520,28 @@ private:
     bool svg_query(Node& n, int what, float at, std::vector<float>& out);
     const Node* hit_svg(const LayoutBox& box, float x, float y, std::vector<const Node*>* all, const std::function<const Node*(const Node*)>& foreign);
 
+    // --- view_transition.cc ---
+    using TransitionAsk = JsEngine::TransitionAsk;
+    using TransitionAnswer = JsEngine::TransitionAnswer;
+    struct TransitionView {
+        const LayoutBox* layout = nullptr;
+        const StyleMap* styles = nullptr;
+        Rect area; // what of the page is seen
+    };
+    TransitionView transition_view(Document& doc);
+    bool place_in_transition(const TransitionView& v, const Node& n, CapturedElement& out);
+    bool named_in_transition(const TransitionView& v, Document& doc, std::vector<std::pair<std::string, Node*>>& out);
+    bool capture_old_state(Document& doc);
+    TransitionAnswer activate_transition(Document& doc);
+    bool follow_transition(Document& doc, const TransitionView& v);
+    TransitionAnswer step_transition(Document& doc);
+    void clear_transition(Document& doc);
+    TransitionAnswer ask_transition(TransitionAsk what, Document& doc);
+    void hold_picture(TransitionState& t);
+    void show_held_picture(const TransitionState& t, DisplayList& out) const;
+    void release_picture(Document& doc);
+    std::function<bool(Node*, std::string_view, std::string_view, std::string&)> _computed_text; // of a longhand and a pseudo-element
+
     // --- fullscreen.cc ---
     using FullscreenAsk = JsEngine::FullscreenAsk;
     struct FullscreenRequest { NodeRef node, root; uint32_t id; bool enter, prefixed; };

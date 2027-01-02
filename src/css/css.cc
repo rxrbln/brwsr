@@ -144,7 +144,7 @@ bool is_position_try_property(std::string_view p) {
 bool is_unmatched_pseudo_class(std::string_view p) {
     static constexpr std::string_view kNames[] = {
         "autofill", "-webkit-autofill",
-        "picture-in-picture", "past", "future", "target-current", "active-view-transition", "active-view-transition-type(",
+        "picture-in-picture", "past", "future", "target-current",
         // Parts of ::-webkit-scrollbar
         "horizontal", "vertical", "increment", "decrement", "start", "end", "double-button", "single-button", "no-button", "corner-present",
         "window-inactive"};
@@ -183,6 +183,7 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
         case 'a':
             if (p == "active") pp.kind = ParsedPseudo::Kind::Active;
             else if (p == "any-link") pp.kind = ParsedPseudo::Kind::Link;
+            else if (p == "active-view-transition") pp.kind = ParsedPseudo::Kind::ViewTransition;
             break;
         case 'c':
             if (p == "checked") pp.kind = ParsedPseudo::Kind::Checked;
@@ -298,6 +299,22 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
         size_t end = 0;
         pp.arg = read_css_ident(name, end);
         if (!pp.arg.empty() && end == name.size()) pp.kind = ParsedPseudo::Kind::State;
+    } else if (p.starts_with("active-view-transition-type(")) {
+        const std::string_view list = p.substr(p.find('(') + 1);
+        bool ok = true;
+        for (size_t at = 0; ok;) {
+            while (at < list.size() && is_ascii_space(list[at])) ++at;
+            const size_t from = at;
+            pp.types.push_back(read_css_ident(list, at));
+            ok = at > from;
+            while (at < list.size() && is_ascii_space(list[at])) ++at;
+            if (at >= list.size() || list[at] != ',') {
+                ok &= at + 1 == list.size();
+                break;
+            }
+            ++at;
+        }
+        if (ok) pp.kind = ParsedPseudo::Kind::ViewTransition;
     } else if (p.rfind("lang(", 0) == 0) {
         std::string_view raw_t = trim_view(p.substr(5, p.size() - 6));
         if (!raw_t.empty()) pp.kind = ParsedPseudo::Kind::Lang;
@@ -396,6 +413,27 @@ bool read_ident_token(std::string_view s, size_t& pos, std::string& out) {
     if (!starts_name(pos + dash) && !(dash && pos + 1 < s.size() && s[pos + 1] == '-')) return false;
     out = read_css_ident(s, pos);
     return !out.empty();
+}
+
+// ::view-transition and the four that take a name, classes or both
+bool parse_transition_part(std::string_view p, SimpleSelector& out) {
+    auto part = std::make_shared<TransitionPart>();
+    const size_t open = p.find('(');
+    part->tag = "::" + std::string(p.substr(0, open));
+    const bool named = part->tag == "::view-transition-group" || part->tag == "::view-transition-image-pair" || part->tag == "::view-transition-old" || part->tag == "::view-transition-new";
+    if (named != (open != std::string_view::npos) || (!named && part->tag != "::view-transition")) return false;
+    if (named) {
+        const std::string_view arg = trim_view(p.substr(open + 1, p.size() - open - 2));
+        size_t at = 0;
+        if (arg.starts_with('*')) part->name = "*", at = 1;
+        else if (!arg.starts_with('.') && !read_ident_token(arg, at, part->name)) return false;
+        while (at < arg.size())
+            if (arg[at] != '.' || !read_ident_token(arg, ++at, part->classes.emplace_back())) return false;
+        if (part->name.empty() && part->classes.empty()) return false;
+    }
+    out.pseudo_element = PseudoElement::ViewTransition;
+    out.transition = std::move(part);
+    return true;
 }
 
 // `prefix|` before a type or attribute name: 0 = none, 1 = any, 2 = none allowed, 3 = that of `url`, -1 = not declared.
@@ -573,6 +611,10 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                     if (!read_ident_token(names, at, out.part_names.emplace_back())) return false;
                 }
                 if (out.part_names.empty()) return false;
+            } else if (dbl && pname.starts_with("view-transition")) {
+                if (out.pseudo_element != PseudoElement::None || !parse_transition_part(pname, out)) return false;
+            } else if (out.transition && pname == "only-child") { // of it, not of its element
+                out.transition->only_child = true;
             } else if (dbl || pname == "first-line") {
                 if (!is_pseudo_element_name(pname)) return false;
                 out.pseudo_element = PseudoElement::Other;
@@ -848,7 +890,7 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             }
             spec.add({0, 1, 0});
         }
-        if (part) spec.add({0, 0, 1});
+        if (part || (ss.transition && (ss.transition->name != "*" || !ss.transition->classes.empty()))) spec.add({0, 0, 1});
         if (part && !fits_part(ss)) return {};
         cs.specificity.add(spec);
         cs.parts.push_back(std::move(ss));
@@ -2418,6 +2460,11 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::Fullscreen:
             if (!node->fullscreen) return false;
             break;
+        case ParsedPseudo::Kind::ViewTransition: {
+            const std::vector<std::string>* const now = node->is_document_element() && node->owner_doc ? node->owner_doc->transition_types.get() : nullptr;
+            if (!now || (!pp.types.empty() && std::none_of(pp.types.begin(), pp.types.end(), [&](const std::string& t) { return std::find(now->begin(), now->end(), t) != now->end(); }))) return false;
+            break;
+        }
         case ParsedPseudo::Kind::FocusWithin:
             if (!node->focus_within) return false;
             break;
@@ -3029,6 +3076,7 @@ static constexpr std::pair<std::string_view, PropId> kPropNames[] = {
     {"transition-property", PropId::TransitionProperty}, {"transition-timing-function", PropId::TransitionTimingFunction}, {"translate", PropId::Translate},
     {"unicode-bidi", PropId::UnicodeBidi}, {"vertical-align", PropId::VerticalAlign}, {"view-timeline", PropId::ViewTimeline},
     {"view-timeline-axis", PropId::ViewTimelineAxis}, {"view-timeline-inset", PropId::ViewTimelineInset}, {"view-timeline-name", PropId::ViewTimelineName},
+    {"view-transition-class", PropId::ViewTransitionClass}, {"view-transition-name", PropId::ViewTransitionName},
     {"visibility", PropId::Visibility}, {"white-space", PropId::WhiteSpace}, {"white-space-collapse", PropId::WhiteSpaceCollapse}, {"width", PropId::Width},
     {"will-change", PropId::WillChange}, {"word-break", PropId::WordBreak}, {"word-spacing", PropId::WordSpacing}, {"writing-mode", PropId::WritingMode},
     {"z-index", PropId::ZIndex}, {"zoom", PropId::Zoom},
@@ -3297,6 +3345,27 @@ bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_
     return match_from(node, sel, sel.parts.size() - 1, PseudoElement::None, {nullptr, doc_hash, scope_root}) == Match::Yes;
 }
 
+bool matches_transition_part(const Node& part, const TransitionPart& want) {
+    if (part.tag != want.tag) return false;
+    if (!want.name.empty() && want.name != "*" && part.attr_lower("name") != want.name) return false;
+    if (!std::all_of(want.classes.begin(), want.classes.end(), [&](const std::string& c) { return part.has_class(c); })) return false;
+    return !want.only_child || (part.parent && part.parent->children.size() == 1 && part.tag != "::view-transition");
+}
+
+Node* named_transition_part(const Document& doc, std::string_view pseudo, bool* names_one) {
+    SimpleSelector sel;
+    const bool one = pseudo.starts_with("::view-transition") && parse_transition_part(pseudo.substr(2), sel) && sel.transition->name != "*" && sel.transition->classes.empty();
+    if (names_one) *names_one = one;
+    Node* const tree = doc.transition_root();
+    if (!tree || !one) return nullptr;
+    Node* found = nullptr;
+    walk_nodes(tree, true, [&](Node* n) {
+        if (!found && matches_transition_part(*n, *sel.transition)) found = n;
+        return !found;
+    });
+    return found;
+}
+
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe, std::string_view doc_hash) {
     if (sel.parts.empty()) return false;
     return match_from(node, sel, sel.parts.size() - 1, pe, {nullptr, doc_hash}) == Match::Yes;
@@ -3519,6 +3588,23 @@ std::vector<Node*> query_selector_all(Node* root, std::string_view selector, con
 size_t find_unescaped(std::string_view s, char stop, size_t from) {
     while (from < s.size() && s[from] != stop) from += s[from] == '\\' ? 2 : 1;
     return std::min(from, s.size());
+}
+
+std::string serialize_identifier(std::string_view name) {
+    std::string out;
+    for (size_t i = 0; i < name.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        const bool digit = c >= '0' && c <= '9', plain = c >= 0x80 || c == '-' || c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (c < 0x20 || c == 0x7f || (digit && (i == 0 || (i == 1 && name[0] == '-')))) {
+            char hex[8];
+            std::snprintf(hex, sizeof hex, "\\%x ", c);
+            out += hex;
+        } else {
+            if (!(digit || plain) || (c == '-' && name.size() == 1)) out += '\\';
+            out += static_cast<char>(c);
+        }
+    }
+    return out;
 }
 
 std::string unescape_css_string(std::string_view s) {

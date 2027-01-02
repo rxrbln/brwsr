@@ -634,6 +634,10 @@ void paint_clip_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
 
 // The box whose background is that of the canvas (CSS Backgrounds 3 §2.11), while a list is built
 thread_local const LayoutBox* canvas_background = nullptr;
+// CSS View Transitions 1, 7.7: the box that a picture is made of. Its transform, its blending and its backdrop are those of the ::view-transition-group()
+thread_local const LayoutBox* picture_of = nullptr;
+thread_local std::vector<const Node*>* named_boxes = nullptr; // of named_in_paint_order()
+bool has_own_picture(const LayoutBox& box) { return box.node && box.node->in_transition && !box.generated && &box != picture_of; }
 
 void open_layer(std::vector<DrawCmd>& out, BlendMode blend, float opacity = 1.0f) {
     auto lp = std::make_shared<LayerParams>();
@@ -992,6 +996,8 @@ void paint_captions(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
     }
 }
 
+void paint_transition_picture(const LayoutBox& box, std::vector<DrawCmd>& out, float op);
+
 void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip, PlanePart part = PlanePart::Whole) {
     const auto& st = *box.style;
     if (op <= 0.001f) return;
@@ -1152,6 +1158,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         if (clip) DisplayList::pop_clip_into(out);
     }
 
+    if (st.visible && box.node && box.node->is_transition_part() && !box.generated) paint_transition_picture(box, out, op);
+
     // The place of a missing picture that has a size
     if (st.visible && box.node && box.node->tag == "img" && !box.node->shows_alt && !st.width.is_auto() && !st.height.is_auto() && box.node->lacks_picture() &&
         (!st.content_image() || shows_missing_icon(st)) && cb.w > 0.0f && cb.h > 0.0f) {
@@ -1280,10 +1288,11 @@ void paint_backdrop(const LayoutBox& box, float opacity, std::vector<DrawCmd>& o
 // Opacity, filters and blending of a stacking context, or null if it has none.
 LayerPtr layer_params_for(const LayoutBox& box) {
     const ComputedStyle& st = *box.style;
-    if (!box.clip_mask && st.opacity >= 1.0f && !st.filters && st.mix_blend_mode == BlendMode::Normal && !st.mask) return nullptr;
+    const BlendMode blend = &box == picture_of ? BlendMode::Normal : st.mix_blend_mode;
+    if (!box.clip_mask && st.opacity >= 1.0f && !st.filters && blend == BlendMode::Normal && !st.mask) return nullptr;
     auto lp = std::make_shared<LayerParams>();
     lp->opacity = st.opacity;
-    lp->blend = st.mix_blend_mode;
+    lp->blend = blend;
     if (st.filters) lp->filters = painted_filters(box, *st.filters, false);
     for (FilterOp& f : lp->filters) if (f.current_color) f.color = st.color;
     return lp;
@@ -1500,7 +1509,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
     if (inherited_opacity * st.opacity <= 0.0f) return;
     const float op = inherited_opacity; // the context's own opacity applies to its layer
 
-    if (!as_plane && st.shares_3d_space()) {
+    if (!as_plane && st.shares_3d_space() && &box != picture_of) {
         for (const Plane3d& p : planes_of(box)) {
             const Planar to(p.m);
             const bool moved = to != Planar();
@@ -1511,7 +1520,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
         return;
     }
     Planar xform;
-    if (!as_plane && has_3d_context(box)) {
+    if (!as_plane && has_3d_context(box) && &box != picture_of) {
         const Mat4 m = box_matrix(box);
         if (st.backface_hidden && m.shows_back()) return;
         xform = Planar(m);
@@ -1522,7 +1531,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
     const bool pushed_clip_path = push_clip_path_if_any(box, out);
 
     // The backdrop is everything painted so far, so it is filtered before the layer of the box starts.
-    if (st.visible && st.backdrop_filters && !box.border_box.empty()) paint_backdrop(box, op * st.opacity, out);
+    if (st.visible && st.backdrop_filters && !box.border_box.empty() && &box != picture_of) paint_backdrop(box, op * st.opacity, out);
 
     LayerPtr layer = layer_params_for(box);
     const size_t layer_at = out.size();
@@ -1640,6 +1649,9 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
 
 void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& out, float inherited_opacity, Around around, bool is_root,
                             PaintScratch& scratch, size_t sc_depth, PlanePart part) {
+    if (has_own_picture(box)) return;
+    if (named_boxes && box.node && !box.generated && box.style->transition_name && std::find(named_boxes->begin(), named_boxes->end(), box.node) == named_boxes->end())
+        named_boxes->push_back(box.node);
     const bool whole = part == PlanePart::None && !around.fixed;
     const bool fixed = whole && !around.holds_fixed && box.style->position == Position::Fixed;
     const bool sticky = whole && !fixed && !around.sticky && box.is_sticky;
@@ -1732,7 +1744,7 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     else
         for (const auto& ch : root->children)
             if (ch->node && ch->node->tag == "body") { if (has_background(ch->style)) canvas_background = ch.get(); break; }
-    Color clear = canvas_background ? Color(canvas_background->style->background) : Color::clear();
+    Color clear = canvas_background && !has_own_picture(*root) ? Color(canvas_background->style->background) : Color::clear();
     if (!transparent_canvas) {
         if (clear.transparent()) {
             clear = canvas_color(root->style->dark);
@@ -1750,7 +1762,7 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     out.content_height = std::max(root->border_box.h, root->scroll_h);
 
     if (canvas_background && canvas_background->style->bg.clips_to_text()) canvas_background = nullptr;
-    if (canvas_background && canvas_background->style->bg) {
+    if (canvas_background && canvas_background->style->bg && !has_own_picture(*root)) {
         // Placed in the box of the root element, painted on all of the page and what is visible below it
         constexpr float kBelow = 8192.0f;
         const Rect all{0.0f, 0.0f, std::max(root->border_box.x + root->border_box.w, root->scroll_w), out.content_height + kBelow};
@@ -1769,7 +1781,11 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     own_layers = &own_layer;
     caption_fonts = fonts;
     paint_stacking_context(*root, out.cmds, 1.0f, {}, true, scratch, 0);
-    for (const LayoutBox* b : root->top_layer_boxes()) paint_stacking_context(*b, out.cmds, 1.0f, {}, false, scratch, 0);
+    const bool alone = has_own_picture(*root);
+    for (const LayoutBox* b : root->top_layer_boxes()) {
+        const bool transition = b->node && b->node->is_transition_part();
+        if (alone ? transition : !transition || picture_of != root) paint_stacking_context(*b, out.cmds, 1.0f, {}, false, scratch, 0);
+    }
     own_layers = nullptr;
     caption_fonts = nullptr;
     split_moving_layers(std::move(out.cmds), out);
@@ -1777,6 +1793,124 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     if (!fonts) return;
     note_fonts(out.cmds, *fonts);
     for (MovingLayer& l : out.layers) note_fonts(l.cmds, *fonts);
+}
+
+namespace {
+
+// While a picture is painted inside of another list
+struct PaintingPicture {
+    const LayoutBox* const of = picture_of;
+    const LayoutBox* const canvas = canvas_background;
+    const OwnLayer* const own = own_layers;
+    FontEngine* const fonts = caption_fonts;
+    explicit PaintingPicture(const LayoutBox& box) { picture_of = &box, own_layers = nullptr; }
+    ~PaintingPicture() { picture_of = of, canvas_background = canvas, own_layers = own, caption_fonts = fonts; }
+};
+
+// What of the page is seen in `view`, its corner at 0, 0
+void paint_page_view(const LayoutBox& root, const Rect& view, std::vector<DrawCmd>& out) {
+    const PaintingPicture painting(root);
+    DisplayList list;
+    build_display_list(&root, list, true, caption_fonts);
+    flatten_layers(list, view.y, view.x + view.w, view.h);
+    DisplayList::push_clip_into(out, {0.0f, 0.0f, view.w, view.h});
+    const float to[6] = {1.0f, 0.0f, 0.0f, 1.0f, -view.x, 0.0f};
+    if (view.x != 0.0f) DisplayList::push_transform_into(out, to, {view.x, 0.0f, view.w, view.h});
+    std::move(list.cmds.begin(), list.cmds.end(), std::back_inserter(out));
+    if (view.x != 0.0f) DisplayList::pop_transform_into(out);
+    DisplayList::pop_clip_into(out);
+}
+
+void paint_element(const LayoutBox& box, std::vector<DrawCmd>& out) {
+    const PaintingPicture painting(box);
+    PaintScratch scratch;
+    Around still; // it moves with the picture
+    still.fixed = still.sticky = still.grouped = true;
+    paint_stacking_context(box, out, 1.0f, still, false, scratch, 0);
+}
+
+void paint_transition_picture(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
+    const Document& doc = *box.node->owner_doc;
+    if (!doc.transition) return;
+    const auto it = doc.transition->pictures.find(box.node);
+    if (it == doc.transition->pictures.end()) return;
+    const TransitionPicture& p = it->second;
+    const Rect& cb = box.content_box;
+    if (cb.empty() || !(p.width > 0.0f) || !(p.height > 0.0f)) return;
+    NaturalSize natural;
+    natural.ratio = true;
+    Rect to = fit_object(*box.style, cb, p.width, p.height, natural);
+    if (to.empty()) to = cb;
+    const float sx = to.w / p.width, sy = to.h / p.height;
+    const bool clip = box.style->overflow_x != Overflow::Visible;
+    if (clip) DisplayList::push_clip_into(out, cb, box.style->resolve_border_radii(box.border_box.w, box.border_box.h).grown(-box.style->border_top, -box.style->border_right, -box.style->border_bottom, -box.style->border_left));
+    if (p.image) {
+        DrawCmd cmd;
+        cmd.op = DrawOp::Image;
+        cmd.rect = {to.x + p.x * sx, to.y + p.y * sy, p.w * sx, p.h * sy};
+        cmd.image = p.image;
+        cmd.opacity = op;
+        out.push_back(std::move(cmd));
+    } else {
+        const LayoutBox* root = &box;
+        while (root->parent) root = root->parent;
+        const Node* const element = doc.find_by_node_id(p.element);
+        if (const LayoutBox* of = element ? root->find_box(element) : nullptr) {
+            const bool page = of == root;
+            const float x = page ? 0.0f : of->border_box.x, y = page ? 0.0f : of->border_box.y;
+            const float m[6] = {sx, 0.0f, 0.0f, sy, to.x - x * sx, to.y - y * sy};
+            if (op < 1.0f) open_layer(out, BlendMode::Normal, op);
+            DisplayList::push_transform_into(out, m, {x, y, p.width, p.height});
+            if (page) paint_page_view(*of, {p.view_x, p.view_y, p.width, p.height}, out);
+            else paint_element(*of, out);
+            DisplayList::pop_transform_into(out);
+            if (op < 1.0f) DisplayList::pop_layer_into(out);
+        }
+    }
+    if (clip) DisplayList::pop_clip_into(out);
+}
+
+} // namespace
+
+std::vector<const Node*> named_in_paint_order(const LayoutBox& root) {
+    std::vector<const Node*> out;
+    DisplayList list;
+    named_boxes = &out;
+    build_display_list(&root, list, true);
+    named_boxes = nullptr;
+    return out;
+}
+
+std::shared_ptr<Image> draw_element_picture(const LayoutBox& box, const Rect& view, float scale, FontEngine& fonts, Rect& place) {
+    FontEngine* const around = std::exchange(caption_fonts, &fonts);
+    DisplayList list;
+    list.clear_color = Color::clear();
+    DisplayList::push_transform_into(list.cmds, Planar{}, box.border_box);
+    if (!box.parent) {
+        paint_page_view(box, view, list.cmds);
+        place = {0.0f, 0.0f, view.w, view.h};
+    } else {
+        paint_element(box, list.cmds);
+        const DisplayIndex index(list.cmds);
+        const GroupInfo* all = index.group_at(0);
+        place = all ? rect_union(all->content, box.border_box) : box.border_box;
+        // More than that is not kept: three times the window around what is in it
+        if (place.w * place.h > 9.0f * view.w * view.h) place = rect_intersect(place, {view.x - view.w, view.y - view.h, 3.0f * view.w, 3.0f * view.h});
+        place = {std::floor(place.x), std::floor(place.y), std::ceil(place.x + place.w) - std::floor(place.x), std::ceil(place.y + place.h) - std::floor(place.y)};
+    }
+    caption_fonts = around;
+    DisplayList::pop_transform_into(list.cmds);
+    const int w = static_cast<int>(std::ceil(place.w * scale)), h = static_cast<int>(std::ceil(place.h * scale));
+    if (w <= 0 || h <= 0) return nullptr;
+    const float to[6] = {scale, 0.0f, 0.0f, scale, -place.x * scale, -place.y * scale};
+    list.cmds.front().transform = Planar(to);
+    list.content_height = static_cast<float>(h);
+    note_fonts(list.cmds, fonts);
+    SoftwareRenderer canvas;
+    canvas.resize(w, h);
+    canvas.render(list, fonts);
+    place = {place.x - (box.parent ? box.border_box.x : 0.0f), place.y - (box.parent ? box.border_box.y : 0.0f), static_cast<float>(w) / scale, static_cast<float>(h) / scale};
+    return canvas.image();
 }
 
 std::shared_ptr<Image> draw_box_picture(const LayoutBox& box, const Rect& area, int w, int h, FontEngine& fonts) {

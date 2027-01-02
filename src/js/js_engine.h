@@ -362,6 +362,10 @@ public:
     using ImageLoaderHandler = std::function<bool(Node* img_node, std::string_view url, int& out_w, int& out_h)>;
     using ClipboardReadHandler = std::function<bool(std::string& out_text)>;
     using ClipboardWriteHandler = std::function<bool(std::string_view text)>;
+    // The steps of CSS View Transitions that need the page; see js/view_transition.js.h
+    enum class TransitionAsk : uint8_t { Capture, Activate, Step, Clear };
+    enum class TransitionAnswer : uint8_t { Failed, Goes, Done };
+    using TransitionHandler = std::function<TransitionAnswer(TransitionAsk what, Document& doc)>;
     enum class FullscreenAsk : uint8_t { Allowed, Element, Enter, Leave };
     // Of an element, or of a document by its root. Null for no; later comes answer_fullscreen() with `id`
     using FullscreenHandler = std::function<Node*(FullscreenAsk what, Node& node, uint32_t id, bool prefixed)>;
@@ -460,6 +464,7 @@ public:
     void drop_image_waits(Node* img);                 // decode() of the sources before this one
     void set_clipboard_read_handler(ClipboardReadHandler fn);
     void set_clipboard_write_handler(ClipboardWriteHandler fn);
+    void set_transition_handler(TransitionHandler fn);
     void set_fullscreen_handler(FullscreenHandler fn);
     // URL of the document with this active_document_id(); "null" = opaque origin, empty = not loaded by the browser
     using DocumentUrlHandler = std::function<std::string(uint32_t document_id)>;

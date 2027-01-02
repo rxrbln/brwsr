@@ -2248,6 +2248,11 @@ void Document::set_top_layer(Node* node, bool on) {
     set_state(node, StyleState::TopLayer, on);
 }
 
+void Document::set_transition_types(std::unique_ptr<std::vector<std::string>> types) {
+    transition_types = std::move(types);
+    if (Node* const el = document_element()) if (auto* deps = style_deps(el)) deps->state_changed(*el, StyleState::Transition);
+}
+
 void Document::set_fullscreen(Node* node, bool on) {
     set_state(node, StyleState::Fullscreen, on);
     if (!node->is_document_element()) set_top_layer(node, on);

@@ -79,7 +79,7 @@ CORE_SRC := \
 	src/browser/script_fonts.cc src/browser/svg_query.cc \
 	src/browser/rendered_text.cc src/browser/typed_address.cc \
 	src/browser/dialog.cc src/browser/page_dialogs.cc src/browser/protocol_handlers.cc \
-	src/browser/fullscreen.cc src/browser/navigation.cc src/browser/windows.cc src/browser/media_elements.cc src/browser/browser.cc
+	src/browser/fullscreen.cc src/browser/navigation.cc src/browser/windows.cc src/browser/view_transition.cc src/browser/media_elements.cc src/browser/browser.cc
 
 EXTRA_CXXFLAGS ?=
 EXTRA_LDFLAGS  ?=

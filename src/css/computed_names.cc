@@ -435,7 +435,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "-webkit-text-stroke-color", "-webkit-text-stroke-width",
             "animation-composition", "animation-range-end", "animation-range-start", "animation-timeline", "font-variant-caps", "font-variant-east-asian", "font-variant-numeric", "position-anchor", "position-area", "position-try-fallbacks",
             "position-try-order", "quotes", "scroll-timeline-axis", "scroll-timeline-name", "text-box-edge", "text-box-trim", "text-underline-offset", "timeline-scope", "unicode-bidi",
-            "view-timeline-axis", "view-timeline-inset", "view-timeline-name"};
+            "view-timeline-axis", "view-timeline-inset", "view-timeline-name", "view-transition-class", "view-transition-name"};
         add_text_properties(v);
         // What the cascade keeps as text comes in between
         std::sort(v.begin(), v.end(), [](std::string_view a, std::string_view b) { return (a[0] == '-') != (b[0] == '-') ? b[0] == '-' : a < b; });

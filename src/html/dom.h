@@ -154,7 +154,7 @@ struct StringViewEq {
 };
 
 // Element state other than attributes that pseudo-classes test
-enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Picture, DefaultButton, Fullscreen, Count };
+enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Picture, DefaultButton, Fullscreen, Transition, Count };
 
 struct SelectorDeps;
 struct ShadowSheetStore;
@@ -225,6 +225,15 @@ inline ImageCors cors_of_key(std::string_view key) {
 struct Node;
 ImageCors image_cors_of(const Node& img); // by its crossorigin attribute
 
+// What ::view-transition-old() and ::view-transition-new() show, in pixels of the layout
+struct TransitionPicture {
+    std::shared_ptr<Image> image;                       // of the old state
+    float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;       // its place, from the corner of the border box
+    uint32_t element = 0;                               // shown as it is now, for the new state
+    float view_x = 0.0f, view_y = 0.0f;                 // what of the page is seen, if that is the document element
+    float width = 0.0f, height = 0.0f;                  // natural size: that of the border box
+};
+
 struct Node {
     NodeId id;
     uint32_t _child_slot = 0; // maintained by ChildList
@@ -259,6 +268,7 @@ struct Node {
     bool other_document : 1;  // stands for a document of a script, which has no window
     bool live_points : 1; // its document has some for this node
     bool style_is_plain : 1; // the attribute `style` is as style_text() gives it
+    bool in_transition : 1;  // "captured in a view transition"
     enum class Ns : uint8_t { Unknown, Html, Svg, MathMl, Other };
     mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
@@ -339,7 +349,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false), fullscreen(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_self(false), dirty_style_kids(false), dirty_style_listed(false), place_matters(false), place_matters_below(false), gives_all(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), left_page(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false), style_is_plain(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_self(false), dirty_style_kids(false), dirty_style_listed(false), place_matters(false), place_matters_below(false), gives_all(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), left_page(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false), style_is_plain(false), in_transition(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -350,6 +360,7 @@ struct Node {
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
     bool is_document() const { return type == NodeType::Document; }
+    bool is_transition_part() const { return !tag.empty() && tag[0] == ':' && is_element(); } // see Document::transition
     bool is_document_element() const { return is_element() && parent && (parent->is_document() || parent->other_document) && !parent->shadow_host; }
     // Not every <html> and <body> is that of its document: scripts put some into shadow trees
     bool is_root_element() const { return tag == "html" && is_document_element(); }
@@ -491,6 +502,31 @@ struct SourcePlace {
 // What a blob: address stands for
 struct BlobFile {
     std::string bytes, type;
+};
+
+// What takes part in a view transition; the texts are declarations for its ::view-transition-group()
+struct CapturedElement {
+    std::string name, classes;
+    std::unique_ptr<TransitionPicture> old; // null if only the new state has it
+    std::string old_place, old_backdrop;
+    NodeRef now;                            // null if only the old state has it
+    std::string place, look, backdrop;
+    float w = 0.0f, h = 0.0f;
+};
+
+struct TransitionState {
+    std::vector<CapturedElement> named;
+    float w = 0.0f, h = 0.0f;          // of the window at the beginning
+    bool holds = true;                 // what is seen stays until the new state is there
+    std::shared_ptr<DisplayList> held; // that, of a page
+    float held_x = 0.0f, shown_x = 0.0f, shown_y = 0.0f; // scroll positions: of `held`, and where it was painted
+    // Its child is ::view-transition, a real element below the document element that is not among its children. The attribute `name`
+    // is the name of the transition, `class` the value of view-transition-class
+    std::unique_ptr<Node> holder;
+    std::unordered_map<const Node*, TransitionPicture> pictures;
+    std::string css;
+    std::shared_ptr<const Stylesheet> sheet; // the "dynamic view transition style sheet"
+    Node* root() const { return holder ? holder->children[0].get() : nullptr; }
 };
 
 struct Document {
@@ -645,6 +681,11 @@ struct Document {
     mutable ShadowSheets shadow_sheets;
     mutable std::shared_ptr<ShadowSheetStore> shadow_sheet_store;
     std::shared_ptr<const Stylesheet> registered_properties; // by CSS.registerProperty()
+    // CSS View Transitions 1, from the picture of the old state to the end
+    std::unique_ptr<TransitionState> transition;
+    std::unique_ptr<std::vector<std::string>> transition_types; // of the active view transition, null without one
+    void set_transition_types(std::unique_ptr<std::vector<std::string>> types);
+    Node* transition_root() const { return transition ? transition->root() : nullptr; }
 
     Document();
     ~Document();

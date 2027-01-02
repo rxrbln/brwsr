@@ -391,6 +391,18 @@ void set_container_type(ComputedStyle& st, std::string_view val) {
     }
 }
 
+void set_transition_name(ComputedStyle& st, std::string_view val, PropId pid) {
+    TransitionName t = st.transition_name ? *st.transition_name : TransitionName{};
+    if (ascii_ieq(val, "none")) val = {};
+    if (pid == PropId::ViewTransitionClass) {
+        t.classes.clear();
+        for (const std::string_view c : split_css_tokens(val)) t.classes.push_back(unescape_css_string(c));
+    } else {
+        t.name = ascii_ieq(val, TransitionName::kMatchElement) ? std::string(TransitionName::kMatchElement) : unescape_css_string(val);
+    }
+    st.transition_name = t == TransitionName{} ? nullptr : std::make_shared<const TransitionName>(std::move(t));
+}
+
 void set_container_names(ComputedStyle& st, std::string_view val) {
     std::vector<std::string> names;
     if (!ascii_ieq(val, "none")) for (std::string_view tok : split_css_tokens(val)) names.emplace_back(tok);
@@ -2121,6 +2133,15 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ContainerType: reset(&S::container_type); break;
     case PropId::ContainerName: reset(&S::container_names); break;
     case PropId::ContainerShorthand: reset(&S::container_type, &S::container_names); break;
+    case PropId::ViewTransitionName:
+    case PropId::ViewTransitionClass: {
+        const TransitionName from = reset_src.transition_name ? *reset_src.transition_name : TransitionName{};
+        TransitionName t = st.transition_name ? *st.transition_name : TransitionName{};
+        if (pid == PropId::ViewTransitionName) t.name = from.name;
+        else t.classes = from.classes;
+        st.transition_name = t == TransitionName{} ? nullptr : std::make_shared<const TransitionName>(std::move(t));
+        break;
+    }
     case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
     case PropId::CounterReset: reset_part(&S::counters, &CounterStyle::reset); break;
     case PropId::CounterIncrement: reset_part(&S::counters, &CounterStyle::increment); break;
@@ -4232,6 +4253,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::ContainerType: set_container_type(st, val); break;
     case PropId::ContainerName: set_container_names(st, val); break;
+    case PropId::ViewTransitionName:
+    case PropId::ViewTransitionClass: set_transition_name(st, val, pid); break;
     case PropId::ContainerShorthand: {
         const size_t slash = val.find('/');
         set_container_names(st, trim_view(val.substr(0, slash)));
@@ -5868,6 +5891,7 @@ struct RuleIndex {
     uint64_t by_attr_bloom = 0; // 64-bit fast-reject mask for attribute names present in by_attr
     std::vector<RuleEntry> universal_elem;   // pe == PseudoElement::None
     std::vector<RuleEntry> universal_pseudo; // pe != PseudoElement::None
+    std::vector<RuleEntry> transition;       // PseudoElement::ViewTransition
     std::vector<RuleEntry> parts;            // ::part()
     bool has_nth_of_type = false;
     bool has_counters = false;
@@ -6005,7 +6029,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
                 if (sel.parts.empty()) continue;
                 const SimpleSelector& back = sel.parts.back();
                 const PseudoElement pe = back.pseudo_element;
-                if (pe != PseudoElement::None && !is_styled_pseudo(pe))
+                if (pe != PseudoElement::None && pe != PseudoElement::ViewTransition && !is_styled_pseudo(pe))
                     continue;
                 // :host / :host(...) on the rightmost compound only matches the shadow host itself
                 // (handled separately in the own_shadow_sheets loop), never light/shadow descendants.
@@ -6022,7 +6046,9 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
                     back.has_scope_pseudo,
                 };
 
-                if (!back.part_names.empty()) {
+                if (pe == PseudoElement::ViewTransition) {
+                    idx.transition.push_back(entry);
+                } else if (!back.part_names.empty()) {
                     idx.parts.push_back(entry);
                 } else if (!back.id.empty()) {
                     idx.by_id[back.id].push_back(entry);
@@ -6204,6 +6230,7 @@ struct StyleWalker {
     std::unordered_map<const Node*, TreeRules> tree_rules = {}; // by host, null is the document
 
     const TreeRules& rules_of(const Node* host, const Stylesheet& ua);
+    void match_transition(const Node* part, const TreeRules& rules, std::vector<RuleHit>& out) const;
     void match_parts(const Node* node, const TreeRules& own, float root_font, std::vector<PartHits>& out);
 
     // Finds the rules for the parts of each <svg> with ids in a subtree that is not displayed.
@@ -6327,6 +6354,19 @@ void StyleWalker::match_parts(const Node* node, const TreeRules& own, float root
         }
         if (!host) return;
         tree = rules_of(host->tree_root()->shadow_host, *own.sheets->front());
+    }
+}
+
+// The rules for a pseudo-element of a view transition; the rest of their selectors is about the document element
+void StyleWalker::match_transition(const Node* part, const TreeRules& rules, std::vector<RuleHit>& out) const {
+    const Node* const root = part->owner_doc ? part->owner_doc->document_element() : nullptr;
+    for (const RuleEntry& e : rules.index->transition) {
+        const StyleRule& rule = (*rules.sheets)[e.sheet_idx]->rules[e.rule_idx];
+        const ComplexSelector& sel = rule.selectors[e.sel_idx];
+        const Node* scope_root = nullptr;
+        uint32_t scope_prox = UINT32_MAX;
+        if (!matches_transition_part(*part, *sel.parts.back().transition) || (!rule.scopes.empty() && !matches_rule_scopes(root, rule.scopes, scope_root, scope_prox, doc_hash))) continue;
+        if (matches_selector_scoped(root, sel, scope_root, nullptr, e.pe, doc_hash)) out.push_back({e.sheet_idx, e.rule_idx, e.specificity, scope_prox});
     }
 }
 
@@ -6484,8 +6524,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     st.min_height = Length::auto_len();
     if (parent) inherit_style(st, *parent);
     st.custom_props = inherit_custom_props(parent, root_custom_props);
-    st.in_svg = node->tag == "svg" || (parent && parent->in_svg && node->tag != "foreignobject");
-    const bool svg_part = st.in_svg || (parent && parent->in_svg); // also a <foreignObject>, whose content is HTML
+    const bool below_svg = parent && parent->in_svg && !node->is_transition_part();
+    st.in_svg = node->tag == "svg" || (below_svg && node->tag != "foreignobject");
+    const bool svg_part = st.in_svg || below_svg; // also a <foreignObject>, whose content is HTML
     if (node->is_element()) {
         const DirAttr dir = dir_attr(*node);
         if (dir == DirAttr::Auto) note_auto_direction(*node);
@@ -6589,8 +6630,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
         };
 
-        if (!rule_index.universal_elem.empty()) eval_bucket(rule_index.universal_elem);
-        if (!rule_index.by_tag.empty()) {
+        const bool transition_part = node->is_transition_part();
+        if (transition_part) match_transition(node, rules, scratch.hits_none);
+        if (!rule_index.universal_elem.empty() && !transition_part) eval_bucket(rule_index.universal_elem);
+        if (!rule_index.by_tag.empty() && !transition_part) {
             if (auto tit = rule_index.by_tag.find(node->tag); tit != rule_index.by_tag.end())
                 eval_bucket(tit->second);
             if (node->tag != "html" && node->is_document_element()) { // those of :root are there too
@@ -6599,7 +6642,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         }
         bool seen_id = false, seen_class = false;
         const uint64_t attr_bloom = rule_index.by_attr_bloom;
-        for (const auto& kv : node->attrs) {
+        if (!transition_part) for (const auto& kv : node->attrs) {
             std::string_view aname = kv.first;
             std::string low_aname;
             bool has_upper = false;
@@ -6667,6 +6710,12 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
         };
         emit_hits(scratch.hits_none, matched, rules, MatchedDecl::kOwnTree);
+        if (transition_part && node->owner_doc->transition && node->owner_doc->transition->sheet) { // after those of the browser for all
+            for (const StyleRule& rule : node->owner_doc->transition->sheet->rules)
+                if (matches_transition_part(*node, *rule.selectors[0].parts.back().transition))
+                    for (const Declaration& d : rule.declarations)
+                        matched.push_back({&d, 0, UINT32_MAX, rule.selectors[0].specificity.packed(), UINT32_MAX, 2, rule.order, static_cast<uint32_t>(matched.size()), MatchedDecl::kOwnTree});
+        }
         std::vector<PartHits> parts;
         if (shadow_host && node->has_attr_lower("part")) match_parts(node, rules, root_font, parts);
         for (PartHits& part : parts) emit_hits(part.own, matched, part.tree, part.context);
@@ -7181,6 +7230,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_clip(st);
         finalize_font_list(st, env);
         set_animation_tree(st, matched);
+        // CSS View Transitions 1, 2.1.1; the document element has a group of its own anyway
+        if (st.transition_name && !st.transition_name->name.empty() && !node->is_document_element()) st.isolate = st.flat_group = true;
         if (st.anchor && !st.anchor->tries.empty()) set_position_tries(st, matched);
         if (!apart && st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) {
             if (const SvgFont font(st); !node->svg_font || !node->svg_font->same(font)) {
@@ -7196,7 +7247,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (!content_expr.empty())
                 set_content(content_expr, node, st, root_font, nullptr);
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
-            if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
+            if (node->tag != "object" && node->tag != "embed" && !transition_part) node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
             node->shows_alt = show_missing_picture(*node, st, parent);
         }
         if ((has_box || stays_shown(st)) && !sprites) {
@@ -7365,8 +7416,13 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         style_sprites(node, root_font, rules);
         return;
     }
+    // Beside its children: the pseudo-elements of a view transition
+    const auto push_transition = [&] {
+        if (node->is_document_element() && node->owner_doc && node->owner_doc->transition_root()) push_children(node, self_st, node->owner_doc->transition->holder->children, rules, root_font, nullptr, false);
+    };
     if (!went_below) {
         counters.quotes = quotes_after;
+        push_transition();
         if (kids) {
             push_children(node, self_st, node->children, rules, root_font, above, false);
             stack.back().only_dirty = true;
@@ -7375,6 +7431,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
     const size_t outer_frames = stack.size();
 
+    push_transition();
     if (!node->children.empty())
         push_children(node, self_st, node->children, rules, root_font, above, node->shadow_root != nullptr);
     if (node->shadow_root) {
@@ -7917,6 +7974,16 @@ void clear_dirty_subtree_flags(Node* root) {
 
 // HTML 15 "Rendering"; colors of controls as in other browsers
 constexpr std::string_view kUaCss = R"CSS(
+        :root { view-transition-name: root; }
+        :root::view-transition { position: fixed; inset: 0; }
+        :root::view-transition-group(*) { position: absolute; top: 0; left: 0; animation-duration: .25s; animation-fill-mode: both; }
+        :root::view-transition-image-pair(*) { position: absolute; inset: 0; animation-duration: inherit; animation-timing-function: inherit; animation-delay: inherit; animation-iteration-count: inherit; animation-direction: inherit;
+            animation-fill-mode: inherit; animation-play-state: inherit; }
+        :root::view-transition-old(*), :root::view-transition-new(*) { position: absolute; inset-block-start: 0; inline-size: 100%; block-size: auto; animation-duration: inherit; animation-timing-function: inherit; animation-delay: inherit; animation-iteration-count: inherit; animation-direction: inherit;
+            animation-fill-mode: inherit; animation-play-state: inherit; }
+        @keyframes -ua-view-transition-fade-out { to { opacity: 0; } }
+        @keyframes -ua-view-transition-fade-in { from { opacity: 0; } }
+        @keyframes -ua-mix-blend-mode-plus-lighter { from { mix-blend-mode: plus-lighter } to { mix-blend-mode: plus-lighter } }
         area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title { display: none; }
         noscript, input[type="hidden" i], audio:not([controls]) { display: none !important; }
         [hidden], dialog:not([open]), [popover]:not(:popover-open) { display: none; }
@@ -8697,6 +8764,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     by_value(t.text_ink, b.text_ink);
     by_value(t.color_scheme, b.color_scheme);
     by_value(t.container_names, b.container_names);
+    by_value(t.transition_name, b.transition_name);
     by_value(t.content_parts, b.content_parts);
     by_value(t.list_string, b.list_string);
     by_value(t.list_image, b.list_image);
@@ -9066,6 +9134,7 @@ static bool is_value_of(const GrammarType& type, std::string_view s) {
         return fits && is_value_of({Name::LengthPercentage, -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()}, plain);
     }
     case Name::Area: return !position_area_text(s).empty();
+    case Name::NotAuto: return !ascii_ieq(s, "auto") && is_value_of({Name::Ident, -1.0, -1.0}, s);
     case Name::Dashed: return s.size() > 2 && s.starts_with("--") && is_value_of({Name::Ident, -1.0, -1.0}, s);
     case Name::Length: return length(false, true);
     case Name::Percentage: return number(CssNumber::Type::Percent);

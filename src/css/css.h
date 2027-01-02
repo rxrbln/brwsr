@@ -363,6 +363,8 @@ enum class PropId : uint16_t {
     ContainIntrinsicHeight,
     ContainerName,
     ContainerShorthand,
+    ViewTransitionName,
+    ViewTransitionClass,
     ScrollBehavior,
     ScrollbarWidth,
     ScrollPadding, // each group in this order: all, top, right, bottom, left, block, inline
@@ -482,6 +484,7 @@ enum class PseudoElement : uint8_t {
     FileButton, // ::file-selector-button
     Scrollbar, // ::-webkit-scrollbar
     Slotted,
+    ViewTransition, // one of its pseudo-elements, which are elements of a tree of their own: Document::transition
     Other,
 };
 
@@ -513,6 +516,7 @@ struct ParsedPseudo {
         Open,
         PopoverOpen,
         Fullscreen,
+        ViewTransition, // `types` is empty for :active-view-transition
         FocusWithin,
         Root,
         FirstChild,
@@ -568,6 +572,7 @@ struct ParsedPseudo {
     int nth_a = 0;
     int nth_b = 0;
     std::string arg; // lowercased/unquoted argument for :lang(...)
+    std::vector<std::string> types; // of :active-view-transition-type()
     bool memoize = false; // inner list nests further lists: cost would multiply per level
 };
 
@@ -586,6 +591,14 @@ struct ScopedMatchMemo {
     ScopedMatchMemo& operator=(const ScopedMatchMemo&) = delete;
 };
 
+// CSS View Transitions 1, 3.2: ::view-transition-group(name.class)
+struct TransitionPart {
+    std::string tag;  // as that of the node
+    std::string name; // or *, or empty for classes alone
+    std::vector<std::string> classes;
+    bool only_child = false;
+};
+
 struct SimpleSelector {
     std::string tag; // empty or "*" matches any
     std::string id;
@@ -600,6 +613,7 @@ struct SimpleSelector {
     std::vector<std::vector<HasBranch>> pseudo_has_branches;
     PseudoElement pseudo_element = PseudoElement::None;
     std::vector<std::string> part_names; // of ::part(), which begins a compound of its own
+    std::shared_ptr<TransitionPart> transition; // what PseudoElement::ViewTransition stands for
     bool has_scope_pseudo = false;
     bool has_nth_of_type = false;
     bool has_host_pseudo = false; // may match the shadow host
@@ -806,6 +820,7 @@ bool is_valid_selector(std::string_view input, bool nested = false); // nested: 
 std::string_view language_of(const Node* node); // by the lang attributes
 // :scope is `scope_root`, or the root element without one
 bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash = {}, const Node* scope_root = nullptr);
+bool matches_transition_part(const Node& part, const TransitionPart& want);
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe, std::string_view doc_hash = {});
 bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, const Node* shadow_host,
                                 PseudoElement pe = PseudoElement::None, std::string_view doc_hash = {});
@@ -840,5 +855,8 @@ std::vector<Node*> query_selector_all(Node* root, std::string_view selector, con
 size_t find_unescaped(std::string_view s, char stop, size_t from);
 // Resolves the escapes of a string or an url()
 std::string unescape_css_string(std::string_view s);
+// The pseudo-element of a view transition that a script names, like ::view-transition-old(x); null for others and if it is not there
+Node* named_transition_part(const Document& doc, std::string_view pseudo, bool* names_one = nullptr);
+std::string serialize_identifier(std::string_view name); // CSSOM 2.1
 
 } // namespace brwsr

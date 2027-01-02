@@ -520,7 +520,7 @@ std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
 } // namespace
 
 // CSS Content 3, 2: an element with content: url() is the picture
-static bool is_img(const Node* n) { return n->shows_image || (n->tag == "img" && !n->shows_alt); }
+static bool is_img(const Node* n) { return n->shows_image || (n->tag == "img" && !n->shows_alt) || (n->is_transition_part() && (n->tag == "::view-transition-old" || n->tag == "::view-transition-new")); }
 
 std::string apply_text_transform(std::string s, TextTransform tt) {
     switch (tt) {
@@ -1740,6 +1740,14 @@ struct LayoutCtx {
         w = h = 0.0f;
         ratio_only = false;
         if (n->tag == "svg") return get_svg_intrinsic(n, w, h, &ratio_only);
+        if (n->is_transition_part()) {
+            const auto& pictures = n->owner_doc->transition->pictures;
+            const auto it = pictures.find(n);
+            if (it == pictures.end()) return false;
+            w = it->second.width / style_of(n).zoom;
+            h = it->second.height / style_of(n).zoom;
+            return w > 0.0f && h > 0.0f;
+        }
         if (const auto img = find_img_for(n)) {
             const float density = is_img(n) ? n->img_density : 1.0f;
             w = static_cast<float>(img->width) / density;
@@ -7809,6 +7817,7 @@ struct LayoutCtx {
             resolve_pending_oof(one, icb, st.position == Position::Fixed, &root);
             for (auto& ch : root.children) if (ch->node == n) ch->top_layer = at;
         };
+        if (const Node* transition = doc ? doc->transition_root() : nullptr; transition && style_of(transition).display != Display::None) top_nodes.push_back(transition);
         for (size_t i = 0; i < top_nodes.size(); ++i) { // grows
             const Node* n = top_nodes[i];
             const ComputedStyle& st = style_of(n);
@@ -9216,6 +9225,7 @@ void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, f
 // Takes a hit as the result, or with a list notes it there and goes on to what is below
 using HitList = std::vector<const Node*>;
 const Node* take_hit(const Node* n, HitList* all) {
+    if (n && n->is_transition_part()) n = n->owner_doc->document_element();
     if (!all) return n;
     if (n && std::find(all->begin(), all->end(), n) == all->end()) all->push_back(n);
     return nullptr;
@@ -9275,7 +9285,7 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
 const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, float sy,
                         bool in_fixed, bool holds_fixed, bool is_root, const HitAsk& ask, PlanePart part) {
     const bool as_plane = part != PlanePart::None;
-    if (box.style->visually_hidden || stack_low()) return nullptr;
+    if (box.style->visually_hidden || stack_low() || (box.node && box.node->in_transition)) return nullptr;
     const bool enter_fixed = (!in_fixed && is_root && box.style->position == Position::Fixed);
     if (enter_fixed) {
         px -= sx;
@@ -9384,6 +9394,7 @@ std::vector<const LayoutBox*> LayoutBox::top_layer_boxes() const {
 
 const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll_y, std::vector<const Node*>* all, const InsideSvg* svg) const {
     const HitAsk ask{all, svg};
+    if (node && node->owner_doc && node->owner_doc->transition && node->owner_doc->transition->holds) return take_hit(node, all);
     const std::vector<const LayoutBox*> top = top_layer_boxes();
     // HTML 6.3.1: a modal dialog makes everything else inert
     const Node* modal = nullptr;
@@ -9397,6 +9408,7 @@ const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll
         const bool fixed = top[i]->style->position == Position::Fixed;
         if (const Node* hit = hit_test_sc(*top[i], fixed ? px - scroll_x : px, fixed ? py - scroll_y : py, scroll_x, scroll_y, true, false, false, ask)) return hit;
     }
+    if (node && node->in_transition) return take_hit(node, all);
     if (modal) return take_hit(node, all);
     return hit_test_sc(*this, px, py, scroll_x, scroll_y, false, false, true, ask);
 }

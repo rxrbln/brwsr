@@ -12,7 +12,7 @@ namespace brwsr {
 
 // A type that a grammar names, as <length> or <integer 1>; `least` and `most` are the limits for plain numbers
 struct GrammarType {
-    enum class Name : unsigned char { Length, Percentage, LengthPercentage, Number, Integer, Angle, Time, Flex, Resolution, Color, Url, String, Ident, Any, LineName, LineIdent, LineNumber, Dashed, Anchored, Area };
+    enum class Name : unsigned char { Length, Percentage, LengthPercentage, Number, Integer, Angle, Time, Flex, Resolution, Color, Url, String, Ident, Any, LineName, LineIdent, LineNumber, Dashed, NotAuto, Anchored, Area };
     Name name = Name::Length;
     double least = 0.0, most = 0.0;
 };

@@ -29,6 +29,7 @@ bool Page::is_animated(const Node* n, const ComputedStyle* st) const { return (s
 // A new number starts an animation, a known one changes its times
 uint64_t Page::set_script_animation(uint64_t id, JsEngine::ScriptAnimation&& a) {
     if (!a.target || !a.timing) return 0;
+    if (Node* const part = named_transition_part(*a.target->owner_doc, a.pseudo)) a.target = part, a.pseudo.clear();
     auto it = _script_animations.find(id);
     if (it == _script_animations.end()) {
         if (!a.keyframes) return 0;
@@ -354,9 +355,18 @@ void Page::stop_animations(const Node* n) {
     _animations.erase(it);
 }
 
+// For scripts the pseudo-elements of a view transition belong to the document element
+static Node* element_of(const Node* n) { return n->is_transition_part() ? n->owner_doc->document_element() : const_cast<Node*>(n); }
+static std::string pseudo_of(const Node* n, size_t part) {
+    if (!n->is_transition_part()) return part_name(part);
+    if (n == n->owner_doc->transition_root()) return n->tag;
+    const std::string_view name = n->attr("name");
+    return n->tag + "(" + (name.starts_with(TransitionName::kMadeUp) ? std::string(TransitionName::kMatchElement) : serialize_identifier(name)) + ")";
+}
+
 void Page::note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due) {
     if (r.script || is_part_of_control(part) || (type == std::string_view("animationcancel") && r.told != AnimationMoment::Phase::Active)) return;
-    _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, r.name, elapsed, due, part_name(part)});
+    _animation_events.push_back({NodeRef(element_of(n)), type, r.name, elapsed, due, pseudo_of(n, part)});
 }
 
 // CSS Scoping 3.3: a name is looked up in the tree of the rule that has it and then in those around it. Blink
@@ -366,7 +376,13 @@ const KeyframesRule* Page::find_keyframes(const Node* n, const std::string& name
         const auto [it, fresh] = trees.try_emplace(host);
         const auto note = [&](const Stylesheet& sheet) { for (const KeyframesRule& rule : sheet.keyframes) it->second[rule.name] = &rule; }; // the last one counts
         if (fresh && host) for (const Stylesheet* sheet : shadow_tree_sheets(*at.doc, host, at.env)) note(*sheet);
-        else if (fresh) for (const Stylesheet& sheet : *at.sheets) note(sheet);
+        else if (fresh) {
+            if (at.doc->transition_root()) {
+                note(default_ua_stylesheet(at.doc->quirks));
+                if (at.doc->transition->sheet) note(*at.doc->transition->sheet);
+            }
+            for (const Stylesheet& sheet : *at.sheets) note(sheet);
+        }
         const auto rule = it->second.find(name);
         return rule == it->second.end() ? nullptr : rule->second;
     };
@@ -566,7 +582,10 @@ bool Page::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTre
 std::vector<Node*> Page::update_animations(const std::vector<Restyled>& roots, Recolored& recolored, const StyleScope& at, std::vector<Node*>& own) {
     KeyframesOfTrees keyframes;
     std::vector<Node*> again;
-    for (const Restyled& root : roots) {
+    std::vector<Restyled> trees = roots;
+    if (Node* const tree = at.doc->transition_root())
+        if (std::any_of(roots.begin(), roots.end(), [&](const Restyled& r) { return r.below && (r.node == at.doc->root.get() || r.node == tree->parent); })) trees.push_back({tree, true});
+    for (const Restyled& root : trees) {
         walk_nodes(root.node, true, [&](Node* n) {
             if (!n->is_element()) return root.below;
             const auto it = at.styles->find(n);
@@ -902,7 +921,7 @@ void Page::pass_load_time(double ms, int64_t budget_ms) {
 }
 
 void Page::note_transition_event(const Node* n, size_t part, size_t field, const char* type, double elapsed, double due) {
-    if (!is_part_of_control(part)) _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, std::string(field_name(field)), elapsed, due, part_name(part)});
+    if (!is_part_of_control(part)) _animation_events.push_back({NodeRef(element_of(n)), type, std::string(field_name(field)), elapsed, due, pseudo_of(n, part)});
 }
 
 void Page::cancel_transition(const Node* n, size_t part, size_t field, const RunningTransition& t) {
@@ -1166,7 +1185,7 @@ void Page::stop_removed() {
 }
 
 void Page::note_style_animation_end(const Node* n, uint64_t number, bool canceled) {
-    if (number) _style_ends.push_back({NodeRef(const_cast<Node*>(n)), number, canceled});
+    if (number) _style_ends.push_back({NodeRef(element_of(n)), number, canceled});
 }
 
 // The transitions and animations that styles started, for getAnimations()
@@ -1178,7 +1197,11 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
     std::vector<Node*> nodes;
     // The same tree only: a shadow root has a getAnimations() of its own
     if (!subtree) nodes.push_back(&root);
-    else if (_transitions.size() + _animations.size() > 0) walk_nodes(&root, false, [&](Node* n) { if (n->connected && (_transitions.count(n) || _animations.count(n))) nodes.push_back(n); });
+    else if (_transitions.size() + _animations.size() > 0) {
+        const auto add = [&](Node* n) { if (n->connected && (_transitions.count(n) || _animations.count(n))) nodes.push_back(n); };
+        walk_nodes(&root, false, add);
+        if (Node* const tree = root.owner_doc->transition_root(); tree && (&root == root.owner_doc->root.get() || root.is_document_element())) walk_nodes(tree, true, add);
+    }
     const auto known = [&](uint64_t& number) { return number ? number : number = ++_script_animation_id; };
     for (Node* n : nodes) {
         const auto it = _transitions.find(n);
@@ -1190,8 +1213,8 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
                 if (t.change && t.change->place != JsEngine::EffectChange::Place::Own) continue; // script has it
                 JsEngine::StyleAnimation& a = out.emplace_back();
                 a.number = known(t.number);
-                a.target = n;
-                a.pseudo = part_name(part);
+                a.target = element_of(n);
+                a.pseudo = pseudo_of(n, part);
                 a.name = field_name(field);
                 a.easing = t.timing.str();
                 a.transition = true;
@@ -1225,8 +1248,8 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
                 a.fill = AnimationStyle::at(s.fills, index, AnimationFill::None);
                 if (now.phase == AnimationMoment::Phase::After && !now.in_effect) continue; // over
                 a.number = known(r.number);
-                a.target = n;
-                a.pseudo = part_name(i);
+                a.target = element_of(n);
+                a.pseudo = pseudo_of(n, i);
                 a.name = r.name;
                 a.easing = "linear"; // that of the style holds from one keyframe to the next
                 a.paused = r.own_state ? !std::isnan(r.clock->hold) : r.paused;
@@ -1416,6 +1439,7 @@ void Page::restyle_children(const Node* n) {
     };
     mark(n);
     if (n->shadow_root) mark(n->shadow_root.get());
+    if (Node* const tree = n->is_document_element() ? n->owner_doc->transition_root() : nullptr) n->owner_doc->note_dirty_subtree(tree);
 }
 
 } // namespace brwsr

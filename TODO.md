@@ -110,7 +110,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `navigator.wakeLock` refuses. The window could hold one: `SDL_DisableScreenSaver()` while the page is visible, with WakeLockSentinel.
 - [ ] Permissions Policy is missing, the header as well as `allow` on `<iframe>`. It would decide about `getGamepads()`, `mediaSession`, geolocation, full screen and others.
 - [ ] No key system: Encrypted Media wants Clear Key in every browser, `requestMediaKeySystemAccess()` refuses it, too.
-- [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU.
+- [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, CloseWatcher, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU.
 
 ### CSS and layout
 - [ ] Text from right to left: Left and Right keys go by the order of the text, no reordering for Indic scripts, no special final forms for Syriac. Tabs in lines of both directions are placed approximately, and the rectangles of a text that `text-overflow: ellipsis` cuts differ from Chromium.
@@ -133,7 +133,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
       context and of elements does not choose the glyphs of a language (`locl`).
 - [ ] CSS properties that are not there, so `style` does not list them either: `offset*` (motion path), `shape-outside` with its margin and threshold, `text-emphasis*`, `text-orientation`, `text-combine-upright`, `line-break`, `user-select`, `touch-action`, `overflow-anchor`, `ruby-*`, `initial-letter`, `hyphenate-limit-chars`, `font-variant-caps` and the other parts of `font-variant` except ligatures and digits, `font-size-adjust`, `font-palette`, `math-*`, `image-orientation`, `object-view-box`, `corner-*-shape`, `interpolate-size`, `reading-*`, `view-transition-*`, `text-size-adjust`, `text-autospace`, `text-spacing-trim`, `text-underline-position`, `print-color-adjust`, `forced-color-adjust`, `page`, `size`, `cx cy r rx ry x y d` in CSS, and of the old ones `-webkit-box-reflect`, `-webkit-mask-box-image*`, `-webkit-text-security`, `-webkit-user-drag`.
 - [ ] Scroll timelines: no `ScrollTimeline` and `ViewTimeline` in scripts (`animate({timeline})`), a sticky subject has the range of its place in the flow, transforms of the subject are left out only as far as they moved boxes.
-- [ ] [checked] Not supported: `zoom`, `offset-*`, `text-underline-position`, `touch-action`, `initial-letter`, `view-transition-name`, `shape-outside`.
+- [ ] [checked] Not supported: `zoom`, `offset-*`, `text-underline-position`, `touch-action`, `initial-letter`, `shape-outside`.
+- [ ] [checked] While a page loads, its frames follow each other without new styles between them: an animation that a script starts and takes away again within one frame sends `animationstart`, Chromium sends nothing.
+- [ ] View transitions: none between documents (`@view-transition`), no `view-transition-name: auto`, no nested groups. The pictures of the old state are drawn without the GPU, one after the other on the thread of the page.
 - [ ] [checked] Nested rules are dropped when they are 10 levels deep or more.
 - [ ] [checked] Rows of a grid without a height grow over its `max-height` (`minmax(20px, auto)`), as in Chromium; by CSS Grid 11.6 they would grow up to it.
 - [ ] No line breaks by dictionary for Thai, Lao, Khmer and Burmese; `text-transform` ignores `lang`.

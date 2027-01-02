@@ -379,6 +379,8 @@ constexpr Grammar kGrammars[] = {
     {"view-timeline-axis", "<@axis>#"},
     {"view-timeline-inset", "[[auto | <lp>]{1,2}]#"},
     {"view-timeline-name", "[none | <dashed>]#"},
+    {"view-transition-class", "none | <ident>+"},
+    {"view-transition-name", "none | match-element | <not-auto>"},
     {"white-space", "normal | pre | pre-wrap | pre-line | -webkit-nowrap | [collapse | preserve | preserve-breaks | preserve-spaces | break-spaces] || [wrap | nowrap]"},
     {"width", "<@size> | <anchored 0>"},
     {"will-change", "auto | <ident>#"},

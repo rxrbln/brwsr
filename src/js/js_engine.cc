@@ -419,6 +419,7 @@ struct DomBridge {
     JsEngine::AnimationHandlers* animations = nullptr;
     JsEngine::FontHandler* font_handler = nullptr;
     JsEngine::ObserverHandlers* observer_handlers = nullptr;
+    bool transition_steps = false; // a view transition takes a step in every frame
     bool observing = false;       // a ResizeObserver or IntersectionObserver has a target
     bool observers_fresh = false; // one that was not looked at, or that has to be told in the next frame
     bool observers_running = false;
@@ -450,6 +451,7 @@ struct DomBridge {
     JsEngine::ClipboardReadHandler*    clipboard_read_handler = nullptr;
     JsEngine::ClipboardWriteHandler*   clipboard_write_handler = nullptr;
     JsEngine::FullscreenHandler*       fullscreen_handler = nullptr;
+    JsEngine::TransitionHandler*       transition_handler = nullptr;
     JsEngine::DocumentUrlHandler*      document_url = nullptr;
     JsEngine::DocumentBaseHandler*     document_base = nullptr;
     JsEngine::CookieGetterHandler*     cookie_getter = nullptr;
@@ -11084,6 +11086,7 @@ R"JS(
   // HTML 6.2 "update the visibility state"
   const _visibilityChanged = (doc, line, name) => {
     line.add(_newEntry(VisibilityStateEntry, { name, entryType: 'visibility-state', startTime: line.now(), duration: 0 }));
+    if (name === 'hidden' && _H.__brwsr_transition_hidden) _H.__brwsr_transition_hidden(doc);
     _H.__brwsr_dispatch.call(doc, _own('Event', 'visibilitychange', { bubbles: true }));
   };
   // HTML "unload a document"
@@ -13938,6 +13941,7 @@ R"JS(
 
 )JS"
 #include "fullscreen.js.h"
+#include "view_transition.js.h"
 R"JS(    // --- Picture-in-Picture API on Document ---
     _docAccessor('pictureInPictureEnabled', function() { return this === doc; });
     _docAccessor('pictureInPictureElement', function() { return this === doc ? _pipEl : null; });
@@ -25273,6 +25277,31 @@ void init_dom_bindings(DomBridge* b) {
         return JS_TRUE;
     }, "__brwsr_clipboard_write"));
 
+    // (what, document): JsEngine::TransitionAnswer
+    set_hook(b, rt, "__brwsr_transition", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* node = br && !br->detached && argc > 1 && isNum(a[0]) ? unwrap_node(r, a[1]) : nullptr;
+        if (!node || !node->owner_doc || !br->transition_handler || !*br->transition_handler) return fromNum(0);
+        return fromNum(static_cast<double>((*br->transition_handler)(static_cast<JsEngine::TransitionAsk>(static_cast<int>(asNum(a[0]))), *static_cast<Document*>(node->owner_doc))));
+    }, "__brwsr_transition"));
+    set_hook(b, rt, "__brwsr_transition_frames", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (auto* br = get_bridge(r)) br->transition_steps = argc > 0 && isTruthy(a[0]);
+        return JS_UNDEF;
+    }, "__brwsr_transition_frames"));
+    // (document, types of its active view transition or null)
+    set_hook(b, rt, "__brwsr_transition_types", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* node = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!node || !node->owner_doc) return JS_UNDEF;
+        std::unique_ptr<std::vector<std::string>> types;
+        if (isTag(a[1], TAG_ARR)) {
+            types = std::make_unique<std::vector<std::string>>();
+            const JSArray* arr = asPtr<JSArray>(a[1]);
+            for (u32 i = 0; i < arr->len; ++i) types->push_back(r->toString(r->arrGetAt(asPtr<JSArray>(a[1]), i)));
+        }
+        node->owner_doc->set_transition_types(std::move(types));
+        return JS_UNDEF;
+    }, "__brwsr_transition_types"));
+
     // (what, node, number of the promise, whether a method with a prefix asks)
     set_hook(b, rt, "__brwsr_fullscreen", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -25639,6 +25668,7 @@ struct JsEngine::Impl {
     JsEngine::ClipboardReadHandler    clipboard_read_handler;
     JsEngine::ClipboardWriteHandler   clipboard_write_handler;
     JsEngine::FullscreenHandler       fullscreen_handler;
+    JsEngine::TransitionHandler       transition_handler;
     JsEngine::DocumentUrlHandler      document_url;
     JsEngine::DocumentBaseHandler      document_base;
     JsEngine::CookieGetterHandler     cookie_getter;
@@ -26358,6 +26388,8 @@ void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler fn) {
     _impl->clipboard_write_handler = std::move(fn);
 }
 
+void JsEngine::set_transition_handler(TransitionHandler fn) { _impl->transition_handler = std::move(fn); }
+
 void JsEngine::set_fullscreen_handler(FullscreenHandler fn) {
     _impl->fullscreen_handler = std::move(fn);
 }
@@ -26463,6 +26495,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.clipboard_read_handler = &clipboard_read_handler;
     st->bridge.clipboard_write_handler = &clipboard_write_handler;
     st->bridge.fullscreen_handler = &fullscreen_handler;
+    st->bridge.transition_handler = &transition_handler;
     st->bridge.document_url = &document_url;
     st->bridge.document_base = &document_base;
     st->bridge.cookie_getter = &cookie_getter;
@@ -28237,14 +28270,14 @@ void run_observers(JSRuntime& rt, DomBridge& br) {
 
 bool frame_is_due(const DomBridge& br) {
     if (br.engine->hidden) return false;
-    return observers_due(br) || !br.frame_callbacks.empty() || !br.scrolled.empty() || br.viewport_resized || br.viewport_scrolled;
+    return observers_due(br) || br.transition_steps || !br.frame_callbacks.empty() || !br.scrolled.empty() || br.viewport_resized || br.viewport_scrolled;
 }
 
 // HTML "update the rendering": the animation frame callbacks have one timestamp, and those requested meanwhile wait for the next frame.
 // in_tick: virtual time reached the frame, else the page has begun it
 void run_frame_callbacks(JSRuntime& rt, DomBridge& br, bool in_tick) {
     if (br.frame_running.empty()) run_scroll_steps(rt, br);
-    if (br.detached || br.engine->hidden || !br.frame_running.empty() || (br.frame_callbacks.empty() && !observers_due(br))) return;
+    if (br.detached || br.engine->hidden || !br.frame_running.empty() || (br.frame_callbacks.empty() && !br.transition_steps && !observers_due(br))) return;
     const double now = vmNowMs();
     br.next_frame_ms = (now - br.next_frame_ms > kFrameMs) ? now + kFrameMs : br.next_frame_ms + kFrameMs;
     double ts = now - rt.startTimeMs;
@@ -28269,6 +28302,10 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br, bool in_tick) {
     }
     br.frame_running.clear();
     run_observers(rt, br);
+    if (!br.transition_steps || br.detached) return;
+    ScopedExecDeadline guard(rt);
+    run_guarded(rt, br, [&] { rt.call(get_hook(&br, &rt, "__brwsr_transition_step"), rt.globalThisVal, nullptr, 0); });
+    if (!br.detached && (!rt.microtasks.empty() || !rt.nextTicks.empty())) drain_microtasks_safe(rt);
 }
 
 // A response that the engine cannot hold is a failed request: nothing catches its error outside a script
@@ -28943,6 +28980,7 @@ void JsEngine::drop_image_waits(Node*) {}
 bool JsEngine::awaits_event(const Node*, std::string_view) const { return false; }
 void JsEngine::set_clipboard_read_handler(ClipboardReadHandler) {}
 void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}
+void JsEngine::set_transition_handler(TransitionHandler) {}
 void JsEngine::set_fullscreen_handler(FullscreenHandler) {}
 void JsEngine::set_document_url_handler(DocumentUrlHandler) {}
 void JsEngine::set_document_base_handler(DocumentBaseHandler) {}

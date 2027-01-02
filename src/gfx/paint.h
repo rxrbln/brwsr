@@ -27,6 +27,13 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
 // A picture of w x h pixels of a box and all in it, as it stands on `area` of the page
 std::shared_ptr<Image> draw_box_picture(const LayoutBox& box, const Rect& area, int w, int h, FontEngine& fonts);
 
+// The elements with a `view-transition-name`, as far as they are painted
+std::vector<const Node*> named_in_paint_order(const LayoutBox& root);
+
+// The same for the old state of a view transition: with what of it is painted outside, which is in `place` then, from the corner of
+// the border box; without the boxes that have a picture of their own. Of the root box it is what is seen of the page in `view`
+std::shared_ptr<Image> draw_element_picture(const LayoutBox& box, const Rect& view, float scale, FontEngine& fonts, Rect& place);
+
 // What a box leaves visible of its children, in the coordinates of the layout; false if that is all
 bool visible_part(const LayoutBox& box, Rect& out);
 

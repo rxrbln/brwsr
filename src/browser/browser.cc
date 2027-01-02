@@ -2016,6 +2016,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         _pending_nav.push_same = push_same;
         set_pending_nav_client(_js.active_document_id());
     });
+    _js.set_transition_handler([this](TransitionAsk what, Document& doc) { return ask_transition(what, doc); });
     _js.set_fullscreen_handler([this](FullscreenAsk what, Node& n, uint32_t id, bool prefixed) { return ask_fullscreen(what, n, id, prefixed); });
     _js.set_busy_nodes_handler([this](std::vector<uint32_t>& ids) { busy_nodes(ids); });
     _js.set_task_handler([this] {
@@ -2141,8 +2142,14 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _js.set_svg_query([this](Node& n, int ask, float at, std::vector<float>& out) { return svg_query(n, ask, at, out); });
     _js.set_observer_handlers({[this](Node& n, JsEngine::BoxSizes& out) { return box_sizes(n, out); },
                                [this](Node& n, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out) { return intersection(n, root, margins, out); }});
-    auto longhand = [this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
+    _computed_text = [this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
+        if (pseudo.starts_with("::view-transition")) {
+            bool one = false;
+            Node* const part = named_transition_part(*n->owner_doc, pseudo, &one);
+            if (!one) return false;
+            if (part && n->is_document_element()) n = part, pseudo = {};
+        }
         prop = standard_name(prop);
         // Disconnected elements have no rendered box or document style; never trigger a full restyle for them.
         if (!n->connected) return false;
@@ -2475,6 +2482,13 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             if (st.container_names) for (const std::string& name : *st.container_names) out += (out.empty() ? "" : " ") + name;
             return true;
         }
+        if (prop == "view-transition-name") { out = st.transition_name && !st.transition_name->name.empty() ? serialize_identifier(st.transition_name->name) : "none"; return true; }
+        if (prop == "view-transition-class") {
+            out.clear();
+            if (st.transition_name) for (const std::string& name : st.transition_name->classes) out += (out.empty() ? "" : " ") + serialize_identifier(name);
+            if (out.empty()) out = "none";
+            return true;
+        }
         if (prop == "scrollbar-width") { out = st.scrollbar_width == ScrollbarWidth::None ? "none" : st.scrollbar_width == ScrollbarWidth::Thin ? "thin" : "auto"; return true; }
         if (prop == "scroll-behavior") { out = st.scroll && st.scroll->smooth ? "smooth" : "auto"; return true; }
         if (prop.starts_with("scroll-padding-") || prop.starts_with("scroll-margin-")) {
@@ -2684,9 +2698,9 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         }
         return false;
     };
-    _js.set_computed_style_query([this, longhand](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
+    _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         return computed_text(prop, [&](std::string_view part, std::string& text) {
-            if (!longhand(n, part, pseudo, text)) return false;
+            if (!_computed_text(n, part, pseudo, text)) return false;
             const ComputedStyle* st = style_of(*n);
             if (st && st->zoom != 1.0f && !part.starts_with("--") && !is_svg_property(part)) text = unzoomed_text(text, st->zoom);
             return true;
@@ -7465,7 +7479,18 @@ void Page::update_page(bool load_page_iframes) {
     if (_restore_scroll_y >= 0.0f) restore_scroll();
     if (_scroll_to_fragment) scroll_to_fragment();
     if (draw_marked_svgs()) _doc->dirty_paint = true;
-    if (_doc->dirty_paint) {
+    TransitionState* const held = _doc->transition && _doc->transition->holds ? _doc->transition.get() : nullptr;
+    if (held && (held->shown_x != _scroll_x || held->shown_y != _scroll_y)) _doc->dirty_paint = true;
+    if (_doc->dirty_paint && held) {
+        held->shown_x = _scroll_x, held->shown_y = _scroll_y;
+        auto list = std::make_shared<DisplayList>();
+        list->generation = ++_dl_gen;
+        show_held_picture(*held, *list);
+        _page_dl_snap = list;
+        _page_dl = std::move(list);
+        _doc->dirty_paint = false;
+        _dirty_present = true;
+    } else if (_doc->dirty_paint) {
         // Build viewport-independent DisplayList directly into a fresh shared_ptr
         // so page_display_list_snapshot() is truly zero-copy with no concurrent mutation!
         auto next_dl = std::make_shared<DisplayList>();
@@ -8806,7 +8831,7 @@ OwnLayer Page::own_layers(EffectWatch& watch) {
 
 void Page::draw_frame(Node& n, IframeState& st) {
     Document* sdoc = n.iframe_doc.get();
-    if (!st.layout || (sdoc->shown && (st.animated || !sdoc->dirty_paint))) return;
+    if (!st.layout || (sdoc->shown && (st.animated || !sdoc->dirty_paint || (sdoc->transition && sdoc->transition->holds)))) return;
     auto list = std::make_shared<DisplayList>();
     // CSS Color Adjustment 1 §2.4: the canvas is seen through only in the same scheme
     const StyleScope around = style_scope(static_cast<const Document*>(n.owner_doc));

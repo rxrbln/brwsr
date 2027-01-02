@@ -800,6 +800,16 @@ struct PseudoStyles {
     bool operator==(const PseudoStyles&) const = default;
 };
 
+// view-transition-name and view-transition-class
+struct TransitionName {
+    std::string name; // empty: none
+    std::vector<std::string> classes;
+    static constexpr std::string_view kMatchElement = "match-element";
+    static constexpr std::string_view kMadeUp = "-ua-match-element-"; // the names of these, which scripts do not see
+
+    bool operator==(const TransitionName&) const = default;
+};
+
 // CSS Counters (Lists & Counters L3)
 struct CounterStyle {
     std::vector<std::pair<std::string, int>> reset, increment, set;
@@ -872,6 +882,7 @@ struct ComputedStyle {
     float     intrinsic_w = -1.0f, intrinsic_h = -1.0f; // contain-intrinsic-size, -1: none
     bool      intrinsic_auto_w = false, intrinsic_auto_h = false;
     std::shared_ptr<const std::vector<std::string>> container_names;
+    std::shared_ptr<const TransitionName> transition_name; // null for the initial values
     ListStyle list_style = ListStyle::Disc; // list-style-type
     bool list_style_inside = false;
     struct ContentPart {

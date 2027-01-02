@@ -10120,6 +10120,7 @@ void run_navigator_tests();
 void run_dialog_tests();
 void run_tab_tests();
 void run_opened_window_tests();
+void run_view_transition_tests();
 
 void test_phase2_js_hooks_streams_webgl2_apis() {
     using namespace brwsr;
@@ -11379,6 +11380,7 @@ int main(int argc, char** argv) {
     part(run_dialog_tests);
     part(run_tab_tests);
     part(run_opened_window_tests);
+    part(run_view_transition_tests);
     part(test_url);
     part(test_address_bar);
     part(test_color);
