@@ -514,6 +514,16 @@ void test_animations_in_foreign_frames() {
     CHECK(red(10, 10) && !red(30, 10) && red(90, 30));
 }
 
+// Answers of Chromium 140
+void test_blend_modes_in_keyframes() {
+    Animated p("<style>@keyframes a { from { mix-blend-mode: plus-lighter } to { mix-blend-mode: plus-lighter } } @keyframes b { from { mix-blend-mode: multiply } } #a { animation: a 10s } #b { animation: b 10s }</style><div id=a></div><div id=b></div>");
+    const auto is = [&](const std::string& js, const std::string& want) { return p.expect(p.eval(js), want); };
+    p.eval("var a = document.getElementById('a'), b = document.getElementById('b'), B = b.getAnimations()[0]");
+    CHECK(is("getComputedStyle(a).mixBlendMode + getComputedStyle(b).mixBlendMode", "plus-lightermultiply"));
+    CHECK(is("B.effect.getKeyframes().map(k => k.mixBlendMode).join()", "multiply,normal"));
+    CHECK(is("B.pause(); B.currentTime = 6000; getComputedStyle(b).mixBlendMode", "normal"));
+}
+
 // getAnimations() of a shadow root: its own elements only; the document has those outside (answers of Chromium 140)
 void test_animations_of_shadow_roots() {
     Animated p("<style>@keyframes o { from { opacity: 0 } } #l, #h { animation: o 9s }</style><p id=l>l</p><div id=h></div>");
@@ -733,6 +743,7 @@ void run_animation_tests() {
     test_animations_in_nested_frames();
     test_animations_in_foreign_frames();
     test_style_animations_in_scripts();
+    test_blend_modes_in_keyframes();
     test_animations_of_shadow_roots();
     test_scroll_timelines();
     test_scroll_timelines_follow();

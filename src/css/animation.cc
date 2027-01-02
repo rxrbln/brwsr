@@ -1211,7 +1211,7 @@ enum Field : uint8_t {
     kBorderLeftWidth, kTopLeftRadius, kTopRightRadius, kBottomRightRadius, kBottomLeftRadius, kOutline, kOutlineWidth, kOutlineOffset, kWidth, kHeight, kMinWidth, kMaxWidth, kMinHeight, kMaxHeight, kTop, kRight, kBottom, kLeft,
     kMarginTop, kMarginRight, kMarginBottom, kMarginLeft, kPaddingTop, kPaddingRight, kPaddingBottom, kPaddingLeft,
     kVisibility, kLetterSpacing, kWordSpacing, kTextIndent, kFontSize, kLineHeight, kFontWeight, kZIndex, kFill, kFlexGrow, kFlexShrink,
-    kFlexBasis, kRowGap, kColGap, kPointerEvents, kDisplay, kGridColumns, kGridRows, kFields
+    kFlexBasis, kRowGap, kColGap, kPointerEvents, kDisplay, kGridColumns, kGridRows, kMixBlend, kFields
 };
 static_assert(kFields <= FieldSet::kTextField);
 
@@ -1283,6 +1283,7 @@ constexpr FieldOps kOps[] = {
     {"display", mix_display, same_members<&S::display>},
     {"grid-template-columns", mix_tracks<false>, same_tracks<false>},
     {"grid-template-rows", mix_tracks<true>, same_tracks<true>},
+    {"mix-blend-mode", mix_members<&S::mix_blend_mode>, same_members<&S::mix_blend_mode>},
 };
 static_assert(std::size(kOps) == kFields);
 
@@ -1402,6 +1403,7 @@ FieldSet fields_of(PropId pid, std::string_view name, const ComputedStyle& st) {
     case P::PointerEvents: return bits(kPointerEvents);
     case P::GridTemplateColumns: return bits(kGridColumns);
     case P::GridTemplateRows: return bits(kGridRows);
+    case P::MixBlendMode: return bits(kMixBlend);
     case P::Grid: case P::GridTemplate: return bits(kGridColumns, kGridRows);
     default: return {};
     }
@@ -1609,6 +1611,7 @@ void field_values(const ComputedStyle& st, const FieldSet& fields, std::vector<s
         case kFlexShrink: return number_text(st.flex_shrink);
         case kPointerEvents: return st.pointer_events_none ? "none" : "auto";
         case kDisplay: return std::string(display_name(st.display));
+        case kMixBlend: return std::string(kBlendModeNames[static_cast<size_t>(st.mix_blend_mode)]);
         case kGridColumns: case kGridRows: return grid_tracks_text(st, f == kGridRows, nullptr);
         default: {
             std::string out;
