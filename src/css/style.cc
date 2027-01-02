@@ -8884,6 +8884,11 @@ ParsedFamilies parse_families(std::string_view val) {
         if (norm.empty()) continue;
         // CSS Fonts 4, 2.1.1. Names like ui-serif that mean nothing on this system are like those of missing fonts, math too.
         // Font configurations know serif, sans and monospace as names as well.
+#ifdef __APPLE__
+        // San Francisco, the font of the system, is installed under this name
+        if (norm == "system-ui" || norm == "-apple-system" || norm == "blinkmacsystemfont") add("system font");
+        if (norm == "-apple-system" || norm == "blinkmacsystemfont") continue;
+#endif
         if (norm == "system-ui" || (!f.quoted && (norm == "sans-serif" || norm == "cursive" || norm == "fantasy"))) norm = generic_font_name(FontFamily::Sans);
         else if (norm == "serif") norm = generic_font_name(FontFamily::Serif);
         else if (norm == "monospace") norm = generic_font_name(FontFamily::Mono);
