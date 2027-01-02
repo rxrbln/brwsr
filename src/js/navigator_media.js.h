@@ -112,7 +112,7 @@ R"JS(
   W.MediaSession = MediaSession; W.MediaMetadata = MediaMetadata; W.ChapterInformation = ChapterInformation;
   _navAttribute('mediaSession', MediaSession);
 
-  // --- navigator.mediaCapabilities (Media Capabilities 2), by the table of our decoders and the speed that they have shown ---
+  // --- navigator.mediaCapabilities (Media Capabilities 2), by the table of our codecs and their speed, which codec_speed.cc measures once ---
   function _mediaPart(given, kind, where) { // VideoConfiguration or AudioConfiguration
     const type = kind === 'video' ? 'VideoConfiguration' : 'AudioConfiguration', o = _dictionary(given, where, type), out = {};
     const number = (key, needed, convert) => {
@@ -176,17 +176,19 @@ R"JS(
     if (part.hasAlphaChannel || part.hdrMetadataType || part.spatialRendering || (part.colorGamut || 'srgb') !== 'srgb' || (part.transferFunction || 'srgb') !== 'srgb') return false;
     return type === 'file' ? _H.__brwsr_can_play_type(mime) !== '' : type === 'media-source' ? _H.__brwsr_mse_is_supported(mime) : _H.__brwsr_recorder_is_supported(mime);
   }
-  function _mediaAnswer(configuration, decoding) {
-    const { audio, video, type } = configuration, rate = video ? video.width * video.height * video.framerate : 0;
+  async function _mediaAnswer(configuration, decoding) {
+    const { audio, video, type } = configuration;
     const supported = !configuration.keySystemConfiguration && (!audio || _mediaSupported(audio, type)) && (!video || _mediaSupported(video, type));
-    return { powerEfficient: supported && !video, smooth: supported && (!video || (decoding && _H.__brwsr_decodes_smoothly(rate))), supported, configuration };
+    const job = supported && video ? _H.__brwsr_measure_video(video.contentType, !decoding) : 0;
+    if (job) await new Promise(resolve => { _jobs.set(job, resolve); });
+    return { powerEfficient: supported && !video, smooth: supported && (!video || _H.__brwsr_video_is_smooth(video.contentType, !decoding, video.width * video.height * video.framerate, video.bitrate)), supported, configuration };
   }
   class MediaCapabilities {
     constructor() { _single(arguments[0]); }
     async decodingInfo(configuration) {
       _mustBe(this, 'MediaCapabilities');
       _needs("Failed to execute 'decodingInfo' on 'MediaCapabilities': ", 1, arguments.length);
-      return { ..._mediaAnswer(_mediaConfiguration(configuration, 'decodingInfo', 'MediaDecodingConfiguration', 'MediaDecodingType', ['file', 'media-source', 'webrtc']), true), keySystemAccess: null };
+      return { ...await _mediaAnswer(_mediaConfiguration(configuration, 'decodingInfo', 'MediaDecodingConfiguration', 'MediaDecodingType', ['file', 'media-source', 'webrtc']), true), keySystemAccess: null };
     }
     async encodingInfo(configuration) {
       _mustBe(this, 'MediaCapabilities');

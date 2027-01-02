@@ -22,6 +22,7 @@
 #include "gfx/webgl.h"
 #include "html/form_values.h"
 #include "html/parser.h"
+#include "media/codec_speed.h"
 #include "media/media_types.h"
 #include "media/player.h"
 #include "media/web_audio.h"
@@ -509,6 +510,8 @@ struct DomBridge {
     std::vector<NodeRef> old_choices;  // <select> elements whose <selectedcontent> waits for a microtask
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::unordered_map<uint64_t, FetchWaiter> fetch_waiters; // by handle of the transport
+    std::map<uint32_t, std::shared_ptr<std::atomic<bool>>> thread_jobs; // true = done, __brwsr_job_done is due
+    uint32_t next_thread_job = 1;
     std::unordered_map<uint32_t, SseParser> sse_parsers;     // of the EventSources
     uint32_t next_sse_id = 1;
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
@@ -3970,13 +3973,21 @@ JSVal call_onerror(JSRuntime& rt, JSVal fn, JSVal window, JSObject* ev) {
     return ret;
 }
 
-// Compilation of WebAssembly modules on other threads
-struct ModuleJobs {
+// What other threads do for scripts: compile WebAssembly modules, measure codecs
+struct ThreadJobs {
     std::mutex mutex;
     std::condition_variable done;
-    static ModuleJobs& get() {
-        static ModuleJobs* const jobs = new ModuleJobs; // threads may end after the last engine
+    static ThreadJobs& get() {
+        static ThreadJobs* const jobs = new ThreadJobs; // threads may end after the last engine
         return *jobs;
+    }
+    static void start(std::function<void()> work) {
+        global_thread_pool().submit([work = std::move(work)] {
+            work();
+            ThreadJobs& jobs = get();
+            { const std::lock_guard lock(jobs.mutex); }
+            jobs.done.notify_all();
+        });
     }
 };
 
@@ -23569,9 +23580,27 @@ void init_dom_bindings(DomBridge* b) {
         return MseRegistry::is_type_supported(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_mse_is_supported"));
 
-    set_hook(b, rt, "__brwsr_decodes_smoothly", make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        return argc && isNum(a[0]) && decodes_smoothly(asNum(a[0])) ? JS_TRUE : JS_FALSE;
-    }, "__brwsr_decodes_smoothly"));
+    // (type, recorded instead of played): starts to measure and gives the number of the job, 0 if the speed is known
+    set_hook(b, rt, "__brwsr_measure_video", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const VideoWork work = argc > 1 ? video_work(r->toString(a[0]), a[1] == JS_TRUE) : VideoWork{};
+        if (!br || !work.valid || known_cost(work)) return fromNum(0);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        const uint32_t id = br->next_thread_job++;
+        br->thread_jobs.emplace(id, done);
+        ThreadJobs::start([done, work] {
+            measure_cost(work);
+            done->store(true, std::memory_order_release);
+        });
+        return fromNum(static_cast<double>(id));
+    }, "__brwsr_measure_video"));
+    // (type, recorded, pixels a second, bits a second), by what was measured
+    set_hook(b, rt, "__brwsr_video_is_smooth", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 4 || !isNum(a[2]) || !isNum(a[3])) return JS_FALSE;
+        const VideoWork work = video_work(r->toString(a[0]), a[1] == JS_TRUE);
+        const CodecCost* cost = work.valid ? known_cost(work) : nullptr;
+        return cost && runs_smoothly(*cost, asNum(a[2]), asNum(a[3])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_video_is_smooth"));
     set_hook(b, rt, "__brwsr_can_play_type", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const MediaSupport s = argc < 1 ? MediaSupport::No : play_support(r->toString(a[0]));
         return fromPtr(TAG_STR, r->newString(s == MediaSupport::Probably ? "probably" : s == MediaSupport::Maybe ? "maybe" : ""));
@@ -26871,14 +26900,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
         if (b && b->engine && b->engine->cancel_check && b->engine->cancel_check()) rt->execTimedOut = true;
     };
     st->rt->hostMarkData = &st->bridge;
-    st->rt->hostScheduleAsync = [](std::function<void()> work, void*) {
-        global_thread_pool().submit([work = std::move(work)] {
-            work();
-            ModuleJobs& jobs = ModuleJobs::get();
-            { const std::lock_guard lock(jobs.mutex); }
-            jobs.done.notify_all();
-        });
-    };
+    st->rt->hostScheduleAsync = [](std::function<void()> work, void*) { ThreadJobs::start(std::move(work)); };
     st->rt->hostScheduleAsyncData = nullptr;
     st->bridge.engine = &state;
     return st;
@@ -28618,18 +28640,35 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
     return go_on;
 }
 
-void wait_for_module(const JSRuntime& rt, double ms) {
-    ModuleJobs& jobs = ModuleJobs::get();
-    std::unique_lock lock(jobs.mutex);
-    jobs.done.wait_for(lock, std::chrono::duration<double, std::milli>(ms), [&] { return rt.hasReadyWasmAsync(); });
+bool has_thread_jobs(const JSRuntime& rt, const DomBridge& br) { return rt.hasPendingWasmAsync() || !br.thread_jobs.empty(); }
+
+bool thread_job_ended(const JSRuntime& rt, const DomBridge& br) {
+    return rt.hasReadyWasmAsync() || std::any_of(br.thread_jobs.begin(), br.thread_jobs.end(), [](const auto& job) { return job.second->load(std::memory_order_acquire); });
 }
 
-void take_modules(JSRuntime& rt, DomBridge& br) {
+void wait_for_thread_job(const JSRuntime& rt, const DomBridge& br, double ms) {
+    ThreadJobs& jobs = ThreadJobs::get();
+    std::unique_lock lock(jobs.mutex);
+    jobs.done.wait_for(lock, std::chrono::duration<double, std::milli>(ms), [&] { return thread_job_ended(rt, br); });
+}
+
+void take_thread_jobs(JSRuntime& rt, DomBridge& br) {
 #ifdef RIVR_JS_WASM
-    const ScopedExecDeadline task(rt);
-    drainWasmAsyncJobs(&rt);
-    if (!br.detached) drain_microtasks_safe(rt);
+    if (rt.hasReadyWasmAsync()) {
+        const ScopedExecDeadline task(rt);
+        drainWasmAsyncJobs(&rt);
+        if (!br.detached) drain_microtasks_safe(rt);
+    }
 #endif
+    std::vector<uint32_t> ended;
+    for (const auto& [id, done] : br.thread_jobs)
+        if (done->load(std::memory_order_acquire)) ended.push_back(id);
+    for (const uint32_t id : ended) {
+        if (br.detached) return;
+        br.thread_jobs.erase(id);
+        JSVal arg = fromNum(static_cast<double>(id));
+        run_message_task(br, "__brwsr_job_done", &arg, 1);
+    }
 }
 
 // How long virtual time may stand still for the requests on the wire; 0 = nothing to wait for
@@ -28671,7 +28710,7 @@ static bool runtime_has_work(const JSRuntime& rt, const DomBridge& br) {
     if (!rt.microtasks.empty() || !rt.nextTicks.empty()) return true;
     if (rt.hasActiveTimers() || frame_is_due(br)) return true;
     if (!br.websockets.empty() || !br.dirty_webgl_nodes.empty()) return true;
-    if (rt.hasPendingWasmAsync()) return true;
+    if (has_thread_jobs(rt, br)) return true;
     // In real time the transport wakes the host up
     return br.virtual_time && fetch_wait_ms(br, vmNowMs()) > 0.0;
 }
@@ -28824,15 +28863,15 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
         }
     }
 
-    if (rt_ptr->hasReadyWasmAsync()) {
-        take_modules(*rt_ptr, br);
+    if (thread_job_ended(*rt_ptr, br)) {
+        take_thread_jobs(*rt_ptr, br);
         if (br.detached) return;
     }
     double volatile advance_vol = br.virtual_time ? std::max(0.0, advance_ms) : 0.0;
     // Zero-cost idle fast path: skip clock/syscall/setjmp work when completely idle
     if (br.websockets.empty() && rt_ptr->timers.empty() && rt_ptr->microtasks.empty() &&
         rt_ptr->nextTicks.empty() && br.dirty_webgl_nodes.empty() && !frame_is_due(br) && br.fetch_waiters.empty() &&
-        !(br.virtual_time && rt_ptr->hasPendingWasmAsync())) {
+        !(br.virtual_time && has_thread_jobs(*rt_ptr, br))) {
         advance_clock(*rt_ptr, br, advance_vol);
         return;
     }
@@ -28905,7 +28944,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
 
     // Fire due timers via O(1) min-heap peek / O(log N) pop with bounded interactive budgets.
     // In virtual time the clock then moves to the next timer or frame, until `advance` is used up;
-    // while requests are on the wire or modules are compiled it runs at real speed and the tick waits for them.
+    // while requests are on the wire or other threads work for a script it runs at real speed and the tick waits for them.
     {
         constexpr int kMaxTimersPerTick = 128;
         const double tick_start_ms = vmNowMs();
@@ -28921,10 +28960,10 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 --fired; // the callbacks of a waiting tick are limited by time only
                 if (!poll_fetches(rt, br, 0) || br.detached) break;
             }
-            const bool compiling = br.virtual_time && rt.hasPendingWasmAsync();
-            if (compiling && rt.hasReadyWasmAsync()) {
+            const bool threads = br.virtual_time && has_thread_jobs(rt, br);
+            if (threads && thread_job_ended(rt, br)) {
                 --fired;
-                take_modules(rt, br);
+                take_thread_jobs(rt, br);
                 continue;
             }
             const bool frames = br.virtual_time && run_frames && frame_is_due(br);
@@ -28938,8 +28977,8 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 double due = rt.timers.empty() ? std::numeric_limits<double>::infinity() : rt.timers.front().fireAtMs;
                 if (frames) due = std::min(due, br.next_frame_ms);
                 const double wait = std::max(0.0, due - now_ms);
-                if (compiling) {
-                    wait_for_module(rt, std::min({wait, fetch_wait > 0.0 ? 5.0 : wait, loop_deadline - now_ms}));
+                if (threads) {
+                    wait_for_thread_job(rt, br, std::min({wait, fetch_wait > 0.0 ? 5.0 : wait, loop_deadline - now_ms}));
                     --fired;
                     continue;
                 }

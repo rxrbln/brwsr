@@ -5,6 +5,8 @@
 
 R"JS(
   const _secure = G.isSecureContext = _H.__brwsr_secure;
+  const _jobs = new Map(); // what waits for work of other threads, by its number
+  _H.__brwsr_job_done = (id) => { const done = _jobs.get(id); _jobs.delete(id); if (done) done(); };
   // Each window has these interfaces and objects for itself: `W` takes the interfaces, `proto` is its Navigator.prototype,
   // `id` the number of its document (-1 the page, undefined in a Worker), `own` the global object of a frame
   const _navigatorParts = (W, proto, id, own) => {

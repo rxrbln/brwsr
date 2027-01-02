@@ -6,6 +6,7 @@
 #include "core/defaults.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
+#include "media/codec_speed.h"
 
 #include <chrono>
 #include <cstdio>
@@ -188,7 +189,7 @@ void test_media_session() {
 
 void test_media_capabilities() {
     Page p("https://example.com/");
-    p.js.eval("var v = { contentType: 'video/mp4; codecs=\"avc1.42E01E\"', width: 640, height: 360, bitrate: 1e6, framerate: 30 }, dec = async (x) => { const r = await navigator.mediaCapabilities.decodingInfo(x); return [+r.supported, +r.smooth, +r.powerEfficient, r.keySystemAccess === null].join(' '); },"
+    p.js.eval("var v = { contentType: 'video/mp4; codecs=\"avc1.42E01E\"', width: 64, height: 36, bitrate: 1e4, framerate: 5 }, dec = async (x) => { const r = await navigator.mediaCapabilities.decodingInfo(x); return [+r.supported, +r.smooth, +r.powerEfficient, r.keySystemAccess === null].join(' '); },"
               "file = (o) => say(() => dec({ type: 'file', video: { ...v, ...o } })); 0");
     CHECK(p.says("say(() => shape(MediaCapabilities)); file({}); say(() => dec({ type: 'file', audio: { contentType: 'audio/mpeg' } })); say(() => dec({ type: 'media-source', audio: { contentType: 'audio/mp4; codecs=\"mp4a.40.2\"', channels: 2 }, video: v }));"
                  "file({ width: 7680, height: 4320, framerate: 240 }); file({ contentType: 'video/mp4; codecs=\"bogus\"' }); file({ contentType: 'video/webm; codecs=\"vp8\"' }); file({ contentType: 'video/mp4' }); file({ contentType: 'video/mp4; codecs=\"avc1.42E01E,mp4a.40.2\"' });"
@@ -198,8 +199,26 @@ void test_media_capabilities() {
                  "for (const o of [{ framerate: 0 }, { framerate: Infinity }, { framerate: '30000/1001' }, { contentType: 'nonsense' }, { contentType: 'audio/mpeg' }, { contentType: v.contentType + '; x=y' }]) file(o); say(() => navigator.mediaCapabilities.encodingInfo({ type: 'file', video: v }))",
                  "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError"));
     CHECK(p.says("say(() => navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { ...v, width: '640', x: 1 } }).then((r) => JSON.stringify(r.configuration.video)));"
-                 "{ const w = new Worker(URL.createObjectURL(new Blob(['navigator.mediaCapabilities.decodingInfo({ type: \"file\", audio: { contentType: \"audio/mpeg\" } }).then((r) => postMessage([r.supported, typeof navigator.mediaSession, typeof navigator.vibrate, typeof navigator.getGamepads, typeof navigator.wakeLock].join()))']))); w.onmessage = (e) => said.push(e.data); }",
-                 "{\"bitrate\":1000000,\"contentType\":\"video/mp4; codecs=\\\"avc1.42E01E\\\"\",\"framerate\":30,\"height\":360,\"width\":640}|true,undefined,undefined,undefined,undefined"));
+                 "{ const w = new Worker(URL.createObjectURL(new Blob(['navigator.mediaCapabilities.decodingInfo({ type: \"file\", audio: { contentType: \"audio/mpeg\" } }).then((r) => navigator.mediaCapabilities.decodingInfo({ type: \"file\", video: { contentType: \"video/webm; codecs=vp9\", width: 64, height: 36, framerate: 5, bitrate: 1e4 } }).then((m) => postMessage([r.supported, m.smooth, typeof navigator.mediaSession, typeof navigator.vibrate, typeof navigator.getGamepads, typeof navigator.wakeLock].join())))']))); w.onmessage = (e) => said.push(e.data); }",
+                 "{\"bitrate\":10000,\"contentType\":\"video/mp4; codecs=\\\"avc1.42E01E\\\"\",\"framerate\":5,\"height\":36,\"width\":640}|true,true,undefined,undefined,undefined,undefined"));
+}
+
+// "smooth" is a measurement: each codec that we play has its cost, and both the size and the bits count
+void test_codec_speed() {
+    for (const media::CodecId codec : {media::CodecId::H264, media::CodecId::Vp9, media::CodecId::Mjpeg}) {
+        const VideoWork work{.codec = codec, .valid = true};
+        const CodecCost c = measure_cost(work), again = measure_cost(work);
+        CHECK(known_cost(work) && c.pixel >= 0 && c.bit >= 0 && c.pixel + c.bit > 0 && c.pixel == again.pixel && c.bit == again.bit);
+    }
+    const CodecCost e = measure_cost(video_work("video/mp4", true)), none = measure_cost({.codec = media::CodecId::Vp8, .valid = true}); // not played
+    CHECK(e.pixel + e.bit > 0 && none.pixel == 0 && none.bit == 0 && !runs_smoothly(none, 1, 1));
+    CHECK(video_work("video/webm; codecs=\"vp09.00.10.08\"", false).codec == media::CodecId::Vp9 && !video_work("audio/mpeg", false).valid);
+    const CodecCost c{10, 5};
+    CHECK(runs_smoothly(c, 5e7, 1e8) && !runs_smoothly(c, 1.1e8, 0) && !runs_smoothly(c, 0, 2.1e8) && !runs_smoothly({}, 1, 1));
+    Page p("https://example.com/");
+    CHECK(p.says("const enc = (type, v) => navigator.mediaCapabilities.encodingInfo({ type, video: { contentType: 'video/webm; codecs=h264', width: 64, height: 36, bitrate: 1e4, framerate: 5, ...v } }).then((r) => [r.supported, r.smooth, r.powerEfficient, 'keySystemAccess' in r]);"
+                 "say(() => enc('record')); say(() => enc('record', { width: 16384, height: 16384, framerate: 240 })); say(() => enc('record', { contentType: 'video/webm; codecs=vp9' })); say(() => enc('webrtc'))",
+                 "true,true,false,false|true,false,false,false|false,false,false,false|false,false,false,false"));
 }
 
 void test_missing_devices() {
@@ -273,6 +292,7 @@ void run_navigator_tests() {
     test_user_activation();
     test_media_session();
     test_media_capabilities();
+    test_codec_speed();
     test_missing_devices();
     test_refused_requests();
     test_navigator_of_frames();

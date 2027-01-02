@@ -19,5 +19,7 @@ bool recorder_type_supported(std::string_view mime);
 
 // True if frames of the codec come out as the specification wants them
 bool decodes_video(media::CodecId codec);
+// The video codec that the type names first, or that its container usually has
+bool video_codec_of(std::string_view mime, media::CodecId& codec);
 
 } // namespace brwsr
