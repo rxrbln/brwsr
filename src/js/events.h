@@ -7,7 +7,7 @@
 
 u32 event_key(DomBridge* b, std::string_view name) {
     const auto [it, added] = b->event_keys.try_emplace(std::string(name), 0);
-    if (added) it->second = b->rt->newPrivateId(it->first);
+    if (added) it->second = b->rt->newPrivateId(it->first, JSRuntime::PRIV_FIELD);
     return it->second;
 }
 
