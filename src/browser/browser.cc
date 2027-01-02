@@ -541,7 +541,7 @@ Browser::~Browser() {
 #ifndef BRWSR_KRNL
         std::unique_lock<std::mutex> lk(downloads->mu);
         downloads->wakeup_cb = nullptr;
-        downloads->cv.wait_for(lk, std::chrono::seconds(2), [&]() {
+        downloads->cv.wait(lk, [&]() { // they use the client
             return downloads->active_count.load(std::memory_order_acquire) == 0;
         });
 #else
@@ -14507,9 +14507,8 @@ bool Page::start_download(const Url& url, std::string_view suggested_name, const
                 state->active_count.fetch_add(1, std::memory_order_relaxed);
                 _browser.show_banner("Downloading " + fname + "...", 4.0f);
                 log_console("[download] Streaming in background: " + url_str);
-                global_io_pool().submit([state, expected_gen, req = std::move(req), url_str = std::move(url_str),
+                global_io_pool().submit([state, expected_gen, &http = _shared._http, req = std::move(req), url_str = std::move(url_str),
                                          init_fname = std::move(init_fname), dl_dir = std::move(dl_dir)]() mutable {
-                    HttpClient dl_http;
                     CancelToken ctok{&state->cancel_gen, expected_gen};
                     std::string full_path = dl_dir + "/" + init_fname;
                     FILE* fp = std::fopen(full_path.c_str(), "wb");
@@ -14520,7 +14519,7 @@ bool Page::start_download(const Url& url, std::string_view suggested_name, const
                         size_t total_written = 0;
                         bool write_err = false;
                         std::string final_name = init_fname;
-                        auto res = dl_http.fetch_stream(
+                        auto res = http.fetch_stream(
                             req,
                             [&](const HttpStreamHead& head) -> bool {
                                 for (const auto& h : head.headers) {

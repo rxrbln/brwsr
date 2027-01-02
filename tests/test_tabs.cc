@@ -7,10 +7,13 @@
 #include "file_server.h"
 #include "html/dom.h"
 #include "js/js_engine.h"
+#include "test_dir.h"
 
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <string>
 #include <thread>
 
@@ -150,6 +153,24 @@ void test_requests_of_tabs() {
     CHECK(p.until([&] { std::string got; p.b.js_engine().eval("at", &got, nullptr); return !got.empty(); }) && p.says("at", "load 7"));
 }
 
+// A file that is loaded while the page goes on is asked for with the cookies of the page
+void test_background_download() {
+    FileServer server({{"/page", {"text/html\r\nSet-Cookie: who=me", "<a id=a href=/request download=got.txt>a</a>"}}});
+    const TestDir dir("background_download");
+    Browser b(400, 300, false);
+    b.set_download_dir(dir.path);
+    b.navigate(server.origin + "/page");
+    b.js_engine().note_user_activation(*b.document());
+    b.page().start_download(Url::parse(server.origin + "/request"), "got.txt");
+    std::string got;
+    for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10); got.find("\r\n\r\n") == std::string::npos && std::chrono::steady_clock::now() < end; std::this_thread::sleep_for(std::chrono::milliseconds(2))) {
+        b.tick_frame(true, 0.016f);
+        std::ifstream in(dir.path + "/got.txt", std::ios::binary);
+        got.assign(std::istreambuf_iterator<char>(in), {});
+    }
+    CHECK(got.find("who=me") != std::string::npos);
+}
+
 // With little memory left the page that was seen longest ago is given up, unless something would be lost
 void test_tabs_given_up() {
     FileServer server({{"/one", {"text/html", "<title>One</title><body style='height:3000px'><script>sessionStorage.n = +(sessionStorage.n || 0) + 1</script>"}},
@@ -237,6 +258,7 @@ void run_tab_tests() {
     test_visibility();
     test_tabs_live();
     test_requests_of_tabs();
+    test_background_download();
     test_tabs_given_up();
 #ifndef BRWSR_KRNL
     test_tabs_of_window();
