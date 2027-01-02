@@ -681,11 +681,25 @@ void Page::move_animated_boxes(const std::vector<BoxMove>& moves) {
     _js.layout_changed();
 }
 
+// "Update the rendering" ends with new styles, also in the frames of the loading that nobody sees: what they take away has no events
+void Page::end_unseen_frame() {
+    std::vector<Node*> roots;
+    if (!_doc || !_has_active_animations) return;
+    for (const Node* n : _animated_nodes)
+        if (Document* const doc = _animations.count(n) ? n->owner_doc : nullptr; doc && doc->root && doc->needs_style_recompute() && std::find(roots.begin(), roots.end(), doc->root.get()) == roots.end()) roots.push_back(doc->root.get());
+    for (Node* root : roots) {
+        if (root != _doc->root.get()) flush_iframe_layout_if_dirty(root, true);
+        else recompute_styles();
+    }
+    if (!roots.empty()) _doc->dirty_paint = true;
+}
+
 // HTML "update the rendering": what the scripts of a frame see belongs to one moment of the page clock
 void Page::begin_frame(double at_ms) {
     if (at_ms <= _timeline_ms) return;
     const double step = std::min(_load_ms, at_ms - _timeline_ms);
     _load_ms -= step;
+    if (step > 0.0) end_unseen_frame();
     tick_css_animations(static_cast<float>(step * 0.001), at_ms);
     tick_css_transitions();
     send_animation_events();
@@ -914,6 +928,7 @@ void Page::pass_load_time(double ms, int64_t budget_ms) {
     _load_ms = ms;
     _js.tick_timers(ms, budget_ms);
     const double left = std::exchange(_load_ms, 0.0);
+    end_unseen_frame();
     tick_css_animations(static_cast<float>(left * 0.001), std::max(_timeline_ms, _js.page_time_ms()));
     tick_css_transitions();
     send_animation_events();

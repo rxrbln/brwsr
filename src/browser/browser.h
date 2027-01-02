@@ -919,6 +919,7 @@ private:
     bool is_in_transition(const Node* n, size_t part, std::string_view property) const;
     void show_transitions(ComputedStyle& st, const PartTransitions& running, float root_font, const MediaEnv& env) const;
     void send_animation_events();
+    void end_unseen_frame();
     // Elements inside an <svg> have no box: the picture around them is drawn again
     static bool is_svg_part(const Node* n, const StyleMap& styles);
     void note_svg_values(const Node* n, const StyleMap& styles);

@@ -524,6 +524,14 @@ void test_blend_modes_in_keyframes() {
     CHECK(is("B.pause(); B.currentTime = 6000; getComputedStyle(b).mixBlendMode", "normal"));
 }
 
+// Also in the frames of the loading an animation that comes and goes in one frame sends nothing, as in Chromium 140
+void test_animation_of_no_frame() {
+    Animated p("<style>@keyframes o { from { opacity: 0 } } .g { animation: o 9s }</style><div id=f></div><div id=g></div><script>"
+               "requestAnimationFrame(() => { f.className = g.className = 'g'; getComputedStyle(f).opacity; f.className = ''; })</script>");
+    p.run(0.1);
+    CHECK(p.expect(p.take(), "a-start g o 0"));
+}
+
 // getAnimations() of a shadow root: its own elements only; the document has those outside (answers of Chromium 140)
 void test_animations_of_shadow_roots() {
     Animated p("<style>@keyframes o { from { opacity: 0 } } #l, #h { animation: o 9s }</style><p id=l>l</p><div id=h></div>");
@@ -744,6 +752,7 @@ void run_animation_tests() {
     test_animations_in_foreign_frames();
     test_style_animations_in_scripts();
     test_blend_modes_in_keyframes();
+    test_animation_of_no_frame();
     test_animations_of_shadow_roots();
     test_scroll_timelines();
     test_scroll_timelines_follow();
