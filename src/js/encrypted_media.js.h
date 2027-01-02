@@ -32,7 +32,7 @@ R"JS(
       const Statuses = make('MediaKeyStatusMap', null, ['size'], { has: [1], get: [1], entries: [0], keys: [0], values: [0], forEach: [1] });
       Object.defineProperty(Statuses.prototype, Symbol.iterator, { value: Statuses.prototype.entries, writable: true, configurable: true });
     }
-    const buffer = (v) => { if (!_isBuffer(v)) throw new TypeError("The provided value is not of type 'ArrayBuffer'."); return v; };
+    const buffer = (v) => { if (!_bufferSource(v, 0, '', 'ArrayBuffer')) throw new TypeError("The provided value is not of type 'ArrayBuffer'."); return v; };
     const types = ['license-request', 'license-renewal', 'license-release', 'individualization-request'];
     _eventClass('MediaEncryptedEvent', G.Event, { initDataType: ['', String], initData: [null, (v) => v === null ? null : buffer(v)] }, W);
     if (_secure) {

@@ -25,21 +25,17 @@ R"JS(
   const _crypto = new Crypto(_make), _subtle = new SubtleCrypto(_make);
 
   // --- Web IDL ---
-  const _jsonParse = JSON.parse, _jsonText = JSON.stringify, _isView = ArrayBuffer.isView;
+  const _jsonParse = JSON.parse, _jsonText = JSON.stringify;
   const _utf8Of = (text) => new Uint8Array(_H.__brwsr_utf8_to_bytes(text)), _copyBytes = (v) => new Uint8Array(_H.__brwsr_crypto_copy_ab(v) || 0);
   const _viewKind = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
-  const _dataView = ['buffer', 'byteOffset', 'byteLength'].map((name) => Object.getOwnPropertyDescriptor(DataView.prototype, name).get);
-  const _viewBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'buffer').get;
   // A BufferSource as a copy of its bytes, or undefined if `v` is none
-  const _sourceBytes = (v) => {
-    if (!_isView(v)) return _isPlainBuffer(v) ? _copyBytes(v) : undefined;
-    const typed = _viewKind.call(v) !== undefined;
-    if (!_isPlainBuffer(typed ? _viewBuffer.call(v) : _dataView[0].call(v))) return undefined; // shared memory
-    return _copyBytes(typed ? v : new Uint8Array(..._dataView.map((get) => get.call(v))));
+  const _sourceBytes = (v, where) => {
+    const bytes = _bufferSource(v, 0, where);
+    return bytes && _copyBytes(bytes);
   };
   const _cryptoError = (text, name) => new G.DOMException(text, name);
   const _bytesArgument = (v, where, n) => {
-    const bytes = _sourceBytes(v);
+    const bytes = _sourceBytes(v, where);
     if (!bytes) throw new TypeError(where + 'parameter ' + n + " is not of type 'BufferSource'.");
     return bytes;
   };
@@ -71,7 +67,7 @@ R"JS(
   };
   const _octet = _integer(0xFF), _short = _integer(0xFFFF), _long = _integer(0xFFFFFFFF);
   const _bufferMember = (v, where) => {
-    const bytes = _sourceBytes(v);
+    const bytes = _sourceBytes(v, where);
     if (!bytes) throw new TypeError(where + 'Not a BufferSource');
     return bytes;
   };
@@ -277,7 +273,7 @@ R"JS(
     }],
     importKey: [5, async (where, format, data, algorithm, extractable, usages) => {
       format = _formatArgument(format, where);
-      const bytes = _sourceBytes(data);
+      const bytes = _sourceBytes(data, where);
       if (!bytes === (format !== 'jwk')) throw new TypeError(where + (bytes ? 'Key data must be an object for JWK import' : 'Key data must be a BufferSource for non-JWK formats'));
       usages = _usagesArgument(usages, where);
       data = bytes || _webKey(data, where);
@@ -375,7 +371,7 @@ R"JS(
   const _viewBytes = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get;
   const _random = _method(Crypto, _crypto, 'getRandomValues', 1, function(array) {
     const where = _random(this, arguments.length);
-    if (!_isView(array)) throw new TypeError(where + "parameter 1 is not of type 'ArrayBufferView'.");
+    _bufferArgument(array, where, 1, 'ArrayBufferView');
     const kind = _viewKind.call(array) || 'DataView';
     if (!_integerViews.test(kind))
       throw _cryptoError(where + "The provided ArrayBufferView is of type '" + kind.replace('Array', '') + "', which is not an integer array type.", 'TypeMismatchError');

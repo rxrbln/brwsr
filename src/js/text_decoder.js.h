@@ -1,7 +1,7 @@
 // TextDecoder of the Encoding Standard, for pages and Workers. The state of a stream is a number that the engine makes.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-// Part of kWebApiPrelude in js_engine.cc and of kWorkerRequests; G, _decodeBytes and _encodingName are defined there
+// Part of kWebApiPrelude in js_engine.cc; G, _bufferArgument, _decodeBytes and _encodingName are defined there
 
 R"JS(
   G.TextDecoder = class TextDecoder {
@@ -17,10 +17,7 @@ R"JS(
     get ignoreBOM() { return (this.#flags & 2) !== 0; }
     decode(input, options) {
       const stream = !!(options && options.stream);
-      if (input === undefined) input = new Uint8Array(0);
-      else if (ArrayBuffer.isView(input)) input = input instanceof Uint8Array ? input : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-      else if (_H.__brwsr_is_buffer(input)) input = new Uint8Array(input);
-      else throw new TypeError("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.");
+      input = input === undefined ? new Uint8Array(0) : _bufferArgument(input, "Failed to execute 'decode' on 'TextDecoder': ", 1, undefined, _AllowResizable | _AllowShared);
       const text = _decodeBytes(input, this.#name, this.#flags | (stream ? 4 : 0), this.#state);
       if (text === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
       return text;

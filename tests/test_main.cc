@@ -1558,7 +1558,7 @@ void test_media_playback_controls_webaudio_mse() {
     for (size_t i = 1; i < wav.size(); ++i) html += "," + std::to_string(wav[i]);
     html +=
         "]);"
-        "ctx.decodeAudioData(raw).then(ab => { window.__wa = ab.sampleRate + ',' + ab.length; });"
+        "ctx.decodeAudioData(raw.slice().buffer).then(ab => { window.__wa = ab.sampleRate + ',' + ab.length; });"
         // MSE appendBuffer feeding WAV into <video> element
         "const ms = new MediaSource();"
         "const v = document.getElementById('vid');"

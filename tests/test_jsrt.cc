@@ -23,6 +23,7 @@ extern char** environ; // unistd.h declares it only on Linux
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <chrono>
@@ -921,6 +922,8 @@ Array.all = Array.all || {}; Array.all.NAME = () => { for (const f of Array.fire
 struct SocketServer {
     int fd = brwsr::sockets::socket(AF_INET, SOCK_STREAM, 0);
     uint16_t port = 0;
+    std::vector<std::string> got; // the messages with a letter for their kind before them, once the server is gone
+    std::mutex lock;
     std::thread thread;
 
     explicit SocketServer(int count) {
@@ -937,7 +940,7 @@ struct SocketServer {
                 if (brwsr::sockets::poll(&p, 1, 10000) <= 0) return;
                 const int c = brwsr::sockets::accept(fd);
                 if (c < 0) return;
-                open.emplace_back([c] {
+                open.emplace_back([this, c] {
                     serve(c);
                     brwsr::sockets::close(c);
                 });
@@ -945,15 +948,18 @@ struct SocketServer {
         });
     }
     ~SocketServer() {
+        stop();
+        brwsr::sockets::close(fd);
+    }
+    void stop() {
 #ifdef _WIN32
         ::shutdown(fd, SD_BOTH);
 #else
         ::shutdown(fd, SHUT_RDWR);
 #endif
         if (thread.joinable()) thread.join();
-        brwsr::sockets::close(fd);
     }
-    static void serve(int c) {
+    void serve(int c) {
         std::string req;
         const auto more = [&] {
             char buf[2048];
@@ -972,7 +978,13 @@ struct SocketServer {
         const uint8_t text[] = {'h', 'i'}, normal[] = {0x03, 0xE8};
         for (const auto& f : {brwsr::ws_encode_frame(brwsr::WsOpcode::Text, text, 2, false, 0), brwsr::ws_encode_frame(brwsr::WsOpcode::Close, normal, 2, false, 0)})
             out.append(f.begin(), f.end());
-        if (brwsr::sockets::send(c, out.data(), out.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(out.size())) while (more()) {}
+        if (brwsr::sockets::send(c, out.data(), out.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(out.size())) return;
+        while (more()) {}
+        brwsr::WsFrameParser frames;
+        frames.feed(reinterpret_cast<const uint8_t*>(req.data()) + req.find("\r\n\r\n") + 4, req.size() - req.find("\r\n\r\n") - 4);
+        const std::lock_guard hold(lock);
+        for (brwsr::WsFrame f; frames.next_frame(f);)
+            if (f.opcode != brwsr::WsOpcode::Close) got.push_back((f.opcode == brwsr::WsOpcode::Binary ? "b" : "t") + std::string(f.payload.begin(), f.payload.end()));
     }
 };
 
@@ -1004,6 +1016,29 @@ void test_websocket_context() {
     CHECK(seen["p-now"] == std::set<uint32_t>{0} && seen["s-now"].size() == 1 && seen["s-now"] != seen["p-now"]);
     for (const std::string name : {"p", "s"})
         for (const char* k : {"-listener", "-message-hi", "-close"}) CHECK(seen[name + k] == seen[name + "-now"]);
+}
+
+void test_websocket_data() {
+    SocketServer server(1);
+    brwsr::Browser b(800, 600, true);
+    CHECK(server.port && b.load_html("<body></body>", brwsr::Url::parse("http://127.0.0.1:1/")));
+    if (!b.js_engine().available() || !server.port) return;
+    bool closed = false;
+    b.js_engine().set_http_fetcher([&](const brwsr::JsHttpRequest&, brwsr::JsHttpResponse& res) {
+        closed = true;
+        res.status = 200;
+        return true;
+    });
+    CHECK(b.js_engine().eval("{ const ws = new WebSocket('ws://127.0.0.1:" + std::to_string(server.port) + "/'), u = Uint8Array.of(48, 49, 50, 51);"
+                             "ws.onopen = () => { for (const v of [u.buffer, u, u.subarray(1, 3), new DataView(u.buffer, 2), new Blob(['bl', u]), 'text', 5, [1, 2]]) ws.send(v); };"
+                             "ws.onclose = () => { const x = new XMLHttpRequest(); x.open('GET', 'http://127.0.0.1:1/', false); x.send(); }; }"));
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!closed && std::chrono::steady_clock::now() < end) {
+        b.js_engine().tick_timers(1.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    server.stop();
+    CHECK(closed && server.got == (std::vector<std::string>{"b0123", "b0123", "b12", "b23", "bbl0123", "ttext", "t5", "t1,2"}));
 }
 
 // A transport under control of the test
@@ -1109,6 +1144,72 @@ void test_request_bodies() {
     const std::string b1 = type(f1).substr(type(f1).find('=') + 1);
     CHECK(type(f1) != type(f2) && b1.size() > 32 && f1.body.find(b1) == 2);
     CHECK(f1.body.find("\r\n\r\n" + bytes + "\r\n--" + b1 + "--\r\n") != std::string::npos);
+}
+
+// Web IDL 3.2.26: which functions take a resizable and a shared buffer; the errors are those of Chromium
+void test_given_buffers() {
+    FakeTransport net;
+    Page p("<canvas id=c></canvas>");
+    p.js.set_http_transport(net.transport());
+    p.eval("var mk = { plain: () => new ArrayBuffer(64), resizable: () => new ArrayBuffer(64, { maxByteLength: 128 }), shared: () => new SharedArrayBuffer(64) }, all = [];"
+           "var u8 = v => new Uint8Array(v, 0, 16), f32 = v => new Float32Array(v, 0, 16), ac = new OfflineAudioContext(1, 128, 44100), ab = ac.createBuffer(1, 16, 44100), an = ac.createAnalyser();"
+           "var sub = crypto.subtle, xhr = () => { const x = new XMLHttpRequest(); x.open('POST', '/x'); return x; }, post = v => new Request('/x', { method: 'POST', body: v });"
+           "var ask = (name, fn) => { const out = [name]; all.push(out); ['plain', 'resizable', 'shared'].forEach((k, i) => {"
+           "  const keep = e => { out[i + 1] = e instanceof TypeError ? e.message.replace(/^Failed to .*?': /, '') : e && e.name ? e.name : 'ok'; };"
+           "  try { const r = fn(mk[k]()); r instanceof Promise ? r.then(() => keep(), keep) : keep(); } catch (e) { keep(e); } }); };"
+           "var said = name => { const o = all.find(o => o[0] === name); return o ? o.slice(1).join(' | ') : 'nothing'; };");
+    const std::string buffer = "The provided ArrayBuffer value must not be resizable.", other = "Failed to convert value to 'ArrayBuffer'.";
+    const auto view = [](const std::string& type) { return "ok | The provided " + type + " value must not be resizable. | The provided " + type + " value must not be shared."; };
+    const std::string any = view("ArrayBufferView"), f32 = view("Float32Array"), u8 = view("Uint8Array");
+    const std::vector<std::array<std::string, 3>> cases = {
+        {"decode", "v => new TextDecoder().decode(v)", "ok | ok | ok"},
+        {"decode view", "v => new TextDecoder().decode(u8(v))", "ok | ok | ok"},
+        {"random", "v => crypto.getRandomValues(u8(v))", any},
+        {"blob", "v => new Blob([v])", "ok | " + buffer + " | " + other},
+        {"blob view", "v => new Blob([u8(v)])", any},
+        {"file", "v => new File([u8(v)], 'x')", any},
+        {"response", "v => new Response(v)", "ok | " + buffer + " | ok"},
+        {"response view", "v => new Response(u8(v))", any},
+        {"request", "post", "ok | " + buffer + " | ok"},
+        {"request view", "v => post(u8(v))", any},
+        {"fetch", "v => (fetch('/x', { method: 'POST', body: u8(v) }).catch(e => { all.fetched = e; }), 0)", "ok | ok | ok"},
+        {"xhr", "v => xhr().send(v)", "ok | " + buffer + " | ok"},
+        {"xhr view", "v => xhr().send(u8(v))", any},
+        {"beacon", "v => navigator.sendBeacon('/x', u8(v))", any},
+        {"image", "v => new ImageData(new Uint8ClampedArray(v, 0, 16), 2, 2)", view("Uint8ClampedArray")},
+        {"digest", "v => sub.digest('SHA-256', v)", "ok | " + buffer + " | " + other},
+        {"digest view", "v => sub.digest('SHA-256', u8(v))", any},
+        {"key", "v => sub.importKey('raw', u8(v), 'AES-CBC', true, ['encrypt'])", any},
+        {"font", "v => void new FontFace('x', v)", "ok | " + buffer + " | " + other},
+        {"font view", "v => void new FontFace('x', u8(v))", any},
+        {"to channel", "v => ab.copyToChannel(f32(v), 0)", f32},
+        {"from channel", "v => ab.copyFromChannel(f32(v), 0)", f32},
+        {"analyser", "v => an.getFloatFrequencyData(f32(v))", f32},
+        {"analyser bytes", "v => an.getByteTimeDomainData(u8(v))", u8},
+        {"filter", "v => ac.createBiquadFilter().getFrequencyResponse(f32(v), f32(v), f32(v))", f32},
+        {"audio", "v => ac.decodeAudioData(v)", "EncodingError | " + buffer + " | " + other},
+        {"enqueue", "v => void new ReadableStream({ type: 'bytes', start(c) { c.enqueue(u8(v)); } })", any},
+        {"read", "v => { const r = new ReadableStream({ type: 'bytes', pull(c) { c.byobRequest.respond(1); } }).getReader({ mode: 'byob' }); return r.read(u8(v)); }", any},
+        {"compress", "v => { const s = new CompressionStream('gzip'), d = new Response(s.readable).arrayBuffer().catch(() => {}); return s.writable.getWriter().write(v); }", "ok | " + buffer + " | " + other},
+        {"decoder stream", "v => { const s = new TextDecoderStream(), d = new Response(s.readable.pipeThrough(new TextEncoderStream())).text().catch(() => {}); return s.writable.getWriter().write(v); }", "ok | " + buffer + " | ok"},
+        {"validate", "v => void WebAssembly.validate(u8(v))", "ok | ok | ok"},
+        {"message", "v => new MessageChannel().port1.postMessage(v)", "ok | ok | DataCloneError"},
+    };
+    for (const auto& c : cases) p.eval(("ask('" + c[0] + "', " + c[1] + ")").c_str());
+    for (int i = 0; i < 20; ++i) p.js.tick_timers(0.01);
+    for (const auto& c : cases) CHECK(p.expect(("said('" + c[0] + "')").c_str(), c[2].c_str()));
+    CHECK(p.expect("all.fetched instanceof TypeError", "true"));
+    // What is no buffer, and bytes by what a view is rather than by what it says
+    p.eval("var t = f => { try { return String(f()); } catch (e) { return e.name; } };");
+    CHECK(p.expect("[t(() => ab.copyToChannel([1], 0)), t(() => an.getByteTimeDomainData(new Float32Array(4))), t(() => new ImageData(new Uint8Array(16), 2)), t(() => new TextDecoder().decode('a')),"
+                   "t(() => crypto.getRandomValues(new ArrayBuffer(4)))].join()", "TypeError,TypeError,TypeError,TypeError,TypeError"));
+    CHECK(p.expect("{ const v = new Uint16Array([0x6261, 0x6463, 0x6665]).subarray(1); for (const k of ['buffer', 'byteOffset', 'byteLength']) Object.defineProperty(v, k, { value: 0 });"
+                   "new TextDecoder().decode(v) + new Blob([v, new DataView(Uint8Array.of(1, 2, 3).buffer, 1)]).size; }", "cdef6"));
+    p.eval("var gl = c.getContext('webgl2'); if (gl) { gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());"
+           "ask('gl', v => gl.bufferData(gl.ARRAY_BUFFER, v, gl.STATIC_DRAW)); ask('gl sub', v => gl.bufferSubData(gl.ARRAY_BUFFER, 0, u8(v)));"
+           "ask('gl image', v => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, u8(v))); ask('gl read', v => gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, u8(v))); }");
+    CHECK(p.expect("!!gl", "true") && p.expect("said('gl')", ("ok | " + buffer + " | ok").c_str()));
+    for (const char* k : {"gl sub", "gl image", "gl read"}) CHECK(p.expect(("said('" + std::string(k) + "')").c_str(), "ok | The provided ArrayBufferView value must not be resizable. | ok"));
 }
 
 void test_async_xhr() {
@@ -1502,8 +1603,10 @@ void run_jsrt_tests() {
     test_hostile_error_reports();
     test_callback_contexts();
     test_websocket_context();
+    test_websocket_data();
     test_async_fetch();
     test_request_bodies();
+    test_given_buffers();
     test_async_xhr();
     test_fetch_context_and_teardown();
     test_fetch_runtimes();

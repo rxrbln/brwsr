@@ -699,6 +699,41 @@ static bool extract_bytes_val(JSRuntime* r, JSVal v, std::vector<uint8_t>& out) 
     return false;
 }
 
+// Web IDL 3.2.26: what scripts give as a buffer. Only an interface that says [AllowResizable] or [AllowShared] takes those
+enum BufferUse : int { BUFFER_RESIZABLE = 1, BUFFER_SHARED = 2, BUFFER_OR_TEXT = 4 }; // the last: a shared one is converted to a string
+
+static constexpr const char* kArrayNames[] = {"Float64Array", "Int32Array", "Uint8Array", "Float32Array", "Uint32Array", "Int16Array", "Uint16Array",
+                                              "Int8Array", "BigInt64Array", "BigUint64Array", "Float16Array", "Uint8ClampedArray"}; // by kind
+static_assert(TA_F64 == 0 && TA_U8 == 2 && TA_F32 == 3 && TA_U16 == 6 && TA_F16 == 10 && TA_U8C == 11);
+
+struct GivenBuffer {
+    JSArrayBuffer* buffer = nullptr; // null if a view has none yet
+    JSTypedArray* array = nullptr;
+    JSDataView* view = nullptr;
+    explicit operator bool() const { return buffer || array || view; }
+};
+
+static GivenBuffer given_buffer(JSVal v) {
+    GivenBuffer g;
+    JSObject* behind = nullptr;
+    if (isTag(v, TAG_TYPED)) {
+        g.array = asPtr<JSTypedArray>(v);
+        behind = g.array->bufferObj;
+    } else if (isTag(v, TAG_OBJ)) {
+        behind = asPtr<JSObject>(v);
+        if ((g.view = asNative<JSDataView, NK_DATAVIEW>(behind))) behind = g.view->bufferObj;
+    }
+    if (behind) g.buffer = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(behind);
+    return g;
+}
+
+// What is not allowed about it, or null
+static const char* buffer_refusal(const GivenBuffer& g, int use) {
+    if (!g.buffer) return nullptr;
+    if (g.buffer->shared && !(use & BUFFER_SHARED)) return "shared";
+    return g.buffer->resizable && !(use & BUFFER_RESIZABLE) ? "resizable" : nullptr;
+}
+
 static JSVal make_array_buffer(JSRuntime* r, const uint8_t* data, size_t len) {
     JSObject* ab = r->newArrayBuffer(static_cast<u32>(len));
     if (auto* nat = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(ab); nat && nat->data && data && len > 0) {
@@ -6332,7 +6367,14 @@ R"JS(
   const _isKind = (method) => (v) => { if (!method || typeof v !== 'object' || v === null) return false; try { method.call(v); return true; } catch (_) { return false; } };
   const _isMap = _isKind(_getterOf(Map, 'size')), _isSet = _isKind(_getterOf(Set, 'size'));
   const _isPlainBuffer = _isKind(_getterOf(ArrayBuffer, 'byteLength')), _isSharedBuffer = _isKind(_getterOf(G.SharedArrayBuffer, 'byteLength'));
-  const _isBuffer = _H.__brwsr_is_buffer = (v) => _isPlainBuffer(v) || _isSharedBuffer(v);
+  _H.__brwsr_is_buffer = (v) => _isPlainBuffer(v) || _isSharedBuffer(v);
+  // All interfaces take their buffers with these; what each allows is in `use`, see BufferUse
+  const _bufferSource = _H.__brwsr_buffer_source, _AllowResizable = 1, _AllowShared = 2, _OrText = 4;
+  const _bufferArgument = _H.__brwsr_buffer_argument = (v, where, n, type, use = 0) => {
+    const given = type ? _bufferSource(v, use, where, type) : _bufferSource(v, use, where);
+    if (!given) throw new TypeError(`${where}parameter ${n} is not of type '${type || 'ArrayBuffer'}'.`);
+    return given;
+  };
   _H.__brwsr_is_date = _isKind(Date.prototype.getTime);
   // Console Standard 1.1.10: a table where the data has rows, else a plain log
   G.console.table = function table(data, columns) {
@@ -11404,6 +11446,9 @@ R"JS(
       });
     }
     send(data) {
+      const where = "Failed to execute 'send' on 'WebSocket': ";
+      if (arguments.length === 0) throw new TypeError(where + '1 argument required, but only 0 present.');
+      data = data instanceof Blob ? data._u8 : _bufferSource(data, 0, where) || `${data}`;
       if (this._readyState === 0) throw new G.DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
       if (this._readyState !== 1) return; // the data is lost
       if (typeof _H.__brwsr_ws_send === 'function') _H.__brwsr_ws_send(this._id, data);
@@ -12081,7 +12126,7 @@ R"JS(
     if (given[Symbol.iterator] == null) throw new TypeError(where + 'The object must have a callable @@iterator property.');
     const parts = [];
     for (const p of given)
-      parts.push(p instanceof Blob ? p._u8 : ArrayBuffer.isView(p) ? new Uint8Array(p.buffer, p.byteOffset, p.byteLength) : _isBuffer(p) ? new Uint8Array(p) : `${p}`);
+      parts.push(p instanceof Blob ? p._u8 : _bufferSource(p, 0, where) || `${p}`);
     return parts;
   };
   const _blobType = (type) => /[^ -~]/.test(type) ? '' : type.toLowerCase();
@@ -12504,7 +12549,7 @@ R"JS(
     }
   }
   // Body mixin of the Fetch Standard. _data: null without a body, else a string, an Uint8Array, a stream or a _LiveBody
-  function _setBody(o, body, hdrs) {
+  function _setBody(o, body, hdrs, where) {
     o._used = false; o._stream = null; o._data = null;
     if (body === null || body === undefined) return;
     if (_isStream(body)) {
@@ -12512,7 +12557,7 @@ R"JS(
       o._data = o._stream = body;
       return;
     }
-    const data = _serializeBody(body, hdrs);
+    const data = _serializeBody(body, hdrs, where);
     o._data = typeof data === 'string' ? data : new Uint8Array(_H.__brwsr_crypto_copy_ab(data));
   }
   const _bodyUnusable = (o) => o._used || (o._stream !== null && !!(o._stream.locked || o._stream._disturbed));
@@ -12617,7 +12662,7 @@ R"JS(
       if (own) {
         if (_isStream(o.body) && o.duplex !== 'half') throw new TypeError("A stream as body needs duplex: 'half'");
         const hdrs = [];
-        _setBody(this, o.body, hdrs);
+        _setBody(this, o.body, hdrs, "Failed to construct 'Request': ");
         for (const [k, v] of hdrs) if (!this._headers.has(k)) this._headers.set(k, v);
       } else {
         _setBody(this, null);
@@ -12666,7 +12711,7 @@ R"JS(
       const hdrs = [];
       if (body !== null && body !== undefined && /^(?:204|205|304)$/.test(String(status)))
         throw new TypeError('A Response with the status ' + status + ' cannot have a body');
-      _setBody(this, body, hdrs);
+      _setBody(this, body, hdrs, "Failed to construct 'Response': ");
       for (const [k, v] of hdrs) if (!this._headers.has(k)) this._headers.set(k, v);
     }
     get type() { return this._type; }
@@ -12726,7 +12771,7 @@ R"JS(
     return String(s).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
   }
   // The bytes of a request body: a string or an Uint8Array
-  function _serializeBody(body, hdrs) {
+  function _serializeBody(body, hdrs, where) {
     if (body === null || body === undefined) return '';
     const defaultType = (t) => {
       if (t && !hdrs.some(p => String(p[0]).toLowerCase() === 'content-type')) hdrs.push(['Content-Type', t]);
@@ -12755,8 +12800,8 @@ R"JS(
       return body.toString();
     }
     if (body instanceof Blob) { defaultType(body.type); return body._u8; }
-    if (_isBuffer(body)) return new Uint8Array(body);
-    if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    const bytes = _bufferSource(body, _OrText, where);
+    if (bytes) return bytes;
     defaultType('text/plain;charset=UTF-8');
     return String(body);
   }
@@ -12847,7 +12892,7 @@ R"JS(
     try { to = new URL(String(url), _apiBase()); } catch (_) { throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': The URL argument is ill-formed or unsupported."); }
     if (!/^https?:$/.test(to.protocol)) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).");
     if (_isStream(data)) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': sendBeacon cannot have a ReadableStream body.");
-    const hdrs = [], text = _serializeBody(data, hdrs), body = typeof text === 'string' ? _H.__brwsr_utf8_to_bytes(text) : text, size = body.length;
+    const hdrs = [], text = _serializeBody(data, hdrs, "Failed to execute 'sendBeacon' on 'Navigator': "), body = typeof text === 'string' ? _H.__brwsr_utf8_to_bytes(text) : text, size = body.length;
     if (_beaconBytes + size > 65536) return false;
     _beaconBytes += size;
     const simple = hdrs.every(([, type]) => /^\s*(?:application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)\s*(?:;|$)/i.test(type));
@@ -13047,13 +13092,14 @@ R"JS(
       else x.headers.push([name, value]);
     }
     send(body) {
-      const x = this.#requireOpened('send'), url = x.url, headers = x.headers.map((h) => h.slice());
+      const x = this.#requireOpened('send'), url = x.url, headers = x.headers.map((h) => h.slice()), where = "Failed to execute 'send' on 'XMLHttpRequest': ";
+      body = _bufferSource(body, _OrText, where) || body;
       if (/^(?:GET|HEAD)$/.test(x.method)) body = null;
       if (body && body.nodeType === 9) {
         headers.push(['Content-Type', (body.contentType || 'text/html') + ';charset=UTF-8']);
         body = new XMLSerializer().serializeToString(body);
       }
-      const data = _serializeBody(body, headers);
+      const data = _serializeBody(body, headers, where);
       const id = ++x.id, stale = () => x.id !== id;
       x.uploading = data.length;
       x.sent = true;
@@ -13533,9 +13579,7 @@ R"JS(
         if (arguments.length < 2) throw new TypeError("Failed to construct 'FontFace': 2 arguments required, but only " + arguments.length + " present.");
         const f = { doc: _fontNative('document') || doc, number: 0, state: 'unloaded', family: String(family), d: {}, css: false };
         for (const k in _fontDescriptors) f.d[k] = descriptors && descriptors[k] !== undefined ? String(descriptors[k]) : _fontDescriptors[k][1];
-        let bytes = null;
-        if (_isPlainBuffer(source)) bytes = new Uint8Array(source);
-        else if (ArrayBuffer.isView(source)) bytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+        const bytes = _bufferSource(source, 0, "Failed to construct 'FontFace': ") || null;
         f.number = _fontMake(f, bytes ? null : String(source), bytes);
         _fontInit(this, f);
         if (!f.number) _fontSettle(this, 'error', new DOMException("Failed to construct 'FontFace': The source or a descriptor is not valid.", 'SyntaxError'));
@@ -14342,7 +14386,7 @@ R"JS(    // --- Picture-in-Picture API on Document ---
 constexpr const char* kLazyCanvas2D = R"JS(
 (function(G, _H) {
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
-  const DOMMatrix = G.DOMMatrix;
+  const DOMMatrix = G.DOMMatrix, _bufferArgument = _H.__brwsr_buffer_argument;
   // --- HTMLCanvasElement & CanvasRenderingContext2D (real pixel-backed native 2D canvas) ---
   const _metrics = new WeakMap(), _metricNames = ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'fontBoundingBoxAscent',
     'fontBoundingBoxDescent', 'emHeightAscent', 'emHeightDescent', 'hangingBaseline', 'alphabeticBaseline', 'ideographicBaseline'];
@@ -14773,7 +14817,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
       const fail = (text, name) => { throw new G.DOMException("Failed to construct 'ImageData': " + text, name); };
       const given = a !== null && typeof a === 'object', w = (given ? b : a) >>> 0;
       let data = a, h = (given ? c : b) >>> 0;
-      if (given && !(a instanceof Uint8ClampedArray)) throw new TypeError("Failed to construct 'ImageData': parameter 1 is not of type 'Uint8ClampedArray'.");
+      if (given) _bufferArgument(a, "Failed to construct 'ImageData': ", 1, 'Uint8ClampedArray');
       if (given && (!a.length || a.length % 4)) fail('The input data length is not a multiple of 4.', 'InvalidStateError');
       if (!w) fail('The source width is zero or not a number.', 'IndexSizeError');
       if (given && a.length / 4 % w) fail('The input data length is not a multiple of (4 * width).', 'IndexSizeError');
@@ -16895,7 +16939,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
 constexpr const char* kLazyMedia = R"JS(
 (function(G, _H) {
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
-  const _sys = _H.__brwsr_sys;
+  const _sys = _H.__brwsr_sys, _bufferArgument = _H.__brwsr_buffer_argument;
   // --- MediaSource Extensions (MSE) backed by native C++ MseRegistry & MediaElementPlayer ---
   _H.__brwsr_event_class('OfflineAudioCompletionEvent', { renderedBuffer: [null, (v) => v] });
   function _fireEv(target, ev) {
@@ -16953,11 +16997,9 @@ constexpr const char* kLazyMedia = R"JS(
       return new TimeRanges([]);
     }
     appendBuffer(data) {
-      if (!data) return;
+      data = _bufferArgument(data, "Failed to execute 'appendBuffer' on 'SourceBuffer': ", 1);
       if (this._updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
-      const bytes = ArrayBuffer.isView(data)
-        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()
-        : new Uint8Array(data).slice();
+      const bytes = new Uint8Array(_H.__brwsr_crypto_copy_ab(data));
       if (this._ms && this._ms.readyState === 'ended') {
         this._ms._readyState = 'open';
         if (this._ms._mediaEl && typeof this._ms._mediaEl._mop === 'function') {
@@ -17493,12 +17535,14 @@ constexpr const char* kLazyMedia = R"JS(
       return this._ch[idx];
     }
     copyFromChannel(dst, c, start) {
+      _bufferArgument(dst, "Failed to execute 'copyFromChannel' on 'AudioBuffer': ", 1, 'Float32Array');
       const src = this.getChannelData(c), off = Math.max(0, start | 0);
       for (let i = 0; i < dst.length; i++) {
         dst[i] = (off + i < src.length) ? src[off + i] : 0;
       }
     }
     copyToChannel(src, c, start) {
+      _bufferArgument(src, "Failed to execute 'copyToChannel' on 'AudioBuffer': ", 1, 'Float32Array');
       const dst = this.getChannelData(c), off = Math.max(0, start | 0);
       for (let i = 0; i < src.length && off + i < dst.length; i++) dst[off + i] = src[i];
     }
@@ -17695,6 +17739,7 @@ constexpr const char* kLazyMedia = R"JS(
       _H.__brwsr_wa_cfg(this.context._id, this._id, 'biquadType', s, 0, 0);
     }
     getFrequencyResponse(freqs, mag, phase) {
+      [freqs, mag, phase].forEach((v, i) => _bufferArgument(v, "Failed to execute 'getFrequencyResponse' on 'BiquadFilterNode': ", i + 1, 'Float32Array'));
       _H.__brwsr_wa_biquad_resp(this.context._id, this._id, freqs, mag, phase);
     }
   }
@@ -17747,10 +17792,10 @@ constexpr const char* kLazyMedia = R"JS(
     set maxDecibels(v) { this._maxDecibels = Number(v); _H.__brwsr_wa_cfg(this.context._id, this._id, 'decibels', this._minDecibels, this._maxDecibels, 0); }
     get smoothingTimeConstant() { return this._smoothing; }
     set smoothingTimeConstant(v) { this._smoothing = Number(v); _H.__brwsr_wa_cfg(this.context._id, this._id, 'smoothing', this._smoothing, 0, 0); }
-    getFloatTimeDomainData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'ftd', arr); }
-    getByteTimeDomainData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'btd', arr); }
-    getFloatFrequencyData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'ffd', arr); }
-    getByteFrequencyData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'bfd', arr); }
+    getFloatTimeDomainData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'ftd', _bufferArgument(arr, "Failed to execute 'getFloatTimeDomainData' on 'AnalyserNode': ", 1, 'Float32Array')); }
+    getByteTimeDomainData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'btd', _bufferArgument(arr, "Failed to execute 'getByteTimeDomainData' on 'AnalyserNode': ", 1, 'Uint8Array')); }
+    getFloatFrequencyData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'ffd', _bufferArgument(arr, "Failed to execute 'getFloatFrequencyData' on 'AnalyserNode': ", 1, 'Float32Array')); }
+    getByteFrequencyData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'bfd', _bufferArgument(arr, "Failed to execute 'getByteFrequencyData' on 'AnalyserNode': ", 1, 'Uint8Array')); }
   }
   class DynamicsCompressorNode extends AudioNode {
     constructor(ctx, opts) {
@@ -17808,6 +17853,7 @@ constexpr const char* kLazyMedia = R"JS(
     createChannelSplitter(n) { return new ChannelSplitterNode(this, n !== undefined ? n : 6); }
     createChannelMerger(n) { return new ChannelMergerNode(this, n !== undefined ? n : 6); }
     decodeAudioData(buf, onOk, onErr) {
+      try { _bufferArgument(buf, "Failed to execute 'decodeAudioData' on 'BaseAudioContext': ", 1, 'ArrayBuffer'); } catch (e) { return Promise.reject(e); }
       const res = (typeof _H.__brwsr_wa_decode === 'function') ? _H.__brwsr_wa_decode(buf) : null;
       if (res && res.channels && res.length > 0) {
         const ab = new AudioBuffer({
@@ -17944,7 +17990,7 @@ constexpr const char* kLazyStreams = R"JS(
 (function(G, _H) {
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   const _bytesToUtf8 = _H.__brwsr_bytes_to_utf8;
-  const _utf8ToBytes = _H.__brwsr_utf8_to_bytes;
+  const _utf8ToBytes = _H.__brwsr_utf8_to_bytes, _bufferArgument = _H.__brwsr_buffer_argument;
   // --- Full WHATWG Streams (ReadableStream, WritableStream, TransformStream, TextEncoder/DecoderStream) ---
   class ByteLengthQueuingStrategy {
     constructor(init) { this._highWaterMark = init && init.highWaterMark !== undefined ? Number(init.highWaterMark) : 0; }
@@ -18034,7 +18080,7 @@ constexpr const char* kLazyStreams = R"JS(
       this._controller._respond(_size(bytesWritten));
     }
     respondWithNewView(view) {
-      if (!ArrayBuffer.isView(view)) throw new TypeError('The view is no ArrayBufferView');
+      _bufferArgument(view, "Failed to execute 'respondWithNewView' on 'ReadableStreamBYOBRequest': ", 1, 'ArrayBufferView');
       if (!this._controller) throw new TypeError('This request was answered already');
       if (view.buffer.detached) throw new TypeError('The buffer of the view is detached');
       this._controller._respondWithView(view);
@@ -18066,7 +18112,7 @@ constexpr const char* kLazyStreams = R"JS(
     }
     get desiredSize() { return _desired(this); }
     enqueue(chunk) {
-      if (!ArrayBuffer.isView(chunk)) throw new TypeError('The chunk is no ArrayBufferView');
+      _bufferArgument(chunk, "Failed to execute 'enqueue' on 'ReadableByteStreamController': ", 1, 'ArrayBufferView');
       if (!chunk.byteLength || !chunk.buffer.byteLength) throw new TypeError('The chunk is empty');
       if (!this._open()) throw new TypeError('The stream takes no more chunks');
       this._enqueue(chunk);
@@ -18349,7 +18395,7 @@ constexpr const char* kLazyStreams = R"JS(
     read(view, options) {
       const s = this._stream;
       try {
-        if (!ArrayBuffer.isView(view)) throw new TypeError('The view is no ArrayBufferView');
+        _bufferArgument(view, "Failed to execute 'read' on 'ReadableStreamBYOBReader': ", 1, 'ArrayBufferView');
         if (!view.byteLength) throw new TypeError('The view is empty');
         if (view.buffer.detached) throw new TypeError('The buffer of the view is detached');
         const least = options && options.min !== undefined ? _size(options.min) : 1;
@@ -18693,10 +18739,7 @@ constexpr const char* kLazyStreams = R"JS(
       this._ignoreBOM = dec.ignoreBOM;
       const ts = new TransformStream({
         transform(chunk, controller) {
-          const u8 = (chunk instanceof Uint8Array) ? chunk
-            : (_H.__brwsr_is_buffer(chunk) ? new Uint8Array(chunk)
-            : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
-          const s = dec.decode(u8, { stream: true });
+          const s = dec.decode(_bufferArgument(chunk, '', 1, undefined, 2), { stream: true });
           if (s.length > 0) controller.enqueue(s);
         },
         flush(controller) {
@@ -18717,9 +18760,7 @@ constexpr const char* kLazyStreams = R"JS(
       const self = this;
       const ts = new TransformStream({
         transform(chunk) {
-          const u = (chunk instanceof Uint8Array) ? chunk
-            : (_H.__brwsr_is_buffer(chunk) ? new Uint8Array(chunk)
-            : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
+          const u = new Uint8Array(_H.__brwsr_crypto_copy_ab(_bufferArgument(chunk, '', 1)));
           chunks.push(u); total += u.length;
         },
         flush(controller) {
@@ -18787,9 +18828,7 @@ constexpr const char* kLazyStreams = R"JS(
       const self = this;
       const ts = new TransformStream({
         transform(chunk) {
-          const u = (chunk instanceof Uint8Array) ? chunk
-            : (_H.__brwsr_is_buffer(chunk) ? new Uint8Array(chunk)
-            : (ArrayBuffer.isView(chunk) ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : _utf8ToBytes(chunk)));
+          const u = new Uint8Array(_H.__brwsr_crypto_copy_ab(_bufferArgument(chunk, '', 1)));
           chunks.push(u); total += u.length;
         },
         flush(controller) {
@@ -22832,6 +22871,9 @@ void init_dom_bindings(DomBridge* b) {
         }
         if (resized && br->doc) br->doc->dirty_paint = true;
         WebGLContext& gl = *ctx_ptr;
+        for (u32 i = 2; i < argc; ++i) // the buffers of WebGL are [AllowShared]
+            if (const char* refused = buffer_refusal(given_buffer(a[i]), BUFFER_SHARED))
+                r->throwTypeError("Failed to execute '" + op + "' on 'WebGLRenderingContext': The provided " + (isTag(a[i], TAG_OBJ) && !given_buffer(a[i]).view ? "ArrayBuffer" : "ArrayBufferView") + " value must not be " + refused + ".");
 
         auto has_arg = [&](u32 idx) -> bool {
             return idx < argc && a[idx] != JS_UNDEF && a[idx] != JS_NULL;
@@ -25700,6 +25742,28 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_crypto_uuid", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         return fromPtr(TAG_STR, r->newString(webcrypto_random_uuid()));
     }, "__brwsr_crypto_uuid"));
+
+    // (value, BufferUse, text before an error, type): the bytes of a buffer or view as an Uint8Array on the same memory. With a
+    // type - ArrayBuffer, ArrayBufferView or the name of a typed array - the value itself. Undefined if it is something else.
+    set_hook(b, rt, "__brwsr_buffer_source", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const GivenBuffer g = argc ? given_buffer(a[0]) : GivenBuffer{};
+        if (!g) return JS_UNDEF;
+        const int use = argc > 1 ? static_cast<int>(toNumber(a[1])) : 0;
+        const bool whole = !g.array && !g.view, typed = argc > 3;
+        const std::string want = typed ? r->toString(a[3]) : "", where = argc > 2 && a[2] != JS_UNDEF ? r->toString(a[2]) : "";
+        if (typed && (want == "ArrayBuffer" ? !whole : want == "ArrayBufferView" ? whole : !g.array || want != kArrayNames[g.array->kind])) return JS_UNDEF;
+        const char* refused = buffer_refusal(g, use);
+        if (refused && whole && g.buffer->shared) {
+            if (use & BUFFER_OR_TEXT) return JS_UNDEF;
+            r->throwTypeError(where + "Failed to convert value to 'ArrayBuffer'.");
+        }
+        if (refused) r->throwTypeError(where + "The provided " + (typed ? want : whole ? "ArrayBuffer" : "ArrayBufferView") + " value must not be " + refused + ".");
+        if (typed) return a[0];
+        JSObject* behind = g.array ? r->getTypedBuffer(g.array) : g.view ? g.view->bufferObj : asPtr<JSObject>(a[0]);
+        const u32 at = g.array ? g.array->byteOffset : g.view ? g.view->byteOffset : 0;
+        const u32 size = g.array ? g.array->len * taElemSize(g.array->kind) : g.view ? g.view->byteLen : g.buffer->byteLen;
+        return fromPtr(TAG_TYPED, r->newTypedFromBuffer(TA_U8, behind, at, size));
+    }, "__brwsr_buffer_source"));
 
     set_hook(b, rt, "__brwsr_crypto_copy_ab", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         std::vector<uint8_t> bytes;
