@@ -187,6 +187,7 @@ int main(int argc, char** argv) {
     if (headless) {
         brwsr::Browser browser(width, height, true, profile);
         if (dpr_override > 0.0f) browser.set_dpr(dpr_override);
+        browser.show_scrollbars(true); // --scroll-x and -y show where the page is
         browser.js_engine().set_start_script(std::move(start_code));
         browser.navigate(url);
         if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);

@@ -55,6 +55,7 @@ struct WindowState {
     std::shared_ptr<const std::vector<BookmarkEntry>> bookmarks;
     std::shared_ptr<const std::vector<HistoryEntry>> recent_history;
     std::shared_ptr<const BlockingRegions> wheel_blocking, touch_blocking;
+    ViewportBarStyle scrollbars; // of the page itself
 
     bool operator==(const WindowState&) const = default;
 };
@@ -228,6 +229,9 @@ private:
     void update_autocomplete();
     ViewTransform view_transform() const;
     void paint_chrome_into(std::vector<DrawCmd>& dst) const;
+    ViewportBarGeometry scrollbar_geometry() const;
+    ViewportBarStyle scrollbar_style() const { return _active_snap ? _active_snap->scrollbars : ViewportBarStyle{}; }
+    bool scrollbar_pointer(const InputEvent& ev); // true if the scrollbar takes it
     void zoom_at(float new_scale, float focal_screen_x, float focal_screen_y, bool smooth);
     void send_scroll_sync();
     bool handle_chrome_mousedown(const InputEvent& ev);
@@ -264,6 +268,7 @@ private:
 
     float _scroll_x = 0.0f, _target_scroll_x = 0.0f;
     float _scroll_y = 0.0f, _target_scroll_y = 0.0f;
+    ViewportScrollbars _scrollbars;
     float _vel_x = 0.0f, _vel_y = 0.0f;
     float _overscroll_x = 0.0f, _overscroll_y = 0.0f;
     int   _scroll_dir = 1;

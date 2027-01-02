@@ -237,6 +237,7 @@ WindowState AsyncBrowserHost::window_state(const Browser& browser, const WindowS
     st.scroll_requests = browser.scroll_requests();
     st.wheel_blocking = browser.wheel_blocking_regions();
     st.touch_blocking = browser.touch_blocking_regions();
+    st.scrollbars = browser.viewport_bar_style();
 
     std::vector<std::string> titles;
     titles.reserve(browser.tabs().size());
@@ -758,6 +759,7 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
         _held_zoom = false;
         _pan_in_container = false;
         _tiles.clear();
+        _scrollbars.reset();
     }
     if (_active_snap->scroll_requests != _last_scroll_request) {
         _last_scroll_request = _active_snap->scroll_requests;
@@ -817,6 +819,62 @@ void AsyncBrowserHost::clamp_scroll(bool allow_overscroll) {
         _target_scroll_x = _scroll_x;
         _target_scroll_y = _scroll_y;
     }
+}
+
+ViewportBarGeometry AsyncBrowserHost::scrollbar_geometry() const {
+    ViewportBarGeometry g;
+    const float z = std::max(0.1f, _zoom), ch = chrome_height();
+    const float layout_w = _active_snap ? _active_snap->layout_w : static_cast<float>(_w);
+    g.view = {0.0f, ch, static_cast<float>(_w), std::max(0.0f, static_cast<float>(_h) - ch)};
+    g.visible_w = static_cast<float>(std::max(1, _w)) / z;
+    g.visible_h = std::max(1.0f, g.view.h) / z;
+    g.content_w = std::max(layout_w, _active_snap ? _active_snap->content_w : layout_w);
+    g.content_h = _active_snap ? _active_snap->content_h : 0.0f;
+    g.scroll_x = _scroll_x;
+    g.scroll_y = _scroll_y;
+    return g;
+}
+
+// Drags the thumb, pages with a click on the track, and widens the thumb near the edge of the window
+bool AsyncBrowserHost::scrollbar_pointer(const InputEvent& ev) {
+    if (fills_window() || _box) return false;
+    const ViewportBarGeometry g = scrollbar_geometry();
+    const ViewportBarStyle st = scrollbar_style();
+    const int64_t now = now_monotonic_ms();
+    const float x = static_cast<float>(ev.x), y = static_cast<float>(ev.y);
+    float sx = _scroll_x, sy = _scroll_y;
+    bool smooth = false;
+    switch (ev.type) {
+    case EventType::MouseDown:
+        if (ev.button != 0 || _pointer_captured_by_page || !_scrollbars.press(x, y, g, st, now, sx, sy, smooth)) return false;
+        if (smooth) {
+            _target_scroll_x = sx;
+            _target_scroll_y = sy;
+            _scroll_dir = sy > _scroll_y ? 1 : -1;
+        }
+        break;
+    case EventType::MouseMove:
+        if (!_scrollbars.dragging()) {
+            if (!_pointer_captured_by_page && _scrollbars.hover(x, y, g, st, now)) _dirty_chrome = _dirty_present = true;
+            return false;
+        }
+        _scrollbars.drag(x, y, g, st, sx, sy);
+        if (sy != _scroll_y) _scroll_dir = sy > _scroll_y ? 1 : -1;
+        _scroll_x = _target_scroll_x = sx;
+        _scroll_y = _target_scroll_y = sy;
+        _vel_x = _vel_y = 0.0f;
+        clamp_scroll();
+        _scroll_sync_pending = true;
+        break;
+    case EventType::MouseUp:
+        if (!_scrollbars.release(now)) return false;
+        _scrollbars.hover(x, y, g, st, now);
+        break;
+    default:
+        return false;
+    }
+    _dirty_chrome = _dirty_present = true;
+    return true;
 }
 
 ViewTransform AsyncBrowserHost::view_transform() const {
@@ -1105,6 +1163,8 @@ void AsyncBrowserHost::paint_chrome_into(std::vector<DrawCmd>& dst) const {
         }
         DisplayList::pop_clip_into(dst);
     }
+
+    _scrollbars.paint(dst, scrollbar_geometry(), scrollbar_style());
 
     // 5. Engine-rendered overlays (context menu, DevTools drawer, <select> popup, download banner)
     if (_active_snap && _active_snap->overlay_cmds && !_active_snap->overlay_cmds->empty()) {
@@ -1828,7 +1888,7 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         handle_touch_up(ev, true);
         break;
     case EventType::MouseDown:
-        if (handle_chrome_mousedown(ev)) break;
+        if (handle_chrome_mousedown(ev) || scrollbar_pointer(ev)) break;
         _pointer_captured_by_page = true;
         if (_scroll_sync_pending) send_scroll_sync();
         {
@@ -1837,6 +1897,7 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         }
         break;
     case EventType::MouseUp: {
+        if (scrollbar_pointer(ev)) break;
         const bool was_captured = _pointer_captured_by_page;
         _pointer_captured_by_page = false;
         if (!was_captured && ev.y < static_cast<int>(chrome_height())) break;
@@ -1847,6 +1908,7 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         break;
     }
     case EventType::MouseMove:
+        if (scrollbar_pointer(ev)) break;
         if (!_pointer_captured_by_page && ev.y < static_cast<int>(chrome_height())) break;
         {
             UiCmd c; c.kind = CmdKind::ForwardEvent; c.ev = ev;
@@ -2017,6 +2079,8 @@ bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) 
         send_scroll_sync();
     }
 
+    if (_scrollbars.tick(scrollbar_geometry(), scrollbar_style(), now_monotonic_ms())) _dirty_chrome = _dirty_present = true;
+
     _did_idle_prerender = false;
     if (_dirty_chrome || _dirty_present) return true;
 
@@ -2040,9 +2104,11 @@ int AsyncBrowserHost::idle_wait_ms() const {
         std::fabs(_overscroll_y) >= 0.25f) {
         return 0;
     }
-    if (_scroll_sync_pending || !_wheels.empty() || !_waiting_touches.empty() || _address.scrolling_selection() || (_box && _box->selecting())) return 16;
-    if (_local_loading) return 66;
-    return 250;
+    const int bars = _scrollbars.wait_ms(now_monotonic_ms()); // until the thumb fades
+    int wait = 250;
+    if (_scroll_sync_pending || !_wheels.empty() || !_waiting_touches.empty() || _address.scrolling_selection() || (_box && _box->selecting())) wait = 16;
+    else if (_local_loading) wait = 66;
+    return bars >= 0 ? std::min(wait, bars) : wait;
 }
 
 void AsyncBrowserHost::render_gl(GlRenderer& gl) {

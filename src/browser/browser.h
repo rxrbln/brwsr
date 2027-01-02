@@ -7,6 +7,7 @@
 #include "browser/address_bar.h"
 #include "browser/dialog.h"
 #include "browser/protocol_handlers.h"
+#include "browser/viewport_scrollbar.h"
 
 #include "core/defaults.h"
 #include "core/memory_profile.h"
@@ -345,6 +346,8 @@ public:
     bool can_go_forward() const { return _history_idx + 1 < static_cast<int>(_history.size()); }
     float content_width() const { return _content_w; }
     float content_height() const { return _content_h; }
+    ViewportBarStyle viewport_bar_style() const { return brwsr::viewport_bar_style(_layout.get()); }
+    void show_scrollbars(bool on) { _paints_scrollbars = on; } // of the page itself, in its own pictures
     float base_zoom() const { return _base_zoom; }
     float zoom_min() const { return _zoom_min; }
     float zoom_max() const { return _zoom_max; }
@@ -1418,6 +1421,9 @@ private:
 
     float _scroll_x = 0.0f, _target_scroll_x = 0.0f;
     float _scroll_y = 0.0f, _target_scroll_y = 0.0f;
+    bool _paints_scrollbars = false;
+    ViewportScrollbars _scrollbars;
+    ViewportBarGeometry scrollbar_geometry() const;
     float _vel_x = 0.0f, _vel_y = 0.0f;
     float _overscroll_x = 0.0f, _overscroll_y = 0.0f;
     int   _scroll_dir = 1; // +1 down, -1 up (biases overscan pre-rendering)
@@ -1649,6 +1655,8 @@ public:
     bool can_go_forward() const { return _page->can_go_forward(); }
     float content_width() const { return _page->content_width(); }
     float content_height() const { return _page->content_height(); }
+    ViewportBarStyle viewport_bar_style() const { return _page->viewport_bar_style(); }
+    void show_scrollbars(bool on) { _page->show_scrollbars(on); }
     float base_zoom() const { return _page->base_zoom(); }
     float zoom_min() const { return _page->zoom_min(); }
     float zoom_max() const { return _page->zoom_max(); }

@@ -77,7 +77,7 @@ CORE_SRC := \
 	src/media/web_audio.cc \
 	src/browser/animations.cc \
 	src/browser/script_fonts.cc src/browser/svg_query.cc \
-	src/browser/rendered_text.cc src/browser/typed_address.cc \
+	src/browser/rendered_text.cc src/browser/typed_address.cc src/browser/viewport_scrollbar.cc \
 	src/browser/dialog.cc src/browser/page_dialogs.cc src/browser/protocol_handlers.cc \
 	src/browser/fullscreen.cc src/browser/navigation.cc src/browser/browser.cc
 

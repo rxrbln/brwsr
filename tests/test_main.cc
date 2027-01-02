@@ -10087,6 +10087,7 @@ void run_frame_tests();
 void run_window_tests();
 void run_origin_clean_tests();
 void run_fullscreen_tests();
+void run_viewport_scrollbar_tests();
 void run_web_crypto_tests();
 void run_answer_tests();
 void run_editing_forms_tests();
@@ -11437,6 +11438,7 @@ int main(int argc, char** argv) {
     part(run_window_tests);
     part(run_origin_clean_tests);
     part(run_fullscreen_tests);
+    part(run_viewport_scrollbar_tests);
     part(run_web_crypto_tests);
     part(run_answer_tests);
 

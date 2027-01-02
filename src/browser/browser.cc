@@ -6714,6 +6714,7 @@ void Page::set_scroll_x(float x) {
     if (_scroll_x != prev) {
         _dirty_present = true;
         sync_js_visual_viewport();
+        if (_paints_scrollbars) _scrollbars.scrolled(scrollbar_clock_ms());
     }
 }
 
@@ -6730,7 +6731,21 @@ void Page::set_scroll_y(float y) {
         _dirty_present = true;
         sync_js_visual_viewport();
         view_moved();
+        if (_paints_scrollbars) _scrollbars.scrolled(scrollbar_clock_ms());
     }
+}
+
+ViewportBarGeometry Page::scrollbar_geometry() const {
+    ViewportBarGeometry g;
+    const float z = std::max(0.1f, _zoom), ch = chrome_height();
+    g.view = {0.0f, ch, static_cast<float>(_w), std::max(0.0f, static_cast<float>(_h) - ch)};
+    g.visible_w = static_cast<float>(std::max(1, _w)) / z;
+    g.visible_h = std::max(1.0f, g.view.h) / z;
+    g.content_w = std::max(_layout_w, _content_w);
+    g.content_h = _content_h;
+    g.scroll_x = _scroll_x;
+    g.scroll_y = _scroll_y;
+    return g;
 }
 
 void Page::scroll_by(float dy, bool smooth) {
@@ -7592,12 +7607,14 @@ void Page::update_page(bool load_page_iframes) {
         _doc->dirty_paint = false;
         _dirty_present = true;
     }
+    if (_paints_scrollbars && _scrollbars.tick(scrollbar_geometry(), viewport_bar_style(), scrollbar_clock_ms())) _dirty_chrome = true;
     if (_dirty_chrome) {
         if (_devtools_open) sync_js_console();
         _chrome_cmds.clear();
         if (!_headless) paint_chrome(_chrome_cmds);
         _overlay_cmds.clear();
         paint_overlays(_overlay_cmds);
+        if (_paints_scrollbars) _scrollbars.paint(_chrome_cmds, scrollbar_geometry(), viewport_bar_style());
         _chrome_cmds.insert(_chrome_cmds.end(), _overlay_cmds.begin(), _overlay_cmds.end());
         _dirty_chrome = false;
         _dirty_present = true;
