@@ -7985,7 +7985,7 @@ struct LayoutCtx {
     // Whether the box itself is made by layout_element_impl() alone, and from nothing but its own style and place
     static bool is_plain(const LayoutBox& b) {
         const ComputedStyle& st = *b.style;
-        if (st.has_any_transform() || st.makes_3d_space() || st.position == Position::Sticky || st.position == Position::Fixed || st.anchor || st.mask.refers() ||
+        if (st.has_any_transform() || st.makes_3d_space() || st.position == Position::Sticky || st.position == Position::Fixed || st.anchor || st.refers_to_svg() ||
             st.container_type != ContainerType::Normal || st.content_visibility != ContentVisibility::Visible) return false;
         if (b.slice || b.next_part || b.spans_columns || b.top_layer || b.in_picture || b.marks || !b.line_spans.empty() || !b.column_rules.empty()) return false;
         if (!b.node || !b.node->is_element() || b.generated) return true;
@@ -8612,7 +8612,15 @@ struct LayoutCtx {
 
 bool clipped_away(const LayoutBox& b, float px, float py) {
     const ClipPath::Kind kind = b.style->clip_path->kind;
-    return kind != ClipPath::Kind::None && kind != ClipPath::Kind::Url && !b.clip_outline().contains(px, py);
+    if (kind == ClipPath::Kind::None) return false;
+    if (kind != ClipPath::Kind::Url) return !b.clip_outline().contains(px, py);
+    if (!b.clip_mask) return false;
+    const Image* const im = b.clip_mask->image.get();
+    const Rect& at = b.clip_mask->at;
+    const float x = px - b.border_box.x - at.x, y = py - b.border_box.y - at.y;
+    if (!im || x < 0.0f || y < 0.0f || x >= at.w || y >= at.h) return true;
+    const size_t col = static_cast<size_t>(x / at.w * static_cast<float>(im->width)), row = static_cast<size_t>(y / at.h * static_cast<float>(im->height));
+    return im->rgba[(row * static_cast<size_t>(im->width) + col) * 4u + 3u] < 128;
 }
 
 } // namespace
@@ -9666,7 +9674,7 @@ std::string layout_difference(const LayoutBox& a, const LayoutBox& b) {
     check(near(a.rel_x, b.rel_x) && near(a.rel_y, b.rel_y) && near(a.moved_x, b.moved_x) && near(a.moved_y, b.moved_y) && a.is_sticky == b.is_sticky, "moves");
     check(near(a.reach_r, b.reach_r) && near(a.reach_b, b.reach_b) && same(a.visual_bounds, b.visual_bounds), "bounds");
     check(a.baselines.any == b.baselines.any && near(a.baselines.first, b.baselines.first) && near(a.baselines.last, b.baselines.last) && a.baseline_child == b.baseline_child, "baselines");
-    check(picture(a.image.get(), b.image.get()) && a.bg_images == b.bg_images && a.mask_images == b.mask_images && a.border_image == b.border_image, "images");
+    check(picture(a.image.get(), b.image.get()) && a.bg_images == b.bg_images && a.mask_images == b.mask_images && value(a.clip_mask, b.clip_mask) && a.border_image == b.border_image, "images");
     check(value(a.hit_order, b.hit_order) && a.top_layer == b.top_layer && a.dom_order == b.dom_order, "order");
     check(a.has_abs_children == b.has_abs_children && a.text_trim == b.text_trim && a.inline_fragment == b.inline_fragment && a.block_part == b.block_part && a.lasting == b.lasting, "kind");
     check(a.inline_runs.size() == b.inline_runs.size() && std::equal(a.inline_runs.begin(), a.inline_runs.end(), b.inline_runs.begin(), runs), "text");
@@ -9813,7 +9821,7 @@ bool moves_by_insets(const LayoutBox& box, const ComputedStyle& to) {
     rest.top = to.top;
     rest.bottom = to.bottom;
     if (compare_styles(rest, to) != StyleChange::None) return false;
-    if (!box.parent || !box.node || box.node->top_layer || box.top_layer || box.generated || box.inline_fragment || from.anchor || from.mask.refers() || box.next_part || box.slice) return false;
+    if (!box.parent || !box.node || box.node->top_layer || box.top_layer || box.generated || box.inline_fragment || from.anchor || from.refers_to_svg() || box.next_part || box.slice) return false;
     const bool fixed = from.position == Position::Fixed;
     if (!std::all_of(box.children.begin(), box.children.end(), [](const auto& ch) { return stays_inside(*ch); })) return false;
     bool inside = true; // of the containing block
@@ -9974,21 +9982,33 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 b.hit_order = std::move(ho);
             }
             update_bounds(b);
-            if (b.style->mask.refers() && b.node && b.node->owner_doc) {
-                b.mask_areas.assign(b.mask_images.size(), {});
-                for (size_t i = 0; i < b.mask_images.size(); ++i) {
-                    const std::string& id = b.style->mask->images[i].element;
-                    if (id.empty()) continue;
+            if (b.style->refers_to_svg() && b.node && b.node->owner_doc) {
+                const auto use_of = [&](const Node* n) {
                     SvgMaskUse use;
-                    use.mask = b.node->owner_doc->get_element_by_id(id);
+                    use.mask = n;
                     use.box = {0.0f, 0.0f, b.border_box.w, b.border_box.h};
                     use.limit = {b.visual_bounds.x - b.border_box.x, b.visual_bounds.y - b.border_box.y, b.visual_bounds.w, b.visual_bounds.h};
-                    use.mode = FillStyle::at(b.style->mask->modes, i, MaskMode::MatchSource);
-                    if (const auto of = styles.find(use.mask); of != styles.end()) {
+                    if (const auto of = styles.find(n); of != styles.end()) {
                         use.current = of->second.color;
                         use.vars = of->second.custom_props;
                     }
+                    return use;
+                };
+                const size_t masks = b.style->mask.refers() ? b.mask_images.size() : 0;
+                b.mask_areas.assign(masks, {});
+                for (size_t i = 0; i < masks; ++i) {
+                    const std::string& id = b.style->mask->images[i].element;
+                    if (id.empty()) continue;
+                    SvgMaskUse use = use_of(b.node->owner_doc->get_element_by_id(id));
+                    use.mode = FillStyle::at(b.style->mask->modes, i, MaskMode::MatchSource);
                     b.mask_images[i] = draw_svg_mask_cached(use, fonts, b.mask_areas[i]);
+                }
+                b.clip_mask = nullptr;
+                const Node* const clip = b.style->clip_path->kind == ClipPath::Kind::Url ? b.node->owner_doc->get_element_by_id(std::string_view(b.style->clip_path->path).substr(b.style->clip_path->path.starts_with("#") ? 1 : 0)) : nullptr;
+                if (clip && clip->tag == "clippath") {
+                    auto drawn = std::make_unique<LayoutBox::ClipMask>();
+                    drawn->image = draw_svg_mask_cached(use_of(clip), fonts, drawn->at);
+                    if (!drawn->image || drawn->image->width > 0) b.clip_mask = std::move(drawn);
                 }
             }
         };

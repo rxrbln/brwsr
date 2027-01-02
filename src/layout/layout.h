@@ -161,6 +161,12 @@ struct LayoutBox {
     } baselines;
     size_t baseline_child = SIZE_MAX; // the item of a flex box or grid whose baseline is that of the box
     std::vector<Rect> mask_areas; // places of those from a <mask>, from the corner of border_box
+    struct ClipMask { // what a <clipPath> leaves: null for nothing. The place is from the corner of border_box
+        std::shared_ptr<Image> image;
+        Rect at;
+        bool operator==(const ClipMask&) const = default;
+    };
+    std::unique_ptr<ClipMask> clip_mask; // null if clip-path has no reference or that to none
     struct FieldMarks {
         Rect caret; // without a width if it is not shown
         std::vector<Rect> selected;

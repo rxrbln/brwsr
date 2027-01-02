@@ -1012,7 +1012,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
             if (!ascii_ieq(v, "inherit") && parse_float(v, d)) st.line.dash_offset = d;
         } else if (ascii_ieq(k, "clip-path")) {
             fx.clip_path = extract_url_or_ref_id(v);
-            fx.clip_shape = fx.clip_path.empty() && !(node == ctx.svg_root && ctx.has_box) ? parse_clip_shape(v, st, ctx) : nullptr;
+            fx.clip_shape = fx.clip_path.empty() ? parse_clip_shape(v, st, ctx) : nullptr;
         } else if (ascii_ieq(k, "mask") || ascii_ieq(k, "mask-image")) {
             fx.mask = extract_url_or_ref_id(v);
             if (k.size() == 4) fx.mask_mode = MaskMode::MatchSource;
@@ -2832,7 +2832,7 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
 
 std::shared_ptr<Image> draw_svg_mask(const SvgMaskUse& use, FontEngine* fonts, Rect& at) {
     const Node* mk = use.mask;
-    if (!mk || !mk->is_element() || mk->tag != "mask" || use.limit.empty()) return nullptr;
+    if (!mk || !mk->is_element() || (mk->tag != "mask" && mk->tag != "clippath") || use.limit.empty()) return nullptr;
     SvgContext ctx;
     ctx.svg_root = mk;
     for (const Node* p = mk->parent; p; p = p->parent) if (p->is_element() && p->tag == "svg") ctx.svg_root = p;
@@ -2855,7 +2855,24 @@ std::shared_ptr<Image> draw_svg_mask(const SvgMaskUse& use, FontEngine* fonts, R
     const auto px = [&](float v) { return static_cast<int>(std::clamp(v * k, -1e6f, 1e6f)); };
     PixelRect b{px(std::floor(use.limit.x)), px(std::floor(use.limit.y)), px(std::ceil(use.limit.x + use.limit.w)), px(std::ceil(use.limit.y + use.limit.h))};
     auto out = std::make_shared<Image>();
-    if (!draw_mask(mk, nullptr, use.box, {k, 0.0f, 0.0f, k, 0.0f, 0.0f}, use.mode, use.current, ctx, b, out->rgba)) return nullptr;
+    if (mk->tag == "clippath") {
+        SvgStyle st;
+        st.vars = ctx.vars;
+        if (!inherit_in_place(mk, st, ctx)) return out;
+        st.clip = true;
+        Mat2D xf{k, 0.0f, 0.0f, k, 0.0f, 0.0f};
+        if (ascii_ieq(trim_view(mk->attr("clippathunits")), "objectBoundingBox")) xf = xf.mul(box_units(use.box));
+        if (Bounds s = shape_bounds(mk, xf, ctx, true); !s.empty()) {
+            s.cut({static_cast<float>(b.x0), static_cast<float>(b.y0), static_cast<float>(b.x1), static_cast<float>(b.y1)});
+            if (s.empty()) return nullptr;
+            b = {static_cast<int>(std::floor(s.x0)), static_cast<int>(std::floor(s.y0)), static_cast<int>(std::ceil(s.x1)), static_cast<int>(std::ceil(s.y1))};
+        }
+        const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+        const LayerScope scope(ctx, bw, bh);
+        if (bw <= 0 || bh <= 0 || !scope.ok) return nullptr;
+        out->rgba.assign(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u, 0);
+        render_svg_rec(mk, Mat2D{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)}.mul(xf), st, ctx, out->rgba.data(), bw, bh, true, kAllDone & ~kClipDone);
+    } else if (!draw_mask(mk, nullptr, use.box, {k, 0.0f, 0.0f, k, 0.0f, 0.0f}, use.mode, use.current, ctx, b, out->rgba)) return nullptr;
     out->width = b.x1 - b.x0;
     out->height = b.y1 - b.y0;
     at = {static_cast<float>(b.x0) / k, static_cast<float>(b.y0) / k, static_cast<float>(out->width) / k, static_cast<float>(out->height) / k};

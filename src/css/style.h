@@ -946,6 +946,7 @@ struct ComputedStyle {
     }
 
     // Boxes with a fixed position inside are placed by this one (CSS Transforms 2, 3; Filter Effects 1, 5)
+    bool refers_to_svg() const { return mask.refers() || clip_path->kind == ClipPath::Kind::Url; } // to a <mask> or <clipPath>, which the layout draws
     bool contains_fixed() const { return has_any_transform() || makes_3d_space() || filters || backdrop_filters || contain_layout; }
     // Like a transform it is a stacking context and contains the boxes with a fixed position
     bool makes_3d_space() const { return perspective >= 0.0f || preserve_3d; }

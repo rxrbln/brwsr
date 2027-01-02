@@ -60,7 +60,7 @@ struct SvgForeign {
 };
 // What the box of an <svg> in a page has, and not its picture
 inline bool is_svg_box_property(std::string_view name) {
-    return name == "opacity" || name == "display" || name == "visibility" || name.find("mask") != std::string_view::npos;
+    return name == "opacity" || name == "display" || name == "visibility" || name == "clip-path" || name.find("mask") != std::string_view::npos;
 }
 std::vector<SvgForeign> svg_foreign_objects(const SvgView& in, FontEngine* fonts);
 
@@ -71,12 +71,13 @@ bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color curr
 // What a <mask> leaves of a box at the origin, as the alpha of a picture. `at` is where that is; nothing of it is outside of
 // `limit`. Null draws nothing and masks all (as for an ID of no <mask>).
 struct SvgMaskUse {
-    const Node* mask = nullptr;
+    const Node* mask = nullptr; // or a <clipPath>
     Rect box, limit;
     MaskMode mode{}; // match-source
     Color current = Color::black();
     std::shared_ptr<const CustomPropMap> vars;
 };
+// An empty image if a <clipPath> does not clip because nothing displays it.
 std::shared_ptr<Image> draw_svg_mask(const SvgMaskUse& use, FontEngine* fonts, Rect& at);
 
 // The image drawn at another size if it comes from an SVG file, else the image itself (thread-safe).

@@ -1084,6 +1084,48 @@ void test_svg_filter_functions() {
     for (const auto& e : is) CHECK(p.is(e.x, e.y, e.r, e.g, e.b, 4));
 }
 
+// clip-path: url(#id) on boxes, drawn and hit as by Chromium
+void test_clip_path_references() {
+    Page p(R"_(<style>body{margin:0;position:relative}div.b{position:absolute;width:80px;height:80px;background:blue}div.b i{display:block;width:120px;height:20px;background:red}</style>
+<svg width=0 height=0 style="position:absolute"><defs>
+<clipPath id=bb clipPathUnits=objectBoundingBox><circle cx=.5 cy=.5 r=.5 /></clipPath>
+<clipPath id=us><rect width=40 height=200 /><rect x=60 width=100 height=10 /></clipPath>
+<clipPath id=em></clipPath>
+<clipPath id=tr transform="translate(20 20)"><path d="M0 0H40V40H0z M10 10H30V30H10z" clip-rule=evenodd /></clipPath>
+<clipPath id=cc clip-path="url(#us)"><rect width=80 height=40 /></clipPath>
+<mask id=mm><rect width=80 height=80 fill=white /></mask></defs></svg>
+<svg style="display:none"><clipPath id=dn><rect width=40 height=40 /></clipPath></svg>
+<div class=b style="left:0;top:0;clip-path:url(#bb)"><i></i></div>
+<div class=b style="left:150px;top:0;clip-path:url(#us)"><i></i></div>
+<div class=b style="left:300px;top:0;clip-path:url(#em)"><i></i></div>
+<div class=b style="left:450px;top:0;clip-path:url(#nothing)"><i></i></div>
+<div class=b style="left:600px;top:0;clip-path:url(#tr)"><i></i></div>
+<div class=b style="left:750px;top:0;clip-path:url(#cc)"><i></i></div>
+<div class=b style="left:900px;top:0;clip-path:url(#mm)"><i></i></div>
+<div class=b style="left:1050px;top:0;clip-path:url(#dn)"><i></i></div>
+<div class=b style="left:0;top:150px;clip-path:url(#us);opacity:.5;filter:drop-shadow(0 30px lime)"><i></i></div>
+<div class=b style="left:150px;top:150px;border:10px solid green;padding:10px;clip-path:url(#bb)"><i></i></div>
+<div class=b style="left:300px;top:150px;clip-path:url(#us);transform:scale(1.5);transform-origin:0 0"><i></i></div>
+<div class=b style="left:450px;top:150px;clip-path:url(#us);mask:linear-gradient(#000 50%,transparent 50%)"><i></i></div>
+<svg width=80 height=80 style="position:absolute;left:600px;top:150px;clip-path:url(#us)"><rect width=80 height=80 fill=blue /></svg>
+<svg width=80 height=80 viewBox="0 0 40 40" clip-path="url(#us)" style="position:absolute;left:750px;top:150px"><rect width=80 height=80 fill=blue /></svg>
+<div class=b style="left:900px;top:150px;clip-path:url(#us) content-box;padding:10px"><i></i></div>)_", 1280, 400);
+    const struct { int x, y, r, g, b; } is[] = {
+        {5, 5, 255, 255, 255}, {40, 10, 255, 0, 0}, {40, 40, 0, 0, 255}, {78, 50, 151, 151, 255}, {155, 10, 255, 0, 0}, {170, 70, 0, 0, 255},
+        {200, 5, 255, 255, 255}, {215, 5, 255, 0, 0}, {215, 15, 255, 255, 255}, {260, 5, 255, 0, 0}, {330, 40, 255, 255, 255}, {560, 10, 255, 0, 0},
+        {525, 70, 0, 0, 255}, {605, 5, 255, 255, 255}, {625, 40, 0, 0, 255}, {640, 40, 255, 255, 255}, {755, 30, 0, 0, 255}, {755, 50, 255, 255, 255},
+        {820, 5, 255, 0, 0}, {1015, 10, 255, 0, 0}, {975, 70, 0, 0, 255}, {1165, 10, 255, 0, 0}, {5, 155, 255, 127, 127}, {5, 200, 127, 127, 255},
+        {5, 250, 127, 255, 127}, {50, 250, 255, 255, 255}, {70, 155, 255, 127, 127}, {155, 155, 255, 255, 255}, {210, 155, 0, 128, 0}, {200, 210, 0, 0, 255},
+        {310, 260, 0, 0, 255}, {370, 200, 255, 255, 255}, {400, 155, 255, 0, 0}, {400, 170, 255, 255, 255}, {455, 160, 255, 0, 0}, {455, 200, 255, 255, 255},
+        {520, 155, 255, 0, 0}, {610, 220, 0, 0, 255}, {650, 200, 255, 255, 255}, {670, 155, 0, 0, 255}, {760, 220, 0, 0, 255}, {790, 200, 255, 255, 255},
+        {815, 155, 0, 0, 255}, {1020, 170, 255, 0, 0}, {990, 240, 0, 0, 255},
+    };
+    for (const auto& e : is) CHECK(p.is(e.x, e.y, e.r, e.g, e.b, 2));
+    p.b.js_engine().eval(R"_(var o=[];for(const [x,y] of [[2,2],[40,40],[152,2],[200,40],[215,5],[200,5],[300,40],[490,40],[640,40],[1100,60],[650,200],[620,180],[760,180]])
+        {const e=document.elementFromPoint(x,y);o.push(e.tagName=='HTML'?'-':e.tagName=='BODY'?'-':e.tagName[0].toLowerCase())}document.getElementById('out').textContent=o.join(''))_");
+    CHECK(p.out() == "-di-i--d-d-rr");
+}
+
 void test_svg_default_fill() {
     Page p("<style>svg{display:block} .cur{fill:currentColor} .none{fill:none}</style><div style=\"color:red\">"
            "<svg width=300 height=20><rect width=100 height=20 /><rect x=100 width=100 height=20 fill=currentColor />"
@@ -3932,6 +3974,7 @@ void run_gfx_tests() {
     test_svg_filter_image();
     test_svg_filter();
     test_svg_filter_functions();
+    test_clip_path_references();
     test_svg_default_fill();
     test_svg_fill_change();
     test_canvas_size();

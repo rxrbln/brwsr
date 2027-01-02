@@ -597,6 +597,22 @@ void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
     DisplayList::pop_layer_into(out);
 }
 
+void paint_clip_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
+    auto lp = std::make_shared<LayerParams>();
+    lp->composite = LayerComposite::DstIn;
+    out.push_back(DisplayList::push_layer_cmd(std::move(lp)));
+    if (box.clip_mask->image) {
+        DrawCmd cmd;
+        cmd.op = DrawOp::Image;
+        cmd.rect = box.clip_mask->at;
+        cmd.rect.x += box.border_box.x;
+        cmd.rect.y += box.border_box.y;
+        cmd.image = box.clip_mask->image;
+        out.push_back(std::move(cmd));
+    }
+    DisplayList::pop_layer_into(out);
+}
+
 // The box whose background is that of the canvas (CSS Backgrounds 3 §2.11), while a list is built
 thread_local const LayoutBox* canvas_background = nullptr;
 
@@ -1192,8 +1208,9 @@ void paint_backdrop(const LayoutBox& box, float opacity, std::vector<DrawCmd>& o
 }
 
 // Opacity, filters and blending of a stacking context, or null if it has none.
-LayerPtr layer_params_for(const ComputedStyle& st) {
-    if (st.opacity >= 1.0f && !st.filters && st.mix_blend_mode == BlendMode::Normal && !st.mask) return nullptr;
+LayerPtr layer_params_for(const LayoutBox& box) {
+    const ComputedStyle& st = *box.style;
+    if (!box.clip_mask && st.opacity >= 1.0f && !st.filters && st.mix_blend_mode == BlendMode::Normal && !st.mask) return nullptr;
     auto lp = std::make_shared<LayerParams>();
     lp->opacity = st.opacity;
     lp->blend = st.mix_blend_mode;
@@ -1202,9 +1219,11 @@ LayerPtr layer_params_for(const ComputedStyle& st) {
     return lp;
 }
 
+bool is_masked(const LayoutBox& box) { return box.style->mask || box.clip_mask; }
+
 // Opens the layer of a box. A mask comes after the filters, which then get a layer of their own.
 void open_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const LayerPtr& layer) {
-    if (!box.style->mask || layer->filters.empty()) { out.push_back(DisplayList::push_layer_cmd(layer)); return; }
+    if (!is_masked(box) || layer->filters.empty()) { out.push_back(DisplayList::push_layer_cmd(layer)); return; }
     auto outer = std::make_shared<LayerParams>(*layer), inner = std::make_shared<LayerParams>();
     std::swap(outer->filters, inner->filters);
     out.push_back(DisplayList::push_layer_cmd(std::move(outer)));
@@ -1215,11 +1234,12 @@ void close_layer(std::vector<DrawCmd>& out, size_t start);
 
 // Masks what the box has painted since open_layer() and closes its layer.
 void close_box_layer(std::vector<DrawCmd>& out, size_t start, const LayoutBox& box) {
-    if (!box.style->mask) { close_layer(out, start); return; }
+    if (!is_masked(box)) { close_layer(out, start); return; }
     const size_t head = box.style->filters && !box.style->filters->empty() ? 2 : 1;
     if (out.size() == start + head) { out.resize(start); return; }
     if (head == 2) DisplayList::pop_layer_into(out);
-    paint_mask(box, out);
+    if (box.style->mask) paint_mask(box, out);
+    if (box.clip_mask) paint_clip_mask(box, out);
     DisplayList::pop_layer_into(out);
 }
 
@@ -1426,7 +1446,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
     // The backdrop is everything painted so far, so it is filtered before the layer of the box starts.
     if (st.visible && st.backdrop_filters && !box.border_box.empty()) paint_backdrop(box, op * st.opacity, out);
 
-    LayerPtr layer = layer_params_for(st);
+    LayerPtr layer = layer_params_for(box);
     const size_t layer_at = out.size();
     if (layer) open_layer(out, box, layer);
 
