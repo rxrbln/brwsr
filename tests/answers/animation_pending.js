@@ -1,0 +1,36 @@
+var out = [], a = document.body.appendChild(document.createElement('div'));
+(async () => {
+  const say = (n, v) => out.push(n + ' ' + v), frame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const type = (v) => v === null ? 'null' : typeof v, state = (n, x) => say(n, [x.pending, type(x.startTime), type(x.currentTime), x.playState]);
+  const make = (o = {}) => a.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 5000, ...o });
+  const end = (p) => Promise.race([p.then((v) => 'resolved ' + (v instanceof Animation), (e) => e.name + ' ' + (e instanceof DOMException)), frame().then(frame).then(() => 'waits')]);
+  addEventListener('unhandledrejection', (e) => { say('unhandled', e.reason.name); e.preventDefault(); });
+  let x = make(), r = x.ready; state('made', x); say('time', x.currentTime); say('same', r === x.ready); say('ready', await end(r)); state('then', x); say('same', r === x.ready);
+  x.play(); state('play running', x); say('same', r === x.ready);
+  x.pause(); state('pause', x); say('same', r === x.ready); await x.ready; state('paused', x); r = x.ready; x.pause(); state('pause twice', x); say('same', r === x.ready);
+  x.play(); state('play', x); await x.ready; state('played', x);
+  x.cancel(); state('cancelled', x); say('ready', await end(x.ready));
+  x = make(); r = x.ready; x.cancel(); say('same', r === x.ready); say('cancel pending', await end(r)); state('cancelled', x);
+  x = make(); r = x.finished; x.cancel(); say('same', r === x.finished); say('finished', await end(r));
+  x = make(); x.finish(); state('finish', x); say('ready', await end(x.ready)); say('finished', await end(x.finished));
+  x = make(); x.startTime = 0; state('startTime', x); x.startTime = null; state('startTime null', x); x.startTime = document.timeline.currentTime; state('startTime now', x);
+  x = make(); x.currentTime = 100; state('currentTime', x); say('time', x.currentTime); await x.ready; state('then', x); say('time', x.currentTime >= 100 && x.currentTime < 2000);
+  x = make(); await x.ready; x.pause(); x.currentTime = 50; state('currentTime while it pauses', x); say('time', x.currentTime);
+  x = make(); x.reverse(); state('reverse', x); say('time', x.currentTime + ' ' + x.playbackRate); await x.ready; say('rate', x.playbackRate); state('then', x);
+  x = make(); await x.ready; x.reverse(); say('rate', x.playbackRate); await x.ready; say('rate', x.playbackRate); say('time', x.currentTime < 2000);
+  x = make(); x.pause(); state('pause pending', x); x.play(); state('play again', x); await x.ready; state('then', x);
+  x = new Animation(new KeyframeEffect(a, { opacity: [0, 1] }, 500)); state('new', x); say('ready', await end(x.ready)); x.play(); state('play', x);
+  x = new Animation(new KeyframeEffect(a, { opacity: [0, 1] }, 500)); x.pause(); state('pause new', x); await x.ready; state('then', x); say('time', x.currentTime);
+  x = make(); x.updatePlaybackRate(2); say('rate', x.playbackRate); await x.ready; say('rate', x.playbackRate); x.updatePlaybackRate(3); say('rate', x.playbackRate + ' ' + x.pending); await x.ready; say('rate', x.playbackRate);
+  x.pause(); await x.ready; x.updatePlaybackRate(4); say('rate', x.playbackRate + ' ' + x.pending);
+  x = make(); x.playbackRate = 0; state('rate 0', x); await x.ready; state('then', x); say('time', x.currentTime);
+  x = make({ iterations: Infinity }); for (const f of [() => x.finish(), () => x.reverse()]) try { f(); say('no', 'error'); } catch (e) { say('throws', e.name); } say('rate', x.playbackRate);
+  x = make(); for (const t = performance.now(); performance.now() - t < 200;); say('time after a long script', x.currentTime);
+  x = make(); (async () => { await x.finished; })(); x.cancel(); await frame(); say('cancel', 'told');
+  // As the counter on a page: each round ends before the next, which clears what the last one left
+  const spans = Array.from({ length: 4 }, () => a.appendChild(document.createElement('span'))); let rounds = 0;
+  const turn = () => { let last; spans.forEach((s, i) => { last = s.animate([{ transform: 'translateY(100%)' }], { duration: 60, delay: i * 20, fill: 'both' }); });
+    return last.finished.then(() => new Promise((done) => requestAnimationFrame(() => { spans.forEach((s) => s.getAnimations().forEach((y) => y.cancel())); rounds++; done(); }))); };
+  for (let i = 0; i < 3; i++) await turn(); say('rounds', rounds + ' ' + spans.map((s) => s.getAnimations().length));
+  out.push('end');
+})().catch((e) => out.push('failed ' + e, 'end'));

@@ -262,8 +262,8 @@ void test_animation_timeline() {
     CHECK(p.expect(p.css("d", "opacity"), "0"));
     p.run(0.3);
     CHECK(is("[a.playState, b.playState]", "finished,finished") && p.expect(p.css("d", "opacity") + p.css("e", "opacity"), "11"));
-    // The time goes on while a script runs
-    CHECK(is("a = d.animate({opacity: [0, 0]}, 1e6); wait(200); a.currentTime >= 180", "true"));
+    // An animation begins with the next frame, not while the script goes on that made it
+    CHECK(is("a = d.animate({opacity: [0, 0]}, 1e6); wait(200); [a.currentTime, a.pending]", "0,true"));
 }
 
 // The name of an animation is that of a rule in the tree of the element, or in one around it (CSS Scoping 3.3)

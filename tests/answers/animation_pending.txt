@@ -1,0 +1,66 @@
+made true,null,number,running
+time 0
+same true
+ready resolved true
+then false,number,number,running
+same true
+play running false,number,number,running
+same true
+pause true,number,number,paused
+same false
+paused false,null,number,paused
+pause twice false,null,number,paused
+same true
+play true,null,number,running
+played false,number,number,running
+cancelled false,null,null,idle
+ready resolved true
+same false
+cancel pending AbortError true
+cancelled false,null,null,idle
+same false
+finished AbortError true
+finish false,number,number,finished
+ready resolved true
+finished resolved true
+startTime false,number,number,running
+startTime null false,null,number,paused
+startTime now false,number,number,running
+currentTime true,null,number,running
+time 100
+then false,number,number,running
+time true
+currentTime while it pauses false,null,number,paused
+time 50
+reverse true,null,number,running
+time 5000 1
+rate -1
+then false,number,number,running
+rate 1
+rate -1
+time false
+pause pending true,null,number,paused
+play again true,null,number,running
+then false,number,number,running
+new false,null,null,idle
+ready resolved true
+play true,null,number,running
+pause new true,null,number,paused
+then false,null,number,paused
+time 0
+rate 1
+rate 2
+rate 2 true
+rate 3
+rate 4 false
+rate 0 true,null,number,running
+then false,number,number,running
+time 0
+throws InvalidStateError
+throws InvalidStateError
+rate 1
+time after a long script 0
+unhandled AbortError
+cancel told
+rounds 3 0,0,0,0
+end

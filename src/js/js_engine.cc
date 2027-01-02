@@ -7418,6 +7418,20 @@ R"JS(
     d.promise.catch(() => {});
     return d;
   };
+  // Web Animations 1, 4.4: one that was told to play or to pause does it in the next frame, so that a long script costs no part of it
+  const PLAY = 1, PAUSE = 2;
+  let _animWaiting = null;
+  const _animNextFrame = (a) => {
+    if (!_animWaiting) {
+      _animWaiting = new Set();
+      _H.__brwsr_in_document(null, () => _H.__brwsr_request_frame(() => { // the page outlives its frames
+        const due = _animWaiting;
+        _animWaiting = null;
+        for (const w of due) w._ripen();
+      }));
+    }
+    _animWaiting.add(a);
+  };
   class Animation extends G.EventTarget {
     constructor(effect, timeline) {
       super();
@@ -7428,7 +7442,9 @@ R"JS(
       this._start = this._hold = null;
       this._rate = 1;
       this._number = 0;
-      this._ready = Promise.resolve(this);
+      this._pend = 0;
+      this._nextRate = null; // the playback rate from then on
+      this._ready = null;    // made when a script asks for it
       this._finished = _animLater();
       this._effect = null;
       this.effect = effect === undefined ? null : effect;
@@ -7441,9 +7457,44 @@ R"JS(
       if (e) e._animation = this;
       this._changed(false);
     }
-    get ready() { return this._ready; }
+    get ready() {
+      if (!this._ready) {
+        this._ready = _animLater();
+        if (!this._pend) this._ready.resolve(this);
+      }
+      return this._ready.promise;
+    }
     get finished() { return this._finished.promise; }
-    get pending() { return false; }
+    get pending() { return !!this._pend; }
+    _wait(what) {
+      if (!this._pend) this._ready = null;
+      this._pend = what;
+      _animNextFrame(this);
+    }
+    _through() {
+      this._pend = 0;
+      if (this._ready) this._ready.resolve(this);
+    }
+    _takeRate() {
+      if (this._nextRate !== null) this._rate = this._nextRate;
+      this._nextRate = null;
+    }
+    _ripen() {
+      const what = this._pend, now = _animClock();
+      if (!what) return;
+      if (what === PAUSE) {
+        if (this._start !== null && this._hold === null) this._hold = (now - this._start) * this._rate;
+        this._takeRate();
+        this._start = null;
+      } else {
+        const at = this._hold !== null ? this._hold : (now - this._start) * this._rate;
+        this._takeRate();
+        this._start = this._rate ? now - at / this._rate : now;
+        this._hold = this._rate ? null : at;
+      }
+      this._through();
+      this._changed(false);
+    }
     _end() { return this._effect ? this._effect._end() : 0; }
     get currentTime() { return this._hold !== null ? this._hold : this._start === null ? null : (_animClock() - this._start) * this._rate; }
     set currentTime(v) {
@@ -7452,69 +7503,108 @@ R"JS(
         return;
       }
       v = _animNumber(v, 'currentTime');
+      this._seek(v);
+      if (this._pend === PAUSE) {
+        this._hold = v;
+        this._takeRate();
+        this._start = null;
+        this._through();
+      }
+      this._changed(true);
+    }
+    _seek(v) {
       if (this._hold !== null || this._start === null || !this._rate) this._hold = v;
       else this._start = _animClock() - v / this._rate;
-      this._changed(true);
     }
     get startTime() { return this._start; }
     set startTime(v) {
+      if (v !== null) v = _animNumber(v, 'startTime');
       const now = this.currentTime;
-      this._start = v === null ? null : _animNumber(v, 'startTime');
-      this._hold = v === null || !this._rate ? now : null;
+      this._takeRate();
+      this._start = v;
+      if (v === null) this._hold = now;
+      else if (this._rate) this._hold = null;
+      if (this._pend) this._through();
       this._changed(true);
     }
     get playbackRate() { return this._rate; }
     set playbackRate(v) {
+      v = _animNumber(v, 'playbackRate');
       const now = this.currentTime;
-      this._rate = _animNumber(v, 'playbackRate');
+      this._nextRate = null;
+      this._rate = v;
       if (now !== null) this.currentTime = now;
     }
-    updatePlaybackRate(v) { this.playbackRate = v; }
-    get playState() {
-      const now = this.currentTime;
-      if (now === null) return 'idle';
-      if (this._start === null) return 'paused';
-      return (this._rate > 0 && now >= this._end()) || (this._rate < 0 && now <= 0) ? 'finished' : 'running';
+    updatePlaybackRate(v) {
+      const state = this.playState;
+      this._nextRate = _animNumber(v, 'playbackRate');
+      if (this._pend) return;
+      if (state === 'idle' || state === 'paused') return this._takeRate();
+      if (state !== 'finished') return this._play(false);
+      const now = _animClock(), at = (now - this._start) * this._rate;
+      this._takeRate();
+      this._start = this._rate ? now - at / this._rate : now;
+      this._changed(false);
     }
-    play() {
-      const end = this._end(), rate = this._rate;
-      let now = this.currentTime;
-      if (rate >= 0 && (now === null || now < 0 || now >= end)) now = 0;
-      else if (rate < 0 && (now === null || now <= 0 || now > end)) {
+    _toRate() { return this._nextRate !== null ? this._nextRate : this._rate; }
+    get playState() {
+      const now = this.currentTime, rate = this._toRate();
+      if (now === null && !this._pend) return 'idle';
+      if (this._pend === PAUSE || (this._start === null && !this._pend)) return 'paused';
+      return now !== null && ((rate > 0 && now >= this._end()) || (rate < 0 && now <= 0)) ? 'finished' : 'running';
+    }
+    play() { this._play(true); }
+    _play(rewind) {
+      const end = this._end(), rate = this._toRate(), now = this.currentTime;
+      let to = null;
+      if (rewind && rate >= 0 && (now === null || now < 0 || now >= end)) to = 0;
+      else if (rewind && rate < 0 && (now === null || now <= 0 || now > end)) {
         if (end === Infinity) throw new G.DOMException('The animation has no end', 'InvalidStateError');
-        now = end;
+        to = end;
       }
-      this._start = rate ? _animClock() - now / rate : _animClock();
-      this._hold = rate ? null : now;
+      if (to !== null) this._hold = to;
+      if (this._hold !== null) this._start = null;
+      else if (this._pend !== PAUSE && this._nextRate === null) return;
+      this._wait(PLAY);
       this._changed(false);
     }
     pause() {
       if (this.playState === 'paused') return;
-      let now = this.currentTime;
-      if (now === null) {
-        now = this._rate >= 0 ? 0 : this._end();
-        if (now === Infinity) throw new G.DOMException('The animation has no end', 'InvalidStateError');
+      if (this.currentTime === null) {
+        const to = this._toRate() >= 0 ? 0 : this._end();
+        if (to === Infinity) throw new G.DOMException('The animation has no end', 'InvalidStateError');
+        this._hold = to;
       }
-      this._hold = now;
-      this._start = null;
+      this._wait(PAUSE);
       this._changed(false);
     }
     reverse() {
-      const rate = this._rate;
-      this._rate = -rate;
-      if (this.currentTime !== null && this._start !== null && this._hold === null) this._start = _animClock() - (_animClock() - this._start) * rate / this._rate;
-      try { this.play(); } catch (e) { this._rate = rate; throw e; }
+      const before = this._nextRate;
+      this._nextRate = -this._toRate();
+      try { this._play(true); } catch (e) { this._nextRate = before; throw e; }
     }
     finish() {
-      const end = this._end();
-      if (!this._rate || (this._rate > 0 && end === Infinity)) throw new G.DOMException('The animation has no end', 'InvalidStateError');
-      this._hold = this._rate > 0 ? end : 0;
-      this._start = _animClock() - this._hold / this._rate;
+      const end = this._end(), rate = this._toRate();
+      if (!rate || (rate > 0 && end === Infinity)) throw new G.DOMException('The animation has no end', 'InvalidStateError');
+      this._takeRate();
+      this._seek(rate > 0 ? end : 0);
+      if (this._start === null) this._start = _animClock() - (rate > 0 ? end : 0) / rate;
+      if (this._pend) {
+        if (this._pend === PAUSE) this._hold = null;
+        this._through();
+      }
       this._changed(true);
     }
     cancel() {
-      if (this.currentTime !== null) {
-        if (!this._finished.done) this._finished.reject(new G.DOMException('The animation was canceled', 'AbortError'));
+      if (this.playState !== 'idle') {
+        const why = () => new G.DOMException('The animation was canceled', 'AbortError');
+        if (this._pend) {
+          this._pend = 0;
+          this._takeRate();
+          if (this._ready) this._ready.reject(why());
+          this._ready = null;
+        }
+        if (!this._finished.done) this._finished.reject(why());
         this._finished = _animLater();
         this._tell('cancel', null);
       }
@@ -7539,7 +7629,7 @@ R"JS(
     // Brings the state of the promise and of what is shown in line with the times
     _changed(seek) {
       const rate = this._rate, end = this._end();
-      if (this._start !== null) {
+      if (this._start !== null && !this._pend) {
         const now = seek && this._hold !== null ? this._hold : (_animClock() - this._start) * rate;
         if (rate > 0 && (now >= end || this._due)) this._hold = seek ? now : Math.max(this._hold ?? end, end);
         else if (rate < 0 && (now <= 0 || this._due)) this._hold = seek ? now : Math.min(this._hold ?? 0, 0);
@@ -7548,7 +7638,7 @@ R"JS(
           this._hold = null;
         }
       }
-      const state = this._start !== null && this._hold !== null && rate ? 'finished' : this.playState;
+      const state = !this._pend && this._start !== null && this._hold !== null && rate ? 'finished' : this.playState;
       if (state === 'finished' && !this._finished.done) {
         this._finished.done = true;
         this._finished.resolve(this);
