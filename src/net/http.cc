@@ -2166,6 +2166,7 @@ struct HttpClient::ConnPool {
         return false;
     }
 
+    std::function<void()> on_h2_session; // called unlocked; set before the first request
     void register_h2_session(const std::string& origin, std::shared_ptr<H2Session> sess) {
         std::vector<std::shared_ptr<H2Session>> evicted;
         {
@@ -2221,6 +2222,7 @@ struct HttpClient::ConnPool {
         for (auto& s : evicted) {
             if (s) s->shutdown();
         }
+        if (on_h2_session) on_h2_session();
     }
 
     void mark_non_h2_and_finish_lead(const std::string& origin, bool is_leader, bool record_non_h2) {
@@ -3246,7 +3248,11 @@ struct HttpClient::FetchState {
     }
 };
 
-HttpClient::HttpClient() : _pool(std::make_unique<ConnPool>()) {}
+HttpClient::HttpClient() : _pool(std::make_unique<ConnPool>()) {
+#ifndef BRWSR_KRNL
+    _pool->on_h2_session = [this] { _async_pool.look_again(); };
+#endif
+}
 
 HttpClient::~HttpClient() {
 #ifndef BRWSR_KRNL
@@ -3255,13 +3261,8 @@ HttpClient::~HttpClient() {
     {
         std::lock_guard<std::mutex> lk(_async_mu);
         _async_stop = true;
-        _async_queue.clear();
     }
-    _async_cv.notify_all();
-    for (auto& th : _async_workers) {
-        if (th.joinable()) th.join();
-    }
-    _async_workers.clear();
+    _async_pool.stop();
 
     // Drain and cleanly join the background disk-cache writer thread.
     {
@@ -3294,16 +3295,6 @@ void HttpClient::clear_cache() {
 }
 
 #ifndef BRWSR_KRNL
-void HttpClient::ensure_async_workers_locked() {
-    if (!_async_workers.empty()) return;
-    const size_t prof_w = active_memory_profile().worker_threads;
-    const size_t n = std::clamp<size_t>(prof_w > 0 ? prof_w : 4u, 2u, 8u);
-    _async_workers.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        _async_workers.emplace_back([this]() { async_worker_loop(); });
-    }
-}
-
 void HttpClient::do_preconnect(const Url& url, const CancelToken& cancel) {
     if (!url.valid || !_pool || cancel.is_cancelled()) return;
     const bool use_tls = (url.scheme == "https");
@@ -3363,110 +3354,97 @@ void HttpClient::trigger_swr_revalidate(const Hop& hop, const std::string& key) 
         std::lock_guard<std::mutex> lk(_swr_mu);
         if (!_swr_inflight.insert(key).second) return; // Already revalidating
     }
-    const uint64_t gen = _async_cancel_gen.load(std::memory_order_acquire);
-    {
-        std::lock_guard<std::mutex> lk(_async_mu);
-        if (_async_stop) {
-            std::lock_guard<std::mutex> slk(_swr_mu);
-            _swr_inflight.erase(key);
-            return;
-        }
-        ensure_async_workers_locked();
-        PendingAsync job;
-        job.cancel_gen = gen;
-        job.hop = hop;
-        job.hop.priority = HttpPriority::Idle;
-        job.group = AsyncCancelGroup::Navigation;
-        job.kind = AsyncJobKind::Revalidate;
-        job.cache_key = key;
-        _async_queue.push_back(std::move(job));
-    }
-    _async_cv.notify_one();
+    PendingAsync job;
+    job.cancel_gen = _async_cancel_gen.load(std::memory_order_acquire);
+    job.hop = hop;
+    job.hop.priority = HttpPriority::Idle;
+    job.group = AsyncCancelGroup::Navigation;
+    job.kind = AsyncJobKind::Revalidate;
+    job.cache_key = key;
+    if (_async_pool.add(hop.url, std::move(job), false)) return;
+    std::lock_guard<std::mutex> lk(_swr_mu);
+    _swr_inflight.erase(key);
 }
 
-void HttpClient::async_worker_loop() {
-    for (;;) {
-        PendingAsync job;
-        {
-            std::unique_lock<std::mutex> lk(_async_mu);
-            _async_cv.wait(lk, [this]() { return _async_stop || !_async_queue.empty(); });
-            if (_async_stop && _async_queue.empty()) return;
-            job = std::move(_async_queue.front());
-            _async_queue.pop_front();
-        }
-        const std::atomic<uint64_t>& gen_atom =
-            (job.group == AsyncCancelGroup::Download) ? _download_cancel_gen : _async_cancel_gen;
-        CancelToken tok{&gen_atom, job.cancel_gen};
+// No limit for a server that keeps silent, as in other browsers: TCP keep-alive and HTTP/2 PING find those that are gone
+void HttpClient::run_async(PendingAsync& job) {
+    const std::atomic<uint64_t>& gen_atom =
+        (job.group == AsyncCancelGroup::Download) ? _download_cancel_gen : _async_cancel_gen;
+    CancelToken tok{&gen_atom, job.cancel_gen};
+    job.req.idle_limit_ms = job.hop.idle_limit_ms = kNoIdleLimit;
 
-        if (job.kind == AsyncJobKind::Preconnect) {
-            if (!tok.is_cancelled()) do_preconnect(job.req.url, tok);
-            continue;
-        }
-        if (job.kind == AsyncJobKind::Prefetch) {
-            if (!tok.is_cancelled()) {
-                FetchState st(job.req, job.max_redirects, this);
-                st.hop.prefetch = true;
-                (void)run_request(st, tok);
-            }
-            job.done->store(true, std::memory_order_release);
-            continue;
-        }
-        if (job.kind == AsyncJobKind::Revalidate) {
-            struct SwrGuard {
-                HttpClient* self;
-                std::string k;
-                ~SwrGuard() {
-                    std::lock_guard<std::mutex> slk(self->_swr_mu);
-                    self->_swr_inflight.erase(k);
-                }
-            } swr_guard{this, job.cache_key};
-
-            if (!tok.is_cancelled()) {
-                CacheEntry cur;
-                std::string cdir;
-                {
-                    std::lock_guard<std::mutex> clk(_cache_mu);
-                    cdir = _cache_dir;
-                    auto it = _cache.find(job.cache_key);
-                    if (it != _cache.end()) cur = it->second;
-                }
-                Hop hop = job.hop;
-                if (cur.response) {
-                    for (auto& kv : cache_validators(*cur.response)) hop.headers.push_back(std::move(kv));
-                }
-                auto reval = std::make_shared<const HttpResponse>(exchange(hop, tok));
-                if (reval->status == 304 && reval->error.empty() && cur.response) {
-                    cache_store_response(job.hop, job.cache_key, cdir, merge_not_modified(*cur.response, *reval));
-                } else if (reval->ok()) {
-                    cache_store_response(job.hop, job.cache_key, cdir, std::move(reval));
-                }
-            }
-            continue;
-        }
-
-        std::shared_ptr<const HttpResponse> sp;
-        if (!tok.is_cancelled()) {
-            sp = fetch_shared(job.req, job.max_redirects, tok);
-        }
-        std::function<void()> cb;
-        {
-            std::lock_guard<std::mutex> lk(_async_mu);
-            if (!_async_stop && !tok.is_cancelled()) {
-                CompletedFetch cf;
-                cf.id = job.id;
-                cf.request = std::move(job.req);
-                cf.shared_response = sp;
-                if (!job.shared_only && sp) {
-                    cf.response = *sp;
-                }
-                cf.group = job.group;
-                _async_done.push_back(std::move(cf));
-                cb = _async_complete_cb;
-            }
-        }
-        _async_inflight.fetch_sub(1, std::memory_order_release);
-        if (cb) cb();
+    if (job.kind == AsyncJobKind::Preconnect) {
+        if (!tok.is_cancelled()) do_preconnect(job.req.url, tok);
+        return;
     }
+    if (job.kind == AsyncJobKind::Prefetch) {
+        if (!tok.is_cancelled()) {
+            FetchState st(job.req, job.max_redirects, this);
+            st.hop.prefetch = true;
+            (void)run_request(st, tok);
+        }
+        job.done->store(true, std::memory_order_release);
+        std::unique_lock<std::mutex> lk(_async_mu);
+        const auto cb = _async_stop || tok.is_cancelled() ? nullptr : _async_complete_cb;
+        lk.unlock();
+        if (cb) cb();
+        return;
+    }
+    if (job.kind == AsyncJobKind::Revalidate) {
+        struct SwrGuard {
+            HttpClient* self;
+            std::string k;
+            ~SwrGuard() {
+                std::lock_guard<std::mutex> slk(self->_swr_mu);
+                self->_swr_inflight.erase(k);
+            }
+        } swr_guard{this, job.cache_key};
+
+        if (!tok.is_cancelled()) {
+            CacheEntry cur;
+            std::string cdir;
+            {
+                std::lock_guard<std::mutex> clk(_cache_mu);
+                cdir = _cache_dir;
+                auto it = _cache.find(job.cache_key);
+                if (it != _cache.end()) cur = it->second;
+            }
+            Hop hop = job.hop;
+            if (cur.response) {
+                for (auto& kv : cache_validators(*cur.response)) hop.headers.push_back(std::move(kv));
+            }
+            auto reval = std::make_shared<const HttpResponse>(exchange(hop, tok));
+            if (reval->status == 304 && reval->error.empty() && cur.response) {
+                cache_store_response(job.hop, job.cache_key, cdir, merge_not_modified(*cur.response, *reval));
+            } else if (reval->ok()) {
+                cache_store_response(job.hop, job.cache_key, cdir, std::move(reval));
+            }
+        }
+        return;
+    }
+
+    std::shared_ptr<const HttpResponse> sp;
+    if (!tok.is_cancelled()) {
+        sp = fetch_shared(job.req, job.max_redirects, tok);
+    }
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lk(_async_mu);
+        if (!_async_stop && !tok.is_cancelled()) {
+            CompletedFetch cf;
+            cf.id = job.id;
+            cf.request = std::move(job.req);
+            cf.shared_response = sp;
+            if (!job.shared_only && sp) {
+                cf.response = *sp;
+            }
+            cf.group = job.group;
+            _async_done.push_back(std::move(cf));
+            cb = _async_complete_cb;
+        }
+    }
+    _async_inflight.fetch_sub(1, std::memory_order_release);
+    if (cb) cb();
 }
 #endif
 
@@ -3551,19 +3529,12 @@ void HttpClient::preconnect(const std::string& url) {
 #ifndef BRWSR_KRNL
     Url u = Url::parse(url);
     if (!u.valid || (u.scheme != "http" && u.scheme != "https")) return;
-    const uint64_t gen = _async_cancel_gen.load(std::memory_order_acquire);
-    {
-        std::lock_guard<std::mutex> lk(_async_mu);
-        if (_async_stop) return;
-        ensure_async_workers_locked();
-        PendingAsync job;
-        job.cancel_gen = gen;
-        job.req.url = std::move(u);
-        job.group = AsyncCancelGroup::Navigation;
-        job.kind = AsyncJobKind::Preconnect;
-        _async_queue.push_back(std::move(job));
-    }
-    _async_cv.notify_one();
+    PendingAsync job;
+    job.cancel_gen = _async_cancel_gen.load(std::memory_order_acquire);
+    job.req.url = u;
+    job.group = AsyncCancelGroup::Navigation;
+    job.kind = AsyncJobKind::Preconnect;
+    _async_pool.add(u, std::move(job));
 #else
     (void)url;
 #endif
@@ -3574,23 +3545,17 @@ std::shared_ptr<const std::atomic<bool>> HttpClient::prefetch(HttpRequest req) {
     req.report = {}; // the one that uses it tells
 #ifndef BRWSR_KRNL
     if (!req.url.valid || !is_http_url(req.url)) return done;
-    const uint64_t gen = _async_cancel_gen.load(std::memory_order_acquire);
-    {
-        std::lock_guard<std::mutex> lk(_async_mu);
-        if (_async_stop) return done;
-        ensure_async_workers_locked();
-        done->store(false, std::memory_order_relaxed);
-        PendingAsync job;
-        job.done = done;
-        job.cancel_gen = gen;
-        job.req = std::move(req);
-        job.req.priority = HttpPriority::Idle;
-        job.max_redirects = 6;
-        job.group = AsyncCancelGroup::Navigation;
-        job.kind = AsyncJobKind::Prefetch;
-        _async_queue.push_back(std::move(job));
-    }
-    _async_cv.notify_one();
+    done->store(false, std::memory_order_relaxed);
+    const Url url = req.url;
+    PendingAsync job;
+    job.done = done;
+    job.cancel_gen = _async_cancel_gen.load(std::memory_order_acquire);
+    job.req = std::move(req);
+    job.req.priority = HttpPriority::Idle;
+    job.max_redirects = 6;
+    job.group = AsyncCancelGroup::Navigation;
+    job.kind = AsyncJobKind::Prefetch;
+    if (!_async_pool.add(url, std::move(job), false)) done->store(true, std::memory_order_relaxed);
 #else
     (void)req;
 #endif
@@ -3605,20 +3570,15 @@ uint64_t HttpClient::enqueue_async(const HttpRequest& req, int max_redirects,
                              ? _download_cancel_gen.load(std::memory_order_acquire)
                              : _async_cancel_gen.load(std::memory_order_acquire);
     _async_inflight.fetch_add(1, std::memory_order_acq_rel);
-    {
-        std::lock_guard<std::mutex> lk(_async_mu);
-        ensure_async_workers_locked();
-        PendingAsync job;
-        job.id = id;
-        job.cancel_gen = gen;
-        job.req = req;
-        job.max_redirects = max_redirects;
-        job.group = group;
-        job.shared_only = shared_only;
-        job.kind = AsyncJobKind::Normal;
-        _async_queue.push_back(std::move(job));
-    }
-    _async_cv.notify_one();
+    PendingAsync job;
+    job.id = id;
+    job.cancel_gen = gen;
+    job.req = req;
+    job.max_redirects = max_redirects;
+    job.group = group;
+    job.shared_only = shared_only;
+    job.kind = AsyncJobKind::Normal;
+    _async_pool.add(req.url, std::move(job));
     return id;
 #else
     const uint64_t id = _next_async_id++;
@@ -3671,6 +3631,13 @@ size_t HttpClient::poll_completed(std::vector<CompletedFetch>& out) {
     return n;
 }
 
+bool HttpClient::has_completed() const {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_async_mu);
+#endif
+    return !_async_done.empty();
+}
+
 bool HttpClient::has_pending_async() const {
 #ifndef BRWSR_KRNL
     if (_async_inflight.load(std::memory_order_acquire) > 0) return true;
@@ -3681,87 +3648,44 @@ bool HttpClient::has_pending_async() const {
 #endif
 }
 
+// What has not started, and what nobody took yet
+void HttpClient::drop_pending(AsyncCancelGroup group) {
+#ifndef BRWSR_KRNL
+    size_t dropped = 0;
+    std::vector<std::string> revalidations;
+    _async_pool.drop_if([&](PendingAsync& job) {
+        if (job.group != group) return false;
+        if (job.kind == AsyncJobKind::Normal) ++dropped;
+        else if (job.kind == AsyncJobKind::Revalidate) revalidations.push_back(std::move(job.cache_key));
+        return true;
+    });
+    _async_inflight.fetch_sub(dropped, std::memory_order_acq_rel);
+    if (!revalidations.empty()) {
+        std::lock_guard<std::mutex> lk(_swr_mu);
+        for (const auto& k : revalidations) _swr_inflight.erase(k);
+    }
+    std::lock_guard<std::mutex> lk(_async_mu);
+#endif
+    std::erase_if(_async_done, [&](const CompletedFetch& cf) { return cf.group == group; });
+}
+
 void HttpClient::cancel_pending_async() {
 #ifndef BRWSR_KRNL
     // Increment Navigation cancel generation ONLY (never cancels background Download jobs!).
     _async_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
-    std::vector<std::string> dropped_swr;
-    {
-        std::lock_guard<std::mutex> lk(_async_mu);
-        size_t dropped = 0;
-        std::deque<PendingAsync> keep;
-        while (!_async_queue.empty()) {
-            PendingAsync item = std::move(_async_queue.front());
-            _async_queue.pop_front();
-            if (item.group == AsyncCancelGroup::Navigation) {
-                if (item.kind == AsyncJobKind::Normal) ++dropped;
-                else if (item.kind == AsyncJobKind::Revalidate) dropped_swr.push_back(std::move(item.cache_key));
-            } else {
-                keep.push_back(std::move(item));
-            }
-        }
-        _async_queue = std::move(keep);
-        _async_done.erase(
-            std::remove_if(_async_done.begin(), _async_done.end(),
-                           [](const CompletedFetch& cf) { return cf.group == AsyncCancelGroup::Navigation; }),
-            _async_done.end());
-        if (dropped > 0) _async_inflight.fetch_sub(dropped, std::memory_order_acq_rel);
-    }
-    if (!dropped_swr.empty()) {
-        std::lock_guard<std::mutex> slk(_swr_mu);
-        for (const auto& k : dropped_swr) _swr_inflight.erase(k);
-    }
+#endif
+    drop_pending(AsyncCancelGroup::Navigation);
+#ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> ilk(_inflight_mu);
     std::erase_if(_inflight_fetches, [](const auto& f) { return f.second->prefetched; });
-#else
-    std::deque<PendingAsync> keep;
-    while (!_async_queue.empty()) {
-        PendingAsync item = std::move(_async_queue.front());
-        _async_queue.pop_front();
-        if (item.group != AsyncCancelGroup::Navigation) keep.push_back(std::move(item));
-    }
-    _async_queue = std::move(keep);
-    _async_done.erase(
-        std::remove_if(_async_done.begin(), _async_done.end(),
-                       [](const CompletedFetch& cf) { return cf.group == AsyncCancelGroup::Navigation; }),
-        _async_done.end());
 #endif
 }
 
 void HttpClient::cancel_pending_downloads() {
 #ifndef BRWSR_KRNL
     _download_cancel_gen.fetch_add(1, std::memory_order_acq_rel);
-    std::lock_guard<std::mutex> lk(_async_mu);
-    size_t dropped = 0;
-    std::deque<PendingAsync> keep;
-    while (!_async_queue.empty()) {
-        PendingAsync item = std::move(_async_queue.front());
-        _async_queue.pop_front();
-        if (item.group == AsyncCancelGroup::Download) {
-            if (item.kind == AsyncJobKind::Normal) ++dropped;
-        } else {
-            keep.push_back(std::move(item));
-        }
-    }
-    _async_queue = std::move(keep);
-    _async_done.erase(
-        std::remove_if(_async_done.begin(), _async_done.end(),
-                       [](const CompletedFetch& cf) { return cf.group == AsyncCancelGroup::Download; }),
-        _async_done.end());
-    if (dropped > 0) _async_inflight.fetch_sub(dropped, std::memory_order_acq_rel);
-#else
-    std::deque<PendingAsync> keep;
-    while (!_async_queue.empty()) {
-        PendingAsync item = std::move(_async_queue.front());
-        _async_queue.pop_front();
-        if (item.group != AsyncCancelGroup::Download) keep.push_back(std::move(item));
-    }
-    _async_queue = std::move(keep);
-    _async_done.erase(
-        std::remove_if(_async_done.begin(), _async_done.end(),
-                       [](const CompletedFetch& cf) { return cf.group == AsyncCancelGroup::Download; }),
-        _async_done.end());
 #endif
+    drop_pending(AsyncCancelGroup::Download);
 }
 
 // ---------------------------------------------------------------------------
@@ -3888,21 +3812,25 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
                 }
             }
             if (existing) {
+                const int64_t deadline_ms = g_active_request_deadline_ms, patience_ms = monotonic_ms() + hop.idle_limit_ms;
                 std::unique_lock<std::mutex> lk(existing->mu);
                 while (!existing->done) {
                     if (cancel.is_cancelled()) {
                         return failed_response(hop.url, "HTTP request cancelled");
                     }
+                    const int64_t now = monotonic_ms();
+                    if (deadline_ms > 0 && now >= deadline_ms) return failed_response(hop.url, "HTTP request timed out");
+                    if (now >= patience_ms) break; // then it asks itself
                     existing->cv.wait_for(lk, std::chrono::milliseconds(25), [&]() { return existing->done; });
                 }
-                if (!existing->cancelled && existing->response) {
+                if (existing->done && !existing->cancelled && existing->response) {
                     if (!joined_alt || is_xhr_cache_shareable(*existing->response, hop.xhr)) {
                         *reused = true;
                         return existing->response;
                     }
                 }
                 // Leader was cancelled or returned a non-shareable response: retry as new leader.
-                if (sf_attempt == 0 && !cancel.is_cancelled()) continue;
+                if (existing->done && sf_attempt == 0 && !cancel.is_cancelled()) continue;
             }
         }
 
@@ -5401,6 +5329,8 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     }
 
     const int idle_limit_ms = hop.idle_limit_ms;
+    const bool patient = idle_limit_ms == kNoIdleLimit; // holds nobody up; its limits are those of Chromium
+    const int connect_limit_ms = patient ? 240000 : 5000, tls_limit_ms = patient ? 30000 : 4500;
     const int64_t total_deadline_ms = g_active_request_deadline_ms; // 0 = no total cap (idle-stall only)
     auto effective_timeout_ms = [&](int cap_ms) -> int {
         int want = cap_ms;
@@ -5545,7 +5475,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                     r.error = "Origin recently unreachable: " + origin_key;
                     return r;
                 }
-                int conn_to = effective_timeout_ms(5000);
+                int conn_to = effective_timeout_ms(connect_limit_ms);
                 if (conn_to <= 0) { r.error = "HTTP request timed out"; return r; }
 
                 int cfd = connect_tcp(url.host, port, r.error, conn_to, cancel);
@@ -5554,7 +5484,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                         _pool->mark_failed(origin_key, url.host);
                     return r;
                 }
-                int tls_to = effective_timeout_ms(4500);
+                int tls_to = effective_timeout_ms(tls_limit_ms);
                 if (tls_to <= 0) { sockets::close(cfd); r.error = "HTTP request timed out"; return r; }
 
                 auto ctls = std::make_unique<TlsStream>();
@@ -5623,7 +5553,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
             return false;
         }
         for (int attempt = 0; ; ++attempt) {
-            const int conn_to = effective_timeout_ms(5000);
+            const int conn_to = effective_timeout_ms(connect_limit_ms);
             if (conn_to <= 0) { r.error = "HTTP request timed out"; return false; }
             bool connect_timeout = false;
             fd = connect_tcp(url.host, port, r.error, conn_to, cancel, &connect_timeout);
@@ -5638,7 +5568,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                 return false;
             }
             if (use_tls) {
-                const int tls_to = effective_timeout_ms(4500);
+                const int tls_to = effective_timeout_ms(tls_limit_ms);
                 if (tls_to <= 0) { r.error = "HTTP request timed out"; close_conn(); return false; }
                 set_sock_timeout_ms(fd, tls_to);
                 tls = std::make_unique<TlsStream>();

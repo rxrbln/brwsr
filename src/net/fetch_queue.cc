@@ -10,9 +10,12 @@
 
 namespace brwsr {
 
+#ifndef BRWSR_KRNL
 FetchQueue::FetchQueue(Sender send, size_t max_parallel, size_t max_per_host, Shared shared)
-    : _send(std::move(send)), _max_parallel(std::max<size_t>(1, max_parallel)),
-      _max_per_host(std::max<size_t>(1, max_per_host)), _shared(std::move(shared)) {}
+    : _send(std::move(send)), _pool([this](std::shared_ptr<Job>& job) { run(job); }, std::move(shared), max_parallel, max_per_host) {}
+#else
+FetchQueue::FetchQueue(Sender send, size_t, size_t, Shared) : _send(std::move(send)) {}
+#endif
 
 // Whether poll() has something of this request now
 bool FetchQueue::note_ready(Job& job) {
@@ -65,12 +68,10 @@ FetchQueue::~FetchQueue() {
     {
         std::lock_guard<std::mutex> lk(_mu);
         _stop = true;
-        _queue.clear();
         for (auto& job : _running) job->cancel_gen.fetch_add(1, std::memory_order_release);
     }
-    _work_cv.notify_all();
     _taken_cv.notify_all();
-    for (auto& t : _threads) t.join();
+    _pool.stop();
 }
 
 uint64_t FetchQueue::start(HttpRequest req, uint64_t owner, bool in_parts) {
@@ -81,8 +82,7 @@ uint64_t FetchQueue::start(HttpRequest req, uint64_t owner, bool in_parts) {
     std::lock_guard<std::mutex> lk(_mu);
     job->id = _next_id++;
     _jobs.emplace(job->id, job);
-    _queue.push_back(job);
-    schedule();
+    _pool.add(job->request->url, job);
     return job->id;
 }
 
@@ -102,10 +102,7 @@ void FetchQueue::cancel(uint64_t id, bool let_finish) {
     auto it = _jobs.find(id);
     if (it == _jobs.end()) return;
     it->second->dropped = true;
-    if (!let_finish) {
-        it->second->cancel_gen.fetch_add(1, std::memory_order_release);
-        _queue.erase(std::remove(_queue.begin(), _queue.end(), it->second), _queue.end());
-    }
+    if (!let_finish) it->second->cancel_gen.fetch_add(1, std::memory_order_release);
     _jobs.erase(it);
     _taken_cv.notify_all();
 }
@@ -149,34 +146,6 @@ void FetchQueue::wake(std::unique_lock<std::mutex>& lk) {
     if (--_in_wakeup == 0) _wakeup_cv.notify_all();
 }
 
-// The first waiting request whose server has a free slot; needs _mu
-std::shared_ptr<FetchQueue::Job> FetchQueue::take_startable() {
-    if (_running.size() >= _max_parallel) return nullptr;
-    for (auto it = _queue.begin(); it != _queue.end(); ++it) {
-        const Url& u = (*it)->request->url;
-        const auto same = static_cast<size_t>(std::count_if(_running.begin(), _running.end(), [&](const auto& r) {
-            return r->request->url.host == u.host && r->request->url.port == u.port;
-        }));
-        if (same >= _max_per_host && (same >= kMaxPerShared || !_shared || !_shared(u))) continue;
-        auto job = std::move(*it);
-        _queue.erase(it);
-        return job;
-    }
-    return nullptr;
-}
-
-// Gives the requests that may start to threads; needs _mu
-void FetchQueue::schedule() {
-    while (!_stop) {
-        auto job = take_startable();
-        if (!job) return;
-        _running.push_back(job);
-        _assigned.push_back(std::move(job));
-        if (_assigned.size() > _idle && _threads.size() < _max_parallel) _threads.emplace_back([this] { worker(); });
-        else _work_cv.notify_one();
-    }
-}
-
 HttpResponse FetchQueue::send_in_parts(const std::shared_ptr<Job>& job, const CancelToken& token) {
     const auto gone = [&] { return job->dropped || _stop; };
     const size_t limit = max_buffered_body_bytes();
@@ -190,7 +159,7 @@ HttpResponse FetchQueue::send_in_parts(const std::shared_ptr<Job>& job, const Ca
         if (gone()) return false;
         job->response = std::move(head);
         job->has_head = true;
-        schedule(); // now it is known whether the server takes more at once
+        _pool.look_again(); // now it is known whether the server takes more at once
         if (job->response.tells_idle) job->held = true;
         else show(lk);
         return true;
@@ -213,29 +182,21 @@ HttpResponse FetchQueue::send_in_parts(const std::shared_ptr<Job>& job, const Ca
     return _send(*job->request, token, &sink);
 }
 
-void FetchQueue::worker() {
-    std::unique_lock<std::mutex> lk(_mu);
-    ++_idle;
-    for (;;) {
-        _work_cv.wait(lk, [&] { return _stop || !_assigned.empty(); });
-        --_idle;
-        if (_stop) return;
-        const std::shared_ptr<Job> job = std::move(_assigned.front());
-        _assigned.pop_front();
-        const CancelToken token = CancelToken::from(job->cancel_gen);
-        lk.unlock();
-        HttpResponse res = job->in_parts ? send_in_parts(job, token) : _send(*job->request, token, nullptr);
-        lk.lock();
-        if (!job->dropped && !_stop) {
-            if (!job->has_head) job->response = std::move(res);
-            else job->response.error = std::move(res.error), job->response.timing = std::move(res.timing);
-            job->ended = true;
-            if (note_ready(*job)) wake(lk);
-        }
-        _running.erase(std::remove(_running.begin(), _running.end(), job), _running.end());
-        ++_idle;
-        schedule();
+void FetchQueue::run(const std::shared_ptr<Job>& job) {
+    const CancelToken token{&job->cancel_gen, 0}; // also cancelled while it waited
+    {
+        std::lock_guard<std::mutex> lk(_mu);
+        if (_stop || token.is_cancelled()) return;
+        _running.push_back(job);
     }
+    HttpResponse res = job->in_parts ? send_in_parts(job, token) : _send(*job->request, token, nullptr);
+    std::unique_lock<std::mutex> lk(_mu);
+    _running.erase(std::find(_running.begin(), _running.end(), job));
+    if (job->dropped || _stop) return;
+    if (!job->has_head) job->response = std::move(res);
+    else job->response.error = std::move(res.error), job->response.timing = std::move(res.timing);
+    job->ended = true;
+    if (note_ready(*job)) wake(lk);
 }
 
 #else

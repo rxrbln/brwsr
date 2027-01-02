@@ -6602,7 +6602,7 @@ bool Page::needs_redraw() const {
     if (!_smooth_scrolls.empty() || !_scrolling.empty()) return true;
     if (_has_active_animations || _has_animated_images || !_transitions.empty()) return true;
     if (_banner_timer_sec > 0.0f) return true;
-    if (_http.has_pending_async()) return true;
+    if (_http.has_completed()) return true;
     if (_doc && (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint || _doc->resources_dirty)) return true;
     if (std::fabs(_target_scroll_y - _scroll_y) >= 0.25f) return true;
     if (std::fabs(_target_scroll_x - _scroll_x) >= 0.25f) return true;
@@ -14194,9 +14194,7 @@ bool Page::has_active_work() const {
     if (_doc && (!_doc->image_changes.empty() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& kv) { return kv.second.doc_keepalive && !kv.second.doc_keepalive->image_changes.empty(); }))) return true;
     if ((_fonts.wants_fonts(_font_page) || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;
-    if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||
-        !_pending_scripts.empty() || !_pending_async_media.empty() ||
-        !_pending_async_downloads.empty() || _http.has_pending_async()) return true;
+    if (_http.has_completed()) return true; // what is on its way wakes the thread when it comes
     if (_bg_downloads && _bg_downloads->active_count.load(std::memory_order_relaxed) > 0) return true;
     if (_banner_timer_sec > 0.0f || _zoom_animating) return true;
     if (std::hypot(_vel_x, _vel_y) >= 12.0f) return true;

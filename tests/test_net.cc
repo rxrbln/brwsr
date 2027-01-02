@@ -5449,6 +5449,68 @@ void set_up_net_tests() {
 #endif
 }
 
+// Servers that keep silent have no limit in the background, and hold up neither other servers nor those who do have one
+void test_silent_servers() {
+    std::atomic<bool> open{false};
+    std::atomic<int> waiting{0};
+    const TestServer::Live silent = [&](const std::string& req, const TestServer::Send& send) {
+        if (!has(req, "GET /quiet")) return false;
+        ++waiting;
+        while (!open && send("")) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        --waiting;
+        send(http_ok("late", "Content-Type: image/svg+xml\r\n"));
+        return true;
+    };
+    const auto answer = [](const std::string& req) { return has(req, "GET /page") ? http_ok("<img src=/quiet>", "Content-Type: text/html\r\n") : http_ok("now"); };
+    std::vector<std::unique_ptr<TestServer>> servers;
+    for (int i = 0; i < 12; ++i) servers.push_back(std::make_unique<TestServer>(answer, silent));
+    TestServer& first = *servers[0];
+    const auto until = [](const auto& done) {
+        for (int i = 0; i < 5000; ++i) {
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    HttpClient c;
+    std::vector<CompletedFetch> done;
+    for (const auto& s : servers)
+        for (int i = 0; i < 8; ++i) c.fetch_async_shared(Url::parse(s->url("/quiet" + std::to_string(i))));
+    CHECK(until([&] { return waiting == 12 * 6; })); // six to each
+    TestServer other(answer);
+    const uint64_t id = c.fetch_async_shared(Url::parse(other.url("/")));
+    CHECK(until([&] { return c.poll_completed(done) > 0; }) && done.size() == 1 && done[0].id == id && done[0].request.idle_limit_ms == kNoIdleLimit);
+    CHECK(waiting == 12 * 6);
+
+    // One that may not wait for so long asks for the same
+    HttpRequest same;
+    same.url = Url::parse(first.url("/quiet0"));
+    std::atomic<bool> gone{false};
+    std::thread opens([&] {
+        until([&] { return gone.load(); });
+        open = true;
+    });
+    const auto got = c.fetch_batch_shared({same}, 1, {}, 200);
+    CHECK(!got[0] || !got[0]->error.empty());
+    gone = true;
+    opens.join();
+    done.clear();
+    CHECK(until([&] { c.poll_completed(done); return done.size() == 12 * 8; }) && !c.has_pending_async());
+    CHECK(std::all_of(done.begin(), done.end(), [](const CompletedFetch& f) { return f.effective_response().body_text() == "late"; }));
+
+    // The page rests while it waits for a picture, and is told when it comes
+    open = false;
+    std::atomic<int> told{0};
+    Browser b(300, 200, false);
+    b.set_async_wakeup_callback([&] { ++told; });
+    b.navigate(first.url("/page"));
+    CHECK(until([&] { b.tick_frame(false, 0.016f); b.render_software(); return waiting == 1 && !b.has_active_work(); }));
+    const int before = told;
+    open = true;
+    CHECK(until([&] { return told > before; }) && b.has_active_work());
+    b.set_async_wakeup_callback(nullptr);
+}
+
 void run_net_tests() {
     test_p384_ecdsa();
     test_public_suffixes();
@@ -5469,6 +5531,7 @@ void run_net_tests() {
     test_cors_and_cache();
     test_post_on_used_connection();
     test_parallel_requests();
+    test_silent_servers();
     test_shared_in_flight();
     test_same_site();
     test_csp_and_sri();

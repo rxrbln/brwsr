@@ -8,16 +8,16 @@
 #include "net/http.h"
 
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
 
 #ifndef BRWSR_KRNL
+#include "net/request_pool.h"
+
 #include <condition_variable>
 #include <mutex>
-#include <thread>
 #endif
 
 namespace brwsr {
@@ -39,7 +39,6 @@ public:
     using Wakeup = std::function<void()>;
     using Shared = std::function<bool(const Url&)>; // requests to this server share a connection; also asked on worker threads
 
-    static constexpr size_t kMaxPerShared = 100;      // requests to one server that share connections
     static constexpr size_t kMaxWaiting = 512u << 10; // the server waits when the owner leaves so much untaken
 
     // At most max_parallel requests are on the wire, max_per_host to one server; the others wait in order.
@@ -79,32 +78,24 @@ private:
     };
 
     Sender _send;
-    size_t _max_parallel;
-    size_t _max_per_host;
-    Shared _shared;
     Wakeup _wakeup;
     uint64_t _next_id = 1, _next_ready = 1;
-    std::deque<std::shared_ptr<Job>> _queue;                  // not started yet
     std::unordered_map<uint64_t, std::shared_ptr<Job>> _jobs; // the last completion is still to be delivered
 
     size_t take_ready(std::vector<FetchCompletion>& out, uint64_t owner);
     bool   note_ready(Job& job);
     bool   owns_job(uint64_t owner, bool ready = false) const;
 #ifndef BRWSR_KRNL
-    void worker();
-    void schedule();
-    std::shared_ptr<Job> take_startable();
+    void run(const std::shared_ptr<Job>& job);
     void wake(std::unique_lock<std::mutex>& lk);
     HttpResponse send_in_parts(const std::shared_ptr<Job>& job, const CancelToken& token);
 
     mutable std::mutex _mu;
-    std::condition_variable _work_cv, _ready_cv, _taken_cv, _wakeup_cv;
-    std::vector<std::shared_ptr<Job>> _running; // at most max_parallel
-    std::deque<std::shared_ptr<Job>> _assigned; // those of _running that no thread has yet
-    std::vector<std::thread> _threads;
-    size_t _idle = 0;
+    std::condition_variable _ready_cv, _taken_cv, _wakeup_cv;
+    std::vector<std::shared_ptr<Job>> _running;
     size_t _in_wakeup = 0;
     bool _stop = false;
+    RequestPool<std::shared_ptr<Job>> _pool;
 #endif
 };
 

@@ -26,7 +26,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] **rakuten, 35 s:** 18 s were requests one after the other on the main thread. Scripts put in by scripts load in parallel now (`start_script_fetches()`), not measured again there. So do pictures of frames and what the markup of frames names; the frames still run one after the other. 27 % of the computing is layout and style asked for by scripts.
 - [ ] kick.com, 21.6 s without a window, 17 s of it computing (compiling scripts and WebAssembly, styles). Not measured with a window.
 - [ ] `ArrayBuffer.prototype.transfer()` of rivr copies the bytes, byte streams call it for each part.
-- [ ] [checked] Requests that are silent for 10 s are ended (`kIdleStallMs`, `http.cc`). Breaks long polling.
+- [ ] A script, style sheet or module that holds up the parser is given up after 7 to 8 s (`HttpClient::fetch_batch_shared`), and the navigation too. Other browsers wait for it. By reading.
 - [ ] `new WebSocket()` holds up the main thread while it connects: 370 to 760 ms, four times on kick.com.
 - [ ] A frame with a runtime of its own costs 8.5 ms and 6.5 MB (31 December), mostly the JavaScript prelude.
 

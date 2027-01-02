@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net/fetch_queue.h"
+#include "net/request_pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -305,5 +306,25 @@ void run_fetch_queue_tests() {
         }
         CHECK(srv.sent == 4 && srv.total == 0 && srv.cancelled["slow"] == 4);
         CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+    }
+    {
+        // Urgent jobs start first, each kind in order; a job that is dropped never starts
+        std::atomic<bool> open{false};
+        std::mutex mu;
+        std::string ran;
+        RequestPool<char> pool([&](char& job) {
+            while (job == '0' && !open) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const std::lock_guard<std::mutex> lk(mu);
+            ran += job;
+        }, {}, 8, 1);
+        const Url url = request("a").url;
+        for (const char c : std::string_view("0")) pool.add(url, c);
+        for (const char c : std::string_view("abc")) pool.add(url, c, false);
+        for (const char c : std::string_view("123")) pool.add(url, c);
+        pool.drop_if([](char c) { return c == 'b' || c == '2'; });
+        open = true;
+        CHECK(eventually([&] { const std::lock_guard<std::mutex> lk(mu); return ran.size() == 5; }) && ran == "013ac");
+        pool.stop();
+        CHECK(!pool.add(url, '4') && ran == "013ac");
     }
 }

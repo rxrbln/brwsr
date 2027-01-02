@@ -26,6 +26,8 @@
 #include <vector>
 
 #ifndef BRWSR_KRNL
+#include "net/request_pool.h"
+
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -262,6 +264,7 @@ public:
     uint64_t fetch_download_async(const Url& url, int max_redirects = 8);
     size_t poll_completed(std::vector<CompletedFetch>& out);
     bool has_pending_async() const;
+    bool has_completed() const; // poll_completed() has something
     void cancel_pending_async();
     void cancel_pending_downloads();
 
@@ -443,6 +446,7 @@ private:
     HttpResponse finish_response(const Hop& hop, int status, const HttpHeaderList& fields,
                                  std::vector<uint8_t> body, std::string error);
     HttpResponse finish_h2_response(const Hop& hop, H2ExchangeResult& x);
+    void drop_pending(AsyncCancelGroup group);
     HttpResponse fetch_file(const Url& url);
     HttpResponse fetch_data(const Url& url);
     HttpResponse fetch_about(const Url& url);
@@ -456,8 +460,7 @@ private:
     void ensure_disk_index_locked(const std::string& cache_dir) const;
     void trigger_swr_revalidate(const Hop& hop, const std::string& key);
     void do_preconnect(const Url& url, const CancelToken& cancel);
-    void ensure_async_workers_locked();
-    void async_worker_loop();
+    void run_async(PendingAsync& job);
     void disk_writer_loop();
 #endif
 
@@ -480,7 +483,6 @@ private:
     std::unique_ptr<ConnPool> _pool;
     std::function<void()> _on_reuse;
 
-    std::deque<PendingAsync> _async_queue;
     std::vector<CompletedFetch> _async_done;
     std::function<void()> _async_complete_cb;
 #ifndef BRWSR_KRNL
@@ -495,8 +497,6 @@ private:
     std::unordered_map<std::string, std::shared_ptr<InflightFetch>> _inflight_fetches;
     std::mutex _swr_mu;
     std::unordered_set<std::string> _swr_inflight;
-    std::condition_variable _async_cv;
-    std::vector<std::thread> _async_workers;
     bool _async_stop = false;
     std::atomic<uint64_t> _next_async_id{1};
     std::atomic<uint64_t> _async_cancel_gen{0};
@@ -515,6 +515,7 @@ private:
     bool _disk_stop = false;
     bool _disk_writing = false;
     mutable std::atomic<uint64_t> _disk_written_since_prune{0};
+    RequestPool<PendingAsync> _async_pool{[this](PendingAsync& job) { run_async(job); }, [this](const Url& url) { return has_h2_session(url); }};
 #else
     uint64_t _next_async_id = 1;
     bool _enable_h3_probe = false;
