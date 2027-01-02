@@ -156,11 +156,11 @@ private:
     void typed(JSTypedArray* t) {
         JSObject* buf = rt.getTypedBuffer(t);
         const auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(buf);
-        if (!ab || ab->detached) throw_clone_error(rt, "An ArrayBuffer is detached and could not be cloned.");
+        if (!ab || (t->flags & TA_OOB)) throw_clone_error(rt, "An ArrayBuffer is detached or too short and could not be cloned.");
         tag(CloneTag::Typed);
         num(t->kind);
         num(t->byteOffset);
-        num(t->len);
+        num(t->flags & TA_TRACKS ? 0u : static_cast<uint64_t>(t->len) + 1u);
         value(fromPtr(TAG_OBJ, buf));
     }
 
@@ -214,9 +214,10 @@ private:
         }
         case NK_DATAVIEW: {
             const auto* dv = static_cast<const JSDataView*>(o->nativeData);
+            if (dv->oob) throw_clone_error(rt, "An ArrayBuffer is detached or too short and could not be cloned.");
             tag(CloneTag::View);
             num(dv->byteOffset);
-            num(dv->byteLen);
+            num(dv->tracks ? 0u : static_cast<uint64_t>(dv->byteLen) + 1u);
             value(fromPtr(TAG_OBJ, dv->bufferObj));
             return true;
         }
@@ -488,6 +489,20 @@ private:
         }
     }
 
+    struct View {
+        uint64_t off = 0, count = 0;
+        bool tracks = false; // its length follows the buffer
+        // Of elements of `size` bytes, 0 when it follows the buffer
+        u32 length(CloneReader& r, JSObject* buf, u32 size) const {
+            const auto* ab = asNative<JSArrayBuffer, NK_ARRAYBUFFER>(buf);
+            if (off > ab->byteLen || count > (ab->byteLen - off) / size || (tracks && !ab->resizable)) throw_clone_error(r.rt, "The message is damaged.");
+            return static_cast<u32>(count);
+        }
+    };
+    View view() {
+        const uint64_t off = num(), count = num(); // the writer adds 1
+        return {off, count ? count - 1 : 0, !count};
+    }
     JSObject* buffer() {
         if (tag() == CloneTag::Ref) {
             const uint64_t n = num();
@@ -535,23 +550,22 @@ private:
         case CloneTag::Buffer: return leaf(fromPtr(TAG_OBJ, new_buffer()));
         case CloneTag::Typed: {
             const auto kind = static_cast<u32>(num());
-            const uint64_t off = num(), len = num();
+            const View at = view();
             const size_t number = _numbered.size();
             _numbered.push_back(0);
             JSObject* buf = buffer();
-            if (off + len * taElemSize(kind) > asNative<JSArrayBuffer, NK_ARRAYBUFFER>(buf)->byteLen) throw_clone_error(rt, "The message is damaged.");
-            v = fromPtr(TAG_TYPED, rt.newTypedFromBuffer(kind, buf, static_cast<u32>(off), static_cast<u32>(len)));
+            const u32 len = at.length(*this, buf, taElemSize(kind));
+            v = fromPtr(TAG_TYPED, rt.newTypedFromBuffer(kind, buf, static_cast<u32>(at.off), len, at.tracks));
             _numbered[number] = hold(v);
             return leaf(v);
         }
         case CloneTag::View: {
-            const auto off = static_cast<u32>(num()), len = static_cast<u32>(num());
+            const View at = view();
             const size_t number = _numbered.size();
             _numbered.push_back(0);
             JSObject* buf = buffer();
-            if (static_cast<uint64_t>(off) + len > asNative<JSArrayBuffer, NK_ARRAYBUFFER>(buf)->byteLen) throw_clone_error(rt, "The message is damaged.");
-            JSObject* o = rt.newObject(0, rt.dvProto);
-            attachNative<JSDataView, NK_DATAVIEW>(o, JSDataView{buf, off, len});
+            const u32 len = at.length(*this, buf, 1);
+            JSObject* o = rt.newDataView(buf, static_cast<u32>(at.off), len, at.tracks);
             _numbered[number] = hold(fromPtr(TAG_OBJ, o));
             return leaf(fromPtr(TAG_OBJ, o));
         }

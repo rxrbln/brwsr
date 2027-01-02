@@ -1278,6 +1278,11 @@ void test_frame_messages() {
     CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [t(() => parent.postMessage(() => 1, '*')), t(() => parent.postMessage(document.body, '*')), t(() => parent.postMessage(1, 'no origin')), t(() => parent.postMessage(new SharedArrayBuffer(4), '*'))].join()"),
                    "DataCloneError,DataCloneError,SyntaxError,DataCloneError"));
     CHECK(p.expect(p.eval("var b = new ArrayBuffer(8); x.contentWindow.postMessage({b}, '*', [b]); b.byteLength"), "0"));
+    // Views that follow their buffer do so on the other side too, those behind its end cannot be sent
+    p.eval("var b = new ArrayBuffer(8, {maxByteLength: 32}), all = new Uint8Array(b, 4), view = new DataView(b, 2); x.contentWindow.postMessage({all, view, part: new Uint8Array(b, 4, 4)}, '*'); 0");
+    p.settle();
+    CHECK(p.expect(p.in_frame("x", "const {all, view, part} = got.at(-1).data, n = all.length; all.buffer.resize(32); return [n, all.length, view.byteLength, part.length, view.buffer === all.buffer].join()"), "4,28,30,4,true"));
+    CHECK(p.expect(p.eval(std::string(kTry) + "b.resize(1); [t(() => structuredClone(all)), t(() => structuredClone(view)), t(() => x.contentWindow.postMessage(all, '*')), structuredClone(b).maxByteLength].join()"), "DataCloneError,DataCloneError,DataCloneError,32"));
     // A channel between both, with messages from before, and a port in a message of a port
     p.eval("got = []; var c = new MessageChannel(); c.port1.onmessage = e => got.push(e); c.port1.postMessage('early'); x.contentWindow.postMessage('port', '*', [c.port2]); c.port1.postMessage('late');"
            "var d = new MessageChannel(); c.port1.postMessage('nested', [d.port1]); 0");
