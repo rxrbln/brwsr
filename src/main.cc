@@ -294,7 +294,12 @@ int main(int argc, char** argv) {
     const bool follow_backing_scale = dpr_override <= 0.0f && profile == brwsr::DeviceProfile::Desktop;
     float backing_scale = win.backing_scale();
     if (follow_backing_scale && backing_scale != 1.0f) host.set_dpr(backing_scale);
-    host.set_device_scale(win.backing_scale());
+    // Metal draws at the pixel scale of its layer; without it the software frame is this much finer
+    bool software_frames = true;
+#ifdef BRWSR_HAS_METAL
+    software_frames = !use_metal;
+#endif
+    if (software_frames) host.set_device_scale(win.backing_scale());
 #endif
     if (zoom_override > 0.0f) host.set_initial_zoom(zoom_override);
 #ifdef BRWSR_HAS_METAL
@@ -350,8 +355,8 @@ int main(int argc, char** argv) {
                 continue;
             }
 #ifdef __APPLE__
-            if (ev.type == brwsr::EventType::Resize && win.backing_scale() != host.device_scale()) {
-                host.set_device_scale(win.backing_scale());
+            if (ev.type == brwsr::EventType::Resize) {
+                if (software_frames) host.set_device_scale(win.backing_scale());
                 if (follow_backing_scale && win.backing_scale() != backing_scale) {
                     backing_scale = win.backing_scale();
                     host.set_dpr(backing_scale);
@@ -387,6 +392,7 @@ int main(int argc, char** argv) {
             if (use_metal) {
                 host.set_pixel_scale(metal.pixel_scale());
                 host.render_metal(metal);
+                win.wait_vsync();
             } else
 #endif
             if (use_gl) {

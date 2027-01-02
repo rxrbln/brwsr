@@ -179,6 +179,8 @@ public:
     static void wake_event_loop();
     void swap_gl();
     void present_rgba(const uint8_t* rgba, int w, int h);
+    // Returns at the next refresh of the display where a GPU present does not wait for it (the macOS display link)
+    void wait_vsync();
     void sleep_ms(int ms);
 
     static std::string get_clipboard_text();

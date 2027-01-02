@@ -264,6 +264,8 @@ void PlatformWindow::swap_gl() {
     if (_impl->gl_ok) glSwapBuffers(true);
 }
 
+void PlatformWindow::wait_vsync() {}
+
 void PlatformWindow::present_rgba(const uint8_t* rgba, int w, int h) {
     if (!_impl->gl_ok || !rgba || w <= 0 || h <= 0) return;
     glViewport(0, 0, w, h);

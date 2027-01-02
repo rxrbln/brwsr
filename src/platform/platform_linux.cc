@@ -533,6 +533,8 @@ void PlatformWindow::swap_gl() {
 #endif
 }
 
+void PlatformWindow::wait_vsync() {} // SDL's presents wait themselves
+
 void PlatformWindow::present_rgba(const uint8_t* rgba, int w, int h) {
 #ifdef BRWSR_HAS_SDL2
 #ifdef BRWSR_HAS_METAL

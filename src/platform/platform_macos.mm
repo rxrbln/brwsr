@@ -60,6 +60,16 @@ std::string utf8(NSString* s) {
     return c ? std::string(c) : std::string();
 }
 
+// The layer that shows software frames as IOSurfaces
+CALayer* frame_layer() {
+    CALayer* layer = [CALayer layer];
+    layer.opaque = YES;
+    layer.contentsGravity = kCAGravityResize;
+    layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    layer.actions = @{@"contents": [NSNull null], @"bounds": [NSNull null], @"position": [NSNull null]};
+    return layer;
+}
+
 std::mutex      g_display_mu;
 DisplayGeometry g_display;
 
@@ -124,6 +134,20 @@ struct CocoaWindow {
             metal.contentsScale = scale;
             metal.drawableSize = CGSizeMake(w * scale, h * scale);
         }
+    }
+
+    // Runs the event loop until the display link fires once, at most 50 ms; input stays queued for the next poll
+    void wait_vsync() {
+        if (!link) return;
+        const uint64_t before = ticks.load(std::memory_order_acquire);
+        link.paused = NO;
+        NSDate* limit = [NSDate dateWithTimeIntervalSinceNow:0.05];
+        while (ticks.load(std::memory_order_acquire) == before && limit.timeIntervalSinceNow > 0) {
+            @autoreleasepool {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:limit];
+            }
+        }
+        link.paused = YES;
     }
 
     void release_surfaces() {
@@ -425,12 +449,7 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
         s.view = [[BrwsrView alloc] initWithFrame:frame];
         s.view.state = &s;
         // A layer-hosting view: the layer shows our frames and AppKit never draws into it
-        CALayer* layer = [CALayer layer];
-        layer.opaque = YES;
-        layer.contentsGravity = kCAGravityResize;
-        layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        layer.actions = @{@"contents": [NSNull null], @"bounds": [NSNull null], @"position": [NSNull null]};
-        s.view.layer = layer;
+        s.view.layer = frame_layer();
         s.view.wantsLayer = YES;
         s.view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
         s.window.contentView = s.view;
@@ -610,7 +629,11 @@ void PlatformWindow::swap_gl() {}
 
 void PlatformWindow::present_rgba(const uint8_t* rgba, int w, int h) {
     CocoaWindow& s = *_impl;
-    if (!s.view || s.metal || !rgba || w <= 0 || h <= 0) return;
+    if (!s.view || !rgba || w <= 0 || h <= 0) return;
+    if (s.metal) { // the Metal compositor did not start on the layer it asked for
+        s.metal = nil;
+        s.view.layer = frame_layer();
+    }
     if (s.surface_w != w || s.surface_h != h) {
         s.release_surfaces();
         NSDictionary* props = @{
@@ -655,19 +678,10 @@ void PlatformWindow::present_rgba(const uint8_t* rgba, int w, int h) {
     s.view.layer.contents = (__bridge id)surf;
     [CATransaction commit];
 
-    // Wait for the display to take the frame; input meanwhile stays queued for the next poll
-    if (s.link) {
-        const uint64_t before = s.ticks.load(std::memory_order_acquire);
-        s.link.paused = NO;
-        NSDate* limit = [NSDate dateWithTimeIntervalSinceNow:0.05];
-        while (s.ticks.load(std::memory_order_acquire) == before && limit.timeIntervalSinceNow > 0) {
-            @autoreleasepool {
-                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:limit];
-            }
-        }
-        s.link.paused = YES;
-    }
+    s.wait_vsync(); // the display takes the frame
 }
+
+void PlatformWindow::wait_vsync() { _impl->wait_vsync(); }
 
 void PlatformWindow::sleep_ms(int ms) {
     ::usleep(static_cast<useconds_t>(std::max(0, ms)) * 1000u);
