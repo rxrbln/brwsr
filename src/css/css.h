@@ -304,6 +304,8 @@ enum class PropId : uint16_t {
     FontFeatureSettings,
     FontVariantLigatures,
     FontVariantNumeric,
+    FontVariantCaps,
+    FontVariantEastAsian,
     FontKerning,
     WordBreak,
     OverflowWrap,

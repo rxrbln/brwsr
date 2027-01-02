@@ -112,7 +112,7 @@ std::string side_group(std::string_view prop, bool& logical) {
 // Declarations that a shorthand resets without being able to name them
 bool resets_too(std::string_view prop, std::string_view other) {
     if (prop == "all") return !other.starts_with("--") && other != "direction" && other != "unicode-bidi" && other != "all";
-    return (prop == "font" || prop == "font-variant") && (other == "font-variant-ligatures" || other == "font-variant-numeric");
+    return (prop == "font" || prop == "font-variant") && other.starts_with("font-variant-");
 }
 
 std::vector<Item> expand(std::string_view prop, std::string_view value, bool important, StyleText kind) {

@@ -211,6 +211,8 @@ constexpr Grammar kGrammars[] = {
     {"font-size", "<lp 0> | xx-small | x-small | small | medium | large | x-large | xx-large | xxx-large | larger | smaller | -webkit-xxx-large"},
     {"font-style", "normal | italic | oblique <angle>?"},
     {"font-variant", "normal | none | [common-ligatures | no-common-ligatures] || [discretionary-ligatures | no-discretionary-ligatures] || [historical-ligatures | no-historical-ligatures] || [contextual | no-contextual] || [small-caps | all-small-caps | petite-caps | all-petite-caps | unicase | titling-caps] || [lining-nums | oldstyle-nums] || [proportional-nums | tabular-nums] || [diagonal-fractions | stacked-fractions] || ordinal || slashed-zero || [jis78 | jis83 | jis90 | jis04 | simplified | traditional] || [full-width | proportional-width] || ruby || [sub | super] || [text | emoji | unicode] || historical-forms"},
+    {"font-variant-caps", "normal | small-caps | all-small-caps | petite-caps | all-petite-caps | unicase | titling-caps"},
+    {"font-variant-east-asian", "normal | [[jis78 | jis83 | jis90 | jis04 | simplified | traditional] || [full-width | proportional-width] || ruby]"},
     {"font-variant-ligatures", "normal | none | [common-ligatures | no-common-ligatures] || [discretionary-ligatures | no-discretionary-ligatures] || [historical-ligatures | no-historical-ligatures] || [contextual | no-contextual]"},
     {"font-variant-numeric", "normal | [[lining-nums | oldstyle-nums] || [proportional-nums | tabular-nums] || [diagonal-fractions | stacked-fractions] || ordinal || slashed-zero]"},
     {"font-weight", "normal | bold | bolder | lighter | <number 1 1000>"},

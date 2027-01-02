@@ -303,13 +303,15 @@ private:
 
     // Empty if it cannot say what the longhands do
     std::string font() const {
-        for (const std::string_view p : {"font-variant-ligatures", "font-variant-numeric", "font-feature-settings", "font-variation-settings"})
+        for (const std::string_view p : {"font-variant-ligatures", "font-variant-numeric", "font-variant-east-asian", "font-feature-settings", "font-variation-settings"})
             if (const std::string v = get(p); !v.empty() && v != "normal") return {};
         if (get("font-optical-sizing") == "none" || get("font-kerning") != "auto") return {};
         float wide = 100.0f;
         if (parse_font_stretch(get("font-stretch"), wide) && font_stretch_word(wide).empty()) return {};
         std::string out;
         if (const std::string style = get("font-style"); style != "normal") add(out, style);
+        if (const std::string caps = get("font-variant-caps"); caps == "small-caps") add(out, caps);
+        else if (caps != "normal") return {};
         if (const std::string weight = get("font-weight"); weight != "400") add(out, weight);
         if (wide != 100.0f) add(out, std::string(font_stretch_word(wide)));
         add(out, get("font-size"));
@@ -359,8 +361,11 @@ private:
         else if (prop == "animation") out = animation();
         else if (prop == "font") out = font();
         else if (prop == "font-variant") {
-            const std::string ligatures = get("font-variant-ligatures"), numeric = get("font-variant-numeric");
-            out = numeric == "normal" ? ligatures : ligatures == "normal" ? numeric : std::string(); // none has no other words beside it
+            const std::string ligatures = get("font-variant-ligatures");
+            out.clear();
+            for (const std::string_view p : {"font-variant-caps", "font-variant-numeric", "font-variant-east-asian"}) if (const std::string v = get(p); v != "normal") add(out, v);
+            if (out.empty()) out = ligatures;
+            else if (ligatures != "normal") out.clear(); // none has no other words beside it
         }
         else if (prop == "grid-row") out = lines({"grid-row-start", "grid-row-end"});
         else if (prop == "grid-column") out = lines({"grid-column-start", "grid-column-end"});
@@ -429,7 +434,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "transform", "transform-origin", "transform-style", "transition-behavior", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
             "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "word-spacing", "writing-mode", "z-index", "zoom", "-webkit-border-image", "-webkit-line-clamp", "-webkit-text-fill-color",
             "-webkit-text-stroke-color", "-webkit-text-stroke-width",
-            "animation-composition", "animation-range-end", "animation-range-start", "animation-timeline", "font-variant-numeric", "position-anchor", "position-area", "position-try-fallbacks",
+            "animation-composition", "animation-range-end", "animation-range-start", "animation-timeline", "font-variant-caps", "font-variant-east-asian", "font-variant-numeric", "position-anchor", "position-area", "position-try-fallbacks",
             "position-try-order", "quotes", "scroll-timeline-axis", "scroll-timeline-name", "text-box-edge", "text-box-trim", "text-underline-offset", "timeline-scope", "unicode-bidi",
             "view-timeline-axis", "view-timeline-inset", "view-timeline-name"};
         add_text_properties(v);

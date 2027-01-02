@@ -239,8 +239,9 @@ struct FaceKernFast {
         ascii_kern_fu.reset();
     }
 
-    void build(const FontFile& tf, KernTable&& kt, const FontFile::Replacements& by = {}) {
-        build_kerning(tf, std::move(kt), by);
+    // `raised`: small letters show the capital ones
+    void build(const FontFile& tf, KernTable&& kt, const FontFile::Replacements& by = {}, bool raised = false) {
+        build_kerning(tf, std::move(kt), by, raised);
         if (!tf.has_ligatures()) return;
         auto joined = ascii_kern_fu ? std::make_shared<std::vector<int16_t>>(*ascii_kern_fu) : std::make_shared<std::vector<int16_t>>(96u * 96u, 0);
         std::vector<uint32_t> second;
@@ -257,11 +258,11 @@ struct FaceKernFast {
         if (any) ascii_joined = std::move(joined);
     }
 
-    void build_kerning(const FontFile& tf, KernTable&& kt, const FontFile::Replacements& by) {
+    void build_kerning(const FontFile& tf, KernTable&& kt, const FontFile::Replacements& by, bool raised) {
         clear();
         table = std::move(kt);
         for (uint32_t c = 0; c < 128u; ++c) {
-            ascii_gid[c] = tf.replaced(tf.glyph_index(c), by);
+            ascii_gid[c] = tf.replaced(tf.glyph_index(raised ? utf8::simple_upper(c) : c), by);
         }
         if (tf.has_kerning()) { // GPOS has precedence
             table.pairs.clear();
@@ -444,6 +445,42 @@ TextFlow text_flow(std::string_view paragraph, size_t from, size_t to, bool righ
     });
     return flow;
 }
+
+// CSS Fonts 4 6.6: the features of a font for font-variant-caps, and which letters become smaller capitals without them
+struct CapsPlan {
+    enum class Shrink : uint8_t { None, Small, Capital, Both };
+    FontFeatures features;
+    Shrink shrink = Shrink::None;
+
+    bool shrinks(uint32_t cp) const {
+        if (shrink == Shrink::None || cp >= 0x110000u) return false;
+        const bool small = utf8::simple_upper(cp) != cp, capital = utf8::simple_lower(cp) != cp;
+        return (small && shrink != Shrink::Capital) || (capital && shrink != Shrink::Small);
+    }
+};
+CapsPlan caps_plan(const FontFile& file, const FontFamilyList& families) {
+    using Shrink = CapsPlan::Shrink;
+    CapsPlan out;
+    const auto has = [&](std::initializer_list<std::string_view> tags) {
+        for (const std::string_view t : tags) {
+            if (file.replacements({{font_tag(t), 1u}}).empty()) return out.features.clear(), false;
+            out.features.emplace_back(font_tag(t), 1u);
+        }
+        return true;
+    };
+    switch (families.caps) {
+    case FontCaps::Normal: return out;
+    case FontCaps::Titling: has({"titl"}); return out;
+    case FontCaps::Petite: if (has({"pcap"})) return out; [[fallthrough]];
+    case FontCaps::Small: if (!has({"smcp"})) out.shrink = Shrink::Small; break;
+    case FontCaps::AllPetite: if (has({"pcap", "c2pc"})) return out; [[fallthrough]];
+    case FontCaps::AllSmall: if (!has({"smcp", "c2sc"})) out.shrink = Shrink::Both; break;
+    case FontCaps::Unicase: if (!has({"unic"}) && !has({"c2sc"})) out.shrink = Shrink::Capital; break;
+    }
+    if (families.no_synthesis & kSynthSmallCaps) out.shrink = Shrink::None;
+    return out;
+}
+constexpr float kSmallCapital = 0.7f; // of the size of the text
 
 // A font in one style, immutable
 struct Face {
@@ -700,7 +737,9 @@ struct FontEngine::Impl {
             Variant& v = it->second;
             if (!fresh) return v;
             v.kern = font->kern;
-            auto by = font->file->replacements(families.features);
+            FontFeatures wanted = families.features;
+            for (const auto& f : caps_plan(*font->file, families).features) wanted.push_back(f);
+            auto by = font->file->replacements(wanted);
             if (by.empty()) return v;
             auto kern = std::make_shared<FaceKernFast>();
             kern->build(*font->file, KernTable(font->kern->table), by);
@@ -769,6 +808,58 @@ struct FontEngine::Impl {
         }
         if (f.next_url == urls.size()) f.state = WebFace::State::Failed;
         return false;
+    }
+
+    // Faces that are made of others: the system fonts with features, and the smaller capitals of a font
+    struct Derived { FaceRef from, face; };
+    struct DerivedKey {
+        const Face* from;
+        uint64_t    what; // the features, or the size in 1/64 px above them
+        bool operator==(const DerivedKey&) const = default;
+    };
+    struct DerivedHash { size_t operator()(const DerivedKey& k) const noexcept { return static_cast<size_t>((reinterpret_cast<uintptr_t>(k.from) >> 4) ^ k.what * 0x9E3779B97F4A7C15ull); } };
+    std::unordered_map<DerivedKey, Derived, DerivedHash> derived;
+    std::unordered_map<uint64_t, CapsPlan> caps_plans; // by font and kind
+    std::unordered_map<uint64_t, std::shared_ptr<const FaceKernFast>> raised_kern; // by font
+
+    const CapsPlan& plan_locked(const FontFile& file, const FontFamilyList& families) {
+        const uint64_t kind = static_cast<uint64_t>(families.caps) << 1 | (families.no_synthesis & kSynthSmallCaps ? 1u : 0u);
+        const auto [it, fresh] = caps_plans.try_emplace(file.identity() * 32u + kind);
+        if (fresh) it->second = caps_plan(file, families);
+        return it->second;
+    }
+
+    const FaceRef& featured_locked(const FaceRef& face, const FontFamilyList& families) {
+        const auto [it, fresh] = derived.try_emplace({face.get(), families.feature_hash});
+        if (!fresh) return it->second.face;
+        FontFeatures wanted = families.features;
+        for (const auto& f : plan_locked(*face->file, families).features) wanted.push_back(f);
+        auto by = face->file->replacements(wanted);
+        it->second = {face, face};
+        if (by.empty()) return it->second.face;
+        auto made = std::make_shared<Face>(*face);
+        auto kern = std::make_shared<FaceKernFast>();
+        kern->build(*face->file, KernTable(face->kern->table), by);
+        made->kern = std::move(kern);
+        made->replaces = std::make_shared<const FontFile::Replacements>(std::move(by));
+        return it->second.face = std::move(made);
+    }
+
+    const FaceRef& smaller_locked(const FaceRef& face, int px) {
+        const auto [it, fresh] = derived.try_emplace({face.get(), 1ull << 63 | static_cast<uint64_t>(px)});
+        if (!fresh) return it->second.face;
+        auto made = std::make_shared<Face>(*face);
+        made->size = face->size * std::max(1.0f, std::round(em(px) * kSmallCapital)) / em(px);
+        made->replaces = nullptr;
+        auto& kern = raised_kern[face->file->identity()];
+        if (!kern) {
+            auto own = std::make_shared<FaceKernFast>();
+            own->build(*face->file, KernTable(face->kern->table), {}, true);
+            kern = std::move(own);
+        }
+        made->kern = kern;
+        it->second = {face, std::move(made)};
+        return it->second.face;
     }
 
     static WebFaceRef make_installed(const SystemFont& font) {
@@ -973,7 +1064,7 @@ struct FontEngine::Impl {
 
     uint64_t compute_stack_sig_locked(FontFamily fam, const FontFamilyList* families) const {
         if (web_families.empty() && !families) return 0;
-        uint64_t sig = 0;
+        uint64_t sig = families && families->feature_hash ? families->feature_hash | 3ull << 60 : 0;
         auto mix_tag = [&](uint64_t tag) {
             if (sig == 0) {
                 sig = tag;
@@ -996,7 +1087,6 @@ struct FontEngine::Impl {
         if (const WebFamily* web = web_family(generic_name(fam), families)) mix_family(*web);
         if (sig && families && families->no_synthesis) mix_tag(families->no_synthesis);
         if (sig && families && families->axes) mix_tag(families->axes.hash | 1ull << 61);
-        if (sig && families && families->feature_hash) mix_tag(families->feature_hash | 3ull << 60);
         if (families && !families->kerning) mix_tag(5ull << 60);
         if (sig && joins(families) && !(sig ^= 0x5851F42D4C957F2Dull)) sig = 1;
         return sig;
@@ -1054,8 +1144,9 @@ struct FontEngine::Impl {
         return out = face->font ? face.get() : nullptr;
     }
 
-    // The characters of text[from, to), with one number above them for each emoji sequence.
-    void read_locked(std::string_view text, size_t from, size_t to, bool right, std::vector<TextItem>& out) {
+    // The characters of text[from, to), with one number above them for each emoji sequence. A letter whose capital is several ones
+    // becomes small ones for these if `spread` says so.
+    template <class Spread> void read_locked(std::string_view text, size_t from, size_t to, bool right, std::vector<TextItem>& out, Spread&& spread) {
         std::vector<uint32_t> cps, places;
         for (const char *p = text.data() + from, *const end = text.data() + to; p < end;) {
             places.push_back(static_cast<uint32_t>(p - text.data()));
@@ -1068,6 +1159,11 @@ struct FontEngine::Impl {
                 if (!n++) cps.push_back(cp);
             });
             if (n == 1) p = two;
+            uint32_t to[3]{};
+            const size_t many = cps.back() > 0x7Fu ? utf8::full_upper(cps.back(), to) : 1;
+            if (many < 2 || !spread(cps.back())) continue;
+            cps.back() = utf8::simple_lower(to[0]);
+            for (size_t i = 1; i < many; ++i) cps.push_back(utf8::simple_lower(to[i])), places.push_back(places.back());
         }
         out.clear();
         for (size_t i = 0; i < cps.size();) {
@@ -1130,7 +1226,17 @@ struct FontEngine::Impl {
     }
 
     Resolved resolve_locked(uint32_t cp, FontFamily fam, const FontFamilyList* families, int weight, bool italic, int px, bool want) {
+        if (cp >= kFirstSequence && cp - kFirstSequence < sequences.size() && sequences[cp - kFirstSequence].font) { // a glyph in the font of its first letter
+            const Sequence& seq = sequences[cp - kFirstSequence];
+            Resolved out = resolve_locked(seq.characters[0], fam, families, weight, italic, px, want);
+            if (out.face && (*out.face)->file->identity() == seq.font) out.gid = seq.gid;
+            return out;
+        }
         Resolved out = font_of_locked(cp, fam, families, weight, italic, px, want);
+        if (families && families->caps != FontCaps::Normal && out.gid && out.face && plan_locked(*(*out.face)->file, *families).shrinks(cp)) {
+            const Resolved capital = font_of_locked(utf8::simple_upper(cp), fam, families, weight, italic, px, want);
+            if (capital.gid) out = {&smaller_locked(*capital.face, px), capital.gid, out.pending || capital.pending};
+        }
         if (out.gid && out.face && *out.face && (*out.face)->replaces && cp < kFirstSequence) out.gid = (*out.face)->file->replaced(out.gid, *(*out.face)->replaces);
         return out;
     }
@@ -1143,11 +1249,6 @@ struct FontEngine::Impl {
         if (cp >= kFirstSequence) {
             if (cp - kFirstSequence >= sequences.size()) return out;
             const Sequence& seq = sequences[cp - kFirstSequence];
-            if (seq.font) {
-                out = font_of_locked(seq.characters[0], fam, families, weight, italic, px, want);
-                if (out.face && (*out.face)->file->identity() == seq.font) out.gid = seq.gid;
-                return out;
-            }
             cp = seq.characters[0];
             emoji_gid = seq.gid;
             emoji = emoji_gid != 0;
@@ -1188,7 +1289,7 @@ struct FontEngine::Impl {
             for (const auto& name : families->names) {
                 if (FontFamily g{}; is_generic_font_name(name, g)) {
                     if (try_family(generic_name(g))) return out;
-                    if (const FaceRef& sys = system_face(g, weight, italic); sys && (out.gid = sys->file->glyph_index(cp))) {
+                    if (const FaceRef& sys = system_face(g, weight, italic, families); sys && (out.gid = sys->file->glyph_index(cp))) {
                         out.face = &sys;
                         return out;
                     }
@@ -1212,7 +1313,7 @@ struct FontEngine::Impl {
             }
         }
         if (try_family(generic_name(fam))) return out;
-        const FaceRef& sys = system_face(fam, weight, italic);
+        const FaceRef& sys = system_face(fam, weight, italic, families);
         if (sys) {
             out.face = &sys;
             out.gid = sys->file->glyph_index(cp);
@@ -1250,7 +1351,7 @@ struct FontEngine::Impl {
             for (const auto& name : families->names) {
                 if (FontFamily g{}; is_generic_font_name(name, g)) {
                     if (const FaceRef* f = of_family(generic_name(g))) return *f;
-                    if (const FaceRef& sys = system_face(g, weight, italic)) return sys;
+                    if (const FaceRef& sys = system_face(g, weight, italic, families)) return sys;
                 }
                 if (const FaceRef* f = of_family(name)) return *f;
                 WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic, families);
@@ -1258,7 +1359,7 @@ struct FontEngine::Impl {
             }
         }
         if (const FaceRef* f = of_family(generic_name(fam))) return *f;
-        return system_face(fam, weight, italic);
+        return system_face(fam, weight, italic, families);
     }
 
     const FaceRef& load_system_face(int f, int s) {
@@ -1280,7 +1381,12 @@ struct FontEngine::Impl {
         return sys_faces[f][s];
     }
 
-    const FaceRef& system_face(FontFamily fam, int weight, bool italic) {
+    const FaceRef& system_face(FontFamily fam, int weight, bool italic, const FontFamilyList* families) {
+        const FaceRef& face = plain_system_face(fam, weight, italic);
+        return face && families && families->feature_hash ? featured_locked(face, *families) : face;
+    }
+
+    const FaceRef& plain_system_face(FontFamily fam, int weight, bool italic) {
         const int f = std::clamp(static_cast<int>(fam), 0, 2), s = system_weight(weight) < 400 && !italic ? 4 : (weight >= 600 ? 1 : 0) | (italic ? 2 : 0);
         for (const auto& [family, style] : {std::pair{f, s}, std::pair{f, 0}}) {
             if (const FaceRef& face = load_system_face(family, style)) return face;
@@ -1451,6 +1557,11 @@ struct FontEngine::Impl {
         if (it != ascii_tables.end()) return it->second;
 
         if (ascii_tables.size() >= 512u) ascii_tables.clear();
+        if (derived.size() > 4096u) { // letters have kerning only with others of the same face
+            derived.clear();
+            char_tables.clear();
+            char_count = 0;
+        }
         auto& tbl = ascii_tables[key];
         const Face* faces[128]{};
         const Face* main = nullptr;
@@ -1560,7 +1671,12 @@ struct FontEngine::Impl {
         float pen = 0.0f;
         std::vector<TextItem> items;
         const auto part = [&](size_t from, size_t to, bool right) {
-            read_locked(text, from, to, right, items);
+            read_locked(text, from, to, right, items, [&](uint32_t cp) {
+                if (!families || families->caps == FontCaps::Normal) return false;
+                const Resolved r = resolve_locked(cp, fam, families, weight, italic, to_px(size_px), true);
+                const CapsPlan::Shrink shrink = r.face && *r.face ? plan_locked(*(*r.face)->file, *families).shrink : CapsPlan::Shrink::None;
+                return shrink == CapsPlan::Shrink::Small || shrink == CapsPlan::Shrink::Both;
+            });
             if (needs_rules(items)) place_by_rules_locked(text, flow, from, to, items, fam, size_px, weight, italic, families, pen, out);
             else place_locked(items, fam, size_px, weight, italic, families, pen, out);
         };

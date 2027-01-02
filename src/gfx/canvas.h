@@ -96,8 +96,11 @@ public:
     void set_shadow_blur(float v);
     void set_shadow_offset(float x, float y);
     void set_smoothing(bool on) { _state.smoothing = on; }
-    // Returns false if the value has no font size, which leaves the font unchanged.
-    bool set_font(std::string_view css_font, uint64_t scope = 0); // font_scope() of the document whose @font-face rules count
+    struct FontText { std::string font, stretch, caps; }; // as they are read back
+    // False for what is no font, which leaves the old one. `scope`: font_scope() of the document whose @font-face rules count,
+    // `of`: what relative sizes and weights refer to
+    bool set_font(std::string_view css_font, uint64_t scope = 0, const ComputedStyle* of = nullptr, float root_px = 16.0f, FontText* text = nullptr);
+    bool set_font_caps(std::string_view word);
     void set_font(FontFamily family, std::shared_ptr<const FontFamilyList> families, float size, int weight, bool italic) {
         _state.font_family = family, _state.font_families = std::move(families), _state.font_size = size, _state.font_weight = weight, _state.font_italic = italic;
     }
@@ -194,7 +197,8 @@ private:
         bool  start_right = false; // textAlign "start" is the right end
         bool  kerning = true;
         float stretch = 100.0f;
-        std::shared_ptr<const FontFamilyList> named; // `font_families` before spacing, kerning and stretch
+        FontCaps caps = FontCaps::Normal;
+        std::shared_ptr<const FontFamilyList> named; // `font_families` before spacing, kerning, stretch and capitals
         std::string letter_css, word_css, filter_css; // empty for the defaults
         std::shared_ptr<const FilterList> filter;
     };

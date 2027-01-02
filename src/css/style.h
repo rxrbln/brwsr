@@ -172,6 +172,12 @@ struct FontNumeric { std::string_view name, tag; };
 inline constexpr FontNumeric kFontNumeric[] = {{"lining-nums", "lnum"}, {"oldstyle-nums", "onum"}, {"proportional-nums", "pnum"}, {"tabular-nums", "tnum"},
                                                {"diagonal-fractions", "frac"}, {"stacked-fractions", "afrc"}, {"ordinal", "ordn"}, {"slashed-zero", "zero"}};
 
+// font-variant-east-asian, in the same way
+inline constexpr FontNumeric kFontEastAsian[] = {{"jis78", "jp78"}, {"jis83", "jp83"}, {"jis90", "jp90"}, {"jis04", "jp04"}, {"simplified", "smpl"}, {"traditional", "trad"},
+                                                 {"full-width", "fwid"}, {"proportional-width", "pwid"}, {"ruby", "ruby"}};
+enum class FontCaps : uint8_t { Normal, Small, AllSmall, Petite, AllPetite, Unicase, Titling };
+inline constexpr std::string_view kFontCapsNames[] = {"normal", "small-caps", "all-small-caps", "petite-caps", "all-petite-caps", "unicase", "titling-caps"};
+
 // Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
 
 // The last key that a font engine made of a list, for the state of its fonts that `tag` stands for. Threads may
@@ -196,6 +202,13 @@ private:
 // A document for the font engine: the number of its page, and of its <iframe> there, 0 for the page itself
 constexpr uint64_t font_scope(uint32_t page, uint32_t frame) { return static_cast<uint64_t>(page) << 32 | frame; }
 
+// 0 without any
+inline uint32_t font_feature_hash(const FontFeatures& features, FontCaps caps) {
+    uint32_t out = caps == FontCaps::Normal ? 0u : (static_cast<uint32_t>(caps) * 0x9E3779B9u) | 1u;
+    for (const auto& [tag, value] : features) out = ((out ^ tag) * 16777619u ^ value) * 16777619u | 1u;
+    return out;
+}
+
 struct FontFamilyList {
     std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order
     bool generic = false;           // a generic family follows them
@@ -206,6 +219,7 @@ struct FontFamilyList {
     FontFeatures features;
     uint32_t feature_hash = 0;      // 0 without features
     bool kerning = true;
+    FontCaps caps = FontCaps::Normal; // part of `feature_hash`
     uint64_t scope = 0;             // font_scope() of the document whose @font-face rules count
     std::string text;               // computed value of font-family
     FontKeyMemo engine_key;
@@ -213,7 +227,7 @@ struct FontFamilyList {
     bool empty() const noexcept { return names.empty(); }
     uint32_t key() const noexcept { return hash ^ no_synthesis ^ axes.hash ^ feature_hash ^ (kerning ? 0u : 0x9E3779B9u) ^ static_cast<uint32_t>(scope ^ scope >> 32) * 0x9E3779B1u; }
     bool operator==(const FontFamilyList& o) const noexcept {
-        return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && axes == o.axes && kerning == o.kerning && features == o.features && scope == o.scope && names == o.names;
+        return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && axes == o.axes && kerning == o.kerning && caps == o.caps && features == o.features && scope == o.scope && names == o.names;
     }
     bool operator!=(const FontFamilyList& o) const noexcept { return !(*this == o); }
 };
@@ -292,7 +306,8 @@ bool parse_css_dimension(std::string_view val, float font_px, float vw, float vh
 std::string font_family_list_text(std::string_view val);
 std::string font_face_family(std::string_view val); // of @font-face, as it is looked up; empty if invalid
 struct ComputedStyle;
-bool parse_font_shorthand(std::string_view val, ComputedStyle& st); // false, and no change, if it is not one
+// False, and no change, if it is not one. Relative sizes and weights are of `parent`
+bool parse_font_shorthand(std::string_view val, ComputedStyle& st, const ComputedStyle* parent = nullptr, float root_px = 16.0f, float vw = 0.0f, float vh = 0.0f);
 enum class ObjectFit : uint8_t { Fill, Cover, Contain, None, ScaleDown };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
 enum class WordBreak : uint8_t { Normal, KeepAll, BreakAll, BreakWord };
@@ -1033,6 +1048,8 @@ struct ComputedStyle {
     uint8_t       no_synthesis = 0; // kSynth...
     FontAxesRef   font_axes;
     uint8_t       font_numeric = 0; // kFontNumeric
+    FontCaps      font_caps = FontCaps::Normal;
+    uint16_t      font_east_asian = 0; // kFontEastAsian
     enum class FontKerning : uint8_t { Auto, Normal, None } font_kerning = FontKerning::Auto;
     std::shared_ptr<const FontFeatures> font_features; // of font-feature-settings
     uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings

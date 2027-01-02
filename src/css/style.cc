@@ -2305,9 +2305,11 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::LineClamp: reset(&S::line_clamp); break;
     case PropId::LetterSpacing: inherit(&S::letter_spacing); break;
     case PropId::WordSpacing: inherit(&S::word_spacing); break;
-    case PropId::FontVariant: inherit(&S::no_ligatures, &S::font_numeric); break;
+    case PropId::FontVariant: inherit(&S::no_ligatures, &S::font_numeric, &S::font_caps, &S::font_east_asian); break;
     case PropId::FontVariantLigatures: inherit(&S::no_ligatures); break;
     case PropId::FontVariantNumeric: inherit(&S::font_numeric); break;
+    case PropId::FontVariantCaps: inherit(&S::font_caps); break;
+    case PropId::FontVariantEastAsian: inherit(&S::font_east_asian); break;
     case PropId::FontKerning: inherit(&S::font_kerning); break;
     case PropId::FontFeatureSettings: inherit(&S::no_ligatures, &S::font_features); break;
     case PropId::FontSynthesis: inherit(&S::no_synthesis); break;
@@ -3174,10 +3176,14 @@ void finalize_line_height(ComputedStyle& s) {
 // font-feature-settings has precedence over the other properties
 FontFeatures used_features(const ComputedStyle& s) {
     FontFeatures out = s.font_features ? *s.font_features : FontFeatures{};
-    for (size_t i = 0; i < std::size(kFontNumeric); ++i) {
-        const uint32_t tag = font_tag(kFontNumeric[i].tag);
-        if ((s.font_numeric >> i & 1u) && std::none_of(out.begin(), out.end(), [&](const auto& f) { return f.first == tag; })) out.emplace_back(tag, 1u);
-    }
+    const auto add = [&](const auto& names, uint32_t bits) {
+        for (size_t i = 0; bits >> i; ++i) {
+            const uint32_t tag = font_tag(names[i].tag);
+            if ((bits >> i & 1u) && std::none_of(out.begin(), out.end(), [&](const auto& f) { return f.first == tag; })) out.emplace_back(tag, 1u);
+        }
+    };
+    add(kFontNumeric, s.font_numeric);
+    add(kFontEastAsian, s.font_east_asian);
     out.erase(std::remove_if(out.begin(), out.end(), [](const auto& f) { return f.second == 0; }), out.end());
     std::sort(out.begin(), out.end());
     return out;
@@ -3188,13 +3194,14 @@ void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     const bool on = s.no_ligatures == 0 && s.letter_spacing == 0.0f;
     bool kerning = s.font_kerning != ComputedStyle::FontKerning::None;
     if (s.font_features) for (const auto& [tag, value] : *s.font_features) if (tag == font_tag("kern")) kerning = value != 0;
-    FontFeatures features = s.font_numeric || s.font_features ? used_features(s) : FontFeatures{};
-    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->kerning == kerning && s.font_families->features == features && s.font_families->no_synthesis == s.no_synthesis && s.font_families->axes == s.font_axes && s.font_families->scope == font_scope(env.page, env.frame))) return;
-    auto list = std::make_shared<FontFamilyList>(*s.font_families);
+    FontFeatures features = s.font_numeric || s.font_east_asian || s.font_features ? used_features(s) : FontFeatures{};
+    if (!s.font_families && features.empty() && s.font_caps == FontCaps::Normal) return;
+    if (s.font_families && (s.font_families->ligatures == on && s.font_families->kerning == kerning && s.font_families->caps == s.font_caps && s.font_families->features == features && s.font_families->no_synthesis == s.no_synthesis && s.font_families->axes == s.font_axes && s.font_families->scope == font_scope(env.page, env.frame))) return;
+    auto list = s.font_families ? std::make_shared<FontFamilyList>(*s.font_families) : std::make_shared<FontFamilyList>();
     list->ligatures = on;
     list->kerning = kerning;
-    list->feature_hash = 0;
-    for (const auto& [tag, value] : features) list->feature_hash = ((list->feature_hash ^ tag) * 16777619u ^ value) * 16777619u | 1u;
+    list->caps = s.font_caps;
+    list->feature_hash = font_feature_hash(features, s.font_caps);
     list->features = std::move(features);
     list->no_synthesis = s.no_synthesis;
     list->axes = s.font_axes;
@@ -3279,6 +3286,7 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
     };
     std::string_view weight = "normal", line_height = "normal", t;
     bool italic = false, oblique = false;
+    FontCaps caps = FontCaps::Normal;
     FontAxes axes;
     for (;;) {
         t = next();
@@ -3289,7 +3297,8 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
         if (oblique && digits && in(t.substr(digits), {"deg", "grad", "rad", "turn"})) continue;
         oblique = false;
         if (in(t, {"bold", "bolder", "lighter"}) || (digits == t.size() && n >= 1.0f && n <= 1000.0f)) { weight = t; continue; }
-        if (in(t, {"normal", "small-caps"})) continue;
+        if (in(t, {"normal"})) continue;
+        if (in(t, {"small-caps"})) { caps = FontCaps::Small; continue; }
         if (float percent; t.back() != '%' && parse_font_stretch(t, percent)) {
             if (axes.stretch != 100.0f) return;
             axes.stretch = percent;
@@ -3320,6 +3329,7 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
     }
     set_font_weight(st, parent, weight);
     st.font_italic = italic;
+    st.font_caps = caps;
     st.font_axes.set(std::move(axes));
     parse_css_font_family(family, st.font_family, st.font_families);
 }
@@ -4777,6 +4787,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::Font: // sets what it has no words for to the initial values
         st.no_ligatures = st.font_numeric = 0;
+        st.font_east_asian = 0;
+        st.font_caps = FontCaps::Normal;
         st.font_kerning = ComputedStyle::FontKerning::Auto;
         st.font_features = nullptr;
         parse_font(st, parent, val, parent_font, root_font, vw, vh);
@@ -4857,13 +4869,24 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::FontVariant:
     case PropId::FontVariantLigatures:
-    case PropId::FontVariantNumeric: {
+    case PropId::FontVariantNumeric:
+    case PropId::FontVariantCaps:
+    case PropId::FontVariantEastAsian: {
         const auto words = split_css_tokens(val);
         auto has = [&](std::string_view w) { return std::any_of(words.begin(), words.end(), [&](std::string_view t) { return ascii_ieq(t, w); }); };
-        if (pid != PropId::FontVariantNumeric) st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 2u) | (has("none") || has("no-common-ligatures") ? 1u : 0u));
-        if (pid == PropId::FontVariantLigatures) break;
-        st.font_numeric = 0;
-        for (size_t i = 0; i < std::size(kFontNumeric); ++i) st.font_numeric |= static_cast<uint8_t>(has(kFontNumeric[i].name) ? 1u << i : 0u);
+        const auto sets = [&](PropId part) { return pid == PropId::FontVariant || pid == part; };
+        const auto bits = [&](const auto& names) {
+            uint32_t out = 0;
+            for (size_t i = 0; i < std::size(names); ++i) if (has(names[i].name)) out |= 1u << i;
+            return out;
+        };
+        if (sets(PropId::FontVariantLigatures)) st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 2u) | (has("none") || has("no-common-ligatures") ? 1u : 0u));
+        if (sets(PropId::FontVariantNumeric)) st.font_numeric = static_cast<uint8_t>(bits(kFontNumeric));
+        if (sets(PropId::FontVariantEastAsian)) st.font_east_asian = static_cast<uint16_t>(bits(kFontEastAsian));
+        if (sets(PropId::FontVariantCaps)) {
+            const auto name = std::find_if(std::begin(kFontCapsNames) + 1, std::end(kFontCapsNames), has);
+            st.font_caps = name == std::end(kFontCapsNames) ? FontCaps::Normal : static_cast<FontCaps>(name - std::begin(kFontCapsNames));
+        }
         break;
     }
     case PropId::FontKerning: {
@@ -7637,6 +7660,8 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.no_ligatures = from.no_ligatures;
     st.no_synthesis = from.no_synthesis;
     st.font_numeric = from.font_numeric;
+    st.font_caps = from.font_caps;
+    st.font_east_asian = from.font_east_asian;
     st.font_kerning = from.font_kerning;
     st.font_features = from.font_features;
     st.font_axes = from.font_axes;
@@ -9175,11 +9200,12 @@ float source_size(std::string_view sizes, const MediaEnv& env) {
 }
 
 
-bool parse_font_shorthand(std::string_view val, ComputedStyle& st) {
+bool parse_font_shorthand(std::string_view val, ComputedStyle& st, const ComputedStyle* parent, float root_px, float vw, float vh) {
     ComputedStyle out = st;
     const ComputedStyle initial;
+    if (!parent) parent = &initial;
     out.font_size = -1.0f;
-    parse_font(out, &initial, trim_view(val), 16.0f, 16.0f, 0.0f, 0.0f);
+    parse_font(out, parent, trim_view(val), parent->font_size, root_px, vw, vh);
     if (!(out.font_size >= 0.0f)) return false;
     st = std::move(out);
     return true;

@@ -14545,7 +14545,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
       font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
       shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0,
       imageSmoothingEnabled: true, filter: 'none', direction: 'inherit', letterSpacing: '0px', wordSpacing: '0px',
-      fontKerning: 'auto', fontStretch: 'normal', textRendering: 'auto'
+      fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto'
     };
   }
   const isRule = (r) => r === 'evenodd';
@@ -14619,7 +14619,24 @@ constexpr const char* kLazyCanvas2D = R"JS(
     get imageSmoothingEnabled() { return this._s.imageSmoothingEnabled; }
     set imageSmoothingEnabled(v) { this._s.imageSmoothingEnabled = !!v; this._op('imageSmoothingEnabled', !!v); }
     get font() { return this._s.font; }
-    set font(v) { if (this._op('font', String(v))) this._s.font = String(v); }
+    set font(v) {
+      v = String(v);
+      let of = '';
+      const el = this._offscreen ? null : this._canvas;
+      if (/[\d.](?:em|ex|ch|cap|ic|lh|%)|larger|smaller|bolder|lighter/i.test(v) && el && el.isConnected) {
+        const style = (name) => _H.__brwsr_computed_style(el, name, '');
+        of = style('font-weight') + ' ' + style('font-size') + ' ' + style('font-family');
+      }
+      const root = this._offscreen || !/[\d.]r(?:em|ex|ch|cap|ic|lh)/i.test(v) ? 16 : parseFloat(_H.__brwsr_computed_style(this._canvas.ownerDocument.documentElement, 'font-size', '')) || 16;
+      const set = this._op('font', v, of, root, this._offscreen ? 0 : G.innerWidth, this._offscreen ? 0 : G.innerHeight);
+      if (typeof set === 'string') [this._s.font, this._s.fontStretch, this._s.fontVariantCaps] = set.split('\n');
+    }
+    get fontVariantCaps() { return this._s.fontVariantCaps; }
+    set fontVariantCaps(v) {
+      if (!this._op('fontVariantCaps', v = String(v))) return;
+      this._s.fontVariantCaps = v;
+      this._s.font = this._s.font.replace(/^(italic )?(?:small-caps )?/, (all, slope = '') => slope + (v === 'small-caps' ? 'small-caps ' : ''));
+    }
     get textAlign() { return this._s.textAlign; }
     set textAlign(v) { this._word('textAlign', String(v), ['start', 'end', 'left', 'right', 'center']); }
     get textBaseline() { return this._s.textBaseline; }
@@ -14647,6 +14664,21 @@ constexpr const char* kLazyCanvas2D = R"JS(
         d = el && el.isConnected ? _H.__brwsr_computed_style(el, 'direction', '') : '';
       }
       this._op('direction', d === 'rtl');
+    }
+    // The ring around a focused element below the canvas, which the path stands for
+    drawFocusIfNeeded(path, element) {
+      const where = "Failed to execute 'drawFocusIfNeeded' on 'CanvasRenderingContext2D': ";
+      if (!arguments.length) throw new TypeError(where + '1 argument required, but only 0 present.');
+      if (arguments.length > 1 && !(path instanceof Path2D)) throw new TypeError(where + "parameter 1 is not of type 'Path2D'.");
+      const el = arguments.length > 1 ? element : path, n = arguments.length > 1 ? 2 : 1;
+      if (!(el instanceof G.Element)) throw new TypeError(where + 'parameter ' + n + " is not of type 'Element'.");
+      if (el.ownerDocument.activeElement !== el || !this._canvas.contains(el)) return;
+      const m = this.getTransform(), scale = Math.sqrt(Math.abs(m.a * m.d - m.b * m.c)) || 1;
+      this.save();
+      Object.assign(this, { shadowColor: 'transparent', globalAlpha: 1, globalCompositeOperation: 'source-over', filter: 'none', strokeStyle: 'rgb(37, 99, 235)', lineWidth: 2 / scale, lineJoin: 'round' });
+      this.setLineDash([]);
+      if (n > 1) this.stroke(path); else this.stroke();
+      this.restore();
     }
     fillRect(x, y, w, h) { this._syncFill(); this._op('fillRect', +x, +y, +w, +h); }
     clearRect(x, y, w, h) { this._op('clearRect', +x, +y, +w, +h); }
@@ -22699,7 +22731,14 @@ void init_dom_bindings(DomBridge* b) {
             const std::string v = r->toString(a[2]);
             Canvas2D* cur = canvas_now();
             const Node* frame = n->owner_doc && n->owner_doc->root ? frame_of_document(*br->engine, n->owner_doc->root->id) : nullptr;
-            return (cur && cur->set_font(v, font_scope(br->engine->font_page, frame ? frame->id : 0u))) ? JS_TRUE : JS_FALSE;
+            if (!cur) return JS_FALSE;
+            ComputedStyle around;
+            const std::string of = argc >= 4 ? r->toString(a[3]) : std::string();
+            const bool has_parent = !of.empty() && parse_font_shorthand(of, around);
+            cur->set_viewport(num(5), num(6));
+            Canvas2D::FontText text;
+            if (!cur->set_font(v, font_scope(br->engine->font_page, frame ? frame->id : 0u), has_parent ? &around : nullptr, num(4), &text)) return JS_FALSE;
+            return fromPtr(TAG_STR, r->newString(text.font + '\n' + text.stretch + '\n' + text.caps));
         }
         else if (op == "filter" && argc >= 3) {
             const std::string v = r->toString(a[2]);
@@ -22723,6 +22762,11 @@ void init_dom_bindings(DomBridge* b) {
             const std::string v = r->toString(a[2]);
             Canvas2D* cur = canvas_now();
             return (cur && cur->set_font_stretch(v)) ? JS_TRUE : JS_FALSE;
+        }
+        else if (op == "fontVariantCaps" && argc >= 3) {
+            const std::string v = r->toString(a[2]);
+            Canvas2D* cur = canvas_now();
+            return (cur && cur->set_font_caps(v)) ? JS_TRUE : JS_FALSE;
         }
         else if (op == "direction") c->set_direction(argc >= 3 && isTruthy(a[2]));
         else if (op == "textAlign" && argc >= 3) {

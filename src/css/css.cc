@@ -2971,7 +2971,7 @@ static constexpr std::pair<std::string_view, PropId> kPropNames[] = {
     {"font-optical-sizing", PropId::FontOpticalSizing}, {"font-size", PropId::FontSize}, {"font-stretch", PropId::FontStretch}, {"font-style", PropId::FontStyle},
     {"font-synthesis", PropId::FontSynthesis}, {"font-synthesis-small-caps", PropId::FontSynthesisSmallCaps}, {"font-synthesis-style", PropId::FontSynthesisStyle},
     {"font-synthesis-weight", PropId::FontSynthesisWeight}, {"font-variant", PropId::FontVariant}, {"font-variant-ligatures", PropId::FontVariantLigatures},
-    {"font-variant-numeric", PropId::FontVariantNumeric}, {"font-variation-settings", PropId::FontVariationSettings}, {"font-weight", PropId::FontWeight},
+    {"font-variant-numeric", PropId::FontVariantNumeric}, {"font-variant-caps", PropId::FontVariantCaps}, {"font-variant-east-asian", PropId::FontVariantEastAsian}, {"font-variation-settings", PropId::FontVariationSettings}, {"font-weight", PropId::FontWeight},
     {"gap", PropId::Gap}, {"grid", PropId::Grid}, {"grid-area", PropId::GridArea}, {"grid-auto-columns", PropId::GridAutoColumns},
     {"grid-auto-flow", PropId::GridAutoFlow}, {"grid-auto-rows", PropId::GridAutoRows}, {"grid-column", PropId::GridColumn}, {"grid-column-end", PropId::GridColumnEnd},
     {"grid-column-start", PropId::GridColumnStart}, {"grid-row", PropId::GridRow}, {"grid-row-end", PropId::GridRowEnd}, {"grid-row-start", PropId::GridRowStart},

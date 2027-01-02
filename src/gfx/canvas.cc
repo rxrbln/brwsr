@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/canvas.h"
+#include "css/declaration_text.h"
 #include "core/str.h"
 #include "gfx/blur.h"
 #include "gfx/glyph_outline.h"
@@ -179,52 +180,38 @@ bool Canvas2D::set_composite(std::string_view name) {
     return false;
 }
 
-bool Canvas2D::set_font(std::string_view css_font, uint64_t scope) {
-    int weight = 400;
-    bool italic = false;
-    FontAxes axes;
-    float size = 0.0f;
-    std::string_view rest = trim_view(css_font);
-    while (size <= 0.0f && !rest.empty()) {
-        const size_t end = std::min(rest.find_first_of(" \t\n\r\f"), rest.size());
-        const std::string tok = ascii_lower(rest.substr(0, end));
-        rest = trim_view(rest.substr(end));
-        float v = 0.0f;
-        if (tok == "italic" || tok == "oblique") italic = true;
-        else if (tok == "bold" || tok == "bolder") weight = 700;
-        else if (tok == "lighter") weight = 300;
-        else if (tok.back() != '%' && parse_font_stretch(tok, axes.stretch)) continue;
-        else if (parse_float(tok, v) && v > 0.0f) {
-            const std::string_view unit = std::string_view(tok).substr(std::min(tok.find_first_not_of("+-.0123456789"), tok.size()));
-            const std::string_view u = unit.substr(0, std::min(unit.find('/'), unit.size()));
-            if (u.empty()) weight = std::clamp(static_cast<int>(v), 1, 1000);
-            else if (u == "px") size = v;
-            else if (u == "pt") size = v * 4.0f / 3.0f;
-            else if (u == "em") size = v * 10.0f; // relative to the default of 10px
-            else if (u == "rem") size = v * 16.0f;
-            else if (u == "%") size = v * 0.1f;
-        }
-    }
-    if (!(size > 0.0f) || !std::isfinite(size) || !is_font_family_list(rest)) return false;
-
-    FontFamily family = FontFamily::Sans;
-    std::shared_ptr<const FontFamilyList> families;
-    parse_css_font_family(rest, family, families);
-    _state.font_size = std::min(size, 1e5f);
-    _state.font_weight = weight;
-    _state.font_italic = italic;
-    _state.font_family = family;
-    if (families && (scope || axes.stretch != 100.0f)) {
-        auto own = std::make_shared<FontFamilyList>(*families);
-        own->axes.set(std::move(axes));
+bool Canvas2D::set_font(std::string_view css_font, uint64_t scope, const ComputedStyle* of, float root_px, FontText* text) {
+    css_font = trim_view(css_font);
+    if (css_font.empty() || contains_var(css_font) || !is_valid_declaration("font", css_font, false)) return false;
+    ComputedStyle canvas, st;
+    canvas.font_size = 10.0f;
+    if (!parse_font_shorthand(css_font, st, of ? of : &canvas, root_px, _vw, _vh)) return false;
+    _state.font_size = std::min(st.font_size, 1e5f);
+    _state.font_weight = st.font_weight;
+    _state.font_italic = st.font_italic;
+    _state.font_family = st.font_family;
+    _state.stretch = st.font_axes.get().stretch;
+    _state.caps = st.font_caps;
+    if (st.font_families && scope) {
+        auto own = std::make_shared<FontFamilyList>(*st.font_families);
         own->scope = scope;
-        families = std::move(own);
+        st.font_families = std::move(own);
     }
-    _state.named = std::move(families);
+    _state.named = std::move(st.font_families);
+    if (text) {
+        text->stretch = font_stretch_word(_state.stretch);
+        text->caps = kFontCapsNames[static_cast<size_t>(st.font_caps)];
+        std::string& out = text->font;
+        if (st.font_italic) out += "italic ";
+        if (st.font_caps == FontCaps::Small) out += "small-caps ";
+        if (st.font_weight == 700) out += "bold ";
+        else if (st.font_weight != 400) out += std::to_string(st.font_weight) + " ";
+        out += computed_length_text(Length::px(st.font_size), 0.0f, 0.0f, 0.0f, 0.0f) + " " + (_state.named ? _state.named->text : std::string("sans-serif"));
+    }
     // Lengths in em follow the font
-    std::string text;
-    set_spacing(_state.letter_css, std::string(_state.letter_css), text);
-    set_spacing(_state.word_css, std::string(_state.word_css), text);
+    std::string length;
+    set_spacing(_state.letter_css, std::string(_state.letter_css), length);
+    set_spacing(_state.word_css, std::string(_state.word_css), length);
     set_filter(std::string(_state.filter_css));
     return true;
 }
@@ -242,10 +229,12 @@ bool Canvas2D::set_spacing(std::string& to, std::string_view css, std::string& t
 void Canvas2D::update_font() {
     const bool ligatures = _state.spacing.letter == 0.0f;
     _state.font_families = _state.named;
-    if (ligatures && _state.kerning && _state.stretch == 100.0f) return;
+    if (ligatures && _state.kerning && _state.stretch == 100.0f && _state.caps == FontCaps::Normal) return;
     auto own = _state.named ? std::make_shared<FontFamilyList>(*_state.named) : std::make_shared<FontFamilyList>();
     own->ligatures = ligatures;
     own->kerning = _state.kerning;
+    own->caps = _state.caps;
+    own->feature_hash = font_feature_hash(own->features, own->caps);
     if (_state.stretch != 100.0f) {
         FontAxes axes = own->axes.get();
         axes.stretch = _state.stretch;
@@ -256,6 +245,14 @@ void Canvas2D::update_font() {
 
 bool Canvas2D::set_font_stretch(std::string_view word) {
     if (word.empty() || word.back() == '%' || !parse_font_stretch(word, _state.stretch)) return false;
+    update_font();
+    return true;
+}
+
+bool Canvas2D::set_font_caps(std::string_view word) {
+    const auto name = std::find(std::begin(kFontCapsNames), std::end(kFontCapsNames), word);
+    if (name == std::end(kFontCapsNames)) return false;
+    _state.caps = static_cast<FontCaps>(name - std::begin(kFontCapsNames));
     update_font();
     return true;
 }
