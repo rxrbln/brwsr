@@ -107,7 +107,7 @@ void read_system_font(const std::string& path, std::vector<SystemFont>& out) {
             const uint32_t name = d.u32(e), off = d.u32(e + 8), len = d.u32(e + 12);
             if (name == 0x636D6170u) { map = off; map_len = len; }                                           // cmap
             if (name == 0x676C7966u || name == 0x43464620u || name == 0x43464632u) outlines = true;         // glyf, CFF, CFF2
-            if (name == 0x43424454u) f.color = true;                                                        // CBDT
+            if (name == 0x43424454u || name == 0x73626978u) f.color = true;                                 // CBDT, sbix
             if (name == 0x66766172u) f.variable = true;                                                     // fvar
             if (name == 0x6E616D65u) {                                                                      // name
                 const std::vector<uint8_t> t = read_at(file.get(), off, std::min(len, 1u << 20));

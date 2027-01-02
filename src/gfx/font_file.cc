@@ -451,7 +451,7 @@ struct FontFile::Tables {
     struct Axis { uint32_t tag; float min, def, max; };
 
     std::vector<uint8_t> bytes;
-    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, gpos, gdef, cblc, cbdt, colr, cpal;
+    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, gpos, gdef, cblc, cbdt, sbix, colr, cpal;
     std::vector<uint32_t> kern_lookups; // of gpos, in order
     std::vector<uint32_t> liga_lookups; // of gsub, in order
     std::vector<Axis> axes;
@@ -472,7 +472,7 @@ struct FontFile::Tables {
         const struct { uint32_t name; FontBytes* to; } wanted[] = {
             {tag("head"), &head}, {tag("hhea"), &hhea}, {tag("hmtx"), &hmtx}, {tag("maxp"), &maxp}, {tag("cmap"), &cmap},
             {tag("glyf"), &glyf}, {tag("loca"), &loca}, {tag("OS/2"), &os2}, {tag("gvar"), &gvar}, {tag("avar"), &avar},
-            {tag("HVAR"), &hvar}, {tag("GSUB"), &gsub}, {tag("GPOS"), &gpos}, {tag("GDEF"), &gdef}, {tag("CBLC"), &cblc}, {tag("CBDT"), &cbdt}, {tag("COLR"), &colr}, {tag("CPAL"), &cpal}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
+            {tag("HVAR"), &hvar}, {tag("GSUB"), &gsub}, {tag("GPOS"), &gpos}, {tag("GDEF"), &gdef}, {tag("CBLC"), &cblc}, {tag("CBDT"), &cbdt}, {tag("sbix"), &sbix}, {tag("COLR"), &colr}, {tag("CPAL"), &cpal}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
         const uint32_t count = all.u16(dir + 4);
         for (uint32_t i = 0; i < count; ++i) {
             const size_t e = dir + 12 + size_t{i} * 16;
@@ -1078,8 +1078,40 @@ void FontFile::ligature_starts(uint32_t gid, std::vector<uint32_t>& second) cons
     }
 }
 
+// Apple's table of glyph pictures: strikes of one size each, with the image of every glyph
+static FontFile::Picture sbix_picture(FontBytes t, uint32_t glyphs, uint32_t gid, float em_px) {
+    FontFile::Picture out;
+    if (gid >= glyphs) return out;
+    const auto image = [&](size_t strike, uint32_t g) {
+        const size_t at = strike + 4 + size_t{g} * 4, from = t.u32(at), to = t.u32(at + 4);
+        return to > from + 8 ? t.sub(strike + from, to - from) : FontBytes{};
+    };
+    size_t strike = 0;
+    for (uint32_t i = 0; i < t.u32(4) && 8 + (size_t{i} + 1) * 4 <= t.n; ++i) {
+        const size_t s = t.u32(8 + size_t{i} * 4);
+        const float ppem = static_cast<float>(t.u16(s));
+        if (ppem == 0.0f || !image(s, gid).n) continue;
+        // The smallest one that does not have to be enlarged, else the largest
+        if (strike && (out.ppem >= em_px ? ppem < em_px || ppem >= out.ppem : ppem <= out.ppem)) continue;
+        strike = s;
+        out.ppem = ppem;
+    }
+    if (!strike) return {};
+    FontBytes g = image(strike, gid);
+    for (int hops = 0; hops < 4 && g.u32(4) == 0x64757065u; ++hops) g = image(strike, g.u16(8)); // 'dupe'
+    if (g.u32(4) != 0x706E6720u) return {}; // 'png '
+    const FontBytes png = g.sub(8);
+    if (png.u32(12) != 0x49484452u) return {}; // IHDR
+    // The origin is the lower left corner of the image, upwards from the baseline
+    out.bearing_x = g.s16(0);
+    out.bearing_y = g.s16(2) + static_cast<int>(png.u32(20));
+    out.png = png;
+    return out;
+}
+
 FontFile::Picture FontFile::picture(uint32_t gid, float em_px) const {
     Picture out;
+    if (_t->sbix.n && !_t->cbdt.n) return sbix_picture(_t->sbix, _t->glyphs, gid, em_px);
     const FontBytes loc = _t->cblc, dat = _t->cbdt;
     if (!dat.n) return out;
     size_t strike = 0;
