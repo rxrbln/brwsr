@@ -255,6 +255,8 @@ struct SvgLruNode {
 
 struct SvgRasterCache {
     std::unordered_map<SvgCacheKey, std::unique_ptr<SvgLruNode>, SvgCacheKeyHash> map;
+    std::unordered_map<SvgCacheKey, std::weak_ptr<Image>, SvgCacheKeyHash> later; // those to be drawn when they are shown
+    size_t sweep_at = 64;
     SvgLruNode* head = nullptr; // MRU
     SvgLruNode* tail = nullptr; // LRU
     size_t total_bytes = 0;
@@ -293,6 +295,14 @@ struct SvgRasterCache {
         head = tail = nullptr;
         total_bytes = 0;
         map.clear();
+        later.clear();
+    }
+
+    void note_later(const SvgCacheKey& key, const std::shared_ptr<Image>& img) {
+        later.insert_or_assign(key, img);
+        if (later.size() < sweep_at) return;
+        std::erase_if(later, [](const auto& kv) { return kv.second.expired(); });
+        sweep_at = std::max<size_t>(64, later.size() * 2);
     }
 };
 
@@ -301,9 +311,8 @@ std::mutex g_svg_cache_mu;
 #endif
 SvgRasterCache* g_svg_cache = nullptr;
 
-std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, bool open, const SvgColors& colors, const CustomPropMap* vars, const FontEngine& fonts) {
-    const uint64_t chash = hash_svg(node, vars, fonts);
-    const SvgCacheKey key{chash, tw, th, open, colors};
+// Drawn, or noted to be drawn later
+std::shared_ptr<Image> lookup_svg_cached(const SvgCacheKey& key) {
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(g_svg_cache_mu);
 #endif
@@ -313,6 +322,7 @@ std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, bool 
             g_svg_cache->touch(it->second.get());
             return it->second->img;
         }
+        if (const auto at = g_svg_cache->later.find(key); at != g_svg_cache->later.end()) return at->second.lock();
     }
     return nullptr;
 }
@@ -9893,7 +9903,8 @@ void draw_svg_box(LayoutBox& b, FontEngine& fonts, SvgDrawing how) {
         b.image = rasterize_svg_cached(b.node, tw, th, open, colors, b.style->custom_props, fonts, how == SvgDrawing::Now);
         return;
     }
-    if (auto cached = lookup_svg_cached(b.node, tw, th, open, colors, b.style->custom_props.get(), fonts)) {
+    const SvgCacheKey key{hash_svg(b.node, b.style->custom_props.get(), fonts), tw, th, open, colors};
+    if (auto cached = lookup_svg_cached(key)) {
         b.image = std::move(cached);
         return;
     }
@@ -9912,6 +9923,11 @@ void draw_svg_box(LayoutBox& b, FontEngine& fonts, SvgDrawing how) {
     stub->deferred_svg = std::move(spec);
     stub->has_deferred_svg.store(true, std::memory_order_release);
     b.image = std::move(stub);
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_svg_cache_mu);
+#endif
+    if (!g_svg_cache) g_svg_cache = new SvgRasterCache();
+    g_svg_cache->note_later(key, b.image);
 }
 
 const Node* outer_svg(const Node* n) {

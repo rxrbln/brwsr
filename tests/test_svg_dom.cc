@@ -324,9 +324,28 @@ void test_pictures_after_changes() {
     }
 }
 
+// A picture far below waits until it is shown; another layout has the same one wait, as long as it does not change
+void test_waiting_pictures() {
+    Browser b(300, 200, true);
+    b.load_html("<!DOCTYPE html><p id=x>x</p><div style='height:3000px'></div><svg id=s width=50 height=50><rect id=r width=40 height=40 /></svg>", Url::parse("https://svg.test/"));
+    const auto after = [&](const char* js) {
+        std::string out, err;
+        CHECK(b.js_engine().eval(js, &out, &err));
+        b.update();
+        const LayoutBox* const box = b.layout_root()->find_box(b.document()->get_element_by_id("s"));
+        return box ? box->image : nullptr;
+    };
+    const auto was = after("0");
+    CHECK(was && was->has_deferred_svg);
+    CHECK(after("x.style.height = '90px'") == was && after("document.body.style.width = '200px'") == was);
+    const auto now = after("r.setAttribute('width', 10)");
+    CHECK(now && now != was && now->has_deferred_svg);
+}
+
 } // namespace
 
 void run_svg_dom_tests() {
+    test_waiting_pictures();
     test_pictures_after_changes();
     test_variables_from_outside();
     test_style_of_the_outer_svg();
