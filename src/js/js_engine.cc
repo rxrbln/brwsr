@@ -10540,7 +10540,7 @@ R"JS(
       };
       const _evalHere = _inFrame((text) => { _enterRealm(own); return _H.__brwsr_eval_in(own, text); });
       const _job = (fn) => _inFrame(function() { try { return fn.apply(this, arguments); } catch (e) { _H.__brwsr_report(e); } });
-      const _task = (cb) => { if (typeof cb === 'function') return _job(cb); const text = String(cb); return _job(() => { _evalHere(text); }); };
+      const _task = (cb) => { if (typeof cb === 'function') return _job(function() { return cb.apply(own, arguments); }); const text = String(cb); return _job(() => { _evalHere(text); }); };
       const place = makeLocation(), replace = (name, value, enumerable) => _place(own, name, value, enumerable);
       Object.setPrototypeOf(d, HTMLDocument.prototype);
       Object.setPrototypeOf(Window.prototype, _newWinProps(() => _windowNumber(iframe), (prop, probe) => _H.__brwsr_window_named(prop, probe, d)));
@@ -26648,13 +26648,13 @@ void init_dom_bindings(DomBridge* b) {
     }
 }
 
-[[gnu::noinline]] void call_timer_safe(JSRuntime& rt, JSVal fn, JSVal* args, u32 argc) {
+[[gnu::noinline]] void call_timer_safe(JSRuntime& rt, JSVal fn, JSVal* args, u32 argc, JSVal self = JS_UNDEF) {
     DomBridge* br = get_bridge(&rt);
     if (br && br->detached) return;
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
-        rt.call(fn, JS_UNDEF, args, argc);
+        rt.call(fn, self, args, argc);
         rt.errTop = ef.prev;
     } else {
         rt.errTop = ef.prev;
@@ -27845,7 +27845,7 @@ void JsEngine::notify_node_destroyed(const Node* n) {
 }
 
 bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
-                              std::string* out_error, bool is_module, std::optional<std::string>* out_text) {
+                              std::string* out_error, bool is_module, std::optional<std::string>* out_text, std::string_view script_url) {
     if (!iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return false;
     const auto state = _impl->start(iframe);
     if (!state || !state->rt || state->bridge.detached) return false;
@@ -27853,7 +27853,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
     bool is_string = false;
     const auto run = [&](JSVal own) {
         const bool ok = is_module ? Impl::eval_module(state, code, base_url, nullptr, out_error, own)
-                                  : Impl::eval(state, code, out_text ? &text : nullptr, out_error, base_url, own, &is_string);
+                                  : Impl::eval(state, code, out_text ? &text : nullptr, out_error, script_url.empty() ? base_url : script_url, own, &is_string);
         if (ok && is_string && out_text) *out_text = std::move(text);
         return ok;
     };
@@ -29724,7 +29724,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
             rt.alsContext = tm.alsSnap;
 
             const ScopedExecDeadline task(rt);
-            call_timer_safe(rt, tm.fn, tm.args.empty() ? nullptr : tm.args.data(), static_cast<u32>(tm.args.size()));
+            call_timer_safe(rt, tm.fn, tm.args.empty() ? nullptr : tm.args.data(), static_cast<u32>(tm.args.size()), rt.globalThisVal);
 
             rt.alsContext = prev_als;
             rt.gcTop = gf.prev;
@@ -29931,7 +29931,7 @@ void JsEngine::sync_visual_viewport(float, float, float, float, float, float, fl
 void JsEngine::page_resized(int, int) {}
 bool JsEngine::eval(std::string_view, std::string*, std::string*, std::string_view) { return false; }
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*, std::string_view) { return false; }
-bool JsEngine::eval_in_iframe(Node*, std::string_view, std::string_view, std::string*, bool, std::optional<std::string>*) { return false; }
+bool JsEngine::eval_in_iframe(Node*, std::string_view, std::string_view, std::string*, bool, std::optional<std::string>*, std::string_view) { return false; }
 bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view, std::string_view, std::string_view) { return false; }
 void JsEngine::set_frame_scroll(Node*, float) {}
 void JsEngine::scrolled(Node*, bool) {}

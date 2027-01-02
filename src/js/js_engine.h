@@ -483,7 +483,8 @@ public:
     Census census() const;
     void set_ready_state(Node* iframe, std::string_view state); // iframe is null for the page
     bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
-                        std::string* out_error = nullptr, bool is_module = false, std::optional<std::string>* out_text = nullptr); // its value, if that is a string
+                        std::string* out_error = nullptr, bool is_module = false, std::optional<std::string>* out_text = nullptr, // its value, if that is a string
+                        std::string_view script_url = {}); // of a script file, `base_url` is that of the document
     // The URLs are those of a hashchange; new_url becomes the location of the frame's window
     bool dispatch_iframe_window_event(Node* iframe, std::string_view event_type,
                                       std::string_view old_url = {}, std::string_view new_url = {});

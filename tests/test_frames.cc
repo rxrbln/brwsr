@@ -2115,9 +2115,36 @@ void test_referrer() {
 }
 #endif
 
+
+// HTML 8.7: `this` of a handler is the window of the timer, also in strict code. Files of a frame go by their own address
+void test_strict_timers_and_script_files() {
+    const FileServer server({
+        {"/", {"text/html", "<!doctype html><body><script>'use strict'; var said = []; setTimeout(function(a) { said.push('page ' + (this === window) + a); }, 0, 1);"
+                            "requestAnimationFrame(function() { said.push('frame ' + this); });</script><iframe src=/f></iframe>"}},
+        {"/f", {"text/html", "<!doctype html><script src=/d/s.js></script>"}},
+        {"/d/s.js", {"text/javascript", "'use strict'; const say = (x) => parent.said.push(x); setTimeout(function(a) { say('in frame ' + (this === window && this !== parent) + a); }, 0, 2);\n"
+                                        "const i = setInterval(function() { clearInterval(i); say('again ' + (this === window)); }, 1);\n try { null.x; } catch (e) { say('stack ' + /\\/d\\/s\\.js:3/.test(e.stack)); }\n"
+                                        "import('./m.js').then((m) => say(m.v), (e) => say(String(e)));"}},
+        {"/d/m.js", {"text/javascript", "export const v = 'module';"}},
+    });
+    brwsr::Browser b(400, 300, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(server.origin + "/"));
+    std::string got;
+    for (int i = 0; i < 1000 && got != "6"; ++i) {
+        b.tick_frame(true, 0.016f);
+        ::usleep(1000);
+        b.js_engine().eval("String(said.length)", &got);
+    }
+    b.js_engine().eval("said.sort().join('|')", &got);
+    const std::string want = "again true|frame undefined|in frame true2|module|page true1|stack true";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  got: %s\n", got.c_str());
+}
 } // namespace
 
 void run_frame_tests() {
+    test_strict_timers_and_script_files();
     test_storage_areas();
     test_storage_files();
     test_origin_files();

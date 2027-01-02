@@ -5310,7 +5310,7 @@ bool Page::run_arrived_script(const PendingScript& script) {
         take_arrived_fonts();
         std::string err;
         std::optional<JsEngine::RunningScript> running(std::in_place, _js, node, script.is_module);
-        const bool ok = inner ? _js.eval_in_iframe(frame(), code, script.is_module ? came_from : frame_url, &err, script.is_module)
+        const bool ok = inner ? _js.eval_in_iframe(frame(), code, script.is_module ? came_from : frame_url, &err, script.is_module, nullptr, script.url)
                       : script.is_module ? _js.eval_module(code, script.url, nullptr, &err, came_from)
                                          : _js.eval(code, nullptr, &err, std::string_view(script.url));
         running.reset();
@@ -8066,7 +8066,7 @@ size_t Page::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool a
             if (parser) written.emplace(*parser);
             std::optional<JsEngine::RunningScript> running(std::in_place, _js, sc, is_module);
             const bool muted = has_src && !is_module && !script_error_readable(sc, sc_url.str(), client);
-            const bool ok = _js.eval_in_iframe(rn, code, eval_url, &err, is_module);
+            const bool ok = _js.eval_in_iframe(rn, code, eval_url, &err, is_module, nullptr, has_src ? sc_url.str() : std::string());
             running.reset();
             written.reset();
             start_script_fetches();
