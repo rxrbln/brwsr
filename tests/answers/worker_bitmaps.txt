@@ -1,0 +1,15 @@
+names ["function","function","function","function","function","function","function","function","undefined","undefined","undefined"]
+instanceof [true,false,true]
+data 1x2 255,0,0,255,0,0,255,255
+data flip 1x2 0,0,255,255,255,0,0,255
+canvas 1x2 255,0,0,255,0,0,255,255
+canvas flip 1x2 0,0,255,255,255,0,0,255
+blob 1x2 255,0,0,255,0,0,255,255
+blob flip 1x2 0,0,255,255,255,0,0,255
+bitmap 1x2 255,0,0,255,0,0,255,255
+bitmap flip 1x2 0,0,255,255,255,0,0,255
+object ! TypeError
+bad blob ! InvalidStateError
+page true 1x2 255,0,0,255,0,0,255,255
+sent [0,0]
+end

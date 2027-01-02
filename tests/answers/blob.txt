@@ -1,0 +1,95 @@
+empty 0::
+undefined 0::
+null ! TypeError
+text ! TypeError
+number ! TypeError
+object ! TypeError
+set 2::ab
+typed 4::1203
+generator 2::x2
+String 2::ab
+parts 30::a1nullundefinedo1,2inABBD�é
+symbol ! TypeError
+function 7::() => 1
+type TEXT/Plain;Charset=X text/plain;charset=x
+type a
+b 
+type é 
+type undefined 
+type null null
+type 5 5
+type x y x y
+options null 1::a
+options 1 ! TypeError
+options fn 1::a
+endings [97,10,98,10,99,10,100,10,10]
+endings bad ! TypeError
+endings null ! TypeError
+order ["parts","endings","type"]
+slice  10::0123456789
+slice 2 8::23456789
+slice 2,5 3::234
+slice -3 3::789
+slice -3,-1 2::78
+slice 5,2 0::
+slice 0,100 10::0123456789
+slice -100,3 3::012
+slice NaN 10::0123456789
+slice 3,4 1::3
+slice 1.9,4.9 3::123
+slice undefined,3 3::012
+slice null,3 3::012
+slice 3,undefined 7::3456789
+slice 3,null 0::
+slice 0,2,X/Y 2:x/y:01
+slice 0,2,é 2::01
+slice 0,2,null 2:null:01
+slice 100000000000000000000 0::
+slice -100000000000000000000,1 1::0
+slice Infinity 0::
+slice of slice 2::34
+no new ! TypeError
+tag ["[object Blob]","[object File]",0,2,0,0,["arrayBuffer","bytes","constructor","size","slice","stream","text","type"]]
+buffer copy ["0123456789","B",10]
+bytes [2,{"0":51,"1":52}]
+stream [[65,51],true,"0123456789"]
+file 0 ! TypeError
+file 1 ! TypeError
+file [4,"a/b",12,2,"",true,false]
+file undefined ["undefined","null",true,true,0,5,0]
+file names ["constructor","lastModified","lastModifiedDate","name","webkitRelativePath"]
+clone [true,"n",3,"a/b","ab","2::23"]
+url blob:ORIGIN/UUID
+url bad ! TypeError
+url text ! TypeError
+url none ! TypeError
+revoke none ! TypeError
+revoke x undefined
+url fetch ["12","text/x","2",200,"TypeError"]
+url statics ["URL",1,"canParse,1,true","parse,1,true","createObjectURL,1,true","revokeObjectURL,1,true"]
+url forms ["a://   null","a://b b  null","x://h/p?q#h h /p null","foo:///p  /p null","data:,x y  ,x y null"]
+headers forEach ["a1true","c3true"]
+headers iterate ["a1","c3"]
+headers keys ["a","b","c","z1","z2","z3","z4","z5"]
+headers after ["n",true]
+headers kinds ["[object Headers Iterator]",true,["next"],true,true,"entries",1,3]
+headers wrong ! TypeError
+headers forEach 0 ! TypeError
+headers forEach x ! TypeError
+form forEach ["a1true","c3true"]
+form iterate ["a1","c3"]
+form keys ["a","b","c","z1","z2","z3","z4","z5"]
+form after ["n",true]
+form kinds ["[object FormData Iterator]",true,["next"],true,true,"entries",1,3]
+form wrong ! TypeError
+form forEach 0 ! TypeError
+form forEach x ! TypeError
+params forEach ["a1true","c3true"]
+params iterate ["a1","c3"]
+params keys ["a","b","c","z1","z2","z3","z4","z5"]
+params after ["n",true]
+params kinds ["[object URLSearchParams Iterator]",true,["next"],true,true,"entries",1,3]
+params wrong ! TypeError
+params forEach 0 ! TypeError
+params forEach x ! TypeError
+end

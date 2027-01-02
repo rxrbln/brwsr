@@ -67,7 +67,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] SVG: animations (`<animate>`, `SVGAnimateElement` and others) are missing, and `calc()` in lengths that scripts read.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
 - [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.
-- [ ] [checked] `document.lastModified` and `clientInformation` are missing; `el.onclick = { handleEvent() {} }` reads back as something else.
+- [ ] [checked] `document.lastModified` and `clientInformation` are missing.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lacks the classes that are made with their first use (`ReadableStream`, `SVGLength` and others).
 - [ ] `document.open()` does not take the address of its caller; a frame that changes its own `window.name` is still found by the `name` of its element.
 - [ ] miro.com: React error 421, an update reaches a part of the page before it is hydrated; Chromium has none. Cause not known, perhaps timing.
@@ -79,6 +79,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Workers lack `Notification`, `scheduler` and `webkitRequestFileSystem`; `location = 'javascript:…'` is ignored.
 - [ ] [checked] `crypto.subtle` has no public-key algorithms: ECDSA and ECDH (P-256, P-384, P-521), RSA-OAEP, RSA-PSS, RSASSA-PKCS1-v1_5, Ed25519, X25519, with the formats `spki` and `pkcs8`.
 - [ ] [checked] The block list stops `securepubads.g.doubleclick.net`, which brings the consent dialog of gsmarena.com; cnet.com and techcrunch.com show a notice about ad blockers.
+- [ ] [checked] **A canvas does not know whether its pictures may be read** (HTML 4.12.5.1.20, "origin-clean"): `getImageData()`, `toDataURL()`, `toBlob()` and WebGL give the pixels of pictures from other sites that were loaded without CORS. Needed: a mark on each picture by its response, pictures with and without CORS apart in the cache (`ImageCache` has the address as its key), and the mark on canvases, patterns and bitmaps.
+- [ ] `fetch()` of a `blob:` address ignores the header `Range` (Fetch 4.4: status 206 and a part).
 - [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
 - [ ] Without a window a timer of the page that runs during the load still sees the old document of a frame that was navigated.
 - [ ] `Intl.Segmenter` splits Chinese, Japanese and Thai words by rules only, without a dictionary; the tailorings for Finnish, Swedish and Greek are missing (rivr).
@@ -143,7 +145,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] No reference picture of stackoverflow, amazon, tumblr, cloudflare, netlify, stripe, roblox and target; none of ours of soundcloud and patreon.
 - [ ] telegram.org: "LOG IN BY PASSKEY" is missing, cause open.
 - [ ] gsmarena.com: no consent dialog, it comes with Google's advertising script, which we block.
-- [ ] vercel.com: a WebGL canvas stays transparent. windy.com: black map, the state of vertex array objects is lost (`webgl.cc`).
+- [ ] windy.com and patreon.com: their WebGL canvases are not looked at again since WebGL is drawn by the software OpenGL of the system if there is no graphics card.
+- [ ] Names of controls on a form and of elements on `document` work with `.`, `in` and hasOwnProperty(), but Object.keys(), getOwnPropertyNames() and for-in do not list them (`hostNamedProperty` in rivr has no list); the HTMLCollection for several elements of one name does not change afterwards. Documents of DOMParser have no named elements.
 - [ ] uber.com: the arrow of the location is red, black in Chromium. The page sets the colour itself (`rgb(225, 25, 0)` by a class); likely because we answer "denied" for the permission `geolocation`, not proven.
 - [ ] stepstone.de: new script errors in the last run, could not be repeated. bild.de: its own script against ad blockers.
 - [ ] 40 of the 202 sites show us a bot check or a block page. We do not work around these.
@@ -228,6 +231,7 @@ From 31 December and the night after it. Some of them are probably solved.
 
 - [ ] aws.amazon.com: a scrollbar in the dark bar at the top, an empty area beside the headline.
 - [ ] A Worker's POST fails now and then under load (3 of 48 runs of `test_net.cc`), cause unknown.
+- [ ] "sound in pieces" (`test_sound.cc`) failed once in a full run under load, with "other sound from frame 1 on"; cause unknown.
 - [ ] `history.state` is lost when its document was left; the address of `pushState()` in a frame is lost at the next script.
 - [ ] Touch: a second finger on an element that blocks stops nothing if the first is not on one; an element that only listens to `touchend` does not stop the zoom by a double tap.
 - [ ] When the page is painted anew, the commands of all its frames are copied into its list, also of those out of sight; one command that refers to the list of the frame would save that.

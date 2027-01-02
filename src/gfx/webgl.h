@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -164,6 +165,10 @@ public:
     void bind_texture(uint32_t target, uint32_t id);
     void active_texture(uint32_t texture);
     void pixel_store_i(uint32_t pname, int param);
+    // UNPACK_FLIP_Y_WEBGL and UNPACK_PREMULTIPLY_ALPHA_WEBGL; gives the former ones
+    std::pair<bool, bool> set_unpack_flags(bool flip, bool premultiply) {
+        return {std::exchange(_unpack_flip_y, flip), std::exchange(_unpack_premultiply_alpha, premultiply)};
+    }
     bool has_pixel_unpack_buffer() const { return _bound_pixel_unpack_buf != 0; }
     bool has_pixel_pack_buffer() const { return _bound_pixel_pack_buf != 0; }
     void tex_image_2d(int w, int h, const uint8_t* rgba, size_t len);

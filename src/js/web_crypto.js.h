@@ -4,8 +4,8 @@
 // Part of kWebApiPrelude in js_engine.cc
 
 R"JS(
-  // Each window has these interfaces and objects for itself: `W` takes them, `own` is the global object of a frame
-  const _cryptoParts = (W, own) => {
+  const _cryptoKeyState = 'own type extractable algorithm usages'.split(' ').map((n) => _hidden + n);
+  _perWindow((W, own) => {
   const TypeError = (own || G).TypeError;
   // --- Interfaces ---
   const _noKey = (key) => { if (key !== _make) throw new TypeError('Illegal constructor'); };
@@ -118,7 +118,7 @@ R"JS(
     let result = _H.__brwsr_crypto_run(op, o.hash, o.key, o.param, o.extra, o.data, o.number, o.length);
     if (typeof result === 'number') {
       const job = result;
-      await new Promise((resolve) => { _jobs.set(job, resolve); });
+      await _H.__brwsr_job(job);
       result = _H.__brwsr_crypto_take(job);
     }
     if (!result) throw _operation();
@@ -390,9 +390,6 @@ R"JS(
     Object.defineProperty(Crypto.prototype, 'subtle', { get() { if (this !== _crypto) throw new TypeError('Illegal invocation'); return _subtle; }, enumerable: true, configurable: true });
     Object.assign(W, { CryptoKey, SubtleCrypto });
   }
-  return _crypto;
-  };
-  const _cryptoInterfaces = {}, _pageCrypto = _cryptoParts(_cryptoInterfaces);
-  Object.assign(G, _cryptoInterfaces);
-  Object.defineProperty(G, 'crypto', { get() { return _pageCrypto; }, enumerable: true, configurable: true });
+  W.crypto = _crypto;
+  }, { CryptoKey: _cryptoKeyState });
 )JS"

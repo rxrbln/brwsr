@@ -773,56 +773,6 @@ constexpr EGLenum kEglPlatformDeviceExt        = 0x313F;
 constexpr EGLenum kEglPlatformSurfacelessMesa  = 0x31DD;
 constexpr EGLint  kEglDrmDeviceFileExt         = 0x3233;
 
-// Fast pre-check before dlopen("libEGL.so.1") to avoid Mesa/libEGL_amber stderr spam
-// and llvmpipe startup overhead on headless/sandboxed Linux machines with no GPU display/DRM access.
-#ifndef _WIN32
-bool has_accessible_egl_target() {
-    if (const char* sw = std::getenv("BRWSR_WEBGL_SW"); sw && sw[0] == '1') {
-        return false;
-    }
-    if (const char* dpy = std::getenv("DISPLAY"); dpy && dpy[0] != '\0') {
-        return true;
-    }
-    if (const char* wl = std::getenv("WAYLAND_DISPLAY"); wl && wl[0] != '\0') {
-        return true;
-    }
-    if (const char* force_sw = std::getenv("LIBGL_ALWAYS_SOFTWARE"); force_sw && force_sw[0] == '1') {
-        return true;
-    }
-    if (::access("/dev/nvidia0", R_OK | W_OK) == 0) {
-        return true;
-    }
-    DIR* dir = ::opendir("/dev/dri");
-    if (!dir) return false;
-    bool found_hw = false;
-    while (struct dirent* ent = ::readdir(dir)) {
-        const char* name = ent->d_name;
-        if (std::strncmp(name, "renderD", 7) != 0 && std::strncmp(name, "card", 4) != 0) continue;
-        char dev_path[128];
-        if (std::snprintf(dev_path, sizeof(dev_path), "/dev/dri/%s", name) <= 0) continue;
-        if (::access(dev_path, R_OK | W_OK) != 0) continue;
-
-        // Ignore virtual/faux GEM nodes (vgem, vkms, faux) that cannot provide real GPU EGL.
-        char sys_path[160];
-        char link_buf[256];
-        if (std::snprintf(sys_path, sizeof(sys_path), "/sys/class/drm/%s", name) > 0) {
-            ssize_t n = ::readlink(sys_path, link_buf, sizeof(link_buf) - 1);
-            if (n > 0) {
-                link_buf[n] = '\0';
-                if (std::strstr(link_buf, "/vgem/") || std::strstr(link_buf, "/vkms/") ||
-                    std::strstr(link_buf, "/faux/")) {
-                    continue;
-                }
-            }
-        }
-        found_hw = true;
-        break;
-    }
-    ::closedir(dir);
-    return found_hw;
-}
-#endif
-
 template <typename Fn>
 inline void assign_proc(Fn& dst, void* ptr) {
     static_assert(sizeof(Fn) == sizeof(void*));
@@ -899,8 +849,11 @@ struct EglRuntime {
         }
 #define LOAD_EGL(name) assign_proc(egl##name, reinterpret_cast<void*>(GetProcAddress(angle, "EGL_" #name)))
 #else
-        if (!has_accessible_egl_target()) return false;
+        // Without a graphics card Mesa draws by software; only our substitute below runs no shaders
+        if (const char* sw = std::getenv("BRWSR_WEBGL_SW"); sw && sw[0] == '1') return false;
 
+        // Mesa reports every card that it may not open, and goes on
+        if (!std::getenv("BRWSR_WEBGL_TRACE")) ::setenv("EGL_LOG_LEVEL", "fatal", 0);
         egl_lib = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
         if (!egl_lib) egl_lib = dlopen("libEGL.so", RTLD_LAZY | RTLD_LOCAL);
         gles_lib = dlopen("libGLESv2.so.2", RTLD_LAZY | RTLD_LOCAL);

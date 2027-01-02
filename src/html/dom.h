@@ -475,6 +475,9 @@ struct Document {
     mutable SvgHashes _svg_hashes;
     mutable std::unordered_map<std::string, Node*, StringViewHash, StringViewEq> _id_map;
     mutable std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq> _id_counts;
+    // HTML 3.1.5: connected elements that may be a property of the document, by name, in no order
+    std::unordered_map<std::string, std::vector<Node*>, StringViewHash, StringViewEq> named_members;
+    void note_named(Node& n, bool on);
     mutable bool _id_map_valid = false;
     bool leaving = false; // its scripts hear that it goes away
     bool _has_iframes = false;

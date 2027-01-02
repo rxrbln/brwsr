@@ -10085,6 +10085,7 @@ void set_up_net_tests();
 void run_frame_tests();
 void run_window_tests();
 void run_web_crypto_tests();
+void run_answer_tests();
 void run_editing_forms_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
@@ -11311,10 +11312,16 @@ int main(int argc, char** argv) {
 #endif
     if (argc > 1 && std::string_view(argv[1]) == "--random") return print_random_numbers();
     // --part 2/4 runs every fourth group, from the second on: four processes together run all of them
-    unsigned mine = 1, parts = 1, group = 0;
-    if (argc > 2 && std::string_view(argv[1]) == "--part" && (std::sscanf(argv[2], "%u/%u", &mine, &parts) != 2 || !mine || mine > parts)) return 2;
+    // --only run_sound_tests runs the groups with this name
+    unsigned mine = 1, parts = 1, group = 0, runs = 0;
+    const std::string_view option = argc > 1 ? argv[1] : "", only = option == "--only" && argc > 2 ? argv[2] : "";
+    const bool right = option.empty() || !only.empty() || (option == "--part" && argc > 2 && std::sscanf(argv[2], "%u/%u", &mine, &parts) == 2 && mine && mine <= parts);
+    if (!right) return std::fprintf(stderr, "usage: %s [--part N/M | --only GROUP]\n", argv[0]), 2;
     set_up_net_tests();
-    const auto part = [&](void (*run)()) { if (group++ % parts == mine - 1) run(); };
+    const auto part_named = [&](std::string_view name, void (*run)()) {
+        if (only.empty() ? group++ % parts == mine - 1 : name == only) ++runs, run();
+    };
+#define part(...) part_named(#__VA_ARGS__, __VA_ARGS__)
     part(run_jsrt_tests);
     part(run_web_api_tests);
     part(run_form_tests);
@@ -11426,7 +11433,9 @@ int main(int argc, char** argv) {
     part(test_crash_oob_uaf_safety_regressions);
     part(run_window_tests);
     part(run_web_crypto_tests);
+    part(run_answer_tests);
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
+    if (!runs) return std::fprintf(stderr, "no such group\n"), 2;
     return g_fail == 0 ? 0 : 1;
 }

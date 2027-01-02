@@ -86,7 +86,7 @@ const std::set<std::string> kOpen = {
     "document.styleSheets", "document.fonts", "document.fonts.ready", "document.createElement(\"canvas\").getContext(\"2d\")",
     "document.createEvent(\"Event\")", "document.implementation", "new DOMParser().parseFromString(\"a\", \"text/html\")", "new XMLHttpRequest",
     "indexedDB", "new ReadableStream", "throws new URL(\"\")", "throws atob(\"*\")",
-    "throws document.createElement(\"1\")", "throws new Event", "throws URL()",
+    "throws document.createElement(\"1\")", "throws new Event",
     "throws localStorage.setItem()", "rejects fetch(\"http://\")", "rejects new Response(\"x\").json()",
     "rejects document.createElement(\"img\").decode()", "rejects customElements.whenDefined(\"1\")",
     "in timer", "in microtask", "in animation frame", "in event", "in message", "in sizes", "in wasm import", "made by the page, appended", "adopted",

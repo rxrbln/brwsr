@@ -31,6 +31,7 @@
 #include "js/wasm.h"
 #endif
 #include "core/defaults.h"
+#include "gfx/image_bitmap.h"
 #include "net/webcrypto.h"
 #include "net/websocket.h"
 #include "abi/endian.h"
@@ -515,6 +516,7 @@ struct DomBridge {
     std::unordered_map<uint64_t, FetchWaiter> fetch_waiters; // by handle of the transport
     std::map<uint32_t, std::shared_ptr<std::atomic<bool>>> thread_jobs; // true = done, __brwsr_job_done is due
     std::unordered_map<uint32_t, std::shared_ptr<CryptoWork>> crypto_work; // of those jobs
+    std::unordered_map<uint32_t, std::shared_ptr<BitmapWork>> bitmap_work;
     uint32_t next_thread_job = 1;
     std::unordered_map<uint32_t, SseParser> sse_parsers;     // of the EventSources
     uint32_t next_sse_id = 1;
@@ -1474,6 +1476,26 @@ void detach_and_collect_ce_children(DomBridge* br, Node* n, std::vector<Node*>& 
 }
 
 JSVal wrap_node(DomBridge* b, Node* n);
+// What an ImageBitmap is made of: an element that holds the picture, its width and height
+JSVal new_bitmap(JSRuntime* r, DomBridge* br, std::shared_ptr<Image> img) {
+    auto backing = br->doc->create_element("img");
+    Node* raw = backing.get();
+    JSVal roots[2] = {JS_UNDEF, JS_UNDEF};
+    GcFrame gf{r->gcTop, roots, 2};
+    r->gcTop = &gf;
+    const int w = img->width, h = img->height;
+    raw->media_image = std::move(img);
+    br->detached_nodes[raw->id] = std::move(backing);
+    roots[0] = wrap_node(br, raw);
+    JSArray* arr = r->newArray(3);
+    roots[1] = fromPtr(TAG_ARR, arr);
+    arr->data[0] = roots[0];
+    arr->data[1] = fromNum(w);
+    arr->data[2] = fromNum(h);
+    arr->flags |= ARR_HAS_HEAP;
+    r->gcTop = gf.prev;
+    return roots[1];
+}
 
 void notify_ce_upgrade_list(DomBridge* br, JSRuntime* r, const std::vector<Node*>& nodes, bool call_connected) {
     if (!br || !r || nodes.empty() || !br->has_custom_elements || !isTag(br->ce_upgrade_fn, TAG_FUNC)) return;
@@ -3688,11 +3710,46 @@ JSVal wrap_node(DomBridge* b, Node* n) {
     return fromPtr(TAG_OBJ, o);
 }
 
+// HTML 3.1.5: forms, pictures, frames and plugins are properties of their document by name, before its own ones
+bool document_named_property(JSRuntime* rt, DomBridge* b, const Node& root, const std::string& name, JSVal* out) {
+    const Document* doc = root.owner_doc;
+    if (!doc || doc->root.get() != &root || doc->named_members.empty()) return false;
+    const auto it = doc->named_members.find(name);
+    if (it == doc->named_members.end()) return false;
+    const auto listed = [](Node* n) { // not in a shadow tree; of plugins what is shown, not the substitute for it
+        const auto is_plugin = [](const Node* e) { return e->tag == "embed" || e->tag == "object"; };
+        const bool plugin = is_plugin(n);
+        if (n->tag == "object" && !n->shows_image) {
+            bool inner = false;
+            walk_nodes(n, false, [&](Node* e) { inner |= e != n && is_plugin(e); });
+            if (inner) return false;
+        }
+        const Node* up = n->parent;
+        for (; up && up->type != NodeType::Document; up = up->parent)
+            if (is_fragment(up) || (plugin && up->tag == "object" && up->shows_image)) return false;
+        return up != nullptr;
+    };
+    std::vector<Node*> hits;
+    std::copy_if(it->second.begin(), it->second.end(), std::back_inserter(hits), listed);
+    if (hits.empty()) return false;
+    if (!out) return true;
+    if (hits.size() > 1) {
+        std::sort(hits.begin(), hits.end(), node_precedes);
+        *out = wrap_html_collection(b, hits);
+        return true;
+    }
+    *out = wrap_node(b, hits[0]);
+    if (hits[0]->tag == "iframe" && isTag(*out, TAG_OBJ)) *out = rt->getProp(*out, rt->internProp("contentWindow"));
+    return true;
+}
+
 // HTML 4.10.3: the controls of a form are its properties, by index, id and name
 bool form_named_property(JSRuntime* rt, JSObject* o, const std::string& name, JSVal* out) {
     DomBridge* b = get_bridge(rt);
+    if (b && o == b->doc_obj && b->doc && b->doc->named_members.empty()) return false;
     const Node* form = b && !b->detached && !name.empty() ? unwrap_node(rt, fromPtr(TAG_OBJ, o)) : nullptr;
     if (!form) return false;
+    if (form->type == NodeType::Document) return document_named_property(rt, b, *form, name, out);
     const auto listed = [](const Node& n) { return n.tag != "img" && !(n.tag == "input" && ascii_ieq(n.attr("type"), "image")); };
     if (name[0] >= '0' && name[0] <= '9') {
         size_t at = 0;
@@ -4701,7 +4758,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             if (isTag(this_val, TAG_OBJ)) {
                 JSVal v = get_idl_handler(b, asPtr<JSObject>(this_val), pid_idl);
                 if (is_callable(v)) idl_fn = v;
-                else if (v == JS_NULL && nid != kWinNodeId) idl_fn = JS_NULL; // attribute handler was cleared
+                else if (v != JS_UNDEF && nid != kWinNodeId) idl_fn = JS_NULL; // cleared, or an object that cannot be called
             }
             if (idl_fn == JS_UNDEF) {
                 if (nid != kWinNodeId && nid != kDocNodeId) attr_node = find_node(b, nid);
@@ -9144,7 +9201,6 @@ R"JS(
     const bytes = Uint8Array.from(text, (c) => c.charCodeAt(0));
     _sys.setTimeout(() => done(text ? new G.Blob([bytes], { type: 'image/png' }) : null), 0);
   };
-  _H.__brwsr_blob_urls = new Map();
   _H.__brwsr_blob_objs = new Map();
 )JS"
 #ifndef RIVR_JS_WASM
@@ -9259,112 +9315,27 @@ R"JS(
   _H.__brwsr_wa_nodes = new Map();
   // MSE, MediaCapture, WebRTC & Web Audio lazy-loaded via kLazyMedia
 
-  // --- URL helpers (including WHATWG non-special empty-authority schemes like new URL("a://")) ---
-  if (G.URL) {
-    const _OrigURL = G.URL;
-    const _specialSchemes = new Set(['http', 'https', 'ws', 'wss', 'ftp', 'file']);
-    function _makeNonSpecialEmptyAuthUrl(rawStr) {
-      const s = String(rawStr).trim();
-      const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(s);
-      if (!m) return null;
-      const scheme = m[1].toLowerCase();
-      if (_specialSchemes.has(scheme)) return null;
-      const host = m[2] || '';
-      const path = m[3] || '';
-      const search = (m[4] && m[4] !== '?') ? m[4] : '';
-      const hash = (m[5] && m[5] !== '#') ? m[5] : '';
-      const obj = Object.create(_OrigURL.prototype);
-      let _proto = scheme + ':', _host = host, _path = path, _search = search, _hash = hash;
-      const sp = new G.URLSearchParams(_search.startsWith('?') ? _search.slice(1) : _search);
-      Object.defineProperties(obj, {
-        href: {
-          get() { return _proto + '//' + _host + _path + _search + _hash; },
-          set(v) {
-            const p = _makeNonSpecialEmptyAuthUrl(v);
-            if (p) { _proto = p.protocol; _host = p.host; _path = p.pathname; _search = p.search; _hash = p.hash; }
-          },
-          enumerable: true, configurable: true
-        },
-        origin: { get() { return 'null'; }, enumerable: true, configurable: true },
-        protocol: { get() { return _proto; }, set(v) { _proto = String(v).replace(/:*$/, '') + ':'; }, enumerable: true, configurable: true },
-        username: { get() { return ''; }, set() {}, enumerable: true, configurable: true },
-        password: { get() { return ''; }, set() {}, enumerable: true, configurable: true },
-        host: { get() { return _host; }, set(v) { _host = String(v || ''); }, enumerable: true, configurable: true },
-        hostname: { get() { return _host.split(':')[0]; }, set(v) { _host = String(v || ''); }, enumerable: true, configurable: true },
-        port: { get() { const p = _host.split(':')[1]; return p || ''; }, set() {}, enumerable: true, configurable: true },
-        pathname: { get() { return _path; }, set(v) { _path = String(v || ''); }, enumerable: true, configurable: true },
-        search: { get() { return _search; }, set(v) { const x = String(v || ''); _search = x ? (x[0] === '?' ? x : '?' + x) : ''; }, enumerable: true, configurable: true },
-        searchParams: { get() { return sp; }, enumerable: true, configurable: true },
-        hash: { get() { return _hash; }, set(v) { const x = String(v || ''); _hash = x ? (x[0] === '#' ? x : '#' + x) : ''; }, enumerable: true, configurable: true },
-        toString: { value() { return this.href; }, configurable: true },
-        toJSON: { value() { return this.href; }, configurable: true }
-      });
-      return obj;
+  // --- Addresses of blobs (File API 8.4) ---
+  for (const [name, run] of Object.entries({
+    createObjectURL(object) {
+      const media = object && object._brwsr_is_media_source, where = "Failed to execute 'createObjectURL' on 'URL': ";
+      if (!arguments.length) throw new TypeError(where + '1 argument required, but only 0 present.');
+      if (!media && !(object instanceof G.Blob)) throw new TypeError(where + 'Overload resolution failed.');
+      const own = G.location.origin, url = 'blob:' + (own || 'null') + '/' + _H.__brwsr_crypto_uuid();
+      (media ? _H.__brwsr_media_sources : _H.__brwsr_blob_objs).set(url, object);
+      if (media && object._id > 0 && typeof _H.__brwsr_mse_register_url === 'function') _H.__brwsr_mse_register_url(url, object._id);
+      return url;
+    },
+    revokeObjectURL(url) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'revokeObjectURL' on 'URL': 1 argument required, but only 0 present.");
+      url = `${url}`;
+      _H.__brwsr_media_sources.delete(url);
+      if (typeof _H.__brwsr_mse_revoke_url === 'function') _H.__brwsr_mse_revoke_url(url);
+      _H.__brwsr_blob_revoked(url);
+      _H.__brwsr_blob_objs.delete(url);
     }
-    function _BrwsrURL(url, base) {
-      if (!new.target) throw new TypeError("Failed to construct 'URL': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
-      try {
-        const made = arguments.length >= 2 && base !== undefined ? new _OrigURL(url, base) : new _OrigURL(url);
-        return new.target === _BrwsrURL ? made : Object.setPrototypeOf(made, new.target.prototype);
-      } catch (e) {
-        const s = String(url);
-        const fb = _makeNonSpecialEmptyAuthUrl(s);
-        if (fb) return fb;
-        if (arguments.length >= 2 && base !== undefined) {
-          const bfb = _makeNonSpecialEmptyAuthUrl(String(base));
-          if (bfb) {
-            if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
-              try { return new _OrigURL(s); } catch (_) {}
-            } else {
-              const joined = bfb.protocol + '//' + bfb.host + (s.startsWith('/') ? s : ('/' + s));
-              const fb2 = _makeNonSpecialEmptyAuthUrl(joined);
-              if (fb2) return fb2;
-            }
-          }
-        }
-        throw e;
-      }
-    }
-    _BrwsrURL.prototype = _OrigURL.prototype;
-    _BrwsrURL.canParse = function(url, base) {
-      try {
-        if (arguments.length >= 2 && base !== undefined) new _BrwsrURL(url, base);
-        else new _BrwsrURL(url);
-        return true;
-      } catch (_) { return false; }
-    };
-    _BrwsrURL.parse = function(url, base) {
-      try {
-        return (arguments.length >= 2 && base !== undefined) ? new _BrwsrURL(url, base) : new _BrwsrURL(url);
-      } catch (_) { return null; }
-    };
-    _BrwsrURL.createObjectURL = function(obj) {
-      const orig = (G.location && G.location.origin && G.location.origin !== 'null') ? G.location.origin : 'null';
-      const u = 'blob:' + orig + '/' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
-      if (obj && obj._brwsr_is_media_source) {
-        _H.__brwsr_media_sources.set(u, obj);
-        if (obj._id > 0 && typeof _H.__brwsr_mse_register_url === 'function') {
-          _H.__brwsr_mse_register_url(u, obj._id);
-        }
-      }
-      else if (obj instanceof Blob) {
-        _H.__brwsr_blob_objs.set(u, obj);
-        _H.__brwsr_blob_urls.set(u, obj._text || '');
-      } else if (obj && typeof obj._text === 'string') {
-        _H.__brwsr_blob_urls.set(u, obj._text);
-      }
-      return u;
-    };
-    _BrwsrURL.revokeObjectURL = function(u) {
-      const s = String(u || '');
-      _H.__brwsr_media_sources.delete(s);
-      if (typeof _H.__brwsr_mse_revoke_url === 'function') _H.__brwsr_mse_revoke_url(s);
-      _H.__brwsr_blob_revoked(s);
-      _H.__brwsr_blob_urls.delete(s);
-      _H.__brwsr_blob_objs.delete(s);
-    };
-    G.URL = _BrwsrURL;
-  }
+  })) Object.defineProperty(G.URL, name, { value: run, writable: true, enumerable: true, configurable: true });
+  for (const name of ['canParse', 'parse']) Object.defineProperty(G.URL, name, { enumerable: true });
 
   // --- location & history ---
   const _urlParts = _H.__brwsr_url_parts, _urlWith = _H.__brwsr_url_with;
@@ -9828,6 +9799,32 @@ R"JS(
 #include "navigator.js.h"
 #include "navigator_media.js.h"
 #include "navigator_requests.js.h"
+R"JS(
+  // Interfaces and objects that each window has for itself: make(W, own) puts them into `W`, for a frame
+  // `own` is its global object. Made for it when a script first asks for one of them
+  const _ownParts = new Map(); // name -> makes them for the global object of a frame
+  const _perWindow = (make, fields = {}) => {
+    const first = {}, entered = new WeakSet();
+    make(first, null);
+    const enter = (own) => {
+      if (entered.has(own)) return;
+      entered.add(own);
+      const made = {};
+      make(made, own);
+      for (const name of Object.keys(made)) {
+        const value = made[name];
+        if (typeof value === 'function') { _nameInterface(name, value); _H.__brwsr_cloneable(value, fields[name] || null); }
+        if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, { value, writable: true, enumerable: false, configurable: true });
+      }
+    };
+    for (const name of Object.keys(first)) {
+      const value = first[name];
+      _ownParts.set(name, enter);
+      Object.defineProperty(G, name, typeof value === 'function' ? { value, writable: true, enumerable: false, configurable: true } : { get() { return value; }, enumerable: true, configurable: true });
+    }
+  };
+)JS"
+#include "encrypted_media.js.h"
 #include "web_crypto.js.h"
 R"JS(
   G.navigator = Object.create(Navigator.prototype);
@@ -9919,15 +9916,6 @@ R"JS(
     made.navigator = Object.create(proto);
     for (const name of Object.keys(made)) if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
   };
-  const _cryptoKeyState = 'own type extractable algorithm usages'.split(' ').map((n) => _hidden + n);
-  const _enterCrypto = (own) => {
-    if (own._hasCrypto) return;
-    own._hasCrypto = true;
-    const made = {}, crypto = _cryptoParts(made, own);
-    for (const name of Object.keys(made)) { _nameInterface(name, made[name]); _H.__brwsr_cloneable(made[name], name === 'CryptoKey' ? _cryptoKeyState : null); }
-    made.crypto = crypto;
-    for (const name of Object.keys(made)) if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
-  };
   // The members that the browser gives to each window, for the global objects of frames to inherit
   let _frameBase = null;
   function _makeFrameBase() {
@@ -9942,7 +9930,7 @@ R"JS(
     add('constructor', Window);
     const enter = new Map([..._intrinsics, 'console'].map((name) => [name, _enterRealm]));
     for (const name of ['navigator', 'Navigator', ...Object.keys(_navigatorInterfaces)]) enter.set(name, _enterNavigator);
-    for (const name of ['crypto', ...Object.keys(_cryptoInterfaces)]) enter.set(name, _enterCrypto);
+    for (const [name, make] of _ownParts) enter.set(name, make);
     for (const name of ['alert', 'confirm', 'prompt', 'print']) enter.set(name, _enterDialogs);
     for (const [name, make] of enter) Object.defineProperty(base, name, {
       get() { const own = this._brwsr_own; if (own) make(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
@@ -11610,6 +11598,32 @@ R"JS(
     if (/[\0\r\n]/.test(s)) throw new TypeError('Invalid header value');
     return s;
   };
+  // Web IDL 3.7.10: entries(), keys(), values() and forEach() look at the pairs of that moment, list(o) gives them
+  const _iteratorProto = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+  const _pairIterable = (C, list) => {
+    const proto = Object.create(_iteratorProto), on = "' on '" + C.name;
+    const define = (o, run) => { for (const name of Object.keys(run)) Object.defineProperty(o, name, { value: run[name], writable: true, enumerable: true, configurable: true }); };
+    define(proto, { next() {
+      const pairs = this && this._pairs;
+      if (!pairs || pairs.proto !== proto) throw new TypeError("Failed to execute 'next" + on + " Iterator': Illegal invocation");
+      const pair = list(pairs.of)[pairs.at];
+      if (!pair) return { value: undefined, done: true };
+      pairs.at++;
+      return { value: pairs.part < 0 ? [pair[0], pair[1]] : pair[pairs.part], done: false };
+    } });
+    Object.defineProperty(proto, Symbol.toStringTag, { value: C.name + ' Iterator', configurable: true });
+    const start = (of, part) => { list(of); const it = Object.create(proto); it._pairs = { proto, of, part, at: 0 }; return it; };
+    define(C.prototype, {
+      entries() { return start(this, -1); }, keys() { return start(this, 0); }, values() { return start(this, 1); },
+      forEach(callback) {
+        const where = "Failed to execute 'forEach" + on + "': ";
+        if (!arguments.length) throw new TypeError(where + '1 argument required, but only 0 present.');
+        if (typeof callback !== 'function') throw new TypeError(where + "parameter 1 is not of type 'Function'.");
+        for (let at = 0, pair; (pair = list(this)[at]); ++at) callback.call(arguments[1], pair[1], pair[0], this);
+      }
+    });
+    Object.defineProperty(C.prototype, Symbol.iterator, { value: C.prototype.entries, writable: true, configurable: true });
+  };
   class Headers {
     constructor(init) {
       this._m = new Map();
@@ -11649,12 +11663,8 @@ R"JS(
       }
       return out;
     }
-    forEach(cb, thisArg) { for (const [k, v] of this._list()) cb.call(thisArg, v, k, this); }
-    entries() { return this._list()[Symbol.iterator](); }
-    keys() { return this._list().map(p => p[0])[Symbol.iterator](); }
-    values() { return this._list().map(p => p[1])[Symbol.iterator](); }
-    [Symbol.iterator]() { return this.entries(); }
   }
+  _pairIterable(Headers, (o) => o._list());
   function _bytesToUtf8(u8) {
     if (!u8 || u8.length === 0) return '';
     return _H.__brwsr_decode_text(u8);
@@ -11668,40 +11678,49 @@ R"JS(
   }
   _H.__brwsr_bytes_to_utf8 = _bytesToUtf8;
   _H.__brwsr_utf8_to_bytes = _utf8ToBytes;
+  const _concatBytes = (parts, total) => {
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  };
+  // File API 3.2 and 4.1: what a script gave for a Blob or File
+  const _blobParts = (given, where) => {
+    if (given === undefined) return [];
+    if (given === null || (typeof given !== 'object' && typeof given !== 'function')) throw new TypeError(where + 'The provided value cannot be converted to a sequence.');
+    if (given[Symbol.iterator] == null) throw new TypeError(where + 'The object must have a callable @@iterator property.');
+    const parts = [];
+    for (const p of given)
+      parts.push(p instanceof Blob ? p._u8 : ArrayBuffer.isView(p) ? new Uint8Array(p.buffer, p.byteOffset, p.byteLength) : _isBuffer(p) ? new Uint8Array(p) : `${p}`);
+    return parts;
+  };
+  const _blobType = (type) => /[^ -~]/.test(type) ? '' : type.toLowerCase();
+  const _blobOptions = (given, where) => {
+    if (given === undefined || given === null) return { native: false, type: '' };
+    if (typeof given !== 'object' && typeof given !== 'function') throw new TypeError(where + "The provided value is not of type 'BlobPropertyBag'.");
+    const { endings } = given, { type } = given, native = endings === undefined ? 'transparent' : `${endings}`;
+    if (native !== 'transparent' && native !== 'native') throw new TypeError(where + "The provided value '" + native + "' is not a valid enum value of type EndingType.");
+    return { native: native === 'native', type: type === undefined ? '' : _blobType(`${type}`) };
+  };
+  const _fillBlob = (blob, parts, { native, type }) => {
+    const chunks = parts.map((p) => typeof p === 'string' ? _utf8ToBytes(native ? p.replace(/\r\n?/g, '\n') : p) : p);
+    blob._u8 = _concatBytes(chunks, chunks.reduce((sum, c) => sum + c.length, 0));
+    blob._size = blob._u8.length;
+    blob._type = type;
+  };
   class Blob {
-    constructor(parts, opts) {
-      const chunks = [];
-      let total = 0;
-      if (Array.isArray(parts)) {
-        for (let i = 0; i < parts.length; i++) {
-          const p = parts[i];
-          let u8 = null;
-          if (p instanceof Blob) u8 = p._u8 || _utf8ToBytes(p._text || '');
-          else if (p instanceof Uint8Array) u8 = p;
-          else if (ArrayBuffer.isView(p)) u8 = new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
-          else if (_isBuffer(p)) u8 = new Uint8Array(p);
-          else u8 = _utf8ToBytes(String(p));
-          chunks.push(u8);
-          total += u8.length;
-        }
-      }
-      const out = new Uint8Array(total);
-      let off = 0;
-      for (let i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
-      this._u8 = out;
-      this._ab = out.buffer;
-      this._text = (total <= 4 * 1024 * 1024) ? _bytesToUtf8(out) : '';
-      this._size = total;
-      this._type = (opts && opts.type) ? String(opts.type) : '';
+    constructor(parts = undefined, options = undefined) {
+      const where = "Failed to construct 'Blob': ";
+      _fillBlob(this, _blobParts(parts, where), _blobOptions(options, where));
     }
     text() { return Promise.resolve(_bytesToUtf8(this._u8)); }
     arrayBuffer() { return Promise.resolve(_H.__brwsr_crypto_copy_ab(this._u8)); }
     bytes() { return Promise.resolve(new Uint8Array(_H.__brwsr_crypto_copy_ab(this._u8))); }
     stream() { return _streamOf(this._u8); }
-    slice(start, end, type) {
-      const s = start !== undefined ? Math.max(0, start < 0 ? this._size + start : start) : 0;
-      const e = end !== undefined ? Math.min(this._size, end < 0 ? this._size + end : end) : this._size;
-      return new Blob([this._u8.slice(s, Math.max(s, e))], { type: type || this._type });
+    slice(start = undefined, end = undefined, type = undefined) {
+      const size = this._size, place = (v) => { const n = Math.trunc(Number(v)) || 0; return n < 0 ? Math.max(size + n, 0) : Math.min(n, size); };
+      const from = start === undefined ? 0 : place(start), to = end === undefined ? size : place(end);
+      return new Blob([this._u8.subarray(from, Math.max(from, to))], { type: type === undefined ? '' : `${type}` });
     }
   }
   _members(Blob, 'size type');
@@ -11720,10 +11739,17 @@ R"JS(
     return out;
   }
   class File extends Blob {
-    constructor(parts, name, opts) {
-      super(parts, opts);
-      this._name = String(name !== undefined ? name : '');
-      this._lastModified = (opts && opts.lastModified !== undefined) ? Number(opts.lastModified) : Date.now();
+    constructor(bits, name, options = undefined) {
+      const where = "Failed to construct 'File': ";
+      if (arguments.length < 2) throw new TypeError(where + '2 arguments required, but only ' + arguments.length + ' present.');
+      const parts = _blobParts(bits, where);
+      name = `${name}`.toWellFormed();
+      const given = _blobOptions(options, where), time = options === undefined || options === null ? undefined : options.lastModified;
+      super();
+      _fillBlob(this, parts, given);
+      const at = Math.trunc(Number(time)) || 0;
+      this._name = name;
+      this._lastModified = time === undefined ? Date.now() : Number.isFinite(at) ? at : 0;
       this._webkitRelativePath = '';
     }
     get lastModifiedDate() { return new Date(this._lastModified); }
@@ -11731,7 +11757,7 @@ R"JS(
   _members(File, 'name lastModified webkitRelativePath');
   // File API 6.3: package data
   function _packBlob(blob, mode, encoding) {
-    const u8 = blob._u8 || _utf8ToBytes(blob._text || '');
+    const u8 = blob._u8;
     if (mode === 'text') return _H.__brwsr_decode_text(u8, '', encoding === undefined ? '' : String(encoding), blob.type);
     if (mode === 'dataURL') return 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + _u8ToBase64(u8);
     if (mode === 'arrayBuffer') return _H.__brwsr_crypto_copy_ab(u8);
@@ -11764,7 +11790,7 @@ R"JS(
       this._result = null;
       this._error = null;
       this._aborted = false;
-      const u8 = blob._u8 || _utf8ToBytes(blob._text || '');
+      const u8 = blob._u8;
       const total = u8.length;
       Promise.resolve().then(() => {
         if (this._aborted) return;
@@ -11924,12 +11950,8 @@ R"JS(
     get(k) { const s = String(k); const f = this._e.find(p => p[0] === s); return f ? f[1] : null; }
     getAll(k) { const s = String(k); return this._e.filter(p => p[0] === s).map(p => p[1]); }
     has(k) { const s = String(k); return this._e.some(p => p[0] === s); }
-    forEach(cb, thisArg) { for (const [k, v] of this._e) cb.call(thisArg, v, k, this); }
-    keys() { return this._e.map(p => p[0])[Symbol.iterator](); }
-    values() { return this._e.map(p => p[1])[Symbol.iterator](); }
-    entries() { return this._e[Symbol.iterator](); }
-    [Symbol.iterator]() { return this._e[Symbol.iterator](); }
   }
+  _pairIterable(FormData, (o) => { if (!(o instanceof FormData)) throw new TypeError('Illegal invocation'); return o._e; });
   // Fetch Standard: only these methods are matched without regard to case
   const _normalizeMethod = (m) => /^(?:DELETE|GET|HEAD|OPTIONS|POST|PUT)$/i.test(m) ? m.toUpperCase() : m;
   const _requestEnums = {
@@ -11942,12 +11964,6 @@ R"JS(
     if (own && own.location && own.location.href && own.location.href !== 'about:blank') return own.location.href;
     return (G.document && G.document.baseURI) || G.location.href;
   }
-  const _concatBytes = (parts, total) => {
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const p of parts) { out.set(p, off); off += p.length; }
-    return out;
-  };
   // The bytes in parts, each a copy: a stream of bytes gives its buffers away
   const _streamOf = (u8) => {
     let at = 0;
@@ -12393,7 +12409,7 @@ R"JS(
     if (/^data:/i.test(url)) return _decodeDataUrl(url) || null;
     if (!/^blob:/i.test(url)) return undefined;
     const b = _H.__brwsr_blob_objs.get(url.split('#')[0]), [buffer, type] = b ? [_H.__brwsr_crypto_copy_ab(b._u8), b.type] : _H.__brwsr_blob_elsewhere(url) || [null, ''];
-    return buffer && { status: 200, statusText: 'OK', url, headers: type ? [['content-type', type]] : [], body: _bytesToUtf8(new Uint8Array(buffer)), bodyBuffer: buffer };
+    return buffer && { status: 200, statusText: 'OK', url, headers: [['content-length', String(buffer.byteLength)], ...(type ? [['content-type', type]] : [])], get body() { return _bytesToUtf8(new Uint8Array(buffer)); }, bodyBuffer: buffer };
   }
   G.fetch = _sys.fetch = function(input, init) {
     let req;
@@ -12539,9 +12555,7 @@ R"JS(
       if (x.type === 'json') { try { return JSON.parse(r.bodyBuffer ? _bytesToUtf8(new Uint8Array(r.bodyBuffer)) : r.body || ''); } catch (_) { return null; } }
       const bytes = r.bodyBuffer || new TextEncoder().encode(r.body || '').buffer;
       if (x.type === 'arraybuffer') return bytes;
-      const b = new Blob([new Uint8Array(bytes)], { type: x.mime || x.responseHeaders.get('content-type') || 'text/xml' });
-      b._ab = bytes;
-      return b;
+      return new Blob([bytes], { type: x.mime || x.responseHeaders.get('content-type') || 'text/xml' });
     }
     #fire(type, loaded, total) { _dispatch.call(this, loaded === undefined ? _own('Event', type) : _own('ProgressEvent', type, { lengthComputable: total > 0, loaded, total })); }
     #to(state) { this.#x.state = state; this.#fire('readystatechange'); }
@@ -13724,7 +13738,7 @@ R"JS(
         set(v) {
           if (this === proto) throw new TypeError('Illegal invocation');
           const on = at(this), was = on[slot], of = compileAttr ? this : bodyOf(this);
-          v = typeof v === 'function' ? v : null;
+          v = typeof v === 'function' || (typeof v === 'object' && v) ? v : null; // an object is kept, though never called
           if (v && !(was === undefined ? of && _getAttribute(of, prop) !== null : was)) on[since] = _H.__brwsr_listener_number();
           on[slot] = v;
           if (ev === 'wheel' || ev === 'touchstart' || ev === 'touchmove') _H.__brwsr_scroll_listener(_nodeId(this), ev);
@@ -13742,6 +13756,7 @@ R"JS(
       _defEvProp(Document.prototype, ev, false);
       _defEvProp(Window.prototype, ev, false);
     }
+    for (const ev of ['encrypted', 'waitingforkey']) _defEvProp(HTMLMediaElement.prototype, ev, true);
     for (let i = 0; i < _windowExtraEventNames.length; i++) {
       _defEvProp(Window.prototype, _windowExtraEventNames[i], false);
     }
@@ -13839,7 +13854,7 @@ R"JS(
         });
       }
     };
-    const state = (names) => names.split(' ').map((n) => _hidden + n), blob = 'u8 ab text size type';
+    const state = (names) => names.split(' ').map((n) => _hidden + n), blob = 'u8 size type';
     _H.__brwsr_cloneable(G.Blob, state(blob));
     _H.__brwsr_cloneable(G.File, state(blob + ' name lastModified webkitRelativePath'));
     _H.__brwsr_cloneable(G.CryptoKey, _cryptoKeyState);
@@ -14276,10 +14291,12 @@ constexpr const char* kLazyCanvas2D = R"JS(
   G.CanvasPattern = CanvasPattern;
   G.CanvasRenderingContext2D = CanvasRenderingContext2D;
   class ImageBitmap {
-    constructor(node, w, h) {
-      this._brwsr_node = node || null;
-      this._width = Math.max(0, w | 0);
-      this._height = Math.max(0, h | 0);
+    constructor(...made) {
+      const [[node, w, h], straight] = made;
+      this._brwsr_node = node;
+      this._width = w;
+      this._height = h;
+      this._bitmap = straight ? 2 : 1; // for WebGL: 2 is without premultiplied alpha
     }
     close() {
       this._brwsr_node = null;
@@ -14291,35 +14308,54 @@ constexpr const char* kLazyCanvas2D = R"JS(
   G.ImageBitmap = ImageBitmap;
   // Copied by its pixels; a bitmap that a script may not read cannot be copied either
   _H.__brwsr_cloneable(ImageBitmap, bitmap => {
-    try {
-      if (!bitmap.width || !bitmap.height) throw null;
-      const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
-      ctx.drawImage(bitmap, 0, 0);
-      return ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-    } catch (_) { throw new G.DOMException('The ImageBitmap could not be cloned.', 'DataCloneError'); }
-  }, pixels => {
-    const canvas = new OffscreenCanvas(pixels.width, pixels.height);
-    canvas.getContext('2d').putImageData(pixels, 0, 0);
-    return canvas.transferToImageBitmap();
-  }, bitmap => bitmap.close());
-  G.createImageBitmap = function(source, sx, sy, sw, sh) {
-    if (!source) return Promise.reject(new G.DOMException('Invalid image source', 'InvalidStateError'));
-    const hasCrop = arguments.length >= 5;
-    let payload = source;
-    if (source instanceof ImageBitmap) payload = source._brwsr_node;
-    else if (source instanceof OffscreenCanvas) payload = source._brwsr_node;
-    else if (typeof G.Blob === 'function' && source instanceof G.Blob) payload = source._u8;
-    if (!payload || typeof _H.__brwsr_create_image_bitmap !== 'function') {
-      return Promise.reject(new G.DOMException('Unable to create ImageBitmap', 'InvalidStateError'));
-    }
-    const res = hasCrop
-      ? _H.__brwsr_create_image_bitmap(payload, true, sx | 0, sy | 0, sw | 0, sh | 0)
-      : _H.__brwsr_create_image_bitmap(payload, false, 0, 0, 0, 0);
-    if (!Array.isArray(res) || !res[0]) {
-      return Promise.reject(new G.DOMException('Unable to decode ImageBitmap', 'InvalidStateError'));
-    }
-    return Promise.resolve(new ImageBitmap(res[0], res[1] | 0, res[2] | 0));
+    const pixels = bitmap._brwsr_node && _H.__brwsr_bitmap_pixels(bitmap._brwsr_node);
+    if (!pixels) throw new G.DOMException('The ImageBitmap could not be cloned.', 'DataCloneError');
+    return { data: pixels, width: bitmap._width, height: bitmap._height, straight: bitmap._bitmap === 2 };
+  }, pixels => new ImageBitmap(_H.__brwsr_create_image_bitmap(pixels), pixels.straight), bitmap => bitmap.close());
+  // HTML 8.11.2
+  const _bitmapEnums = {
+    colorSpaceConversion: ['ColorSpaceConversion', 'default', 'none'], imageOrientation: ['ImageOrientation', 'from-image', 'flipY', 'none'],
+    premultiplyAlpha: ['PremultiplyAlpha', 'default', 'premultiply', 'none'], resizeQuality: ['ResizeQuality', 'low', 'pixelated', 'medium', 'high']
   };
+  const _bitmapOptions = (given, where) => {
+    const out = {};
+    if (given !== undefined && given !== null && typeof given !== 'object' && typeof given !== 'function') throw new TypeError(where + "The provided value is not of type 'ImageBitmapOptions'.");
+    for (const key of ['colorSpaceConversion', 'imageOrientation', 'premultiplyAlpha', 'resizeHeight', 'resizeQuality', 'resizeWidth']) {
+      const v = given ? given[key] : undefined, known = _bitmapEnums[key], of = where + "Failed to read the '" + key + "' property from 'ImageBitmapOptions': ";
+      if (v === undefined) out[key] = known ? known[1] : 0;
+      else if (known) {
+        out[key] = `${v}`;
+        if (known.indexOf(out[key]) < 1) throw new TypeError(of + "The provided value '" + out[key] + "' is not a valid enum value of type " + known[0] + '.');
+      } else {
+        const n = Math.trunc(Number(v));
+        if (!(n >= 0 && n <= 0xFFFFFFFF)) throw new TypeError(of + 'Value is outside the unsigned long value range.');
+        if (!n) out.none = key;
+        out[key] = n;
+      }
+    }
+    return out;
+  };
+  const _Canvas = G.HTMLCanvasElement; // not in a Worker
+  const _bitmapSources = ['HTMLImageElement', 'SVGImageElement', 'HTMLVideoElement', 'HTMLCanvasElement', 'Blob'].map((name) => G[name]).filter(Boolean);
+  G.createImageBitmap = { async createImageBitmap(source) {
+    const where = "Failed to execute 'createImageBitmap' on 'Window': ", given = arguments.length, crops = given > 4;
+    if (!given) throw new TypeError(where + '1 argument required, but only 0 present.');
+    if (given === 3 || given === 4) throw new TypeError(where + 'Overload resolution failed.');
+    const own = source instanceof ImageBitmap || source instanceof OffscreenCanvas, blob = source instanceof G.Blob;
+    if (!own && !(source instanceof ImageData) && !_bitmapSources.some((C) => source instanceof C)) throw new TypeError(where + 'The provided value is not of a type that has pixels.');
+    const box = crops ? [arguments[1] | 0, arguments[2] | 0, arguments[3] | 0, arguments[4] | 0] : [0, 0, 0, 0], o = _bitmapOptions(arguments[crops ? 5 : 1], where);
+    if (crops && !(box[2] && box[3])) throw new RangeError(where + 'The crop rect ' + (box[2] ? 'height' : 'width') + ' is 0.');
+    const invalid = (why) => new G.DOMException(where + why, 'InvalidStateError');
+    if (o.none) throw invalid('The ' + (o.none === 'resizeWidth' ? 'resize width' : 'resize height') + ' is 0.');
+    if ((own || (_Canvas && source instanceof _Canvas)) && !(source.width && source.height)) throw invalid('The image source has no pixels.');
+    let made = _H.__brwsr_create_image_bitmap(blob ? source._u8 : own ? source._brwsr_node : source, crops, ...box, o.resizeWidth, o.resizeHeight, o.resizeQuality === 'pixelated', o.imageOrientation === 'flipY');
+    if (typeof made === 'number') {
+      await _H.__brwsr_job(made);
+      made = _H.__brwsr_take_image_bitmap(made);
+    }
+    if (!made) throw invalid(blob ? 'The source image could not be decoded.' : 'The image source is not usable.');
+    return new ImageBitmap(made, o.premultiplyAlpha === 'none');
+  } }.createImageBitmap;
   class ImageData {
     constructor(a, b, c) {
       const fail = (text, name) => { throw new G.DOMException("Failed to construct 'ImageData': " + text, name); };
@@ -14408,11 +14444,9 @@ constexpr const char* kLazyCanvas2D = R"JS(
       return new Promise((resolve) => _H.__brwsr_canvas_blob(this._brwsr_node, true, resolve));
     }
     transferToImageBitmap() {
-      if (this._brwsr_node && typeof _H.__brwsr_create_image_bitmap === 'function') {
-        const res = _H.__brwsr_create_image_bitmap(this._brwsr_node, false, 0, 0, 0, 0);
-        if (Array.isArray(res) && res[0]) return new ImageBitmap(res[0], res[1] | 0, res[2] | 0);
-      }
-      return new ImageBitmap(this._brwsr_node, this.width, this.height);
+      const made = this._w && this._h ? _H.__brwsr_create_image_bitmap(this._brwsr_node) : null;
+      if (!made) throw new G.DOMException("Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas has no pixels.", 'InvalidStateError');
+      return new ImageBitmap(made);
     }
   }
   G.OffscreenCanvas = OffscreenCanvas;
@@ -14422,6 +14456,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
 
 constexpr const char* kLazyWebGL = R"JS(
 (function(G, _H) {
+  const _bitmapKind = (v) => (v && v._bitmap) | 0; // see ImageBitmap
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   // --- WebGL 1.0 & WebGL 2.0 Rendering Contexts ---
   class WebGLBuffer { constructor(id) { this._id = id | 0; } }
@@ -14759,19 +14794,19 @@ constexpr const char* kLazyWebGL = R"JS(
     texImage2D(target, level, internalformat, a, b, c, d, e, f, g) {
       if (arguments.length === 6) {
         const src = (c && c._brwsr_node) ? c._brwsr_node : c;
-        this._op('texImage2DDom', target >>> 0, level | 0, internalformat >>> 0, a >>> 0, b >>> 0, src);
+        this._op('texImage2DDom', target >>> 0, level | 0, internalformat >>> 0, a >>> 0, b >>> 0, src, _bitmapKind(c));
       } else {
         const src = (f && f._brwsr_node) ? f._brwsr_node : f;
-        this._op('texImage2D', target >>> 0, level | 0, internalformat >>> 0, a | 0, b | 0, c | 0, d >>> 0, e >>> 0, src, g !== undefined ? (g >>> 0) : 0);
+        this._op('texImage2D', target >>> 0, level | 0, internalformat >>> 0, a | 0, b | 0, c | 0, d >>> 0, e >>> 0, src, g !== undefined ? (g >>> 0) : 0, _bitmapKind(f));
       }
     }
     texSubImage2D(target, level, xoff, yoff, a, b, c, d, e, f) {
       if (arguments.length === 7) {
         const src = (c && c._brwsr_node) ? c._brwsr_node : c;
-        this._op('texSubImage2DDom', target >>> 0, level | 0, xoff | 0, yoff | 0, a >>> 0, b >>> 0, src);
+        this._op('texSubImage2DDom', target >>> 0, level | 0, xoff | 0, yoff | 0, a >>> 0, b >>> 0, src, _bitmapKind(c));
       } else {
         const src = (e && e._brwsr_node) ? e._brwsr_node : e;
-        this._op('texSubImage2D', target >>> 0, level | 0, xoff | 0, yoff | 0, a | 0, b | 0, c >>> 0, d >>> 0, src, f !== undefined ? (f >>> 0) : 0);
+        this._op('texSubImage2D', target >>> 0, level | 0, xoff | 0, yoff | 0, a | 0, b | 0, c >>> 0, d >>> 0, src, f !== undefined ? (f >>> 0) : 0, _bitmapKind(e));
       }
     }
     compressedTexImage2D(target, level, internalformat, w, h, border, data, srcOffset, srcLen) {
@@ -15030,11 +15065,11 @@ constexpr const char* kLazyWebGL = R"JS(
     }
     texImage3D(target, level, internalformat, w, h, depth, border, format, type, src, srcOffset) {
       const s = (src && src._brwsr_node) ? src._brwsr_node : src;
-      this._op('texImage3D', target >>> 0, level | 0, internalformat >>> 0, w | 0, h | 0, depth | 0, border | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0);
+      this._op('texImage3D', target >>> 0, level | 0, internalformat >>> 0, w | 0, h | 0, depth | 0, border | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0, _bitmapKind(src));
     }
     texSubImage3D(target, level, xoff, yoff, zoff, w, h, depth, format, type, src, srcOffset) {
       const s = (src && src._brwsr_node) ? src._brwsr_node : src;
-      this._op('texSubImage3D', target >>> 0, level | 0, xoff | 0, yoff | 0, zoff | 0, w | 0, h | 0, depth | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0);
+      this._op('texSubImage3D', target >>> 0, level | 0, xoff | 0, yoff | 0, zoff | 0, w | 0, h | 0, depth | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0, _bitmapKind(src));
     }
     copyTexSubImage3D(_t, _l, _xo, _yo, _zo, _x, _y, _w, _h) {}
     compressedTexImage3D(_t, _l, _if, _w, _h, _d, _b, _data) {}
@@ -18424,6 +18459,21 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
     return *slots[slot_id];
 }
 
+// A fault of a built-in part is ours: it goes to stderr before the page sees it
+[[gnu::noinline]] void run_builtin_part(JSRuntime* runtime, JSClosure* program, JSVal hooks, int part) {
+    JSRuntime* volatile rt = runtime;
+    ErrFrame ef;
+    rt->pushErrFrame(ef);
+    if (setjmp(ef.env) == 0) {
+        rt->runFunc(program, hooks, nullptr, 0);
+        rt->errTop = ef.prev;
+        return;
+    }
+    rt->errTop = ef.prev;
+    std::fprintf(stderr, "[js-builtin] part %d: %s\n", part, rt->toString(rt->thrownVal).c_str());
+    rt->throwVal(rt->thrownVal);
+}
+
 void run_lazy_prelude_chunk(DomBridge* br, JSRuntime* rt, int chunk_id) {
     if (!br || !rt || !br->internal_hooks || chunk_id < 0 || chunk_id >= 9) return;
     const uint32_t bit = 1u << static_cast<uint32_t>(chunk_id);
@@ -18437,7 +18487,7 @@ void run_lazy_prelude_chunk(DomBridge* br, JSRuntime* rt, int chunk_id) {
     JSVal clv = fromPtr(TAG_FUNC, cl);
     GcFrame gf{rt->gcTop, &clv, 1};
     rt->gcTop = &gf;
-    rt->runFunc(cl, fromPtr(TAG_OBJ, br->internal_hooks), nullptr, 0);
+    run_builtin_part(rt, cl, fromPtr(TAG_OBJ, br->internal_hooks), chunk_id);
     rt->gcTop = gf.prev;
 }
 
@@ -20552,6 +20602,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     br->iframe_doc_wrappers[root_id] = dobj;
     br->node_wrappers.erase(root_id);
     br->bind(dobj, root_id, DomBridge::Bound::Node);
+    r->makeHostNamed(dobj);
     r->gcTop = gf.prev;
     return root_val;
 }
@@ -21734,6 +21785,7 @@ void init_dom_bindings(DomBridge* b) {
     // document object
     b->doc_obj = rt->newObject(0, rt->objProto);
     b->doc_obj->flags |= GC_PIN;
+    rt->makeHostNamed(b->doc_obj);
     ObjSlabPool::markSlow(b->doc_obj);
 
     def_acc(b->doc_obj, "title", get_title, set_title);
@@ -22821,6 +22873,25 @@ void init_dom_bindings(DomBridge* b) {
             }
             return false;
         };
+        // An ImageBitmap goes into a texture as it was made, whatever pixelStorei() says of flipping and alpha
+        struct BitmapUpload {
+            WebGLContext& gl;
+            bool on, flip = false, premultiply = false;
+            std::vector<uint8_t> px;
+            ~BitmapUpload() { if (on) gl.set_unpack_flags(flip, premultiply); }
+        } bitmap{gl, false, false, false, {}};
+        const auto upload_bitmap = [&](u32 kind_arg, int w, int h, const uint8_t*& rgba) {
+            const int kind = has_arg(kind_arg) && isNum(a[kind_arg]) ? static_cast<int>(asNum(a[kind_arg])) : 0;
+            if (!kind) return;
+            bitmap.on = true;
+            std::tie(bitmap.flip, bitmap.premultiply) = gl.set_unpack_flags(false, false);
+            if (kind == 2) return;
+            bitmap.px.assign(rgba, rgba + static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+            for (size_t i = 0; i < bitmap.px.size(); i += 4)
+                if (const unsigned alpha = bitmap.px[i + 3]; alpha < 255)
+                    for (size_t c = i; c < i + 3; ++c) bitmap.px[c] = static_cast<uint8_t>((bitmap.px[c] * alpha + 127) / 255);
+            rgba = bitmap.px.data();
+        };
         auto convert_rgba_fmt = [](int w, int h, const uint8_t* rgba, uint32_t format,
                                    std::vector<uint8_t>& conv, const uint8_t*& out_ptr, size_t& out_len) {
             const size_t px_count = static_cast<size_t>(w) * static_cast<size_t>(h);
@@ -23212,6 +23283,7 @@ void init_dom_bindings(DomBridge* b) {
             const uint8_t* rgba = nullptr;
             std::vector<uint8_t> scratch, conv;
             if (has_arg(7) && extract_dom_rgba(a[7], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                upload_bitmap(8, sw, sh, rgba);
                 const uint8_t* out_p = nullptr; size_t out_len = 0;
                 convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
                 gl.tex_image_2d_full(target, level, ifmt, sw, sh, 0, fmt, ty, out_p, out_len);
@@ -23236,6 +23308,7 @@ void init_dom_bindings(DomBridge* b) {
                     const uint8_t* rgba = nullptr;
                     std::vector<uint8_t> scratch, conv;
                     if (extract_dom_rgba(a[10], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                        upload_bitmap(12, sw, sh, rgba);
                         const uint8_t* out_p = nullptr; size_t out_len = 0;
                         convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
                         gl.tex_image_2d_full(target, level, ifmt, w > 0 ? std::min(w, sw) : sw, h > 0 ? std::min(h, sh) : sh, border, fmt, ty, out_p, out_len);
@@ -23253,6 +23326,7 @@ void init_dom_bindings(DomBridge* b) {
             const uint8_t* rgba = nullptr;
             std::vector<uint8_t> scratch, conv;
             if (has_arg(8) && extract_dom_rgba(a[8], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                upload_bitmap(9, sw, sh, rgba);
                 const uint8_t* out_p = nullptr; size_t out_len = 0;
                 convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
                 gl.tex_sub_image_2d(target, level, xoff, yoff, sw, sh, fmt, ty, out_p, out_len);
@@ -23276,6 +23350,7 @@ void init_dom_bindings(DomBridge* b) {
                         const uint8_t* rgba = nullptr;
                         std::vector<uint8_t> scratch, conv;
                         if (extract_dom_rgba(a[10], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                            upload_bitmap(12, sw, sh, rgba);
                             const uint8_t* out_p = nullptr; size_t out_len = 0;
                             convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
                             gl.tex_sub_image_2d(target, level, xoff, yoff, w > 0 ? std::min(w, sw) : sw, h > 0 ? std::min(h, sh) : sh, fmt, ty, out_p, out_len);
@@ -23311,6 +23386,7 @@ void init_dom_bindings(DomBridge* b) {
                     const uint8_t* rgba = nullptr;
                     std::vector<uint8_t> scratch, conv;
                     if (extract_dom_rgba(a[11], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                        upload_bitmap(13, sw, sh, rgba);
                         const uint8_t* out_p = nullptr; size_t out_len = 0;
                         convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
                         gl.tex_image_3d(target, level, ifmt, w, h, depth, border, fmt, ty, out_p, out_len);
@@ -23337,6 +23413,7 @@ void init_dom_bindings(DomBridge* b) {
                         const uint8_t* rgba = nullptr;
                         std::vector<uint8_t> scratch, conv;
                         if (extract_dom_rgba(a[12], sw, sh, rgba, scratch) && sw > 0 && sh > 0 && rgba) {
+                            upload_bitmap(14, sw, sh, rgba);
                             const uint8_t* out_p = nullptr; size_t out_len = 0;
                             convert_rgba_fmt(sw, sh, rgba, fmt, conv, out_p, out_len);
                             gl.tex_sub_image_3d(target, level, xoff, yoff, zoff, w, h, depth, fmt, ty, out_p, out_len);
@@ -24325,16 +24402,6 @@ void init_dom_bindings(DomBridge* b) {
                     }
                 }
             }
-            if (!got_bytes) {
-                roots[0] = get_hook(br, r, "__brwsr_blob_urls");
-                if (isTag(roots[0], TAG_OBJ)) {
-                    roots[1] = r->getProp(roots[0], r->internProp("get"));
-                    if (isTag(roots[1], TAG_FUNC)) {
-                        JSVal sval = r->call(roots[1], roots[0], &roots[2], 1);
-                        got_bytes = extract_bytes_val(r, sval, bytes) && !bytes.empty();
-                    }
-                }
-            }
             r->gcTop = gf.prev;
             if (got_bytes) {
                 auto img = std::make_shared<Image>();
@@ -24367,96 +24434,71 @@ void init_dom_bindings(DomBridge* b) {
         arr->data[2] = fromNum(static_cast<double>(h));
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_load_img"));
+    // (picture, whether to crop, x, y, width, height, new width, new height, pixelated, upside down); the picture is a node, the bytes of a file or an ImageData
     set_hook(b, rt, "__brwsr_create_image_bitmap", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc < 1) return JS_NULL;
-        std::shared_ptr<Image> src_img;
-        if (Node* sn = unwrap_node(r, a[0])) {
-            sync_webgl_node(br, sn);
-            if (sn->media_image && sn->media_image->valid()) {
-                src_img = sn->media_image;
-            } else if (sn->is_element() && sn->tag == "canvas") {
-                int cw = 300, ch = 150;
-                if (sn->has_attr("width")) { int v = std::atoi(std::string(sn->attr("width")).c_str()); if (v > 0) cw = v; }
-                if (sn->has_attr("height")) { int v = std::atoi(std::string(sn->attr("height")).c_str()); if (v > 0) ch = v; }
+        const auto num = [&](u32 i) { return argc > i && isNum(a[i]) ? asNum(a[i]) : 0.0; };
+        auto work = std::make_shared<BitmapWork>();
+        work->crop = argc > 1 && isTruthy(a[1]);
+        work->x = static_cast<int>(num(2));
+        work->y = static_cast<int>(num(3));
+        work->crop_width = static_cast<int>(num(4));
+        work->crop_height = static_cast<int>(num(5));
+        work->width = static_cast<uint32_t>(num(6));
+        work->height = static_cast<uint32_t>(num(7));
+        work->nearest = argc > 8 && isTruthy(a[8]);
+        work->flip = argc > 9 && isTruthy(a[9]);
+        if (Node* n = unwrap_node(r, a[0])) {
+            sync_webgl_node(br, n);
+            work->source = n->media_image;
+            if (!n->media_image && n->is_element() && n->tag == "canvas") { // nothing was drawn
+                const auto size = [&](const char* name, int usual) { const int v = std::atoi(std::string(n->attr(name)).c_str()); return n->has_attr(name) && v > 0 ? v : usual; };
                 auto img = std::make_shared<Image>();
-                img->width = cw;
-                img->height = ch;
-                img->rgba.assign(static_cast<size_t>(cw) * static_cast<size_t>(ch) * 4, 0);
-                src_img = std::move(img);
+                img->width = size("width", 300);
+                img->height = size("height", 150);
+                img->rgba.assign(static_cast<size_t>(img->width) * static_cast<size_t>(img->height) * 4, 0);
+                work->source = std::move(img);
             }
         } else if (isTag(a[0], TAG_TYPED)) {
-            std::vector<uint8_t> bytes;
-            if (extract_bytes_val(r, a[0], bytes) && !bytes.empty()) {
-                auto img = std::make_shared<Image>();
-                if (decode_image(bytes.data(), bytes.size(), *img) && img->valid()) {
-                    src_img = std::move(img);
-                }
-            }
+            if (!extract_bytes_val(r, a[0], work->file) || work->file.empty()) return JS_NULL;
+            auto done = std::make_shared<std::atomic<bool>>(false);
+            const uint32_t id = br->next_thread_job++;
+            br->thread_jobs.emplace(id, done);
+            br->bitmap_work.emplace(id, work);
+            ThreadJobs::start([done, work] {
+                if (!work->run()) work->out.reset();
+                done->store(true, std::memory_order_release);
+            });
+            return fromNum(static_cast<double>(id));
         } else if (isTag(a[0], TAG_OBJ)) {
-            JSVal dv = r->getProp(a[0], r->internProp("data"));
-            JSVal wv = r->getProp(a[0], r->internProp("width"));
-            JSVal hv = r->getProp(a[0], r->internProp("height"));
-            int iw = isNum(wv) ? static_cast<int>(asNum(wv)) : 0;
-            int ih = isNum(hv) ? static_cast<int>(asNum(hv)) : 0;
-            if (iw > 0 && ih > 0 && iw <= 16384 && ih <= 16384) {
-                std::vector<uint8_t> px;
-                size_t need = static_cast<size_t>(iw) * static_cast<size_t>(ih) * 4;
-                if (extract_bytes_val(r, dv, px) && px.size() >= need) {
-                    auto img = std::make_shared<Image>();
-                    img->width = iw;
-                    img->height = ih;
-                    img->rgba.assign(px.begin(), px.begin() + static_cast<ptrdiff_t>(need));
-                    src_img = std::move(img);
-                }
-            }
+            auto img = std::make_shared<Image>();
+            const JSVal width = r->getProp(a[0], r->internProp("width")), height = r->getProp(a[0], r->internProp("height"));
+            img->width = isNum(width) ? static_cast<int>(asNum(width)) : 0;
+            img->height = isNum(height) ? static_cast<int>(asNum(height)) : 0;
+            if (!extract_bytes_val(r, r->getProp(a[0], r->internProp("data")), img->rgba)) return JS_NULL;
+            work->source = std::move(img);
         }
-        if (!src_img || !src_img->valid()) return JS_NULL;
-
-        bool has_crop = (argc >= 6 && isTruthy(a[1]));
-        std::shared_ptr<Image> dst_img;
-        if (!has_crop) {
-            dst_img = std::make_shared<Image>(*src_img);
-        } else {
-            int sx = static_cast<int>(toNumber(a[2]));
-            int sy = static_cast<int>(toNumber(a[3]));
-            int sw = static_cast<int>(toNumber(a[4]));
-            int sh = static_cast<int>(toNumber(a[5]));
-            if (sw == 0 || sh == 0) return JS_NULL;
-            if (sw < 0) { sx += sw; sw = -sw; }
-            if (sh < 0) { sy += sh; sh = -sh; }
-            if (sw > 16384 || sh > 16384) return JS_NULL;
-            dst_img = std::make_shared<Image>();
-            dst_img->width = sw;
-            dst_img->height = sh;
-            dst_img->rgba.assign(static_cast<size_t>(sw) * static_cast<size_t>(sh) * 4, 0);
-            for (int y = 0; y < sh; ++y) {
-                int src_y = sy + y;
-                if (src_y < 0 || src_y >= src_img->height) continue;
-                int x0 = std::max(0, -sx);
-                int x1 = std::min(sw, src_img->width - sx);
-                if (x0 >= x1) continue;
-                const uint8_t* sp = src_img->rgba.data() + (static_cast<size_t>(src_y) * src_img->width + static_cast<size_t>(sx + x0)) * 4;
-                uint8_t* dp = dst_img->rgba.data() + (static_cast<size_t>(y) * sw + static_cast<size_t>(x0)) * 4;
-                std::memcpy(dp, sp, static_cast<size_t>(x1 - x0) * 4);
-            }
-        }
-        auto backing = br->doc->create_element("img");
-        Node* raw = backing.get();
-        raw->media_image = dst_img;
-        uint32_t nid = raw->id;
-        br->detached_nodes[nid] = std::move(backing);
-        JSVal nv = wrap_node(br, raw);
-        GcFrame gf{r->gcTop, &nv, 1};
-        r->gcTop = &gf;
-        JSArray* arr = r->newArray(3);
-        arr->data[0] = nv;
-        arr->data[1] = fromNum(static_cast<double>(dst_img->width));
-        arr->data[2] = fromNum(static_cast<double>(dst_img->height));
-        arr->flags |= ARR_HAS_HEAP;
-        r->gcTop = gf.prev;
-        return fromPtr(TAG_ARR, arr);
+        return work->run() ? new_bitmap(r, br, std::move(work->out)) : JS_NULL;
     }, "__brwsr_create_image_bitmap"));
+    set_hook(b, rt, "__brwsr_take_image_bitmap", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->doc || !argc || !isNum(a[0])) return JS_NULL;
+        const auto it = br->bitmap_work.find(static_cast<uint32_t>(asNum(a[0])));
+        if (it == br->bitmap_work.end()) return JS_NULL;
+        const std::shared_ptr<BitmapWork> work = std::move(it->second);
+        br->bitmap_work.erase(it);
+        return work->out ? new_bitmap(r, br, std::move(work->out)) : JS_NULL;
+    }, "__brwsr_take_image_bitmap"));
+    // The pixels, without premultiplied alpha
+    set_hook(b, rt, "__brwsr_bitmap_pixels", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !n->media_image || !n->media_image->valid()) return JS_NULL;
+        const std::vector<uint8_t>& px = n->media_image->active_rgba();
+        JSTypedArray* ta = r->newTypedArray(TA_U8C, static_cast<u32>(px.size()));
+        if (ta && ta->data) std::memcpy(ta->data, px.data(), px.size());
+        return fromPtr(TAG_TYPED, ta);
+    }, "__brwsr_bitmap_pixels"));
     set_hook(b, rt, "__brwsr_img_state", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
         if (!n) return JS_UNDEF;
@@ -28618,7 +28660,7 @@ void wait_for_thread_job(const JSRuntime& rt, const DomBridge& br, double ms) {
     jobs.done.wait_for(lock, std::chrono::duration<double, std::milli>(ms), [&] { return thread_job_ended(rt, br); });
 }
 
-void take_thread_jobs(JSRuntime& rt, DomBridge& br) {
+void take_thread_jobs([[maybe_unused]] JSRuntime& rt, DomBridge& br) {
 #ifdef RIVR_JS_WASM
     if (rt.hasReadyWasmAsync()) {
         const ScopedExecDeadline task(rt);

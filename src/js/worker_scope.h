@@ -36,20 +36,6 @@
                 }
             }
         }
-        roots[0] = get_hook(b, &rt, "__brwsr_blob_urls");
-        if (isTag(roots[0], TAG_OBJ)) {
-            roots[1] = rt.getProp(roots[0], rt.internProp("get"));
-            if (isTag(roots[1], TAG_FUNC)) {
-                if (!isTag(roots[2], TAG_STR)) roots[2] = fromPtr(TAG_STR, rt.newString(url));
-                roots[3] = rt.call(roots[1], roots[0], &roots[2], 1);
-                if (isTag(roots[3], TAG_STR)) {
-                    out_data = rt.toString(roots[3]);
-                    rt.gcTop = gf.prev;
-                    rt.errTop = ef.prev;
-                    return true;
-                }
-            }
-        }
         rt.gcTop = gf.prev;
         rt.errTop = ef.prev;
     } else {

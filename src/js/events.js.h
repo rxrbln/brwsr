@@ -7,9 +7,10 @@ R"JS(
   const _evSet = _H.__brwsr_event_set, _evGet = _H.__brwsr_event_get;
   const _events = _H.__brwsr_event_classes = Object.create(null); // whatever a page puts in their place
   const _evMembers = new WeakMap(); // class: { member: conversion }
-  const _evTag = (C, name) => {
+  const _evTag = (C, name, W = null) => { // W: what a frame has of its own
     Object.defineProperty(C, 'name', { value: name, configurable: true });
     Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    if (W) { W[name] = C; return; }
     _events[name] = C;
     Object.defineProperty(G, name, { value: C, writable: true, enumerable: false, configurable: true });
   };
@@ -19,7 +20,7 @@ R"JS(
   const _evRead = (C, name, value) => Object.defineProperty(C.prototype, name, { get: _H.__brwsr_event_getter(name, value), enumerable: true, configurable: true });
   _H.__brwsr_is_trusted = _H.__brwsr_event_getter('trusted', false);
   class Event {
-    constructor(type, init) {
+    constructor(type, init = undefined) {
       if (!arguments.length) throw new TypeError("Failed to construct 'Event': 1 argument required, but only 0 present.");
       if (init !== undefined && init !== null && typeof init !== 'object' && typeof init !== 'function')
         throw new TypeError("Failed to construct 'Event': The provided value is not of type 'EventInit'.");
@@ -59,10 +60,10 @@ R"JS(
   const _any = (v) => v, _bool = (v) => !!v, _long = (v) => v | 0, _text = String, _textOrNull = (v) => v === null ? null : String(v);
   const _double = (v) => { const n = +v; if (!isFinite(n)) throw new TypeError('The provided double value is non-finite.'); return n; };
   // members: { name: [value without init, conversion] }
-  function _eventClass(name, Base, members) {
+  function _eventClass(name, Base, members, W = null) {
     const names = Object.keys(members);
     const C = class extends Base {
-      constructor(type, init) {
+      constructor(type, init = undefined) {
         if (!arguments.length) throw new TypeError("Failed to construct '" + name + "': 1 argument required, but only 0 present.");
         super(type, init);
         if (init) for (const k of names) { const v = init[k]; if (v !== undefined) _evSet(this, k, members[k][1](v)); }
@@ -71,7 +72,7 @@ R"JS(
     const all = { ..._evMembers.get(Base) };
     for (const k of names) { _evRead(C, k, members[k][0]); all[k] = members[k][1]; }
     _evMembers.set(C, all);
-    _evTag(C, name);
+    _evTag(C, name, W);
     return C;
   }
   _H.__brwsr_event_class = (name, members) => _eventClass(name, Event, members); // for parts that load later

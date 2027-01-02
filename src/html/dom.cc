@@ -402,6 +402,17 @@ static void selected_attr_changed(Node& option, bool on);
 
 static bool is_media(const Node* n) { return n && (n->tag == "audio" || n->tag == "video"); }
 
+namespace {
+// Takes an element out of named_members and brings it back with its new names
+struct Renaming {
+    Node* n;
+    Renaming(Node& node, bool named) : n(named && node.connected && node.owner_doc ? &node : nullptr) { if (n) n->owner_doc->note_named(*n, false); }
+    ~Renaming() { if (n) n->owner_doc->note_named(*n, true); }
+    Renaming(const Renaming&) = delete;
+    Renaming& operator=(const Renaming&) = delete;
+};
+} // namespace
+
 void Node::set_attr(std::string_view name, std::string_view value) {
     char stack_buf[64];
     std::string lower_buf;
@@ -416,6 +427,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     if (tag == "input" && key == "type" && !has_text_selection(input_type(*this))) selection_anchor = caret = 0;
+    const Renaming renaming(*this, key == "id" || key == "name");
     const bool is_id = (key == "id"), is_type = tag == "input" && key == "type";
     const InputType old_type = is_type ? input_type(*this) : InputType::Text;
     if (owner_doc && connected && (is_id || key == "name" || key == "form" || (key == "type" && tag == "input"))) ++owner_doc->_names_gen;
@@ -483,6 +495,7 @@ void Node::type_changed(InputType before) {
 
 void Node::remove_attr(std::string_view name) {
     const bool is_id = ascii_ieq(name, "id");
+    const Renaming renaming(*this, is_id || ascii_ieq(name, "name"));
     if (owner_doc && connected && (is_id || ascii_ieq(name, "name") || ascii_ieq(name, "form") || (tag == "input" && ascii_ieq(name, "type")))) ++owner_doc->_names_gen;
     const bool is_selected = tag == "option" && ascii_ieq(name, "selected");
     const bool is_type = tag == "input" && ascii_ieq(name, "type");
@@ -593,6 +606,21 @@ static bool has_name(const Node& n) {
     return std::any_of(n.attrs.begin(), n.attrs.end(), [](const auto& a) { return a.first == "id" || a.first == "name"; });
 }
 
+void Document::note_named(Node& n, bool on) {
+    const bool by_id = n.tag == "object" || n.tag == "img";
+    if (!by_id && n.tag != "form" && n.tag != "iframe" && n.tag != "embed") return;
+    const std::string_view name = n.attr("name"), id = by_id && (n.tag == "object" || !name.empty()) ? n.attr("id") : std::string_view();
+    for (const std::string_view key : {name, id == name ? std::string_view() : id}) {
+        if (key.empty()) continue;
+        if (on) {
+            named_members[std::string(key)].push_back(&n);
+        } else if (const auto it = named_members.find(key); it != named_members.end()) {
+            std::erase(it->second, &n);
+            if (it->second.empty()) named_members.erase(it);
+        }
+    }
+}
+
 std::string SheetRules::text() const {
     std::string out;
     if (disabled) return out;
@@ -653,7 +681,10 @@ void Node::set_connected_recursive(bool val) {
             note_media(n, val);
             if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
             if (n->owner_doc && n->tag == "title") n->owner_doc->_title_known = false;
-            if (n->owner_doc && has_name(*n)) ++n->owner_doc->_names_gen;
+            if (n->owner_doc && has_name(*n)) {
+                ++n->owner_doc->_names_gen;
+                n->owner_doc->note_named(*n, val);
+            }
             if (n->owner_doc && n->tag == "svg") ++n->owner_doc->_svg_gen;
             if (val && n->owner_doc) {
                 if (is_stylesheet_node(n)) n->owner_doc->stylesheets_dirty = true;
@@ -1738,6 +1769,7 @@ void Document::adopt_one(Node* n) {
 
 void Document::forget(Node* n) {
     if (focused_node == n) focused_node = nullptr;
+    if (n->connected && !named_members.empty()) note_named(*n, false);
     if (_id_map_valid && n->is_element() && !n->id_attr().empty()) {
         auto it = _id_map.find(n->id_attr());
         if (n->connected || (it != _id_map.end() && it->second == n)) _id_map_valid = false;

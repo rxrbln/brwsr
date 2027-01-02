@@ -61,6 +61,7 @@ CORE_SRC := \
 	src/gfx/gradient_ramp.cc \
 	src/gfx/path_raster.cc \
 	src/gfx/glyph_outline.cc \
+	src/gfx/image_bitmap.cc \
 	src/gfx/image_sampler.cc \
 	src/gfx/layer_ops.cc \
 	src/gfx/shape_math.cc \

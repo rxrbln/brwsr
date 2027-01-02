@@ -1,0 +1,35 @@
+MediaKeySystemAccess MediaKeySystemAccess 0  Symbol(Symbol.toStringTag):MediaKeySystemAccess constructor:0 createMediaKeys:0e getConfiguration:0e keySystem:ge
+MediaKeySystemAccess new ! TypeError
+MediaKeySystemAccess type ! TypeError
+MediaKeys MediaKeys 0  Symbol(Symbol.toStringTag):MediaKeys constructor:0 createSession:0e getStatusForPolicy:0e setServerCertificate:1e
+MediaKeys new ! TypeError
+MediaKeys type ! TypeError
+MediaKeySession MediaKeySession 0 EventTarget Symbol(Symbol.toStringTag):MediaKeySession close:0e closed:ge constructor:0 expiration:ge generateRequest:2e keyStatuses:ge load:1e onkeystatuseschange:gse onmessage:gse remove:0e sessionId:ge update:1e
+MediaKeySession new ! TypeError
+MediaKeySession type ! TypeError
+MediaKeyStatusMap MediaKeyStatusMap 0  Symbol(Symbol.iterator):0 Symbol(Symbol.toStringTag):MediaKeyStatusMap constructor:0 entries:0e forEach:1e get:1e has:1e keys:0e size:ge values:0e
+MediaKeyStatusMap new ! TypeError
+MediaKeyStatusMap type ! TypeError
+MediaKeyMessageEvent MediaKeyMessageEvent 2 Event Symbol(Symbol.toStringTag):MediaKeyMessageEvent constructor:2 message:ge messageType:ge
+MediaKeyMessageEvent new ! TypeError
+MediaKeyMessageEvent type ! TypeError
+MediaEncryptedEvent MediaEncryptedEvent 1 Event Symbol(Symbol.toStringTag):MediaEncryptedEvent constructor:1 initData:ge initDataType:ge
+MediaEncryptedEvent new ! TypeError
+MediaEncryptedEvent type [object MediaEncryptedEvent]
+encrypted ["cenc",3,true,false,"",null]
+encrypted bad ! TypeError
+encrypted view ! TypeError
+encrypted null null
+message ["license-request",2]
+message none ! TypeError
+message no type ! TypeError
+message bad ! TypeError
+message no message ! TypeError
+element [null,null,null,true,true,false,false,1]
+set null undefined
+set ! TypeError
+set none ! TypeError
+set undefined undefined
+handler [1,null]
+widevine ! NotSupportedError
+end

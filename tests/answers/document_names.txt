@@ -1,0 +1,22 @@
+before f:Undefined:false:false i:Undefined:false:false im:Undefined:false:false em:Undefined:false:false ob:Undefined:false:false obid:Undefined:false:false fr:Undefined:false:false frid:Undefined:false:false two:Undefined:false:false x:Undefined:false:false idim:Undefined:false:false idonly:Undefined:false:false d:Undefined:false:false a:Undefined:false:false title:String:true:false getElementById:Function:true:false :Undefined:false:false deep:Undefined:false:false shade:Undefined:false:false inner:Undefined:false:false
+after f:HTMLFormElement#F:true:true i:Undefined:false:false im:HTMLImageElement#IM:true:true em:HTMLEmbedElement#EM:true:true ob:HTMLObjectElement#obid:true:true obid:HTMLObjectElement#obid:true:true fr:Window:true:true frid:Undefined:false:false two:HTMLCollection:true:true x:HTMLImageElement#idim:true:true idim:HTMLImageElement#idim:true:true idonly:Undefined:false:false d:Undefined:false:false a:Undefined:false:false title:HTMLFormElement:true:true getElementById:HTMLFormElement:true:true :Undefined:false:false deep:HTMLEmbedElement:true:true shade:Undefined:false:false inner:Undefined:false:false
+window true
+several 2 T1,T2
+same true true
+set HTMLFormElement#F
+renamed Undefined HTMLFormElement#F
+removed Undefined Undefined
+taken out Undefined
+back HTMLFormElement#F
+order T2,T1
+one left HTMLImageElement#T2
+new id HTMLImageElement#T3 Undefined
+no name Undefined
+loose Undefined
+frame HTMLFormElement#S HTMLFormElement HTMLFormElement#F true
+adopted Undefined
+moved Undefined 2 S,F
+empty f:Undefined:false:false i:Undefined:false:false im:Undefined:false:false em:Undefined:false:false ob:Undefined:false:false obid:Undefined:false:false fr:Undefined:false:false frid:Undefined:false:false two:Undefined:false:false x:Undefined:false:false idim:Undefined:false:false idonly:Undefined:false:false d:Undefined:false:false a:Undefined:false:false title:String:true:false getElementById:Function:true:false :Undefined:false:false deep:Undefined:false:false shade:Undefined:false:false inner:Undefined:false:false
+many 2000
+none Undefined Undefined
+end
