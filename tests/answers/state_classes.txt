@@ -1,0 +1,108 @@
+unknown: muted paused playing
+div: read-only empty defined
+div editable: read-write defined
+div in editable: read-write defined
+div editable false: read-only defined
+text: optional enabled read-write valid empty defined
+text required: required enabled read-write invalid empty defined
+text required filled: required enabled read-write valid empty defined
+text readonly: optional enabled read-only empty defined
+text readonly required: required enabled read-only empty defined
+text disabled: optional disabled read-only empty defined
+text disabled required: required disabled read-only empty defined
+text placeholder: optional enabled read-write valid placeholder-shown empty defined
+text placeholder filled: optional enabled read-write valid empty defined
+text pattern bad: optional enabled read-write invalid empty defined
+text pattern good: optional enabled read-write valid empty defined
+hidden: enabled read-only empty defined
+button: enabled read-only empty defined
+submit: enabled read-only valid empty defined
+color: enabled read-only valid empty defined
+file: required enabled read-only invalid empty defined
+image: enabled read-only empty defined
+reset: enabled read-only empty defined
+checkbox: optional enabled read-only valid empty defined
+checkbox checked: optional enabled read-only checked default valid empty defined
+checkbox required: required enabled read-only invalid empty defined
+checkbox readonly: optional enabled read-only empty defined
+radio: optional enabled read-only indeterminate valid empty defined
+radio checked: optional enabled read-only checked default valid empty defined
+number: optional enabled read-write valid empty defined
+number range: optional enabled read-write valid in-range empty defined
+number over: optional enabled read-write invalid out-of-range empty defined
+number empty range: optional enabled read-write valid in-range empty defined
+number step: optional enabled read-write valid empty defined
+range: enabled read-only valid in-range empty defined
+range limits: enabled read-only valid in-range empty defined
+date: optional enabled read-write invalid out-of-range empty defined
+email: optional enabled read-write invalid empty defined
+url: optional enabled read-write invalid empty defined
+number disabled range: optional disabled read-only empty defined
+textarea: optional enabled read-write valid empty defined
+textarea required: required enabled read-write invalid empty defined
+textarea placeholder: optional enabled read-write valid placeholder-shown empty defined
+textarea readonly: optional enabled read-only empty defined
+select: optional enabled read-only valid defined
+select required: required enabled read-only invalid defined
+select required set: required enabled read-only valid defined
+select disabled: optional disabled read-only empty defined
+button element: enabled read-only valid defined
+button disabled: disabled read-only defined
+output: read-only defined
+progress: read-only indeterminate empty defined
+progress value: read-only empty defined
+meter: read-only empty defined
+fieldset: enabled read-only valid empty defined
+fieldset disabled: disabled read-only valid empty defined
+fieldset invalid: enabled read-only invalid defined
+form: read-only valid empty defined
+form invalid: read-only invalid defined
+object: read-only empty defined
+a: read-only empty defined
+a href: read-only link any-link defined
+area: read-only link any-link empty defined
+link: read-only empty defined
+svg a: defined
+details: read-only empty defined
+details open: read-only open empty defined
+dialog open: read-only open empty defined
+popover: read-only empty defined
+label: read-only defined
+custom undefined: read-only empty
+video: read-only empty defined
+video muted: read-only empty defined
+audio: read-only empty defined
+p in editable: read-write defined
+option: enabled read-only defined
+option selected: enabled read-only checked default defined
+option chosen: enabled read-only checked defined
+option disabled: disabled read-only defined
+option in disabled group: disabled read-only defined
+optgroup: enabled read-only defined
+option in disabled select: enabled read-only checked defined
+input in disabled fieldset: required disabled read-only empty defined
+input in legend: required enabled read-write invalid empty defined
+button in disabled fieldset: disabled read-only empty defined
+second legend: optional disabled read-only empty defined
+default submit: enabled read-only default valid empty defined
+second submit: enabled read-only valid empty defined
+image submit: enabled read-only default empty defined
+radio group: optional enabled read-only indeterminate valid empty defined
+radio group one on: optional enabled read-only valid empty defined
+radio group required: optional enabled read-only indeterminate invalid empty defined
+indeterminate: optional enabled read-only indeterminate valid empty defined
+checked by script: optional enabled read-only checked valid empty defined
+unchecked by script: optional enabled read-only default valid empty defined
+custom validity: optional enabled read-write invalid empty defined
+custom validity button: enabled read-only invalid empty defined
+custom validity output: read-only empty defined
+value by script: required enabled read-write valid empty defined
+newline placeholder: optional enabled read-write valid placeholder-shown empty defined
+muted by script: read-only empty defined
+focus: optional enabled read-write valid empty defined focus focus-within
+form of an outer control: read-only invalid empty defined
+reported: required enabled read-write invalid empty defined focus focus-within
+datalist option: enabled read-only defined
+in datalist: required enabled read-write empty defined
+mathml: empty defined
+end

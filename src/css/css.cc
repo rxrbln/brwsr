@@ -136,9 +136,7 @@ bool is_position_try_property(std::string_view p) {
 bool is_unmatched_pseudo_class(std::string_view p) {
     static constexpr std::string_view kNames[] = {
         "autofill", "-webkit-autofill",
-        "fullscreen", "-webkit-full-screen", "open", "picture-in-picture", "playing", "paused",
-        "seeking", "buffering", "stalled", "muted", "volume-locked", "current", "past", "future", "target-current",
-        "target-within", "local-link", "active-view-transition", "active-view-transition-type(",
+        "fullscreen", "-webkit-full-screen", "picture-in-picture", "past", "future", "target-current", "active-view-transition", "active-view-transition-type(",
         // Parts of ::-webkit-scrollbar
         "horizontal", "vertical", "increment", "decrement", "start", "end", "double-button", "single-button", "no-button", "corner-present",
         "window-inactive"};
@@ -211,7 +209,8 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             else if (p == "link") pp.kind = ParsedPseudo::Kind::Link;
             break;
         case 'o':
-            if (p == "only-child") pp.kind = ParsedPseudo::Kind::OnlyChild;
+            if (p == "open") pp.kind = ParsedPseudo::Kind::Open;
+            else if (p == "only-child") pp.kind = ParsedPseudo::Kind::OnlyChild;
             else if (p == "only-of-type") pp.kind = ParsedPseudo::Kind::OnlyOfType;
             else if (p == "optional") pp.kind = ParsedPseudo::Kind::Optional;
             else if (p == "out-of-range") pp.kind = ParsedPseudo::Kind::OutOfRange;
@@ -2377,6 +2376,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::Modal:
             if (!node->top_layer || node->tag != "dialog") return false;
             break;
+        case ParsedPseudo::Kind::Open:
+            if ((node->tag != "dialog" && node->tag != "details") || !node->has_attr("open")) return false;
+            break;
         case ParsedPseudo::Kind::PopoverOpen:
             if (!node->top_layer || !node->has_attr("popover")) return false;
             break;
@@ -2429,7 +2431,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         }
         case ParsedPseudo::Kind::UserValid:
         case ParsedPseudo::Kind::UserInvalid:
-            if (!node->_form_state || !node->_form_state->user_interacted || !will_validate(*node)) return false;
+            if (!node->_form_state || !node->_form_state->user_interacted || node->tag == "button" || !will_validate(*node)) return false;
             if (is_invalid(*node) != (pp.kind == ParsedPseudo::Kind::UserInvalid)) return false;
             break;
         case ParsedPseudo::Kind::InRange:
@@ -2438,27 +2440,15 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!(validity(*node) & (kRangeUnderflow | kRangeOverflow)) != (pp.kind == ParsedPseudo::Kind::InRange)) return false;
             break;
         case ParsedPseudo::Kind::Required:
-            if (!node->has_attr_lower("required")) return false;
+            if (!can_be_required(*node) || !node->has_attr_lower("required")) return false;
             break;
         case ParsedPseudo::Kind::Optional:
-            if (node->has_attr_lower("required")) return false;
+            if (!can_be_required(*node) || node->has_attr_lower("required")) return false;
             break;
-        case ParsedPseudo::Kind::ReadOnly: {
-            const std::string* ce = nullptr;
-            bool editable = (node->tag == "input" || node->tag == "textarea")
-                ? (!node->has_attr_lower("readonly") && !node->has_attr_lower("disabled"))
-                : ((ce = node->find_attr_lower("contenteditable")) != nullptr && !ascii_ieq(*ce, "false"));
-            if (editable) return false;
+        case ParsedPseudo::Kind::ReadOnly:
+        case ParsedPseudo::Kind::ReadWrite:
+            if (namespace_of(node) != Node::Ns::Html || can_be_edited(*node) != (pp.kind == ParsedPseudo::Kind::ReadWrite)) return false;
             break;
-        }
-        case ParsedPseudo::Kind::ReadWrite: {
-            const std::string* ce = nullptr;
-            bool editable = (node->tag == "input" || node->tag == "textarea")
-                ? (!node->has_attr_lower("readonly") && !node->has_attr_lower("disabled"))
-                : ((ce = node->find_attr_lower("contenteditable")) != nullptr && !ascii_ieq(*ce, "false"));
-            if (!editable) return false;
-            break;
-        }
         case ParsedPseudo::Kind::Target:
             if (doc_hash.empty() || node->id_attr() != doc_hash) return false;
             break;
@@ -2466,10 +2456,10 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!node->matches_indeterminate()) return false;
             break;
         case ParsedPseudo::Kind::Default:
-            if (!(node->has_attr_lower("checked") || node->has_attr_lower("selected"))) return false;
+            if (!is_default(*node)) return false;
             break;
         case ParsedPseudo::Kind::Link:
-            if (node->tag != "a" || !node->has_attr_lower("href")) return false;
+            if ((node->tag != "a" && node->tag != "area") || !(node->has_attr_lower("href") || (node->tag == "a" && node->has_attr("xlink:href")))) return false;
             break;
         case ParsedPseudo::Kind::Visited:
             return false;

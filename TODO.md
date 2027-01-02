@@ -67,7 +67,10 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] SVG: animations (`<animate>`, `SVGAnimateElement` and others) are missing, and `calc()` in lengths that scripts read.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
 - [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.
-- [ ] [checked] `document.lastModified` and `clientInformation` are missing.
+- [ ] [checked] Full screen is not shown: `requestFullscreen()` resolves and sends its event, but the element keeps its place and `:fullscreen` never matches.
+- [ ] Trusted Types: policies and values are there, but `require-trusted-types-for` of a CSP is not enforced.
+- [ ] `cookieStore`: partitioned cookies are kept as ordinary ones and say `partitioned: false`.
+- [ ] [checked] `Intl` lacks the calendars `chinese`, `dangi`, `islamic` and `islamic-rgsa`.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lacks the classes that are made with their first use (`ReadableStream`, `SVGLength` and others).
 - [ ] `document.open()` does not take the address of its caller; a frame that changes its own `window.name` is still found by the `name` of its element.
 - [ ] miro.com: React error 421, an update reaches a part of the page before it is hydrated; Chromium has none. Cause not known, perhaps timing.
@@ -76,7 +79,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `MutationObserver.observe()` without options or with a target that is no node gives no error; `VTTCue` is missing.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lists `__rv_defGetter` and `__rv_exportStar`, which nothing uses any more (rivr, reported).
 - [ ] What a module script of the page imports statically is loaded while the page stands still, and 45 s after the start not at all (`kInitialLoadScriptBudgetMs`).
-- [ ] Workers lack `Notification`, `scheduler` and `webkitRequestFileSystem`; `location = 'javascript:…'` is ignored.
+- [ ] Workers lack `Notification` and `webkitRequestFileSystem`; `location = 'javascript:…'` is ignored.
 - [ ] [checked] `crypto.subtle` has no public-key algorithms: ECDSA and ECDH (P-256, P-384, P-521), RSA-OAEP, RSA-PSS, RSASSA-PKCS1-v1_5, Ed25519, X25519, with the formats `spki` and `pkcs8`.
 - [ ] [checked] The block list stops `securepubads.g.doubleclick.net`, which brings the consent dialog of gsmarena.com; cnet.com and techcrunch.com show a notice about ad blockers.
 - [ ] [checked] **A canvas does not know whether its pictures may be read** (HTML 4.12.5.1.20, "origin-clean"): `getImageData()`, `toDataURL()`, `toBlob()` and WebGL give the pixels of pictures from other sites that were loaded without CORS. Needed: a mark on each picture by its response, pictures with and without CORS apart in the cache (`ImageCache` has the address as its key), and the mark on canvases, patterns and bitmaps.
@@ -106,7 +109,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `navigator.wakeLock` refuses. The window could hold one: `SDL_DisableScreenSaver()` while the page is visible, with WakeLockSentinel.
 - [ ] Permissions Policy is missing, the header as well as `allow` on `<iframe>`. It would decide about `getGamepads()`, `mediaSession`, geolocation, full screen and others.
 - [ ] No key system: Encrypted Media wants Clear Key in every browser, `requestMediaKeySystemAccess()` refuses it, too.
-- [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, CookieStore, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Scheduler, URLPattern, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU, Trusted Types.
+- [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU.
 
 ### CSS and layout
 - [ ] Text from right to left: Left and Right keys go by the order of the text, no reordering for Indic scripts, no special final forms for Syriac. Tabs in lines of both directions are placed approximately, and the rectangles of a text that `text-overflow: ellipsis` cuts differ from Chromium.

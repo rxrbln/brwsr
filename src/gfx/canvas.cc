@@ -884,6 +884,8 @@ bool Canvas2D::is_point_in_stroke(float x, float y) const {
     return point_in_path(outline(user), false, x, y);
 }
 
+constexpr float kHangingBaseline = 0.8f; // of the ascent, as other browsers take it
+
 // Glyph positions at the size the font engine rasterises; `unit` converts them to the font size asked for.
 struct Canvas2D::TextRun {
     std::vector<ShapedGlyph> glyphs;
@@ -903,12 +905,16 @@ Canvas2D::TextRun Canvas2D::layout(std::string_view text, FontEngine& fonts) con
     run.fm = fonts.metrics(_state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get());
     run.fm.ascent *= run.unit;
     run.fm.descent *= run.unit;
+    run.fm.em_ascent *= run.unit;
+    run.fm.em_descent *= run.unit;
     if (_state.text_align == "center") run.shift_x = -run.width * 0.5f;
     else if (_state.text_align == "right" || _state.text_align == (_state.start_right ? "start" : "end")) run.shift_x = -run.width;
     const std::string& base = _state.text_baseline;
-    if (base == "top" || base == "hanging") run.shift_y = run.fm.ascent;
-    else if (base == "middle") run.shift_y = (run.fm.ascent - run.fm.descent) * 0.5f;
-    else if (base == "bottom" || base == "ideographic") run.shift_y = -run.fm.descent;
+    if (base == "top") run.shift_y = run.fm.em_ascent;
+    else if (base == "hanging") run.shift_y = run.fm.ascent * kHangingBaseline;
+    else if (base == "middle") run.shift_y = (run.fm.em_ascent - run.fm.em_descent) * 0.5f;
+    else if (base == "bottom") run.shift_y = -run.fm.em_descent;
+    else if (base == "ideographic") run.shift_y = -run.fm.descent;
     return run;
 }
 
@@ -918,6 +924,11 @@ CanvasTextMetrics Canvas2D::measure_text(std::string_view text, FontEngine& font
     m.width = run.width;
     m.font_ascent = run.fm.ascent - run.shift_y;
     m.font_descent = run.fm.descent + run.shift_y;
+    m.em_ascent = run.fm.em_ascent - run.shift_y;
+    m.em_descent = run.fm.em_descent + run.shift_y;
+    m.alphabetic = -run.shift_y;
+    m.hanging = run.fm.ascent * kHangingBaseline - run.shift_y;
+    m.ideographic = -run.fm.descent - run.shift_y;
     bool any = false;
     float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
     const float size = std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx);

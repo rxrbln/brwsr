@@ -4572,13 +4572,14 @@ void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cook
     size_t semi = set_cookie_header.find(';');
     std::string_view pair = trim_view(semi == std::string_view::npos ? set_cookie_header
                                                                       : set_cookie_header.substr(0, semi));
-    size_t eq = pair.find('=');
-    if (eq == std::string_view::npos || eq == 0) return;
+    const size_t eq = pair.find('='); // without one it is a value that has no name
 
     StoredCookie c;
-    c.name = trim(pair.substr(0, eq));
-    c.value = trim(pair.substr(eq + 1));
-    if (c.name.empty() || has_ctl_chars(c.name) || has_ctl_chars(c.value)) return;
+    if (eq != std::string_view::npos) c.name = trim(pair.substr(0, eq));
+    c.value = trim(eq == std::string_view::npos ? pair : pair.substr(eq + 1));
+    if ((c.name.empty() && c.value.empty()) || has_ctl_chars(c.name) || has_ctl_chars(c.value)) return;
+    // What the server reads would look like a cookie with one of these names
+    if (c.name.empty() && (ascii_istarts_with(c.value, "__secure-") || ascii_istarts_with(c.value, "__host-"))) return;
     if (c.name.size() + c.value.size() > kMaxCookieBytes) return;
 
     std::string req_host = ascii_lower(url.host);
@@ -4670,27 +4671,28 @@ void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cook
     }
 
     const int64_t now = current_epoch_sec();
+    static constexpr int64_t kLongest = int64_t{400} * 24 * 3600; // RFC 6265bis 5.5
     bool expired = false;
     if (has_max_age) {
         if (max_age_val <= 0) {
             expired = true;
         } else {
             c.persistent = true;
-            c.expires_epoch = (max_age_val > INT64_MAX - now) ? INT64_MAX : (now + max_age_val);
+            c.expires_epoch = now + std::min(max_age_val, kLongest);
         }
     } else if (has_expires) {
         if (expires_val <= now) {
             expired = true;
         } else {
             c.persistent = true;
-            c.expires_epoch = expires_val;
+            c.expires_epoch = std::min(expires_val, now + kLongest);
         }
     }
 
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(_cookie_mu);
 #endif
-    c.last_access = ++_cookie_clock;
+    c.created = c.last_access = ++_cookie_clock;
     const std::string domain = c.domain;
     auto& bucket = _cookies_by_domain[domain];
     for (auto it = bucket.begin(); it != bucket.end(); ++it) {
@@ -4702,15 +4704,16 @@ void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cook
                 adjust_cookie_count_locked(domain, -1);
                 if (bucket.empty()) _cookies_by_domain.erase(domain);
             } else {
+                c.created = it->created;
                 *it = std::move(c);
             }
-            _cookies_dirty = true;
+            cookies_changed_locked();
             return;
         }
     }
     if (!expired) {
         bucket.push_back(std::move(c));
-        _cookies_dirty = true;
+        cookies_changed_locked();
         enforce_cookie_limits_locked(domain, adjust_cookie_count_locked(domain, 1));
     } else if (bucket.empty()) {
         _cookies_by_domain.erase(c.domain);
@@ -4771,7 +4774,7 @@ void HttpClient::evict_cookies_locked(const std::string& site, size_t keep) {
             adjust_cookie_count_locked(d, static_cast<ptrdiff_t>(bucket.size()) - static_cast<ptrdiff_t>(before));
         if (bucket.empty()) _cookies_by_domain.erase(it);
     }
-    _cookies_dirty = true;
+    cookies_changed_locked();
 }
 
 void HttpClient::enforce_cookie_limits_locked(const std::string& domain, size_t site_count) {
@@ -4779,106 +4782,77 @@ void HttpClient::enforce_cookie_limits_locked(const std::string& domain, size_t 
     if (_cookie_total > kMaxCookiesTotal) evict_cookies_locked({}, kKeepCookiesTotal);
 }
 
-std::string HttpClient::cookie_header_for_js(const Url& url) const {
-    std::string req_host = ascii_lower(url.host);
-    std::string_view req_path = url.path.empty() ? std::string_view("/") : std::string_view(url.path);
-    const bool is_secure = keeps_secure_cookies(url);
-    const int64_t now = current_epoch_sec();
+void HttpClient::cookies_changed_locked() {
+    _cookies_dirty = true;
+    _cookie_changes.fetch_add(1, std::memory_order_release);
+}
 
-    std::string cookie_hdr;
+// RFC 6265bis 5.8.3: the cookies of the jar for a URL, longer paths and older ones first
+std::vector<const HttpClient::StoredCookie*> HttpClient::cookies_for_locked(const Url& url, bool for_js) const {
+    std::vector<const StoredCookie*> out;
+    std::string suffix = ascii_lower(url.host);
+    if (_cookies_by_domain.empty() || suffix.empty()) return out;
+    const std::string_view path = url.path.empty() ? std::string_view("/") : std::string_view(url.path);
+    const bool secure = keeps_secure_cookies(url);
+    const int64_t now = current_epoch_sec();
+    // Domain suffixes: "a.b.example.com", "b.example.com", "example.com"
+    for (bool exact_host = true;; exact_host = false) {
+        if (const auto bucket = _cookies_by_domain.find(suffix); bucket != _cookies_by_domain.end()) {
+            for (const auto& c : bucket->second) {
+                if ((c.persistent && c.expires_epoch <= now) || (c.host_only && !exact_host) || (c.secure && !secure)) continue;
+                if (for_js && c.http_only) continue;
+                if (path != c.path && !(path.starts_with(c.path) && (c.path.back() == '/' || path[c.path.size()] == '/'))) continue;
+                out.push_back(&c);
+            }
+        }
+        const size_t dot = suffix.find('.');
+        if (dot == std::string::npos || dot + 1 >= suffix.size()) break;
+        suffix.erase(0, dot + 1);
+    }
+    std::sort(out.begin(), out.end(), [](const StoredCookie* a, const StoredCookie* b) {
+        return a->path.size() != b->path.size() ? a->path.size() > b->path.size() : a->created < b->created;
+    });
+    return out;
+}
+
+static void add_cookie_pair(std::string& out, const std::string& name, const std::string& value) {
+    if (!out.empty()) out += "; ";
+    if (!name.empty()) (out += name) += '=';
+    out += value;
+}
+
+std::string HttpClient::cookie_header_for_js(const Url& url) const {
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(_cookie_mu);
 #endif
-    if (_cookies_by_domain.empty() || req_host.empty()) return cookie_hdr;
+    std::string out;
+    for (const StoredCookie* c : cookies_for_locked(url, true)) add_cookie_pair(out, c->name, c->value);
+    return out;
+}
 
-    std::vector<const StoredCookie*> matched;
-    std::string suffix = req_host;
-    bool exact_host = true;
-    for (;;) {
-        auto bit = _cookies_by_domain.find(suffix);
-        if (bit != _cookies_by_domain.end()) {
-            for (const auto& c : bit->second) {
-                if (c.persistent && c.expires_epoch <= now) continue;
-                if (c.host_only && !exact_host) continue;
-                if (c.http_only) continue;
-                if (c.secure && !is_secure) continue;
-                bool path_ok = (req_path == c.path) ||
-                               (req_path.size() > c.path.size() &&
-                                req_path.substr(0, c.path.size()) == c.path &&
-                                (c.path.back() == '/' || req_path[c.path.size()] == '/'));
-                if (!path_ok) continue;
-                matched.push_back(&c);
-            }
-        }
-        size_t dot = suffix.find('.');
-        if (dot == std::string::npos || dot + 1 >= suffix.size()) break;
-        suffix.erase(0, dot + 1);
-        exact_host = false;
-    }
-    // RFC 6265bis §5.4: more-specific (longer) cookie paths precede shorter paths.
-    std::stable_sort(matched.begin(), matched.end(), [](const StoredCookie* a, const StoredCookie* b) {
-        return a->path.size() > b->path.size();
-    });
-    for (const StoredCookie* c : matched) {
-        if (!cookie_hdr.empty()) cookie_hdr += "; ";
-        cookie_hdr += c->name + "=" + c->value;
-    }
-    return cookie_hdr;
+std::vector<ScriptCookie> HttpClient::cookies_for_js(const Url& url) const {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_cookie_mu);
+#endif
+    std::vector<ScriptCookie> out;
+    for (const StoredCookie* c : cookies_for_locked(url, true))
+        out.push_back({c->name, c->value, c->host_only ? std::string() : c->domain, c->path, c->persistent ? c->expires_epoch : 0, c->same_site, c->secure});
+    return out;
 }
 
 std::string HttpClient::build_cookie_header(const Url& url, bool for_js,
                                             bool is_same_site, bool is_top_level_nav) {
-    std::string req_host = ascii_lower(url.host);
-    std::string_view req_path = url.path.empty() ? std::string_view("/") : std::string_view(url.path);
-    const bool is_secure = keeps_secure_cookies(url);
-    const int64_t now = current_epoch_sec();
-
-    std::string cookie_hdr;
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(_cookie_mu);
 #endif
-    if (_cookies_by_domain.empty() || req_host.empty()) return cookie_hdr;
-
-    // Walk domain suffixes: e.g. "a.b.example.com" -> "b.example.com" -> "example.com"
-    std::string suffix = req_host;
-    bool exact_host = true;
-    for (;;) {
-        auto bit = _cookies_by_domain.find(suffix);
-        if (bit != _cookies_by_domain.end()) {
-            auto& bucket = bit->second;
-            for (size_t i = 0; i < bucket.size(); ) {
-                auto& c = bucket[i];
-                if (c.persistent && c.expires_epoch <= now) {
-                    bucket.erase(bucket.begin() + static_cast<ptrdiff_t>(i));
-                    adjust_cookie_count_locked(suffix, -1);
-                    _cookies_dirty = true;
-                    continue;
-                }
-                ++i;
-                if (c.host_only && !exact_host) continue;
-                if (for_js && c.http_only) continue;
-                if (c.secure && !is_secure) continue;
-                if (!for_js && !is_same_site) {
-                    if (c.same_site == CookieSameSite::Strict) continue;
-                    if (c.same_site == CookieSameSite::Lax && !is_top_level_nav) continue;
-                }
-                bool path_ok = (req_path == c.path) ||
-                               (req_path.size() > c.path.size() &&
-                                req_path.substr(0, c.path.size()) == c.path &&
-                                (c.path.back() == '/' || req_path[c.path.size()] == '/'));
-                if (!path_ok) continue;
-                c.last_access = ++_cookie_clock;
-                if (!cookie_hdr.empty()) cookie_hdr += "; ";
-                cookie_hdr += c.name + "=" + c.value;
-            }
-            if (bucket.empty()) _cookies_by_domain.erase(bit);
-        }
-        size_t dot = suffix.find('.');
-        if (dot == std::string::npos || dot + 1 >= suffix.size()) break;
-        suffix.erase(0, dot + 1);
-        exact_host = false;
+    std::string out;
+    for (const StoredCookie* c : cookies_for_locked(url, for_js)) {
+        if (!for_js && !is_same_site &&
+            (c->same_site == CookieSameSite::Strict || (c->same_site == CookieSameSite::Lax && !is_top_level_nav))) continue;
+        c->last_access = ++_cookie_clock;
+        add_cookie_pair(out, c->name, c->value);
     }
-    return cookie_hdr;
+    return out;
 }
 
 void HttpClient::set_cookies_path(std::string path) {
@@ -5003,7 +4977,7 @@ bool HttpClient::load_cookies(const std::string& path) {
         c.persistent = true;
         c.name = unescape_cookie_field(cols[7]);
         c.value = unescape_cookie_field(cols[8]);
-        if (c.name.empty() || c.domain.empty() || c.path.empty()) continue;
+        if ((c.name.empty() && c.value.empty()) || c.domain.empty() || c.path.empty()) continue;
         if (!c.host_only && (host_is_ip_literal(c.domain) || is_public_suffix(c.domain))) continue;
         loaded.push_back(std::move(c));
     }
@@ -5013,7 +4987,7 @@ bool HttpClient::load_cookies(const std::string& path) {
     _cookies_path = path;
     _cookies_dirty = false;
     for (auto& c : loaded) {
-        c.last_access = ++_cookie_clock;
+        c.created = c.last_access = ++_cookie_clock;
         auto& bucket = _cookies_by_domain[c.domain];
         bool updated = false;
         for (auto& ex : bucket) {
@@ -5044,7 +5018,7 @@ void HttpClient::clear_cookies() {
     _cookies_by_domain.clear();
     _cookies_per_site.clear();
     _cookie_total = 0;
-    _cookies_dirty = true;
+    cookies_changed_locked();
 }
 
 size_t HttpClient::cookie_count() const {

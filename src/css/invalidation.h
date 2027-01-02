@@ -40,6 +40,7 @@ struct SelectorDeps {
     void connection_changed(Node& n);
 
     void validity_changed(Node& n) const;
+    void default_button_changed(Node& n) const;
 
     std::shared_ptr<const void> rule_set; // the document rules these were built from
 

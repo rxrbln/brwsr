@@ -76,11 +76,11 @@ R"JS(
     'IDBTransaction IDBVersionChangeEvent ImageBitmap ImageData Lock LockManager MediaCapabilities MessageChannel MessageEvent MessagePort OffscreenCanvas OffscreenCanvasRenderingContext2D Path2D ' +
     'Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserver PerformanceObserverEntryList PerformanceResourceTiming PermissionStatus Permissions ProgressEvent ' +
     'PromiseRejectionEvent ReadableByteStreamController ReadableStream ReadableStreamBYOBReader ReadableStreamBYOBRequest ReadableStreamDefaultController ReadableStreamDefaultReader ' +
-    'Request Response StorageManager SubtleCrypto TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLPattern ' +
+    'Request Response Scheduler StorageManager SubtleCrypto TaskController TaskPriorityChangeEvent TaskSignal TextDecoder TextDecoderStream TextEncoder TextEncoderStream TextMetrics TransformStream TransformStreamDefaultController URL URLPattern ' +
     'URLSearchParams WebGL2RenderingContext WebGLActiveInfo WebGLBuffer WebGLContextEvent WebGLFramebuffer WebGLProgram WebGLQuery WebGLRenderbuffer WebGLRenderingContext WebGLSampler ' +
     'WebGLShader WebGLShaderPrecisionFormat WebGLSync WebGLTexture WebGLTransformFeedback WebGLUniformLocation WebGLVertexArrayObject WebSocket Worker WritableStream ' +
     'WritableStreamDefaultController WritableStreamDefaultWriter XMLHttpRequest XMLHttpRequestEventTarget XMLHttpRequestUpload atob btoa caches cancelAnimationFrame clearInterval ' +
-    'clearTimeout createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext origin performance queueMicrotask reportError requestAnimationFrame setInterval setTimeout ' +
+    'clearTimeout createImageBitmap crossOriginIsolated crypto fetch indexedDB isSecureContext origin performance queueMicrotask reportError requestAnimationFrame scheduler setInterval setTimeout ' +
     'structuredClone addEventListener removeEventListener dispatchEvent').split(' '));
   // Only what the standards expose to Workers stays; parts that load later bring names of windows again, but not the `known` ones
   function _trimWorkerScope(known) {

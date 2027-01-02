@@ -61,6 +61,9 @@ struct FormItem {
 };
 std::vector<FormItem> form_items(const Node& form, const Node* submitter, std::string_view charset);
 bool is_submit_button(const Node& n);
+bool can_be_required(const Node& n); // the attribute `required` applies to it
+bool can_be_edited(const Node& n);   // HTML 4.16.3, :read-write
+bool is_default(const Node& n);      // HTML 4.16.3, :default
 
 struct FormEntry {
     std::string name, value; // of a file: its bytes

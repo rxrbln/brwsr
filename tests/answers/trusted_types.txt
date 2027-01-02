@@ -1,0 +1,43 @@
+policy ["p","TrustedTypePolicy","[object TrustedTypePolicy]"]
+html ["<b>!1","<b>!1",true,"\"<b>!1\"","[object TrustedHTML]","object"]
+script 1+1
+eval 2
+eval type number
+url 
+function 5
+missing ! TypeError Failed to execute 'createHTML' on 'TrustedTypePolicy': Policy q's TrustedTypePolicyOptions did not specify a 'createHTML' member.
+twice p
+none ! TypeError Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.
+no options z
+bad options ! TypeError Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': The provided value is not of type 'TrustedTypePolicyOptions'.
+bad member ! TypeError Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Failed to read the 'createHTML' property from 'TrustedTypePolicyOptions': The given value is not a function.
+is [true,false,false,true,true,false]
+empty ["","",true,true]
+default [null,true,"default"]
+default twice ! TypeError Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy with name "default" already exists.
+attribute ["TrustedScriptURL","TrustedScriptURL",null,"TrustedHTML","TrustedScriptURL","TrustedScriptURL","TrustedScriptURL","TrustedScript",null,null,null]
+property ["TrustedHTML","TrustedHTML","TrustedHTML","TrustedScript","TrustedScriptURL","TrustedScript","TrustedScript","TrustedScriptURL","TrustedScriptURL","TrustedScriptURL",null,null]
+assign <i>x</i>!y<u></u>!2
+src ["/x.js","var a"]
+undefined value 
+this object
+throws ! RangeError no
+no args ! TypeError Failed to execute 'createHTML' on 'TrustedTypePolicy': 1 argument required, but only 0 present.
+illegal ["Failed to construct 'TrustedHTML': Illegal constructor","Failed to construct 'TrustedScript': Illegal constructor","Failed to construct 'TrustedScriptURL': Illegal constructor","Failed to construct 'TrustedTypePolicy': Illegal constructor","Failed to construct 'TrustedTypePolicyFactory': Illegal constructor"]
+names [["constructor","toJSON","toString"],["constructor","toJSON","toString"],["constructor","toJSON","toString"],["constructor","createHTML","createScript","createScriptURL","name"],["constructor","createPolicy","defaultPolicy","emptyHTML","emptyScript","getAttributeType","getPropertyType","isHTML","isScript","isScriptURL"]]
+call ! TypeError Illegal invocation
+metrics ["TextMetrics","[object TextMetrics]",["actualBoundingBoxAscent","actualBoundingBoxDescent","actualBoundingBoxLeft","actualBoundingBoxRight","alphabeticBaseline","constructor","emHeightAscent","emHeightDescent","fontBoundingBoxAscent","fontBoundingBoxDescent","hangingBaseline","ideographicBaseline","width"],[],true]
+base [0,true,true,20,true]
+base middle [true,false,20]
+metrics made ! TypeError Failed to construct 'TextMetrics': Illegal constructor
+metrics none ! TypeError Failed to execute 'measureText' on 'CanvasRenderingContext2D': 1 argument required, but only 0 present.
+deadline [0,["constructor","didTimeout","timeRemaining"]]
+deadline made ! TypeError Failed to construct 'IdleDeadline': Illegal constructor
+range [[0,0],[1,1],[2,2],[3,3]]
+dom exception [1,25,20,25]
+navigation [0,1,2,255]
+client [true,true,false,true]
+inert <div inert=""></div>
+closedBy ["none","any","none","closerequest","none","none","any","ANY","none","closerequest"]
+idle ["IdleDeadline",false,true,true,"[object IdleDeadline]"]
+end

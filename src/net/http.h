@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/url.h"
+#include "net/cookie.h"
 #include "net/quic.h"
 #include "net/resource_log.h"
 #include "net/security.h"
@@ -42,12 +43,6 @@ bool parse_http_date(std::string_view date_str, int64_t& out_epoch);
 
 // Returns true if two valid URLs share the same scheme and registrable site (eTLD+1).
 bool urls_same_site(const Url& a, const Url& b);
-
-enum class CookieSameSite : uint8_t {
-    Lax = 0,
-    Strict = 1,
-    None = 2,
-};
 
 // RFC 9218 Extensible Prioritization hint for HTTP/2 & HTTP/3 requests.
 enum class HttpPriority : uint8_t {
@@ -334,6 +329,9 @@ public:
     bool load_cookies(const std::string& path);
     void clear_cookies();
     size_t cookie_count() const;
+    std::vector<ScriptCookie> cookies_for_js(const Url& url) const;
+    // Another number as soon as a cookie was stored or deleted
+    uint64_t cookie_changes() const { return _cookie_changes.load(std::memory_order_acquire); }
 
     // RFC 6797 HSTS store: automatic http:// -> https:// upgrade with includeSubDomains & expiry.
     bool record_hsts(const Url& url, std::string_view header);
@@ -415,11 +413,14 @@ private:
         bool secure = false;
         bool http_only = false;
         bool persistent = false;
-        uint64_t last_access = 0; // _cookie_clock value of the last store or send
+        uint64_t created = 0;             // _cookie_clock value, kept when it gets another value
+        mutable uint64_t last_access = 0; // of the last store or send
     };
 
     CancelToken effective_cancel(const CancelToken& per_call) const;
     void store_set_cookie_impl(const Url& url, std::string_view set_cookie_header, bool from_js, bool cross_site);
+    void cookies_changed_locked();
+    std::vector<const StoredCookie*> cookies_for_locked(const Url& url, bool for_js) const;
     size_t adjust_cookie_count_locked(const std::string& domain, ptrdiff_t delta);
     void evict_cookies_locked(const std::string& site, size_t keep);
     void enforce_cookie_limits_locked(const std::string& domain, size_t site_count);
@@ -474,6 +475,7 @@ private:
     std::unordered_map<std::string, size_t> _cookies_per_site;
     size_t   _cookie_total = 0;
     uint64_t _cookie_clock = 0;
+    std::atomic<uint64_t> _cookie_changes{0};
     std::string _cookies_path;
     mutable bool _cookies_dirty = false;
     mutable int64_t _last_cookie_flush_ms = 0;

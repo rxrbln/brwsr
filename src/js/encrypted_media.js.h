@@ -36,23 +36,7 @@ R"JS(
     const types = ['license-request', 'license-renewal', 'license-release', 'individualization-request'];
     _eventClass('MediaEncryptedEvent', G.Event, { initDataType: ['', String], initData: [null, (v) => v === null ? null : buffer(v)] }, W);
     if (_secure) {
-      // Both members are required
-      const members = { message: buffer, messageType: (v) => { v = `${v}`; if (!types.includes(v)) throw new TypeError("The provided value '" + v + "' is not a valid enum value of type MediaKeyMessageType."); return v; } };
-      const where = "Failed to construct 'MediaKeyMessageEvent': ";
-      class MediaKeyMessageEvent extends G.Event {
-        constructor(type, init) {
-          if (arguments.length < 2) throw new TypeError(where + '2 arguments required, but only ' + arguments.length + ' present.');
-          super(type, init);
-          for (const k in members) {
-            const v = init ? init[k] : undefined;
-            if (v === undefined) throw new TypeError(where + "Failed to read the '" + k + "' property from 'MediaKeyMessageEventInit': Required member is undefined.");
-            _evSet(this, k, members[k](v));
-          }
-        }
-      }
-      for (const k in members) _evRead(MediaKeyMessageEvent, k);
-      _evMembers.set(MediaKeyMessageEvent, { ..._evMembers.get(G.Event), ...members });
-      _evTag(MediaKeyMessageEvent, 'MediaKeyMessageEvent', W);
+      _eventClass('MediaKeyMessageEvent', G.Event, { message: [null, buffer, true], messageType: ['', (v) => { v = `${v}`; if (!types.includes(v)) throw new TypeError("The provided value '" + v + "' is not a valid enum value of type MediaKeyMessageType."); return v; }, true] }, W);
     }
   });
   if (_secure) {

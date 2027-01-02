@@ -46,6 +46,8 @@ struct CanvasTextMetrics {
     float width = 0;
     float left = 0, right = 0, ascent = 0, descent = 0; // ink box relative to the alignment point
     float font_ascent = 0, font_descent = 0;
+    float em_ascent = 0, em_descent = 0;
+    float alphabetic = 0, hanging = 0, ideographic = 0; // these baselines
 };
 
 class Canvas2D {

@@ -270,7 +270,7 @@ public:
     bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {},
                    ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin,
                    Encoding encoding = Encoding::Utf8, // what the bytes had, `html` is UTF-8
-                   std::string_view referrer = {});
+                   std::string_view referrer = {}, int64_t last_modified = 0);
     const DocumentCsp& csp_policy() { return csp_of(0u); }
     void go_back();
     void go_forward();
@@ -1138,6 +1138,8 @@ private:
     DocumentPolicies _csp; // of the page, without the <meta> elements not taken in yet: see policies_of()
     ReferrerPolicy _referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     std::string _referrer; // of the document that is loaded
+    int64_t _last_modified = 0; // of it as well
+    uint64_t _cookies_seen = 0; // number of changes that scripts know
     std::vector<SessionEntry> _history;
     int _history_idx = -1;
     uint64_t _last_document = 0;

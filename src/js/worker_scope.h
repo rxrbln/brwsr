@@ -165,7 +165,7 @@ void init_worker_hooks(DomBridge* b) {
         ws->name = r->toString(a[2]);
         if (!load_worker_script(br, url, *ws)) return fromNum(0);
         const uint32_t port = br->engine->start_worker(*br, std::move(ws));
-        if (port && isNum(r->alsContext)) br->port_contexts[port] = r->alsContext;
+        if (const JSVal context = context_without_task(r, br); port && isNum(context)) br->port_contexts[port] = context;
         return fromNum(port);
     });
     // (port): terminate()

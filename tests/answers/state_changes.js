@@ -1,0 +1,22 @@
+// A style that depends on a state follows each change of it
+var out = [];
+const style = document.createElement('style'), box = document.createElement('div');
+style.textContent = ['default', 'read-write', 'optional', 'open', 'any-link', 'user-invalid', 'required'].map((s, i) => `:${s} { --${s}: on; }`).join(' ') + ' * { --default: initial; --read-write: initial; --optional: initial; --open: initial; --any-link: initial; --user-invalid: initial; --required: initial; }';
+document.head.append(style); document.body.append(box);
+const has = (e, s) => getComputedStyle(e).getPropertyValue('--' + s).trim() === 'on';
+const step = (n, e, s, ...changes) => { const l = [has(e, s)]; for (const c of changes) { c(); l.push(has(e, s)); } out.push(n + ' ' + l.join()); };
+box.innerHTML = '<form id=f><p><button id=b></button></p></form><input id=i><div id=d><p id=p>a</p></div><details id=t></details><dialog id=g></dialog><a id=a></a><fieldset id=s><input id=j></fieldset><button id=o type=button></button>';
+const id = (n) => document.getElementById(n), first = document.createElement('button');
+step('default', id('b'), 'default', () => id('f').prepend(first), () => { first.type = 'button'; }, () => first.remove(), () => { id('b').type = 'reset'; }, () => { id('b').type = 'submit'; });
+step('default by form', id('b'), 'default', () => { id('f').before(id('o')); id('o').type = 'submit'; }, () => id('o').setAttribute('form', 'f'), () => id('o').removeAttribute('form'));
+step('editable', id('p'), 'read-write', () => id('d').setAttribute('contenteditable', ''), () => id('d').setAttribute('contenteditable', 'false'), () => { id('p').contentEditable = 'true'; }, () => id('p').removeAttribute('contenteditable'));
+step('input', id('i'), 'read-write', () => { id('i').readOnly = true; }, () => { id('i').readOnly = false; }, () => { id('i').type = 'checkbox'; }, () => { id('i').type = 'text'; }, () => { id('i').disabled = true; }, () => { id('i').disabled = false; });
+step('in fieldset', id('j'), 'read-write', () => { id('s').disabled = true; }, () => { id('s').disabled = false; });
+step('optional', id('i'), 'optional', () => { id('i').required = true; }, () => { id('i').required = false; }, () => { id('i').type = 'text'; });
+step('required', id('i'), 'required', () => { id('i').required = true; }, () => { id('i').type = 'hidden'; }, () => { id('i').type = 'url'; });
+step('details', id('t'), 'open', () => { id('t').open = true; }, () => { id('t').open = false; });
+step('dialog', id('g'), 'open', () => id('g').show(), () => id('g').close(), () => id('g').showModal(), () => id('g').close());
+step('link', id('a'), 'any-link', () => { id('a').href = 'b'; }, () => id('a').removeAttribute('href'));
+id('f').append(id('i')); id('i').value = ''; id('f').onsubmit = (e) => e.preventDefault();
+step('user', id('i'), 'user-invalid', () => id('f').reportValidity(), () => id('f').requestSubmit(), () => { id('i').value = 'http://a/'; }, () => id('f').reset());
+out.push('end');

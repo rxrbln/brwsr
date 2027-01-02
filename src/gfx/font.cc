@@ -1818,16 +1818,19 @@ FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool 
     m.ex = fpx * 0.5f;
     m.average = fpx * 0.5f;
     m.most = fpx;
+    m.em_ascent = m.ascent;
     if (const FaceRef& face = _impl->primary_face_locked(fam, families, weight, italic, px)) {
         float gap = 0.0f;
         face->vmetrics(px, m.ascent, m.descent, gap);
         face->file->letter_heights(face->em(px), m.cap, m.ex);
         face->file->letter_widths(face->em(px), m.average, m.most);
+        if (const float part = face->file->em_ascent(); part >= 0.0f) m.em_ascent = fpx * part;
         // Whole pixels, so that all lines have the same height
         m.ascent = std::round(m.ascent);
         m.descent = std::round(m.descent);
         m.line_height = m.ascent + m.descent + std::max(0.0f, std::round(gap));
     }
+    m.em_descent = fpx - m.em_ascent;
     if (_impl->metrics_cache.size() >= 512u) _impl->metrics_cache.clear();
     _impl->metrics_cache.emplace(key, m);
     return m;

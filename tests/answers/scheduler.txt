@@ -1,0 +1,43 @@
+result 7
+throws ! RangeError x
+promise 8
+order ub,ub2,uv,uv2,bg,bg2
+delay now,late
+micro ["micro","task"]
+apart [1,"m",2]
+aborted caught why
+abort ! AbortError signal is aborted without reason
+abort delayed caught no
+abort in task ! AbortError signal is aborted without reason
+controller [true,true,true,"background","user-visible",false]
+change ["a","b","uv"]
+change middle ["a","b","c"]
+event ["prioritychange","user-visible","background","TaskPriorityChangeEvent",true]
+nested ["NotAllowedError","background"]
+fixed ["ub","uv"]
+yield ["a","a2","b"]
+yield bg ["v","v2","v3","uv","a","a2","bg"]
+yield abort ! undefined undefined
+yield alone true
+none ! TypeError
+5 ! TypeError
+bad priority ! TypeError
+bad delay ! TypeError
+bad signal ! TypeError
+null signal ! TypeError
+options 5 ! TypeError
+nan ! TypeError
+rejects true
+illegal ! TypeError
+illegal signal ! TypeError
+controller bad ! TypeError
+set none ! TypeError
+event none ! TypeError
+event empty ! TypeError
+event made background
+event bad ! TypeError
+any ["background",true,"user-blocking",false,true,"q","user-visible","background"]
+names [0,0,0,2,1,0,1,1,["postTask","yield"],"[object Scheduler]","[object TaskController]",["constructor","onprioritychange","priority"],true]
+many 3000
+replace [5,true]
+end

@@ -11,6 +11,7 @@
 #include "html/dom.h"
 #include "html/form_values.h"
 #include "html/parser.h"
+#include "net/cookie.h"
 #include "net/fetch_part.h"
 #include "net/resource_log.h"
 
@@ -303,6 +304,7 @@ public:
     using ClipboardWriteHandler = std::function<bool(std::string_view text)>;
     using FullscreenHandler = std::function<bool(Node* target, bool enter)>;
     using CookieGetterHandler = std::function<std::string(const std::string& url)>;
+    using CookieListHandler = std::function<std::vector<ScriptCookie>(const std::string& url)>;
     using CookieSetterHandler = std::function<void(const std::string& url, const std::string& cookie)>;
 
     JsEngine();
@@ -379,7 +381,8 @@ public:
     // Base URL of the document that a node is in, with its <base> or without
     using DocumentBaseHandler = std::function<Url(const Node& n, bool own)>;
     void set_document_base_handler(DocumentBaseHandler h);
-    void set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter);
+    void set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter, CookieListHandler lister = {});
+    void cookies_changed(); // also those that a response set
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false,
                 std::shared_ptr<FontEngine> shared_fonts = nullptr);

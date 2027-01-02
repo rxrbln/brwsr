@@ -83,6 +83,7 @@ struct FontMetrics {
     float line_height = 18.0f;
     float cap = 11.2f, ex = 8.0f; // heights of H and x
     float average = 8.0f, most = 16.0f; // widths of characters
+    float em_ascent = 12.8f, em_descent = 3.2f; // the em box, as textBaseline of a canvas takes it
 };
 
 // In a kerning table: the two may be the start of a ligature, so the text has to be shaped

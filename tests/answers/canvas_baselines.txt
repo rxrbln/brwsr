@@ -1,0 +1,25 @@
+sans-serif em ok
+sans-serif alphabetic ok
+sans-serif top ok
+sans-serif middle ok
+sans-serif bottom ok
+sans-serif hanging ok
+sans-serif ideographic ok
+sans-serif sum ok,ok,ok
+serif em ok
+serif alphabetic ok
+serif top ok
+serif middle ok
+serif bottom ok
+serif hanging ok
+serif ideographic ok
+serif sum ok,ok,ok
+monospace em ok
+monospace alphabetic ok
+monospace top ok
+monospace middle ok
+monospace bottom ok
+monospace hanging ok
+monospace ideographic ok
+monospace sum ok,ok,ok
+end

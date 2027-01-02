@@ -1,0 +1,12 @@
+default true,false,true,true,false,true
+default by form true,true,false,true
+editable false,true,false,true,false
+input true,false,true,false,true,false,true
+in fieldset true,false,true
+optional true,false,true,true
+required false,true,false,true
+details false,true,false
+dialog false,true,false,true,false
+link false,true,false
+user false,false,true,false,false
+end

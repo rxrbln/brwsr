@@ -150,7 +150,7 @@ struct StringViewEq {
 };
 
 // Element state other than attributes that pseudo-classes test
-enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Picture, Count };
+enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Picture, DefaultButton, Count };
 
 struct SelectorDeps;
 struct ShadowSheetStore;
@@ -590,6 +590,7 @@ struct Document {
     std::vector<NodeRef> image_changes;  // <img> with a new source, and those that came into a tree outside of the document
     std::unordered_set<std::string> defined_custom_elements;
     std::string referrer;                 // document.referrer
+    int64_t last_modified = 0;            // as its server says, in seconds; 0: unknown
     AdoptedSheets adopted_sheets;
     std::string url_hash;                 // URL fragment (without leading '#') for :target
     // Selectors of the rules last applied; decide what a change restyles (css/invalidation.h)

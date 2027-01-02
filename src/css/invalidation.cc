@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/invalidation.h"
+#include "html/form_values.h"
 
 #include "core/str.h"
 
@@ -155,6 +156,13 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
     const Dep dep = has ? *has : Dep{demanded_bloom(ss), reach, false, false};
     auto attr = [&](std::string_view name) { add_dep(_attrs[std::string(name)], dep); };
     auto state = [&](StyleState s) { add_dep(_states[static_cast<size_t>(s)], dep); };
+    auto from_around = [&](const char* name) { // decided by the nearest ancestor-or-self with the attribute
+        Dep d = dep;
+        d.bloom = 0;
+        if (has) d.reach.flags |= Reach::Everything;
+        else d.reach.flags |= Reach::Subtree | (reach.flags & (Reach::Siblings | Reach::SiblingTrees) ? Reach::SiblingTrees : 0);
+        add_dep(_attrs[name], d);
+    };
 
     for (const auto& cls : ss.classes) add_dep(_classes[cls], dep);
     if (!ss.id.empty()) add_dep(_ids[ss.id], dep);
@@ -175,7 +183,7 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         case K::FocusVisible: state(StyleState::Focus); break;
         case K::FocusWithin: state(StyleState::FocusWithin); break;
         case K::Checked: state(StyleState::Checked); attr("checked"); attr("selected"); break;
-        case K::Default: attr("checked"); attr("selected"); break;
+        case K::Default: state(StyleState::DefaultButton); attr("checked"); attr("selected"); attr("type"); break;
         case K::Indeterminate: state(StyleState::Checked); for (const char* name : {"checked", "value", "type", "name"}) attr(name); break;
         case K::PlaceholderShown: state(StyleState::Value); attr("placeholder"); attr("value"); break;
         case K::Valid:
@@ -185,29 +193,22 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         case K::InRange:
         case K::OutOfRange: state(StyleState::Validity); break;
         case K::Required:
-        case K::Optional: attr("required"); break;
+        case K::Optional: attr("required"); attr("type"); break;
         case K::ReadOnly:
-        case K::ReadWrite: attr("readonly"); attr("disabled"); attr("contenteditable"); break;
+        case K::ReadWrite: attr("readonly"); attr("disabled"); attr("type"); from_around("contenteditable"); break;
         case K::Disabled:
         case K::Enabled: attr("disabled"); break;
-        case K::Link: attr("href"); break;
+        case K::Link: attr("href"); attr("xlink:href"); break;
         case K::Target: attr("id"); break;
         case K::Defined: state(StyleState::Defined); break;
         case K::NoPicture: state(StyleState::Picture); break;
         case K::State: state(StyleState::Custom); break;
+        case K::Open: attr("open"); break;
         case K::Modal:
         case K::PopoverOpen: state(StyleState::TopLayer); break;
         case K::DirLtr:
         case K::DirRtl:
-        case K::Lang: {
-            // Decided by the nearest ancestor-or-self with the attribute
-            Dep d = dep;
-            d.bloom = 0;
-            if (has) d.reach.flags |= Reach::Everything;
-            else d.reach.flags |= Reach::Subtree | (reach.flags & (Reach::Siblings | Reach::SiblingTrees) ? Reach::SiblingTrees : 0);
-            add_dep(_attrs[kind == K::Lang ? "lang" : "dir"], d);
-            break;
-        }
+        case K::Lang: from_around(kind == K::Lang ? "lang" : "dir"); break;
         case K::Empty:
             if (!has) add_dep(_empty, dep);
             break;
@@ -340,6 +341,8 @@ void SelectorDeps::attr_changed(Node& n, std::string_view name, const std::strin
     if (std::binary_search(std::begin(kOfValidity), std::end(kOfValidity), name)) {
         validity_changed(n);
         if (Node* form = name == "form" && old_value && n.owner_doc ? n.owner_doc->get_element_by_id(was) : nullptr) validity_changed(*form);
+        if (name == "type" || name == "form") default_button_changed(n);
+        if (Node* form = name == "form" && old_value && n.owner_doc ? n.owner_doc->get_element_by_id(was) : nullptr) default_button_changed(*form);
         if (name == "disabled" && n.tag == "fieldset" && !_states[static_cast<size_t>(StyleState::Validity)].empty()) spread(n, {Reach::Subtree});
     }
     if (name == "disabled" && (n.tag == "fieldset" || n.tag == "optgroup") && _attrs.find(name) != _attrs.end()) spread(n, {Reach::Subtree}); // :disabled
@@ -359,6 +362,15 @@ void SelectorDeps::validity_changed(Node& n) const {
         if (Node* form = n.owner_doc->get_element_by_id(*id)) mark(form);
 }
 
+// A button came, went or changed: another one may be the default button of its form
+void SelectorDeps::default_button_changed(Node& n) const {
+    const DepList& list = _states[static_cast<size_t>(StyleState::DefaultButton)];
+    if (list.empty()) return;
+    const Node* form = n.tag == "form" ? &n : form_owner(&n);
+    for (const Node* p = n.parent; p && !form; p = p->parent) if (p->tag == "form") form = p;
+    if (form) for (Node* c : form_controls(form)) if (is_submit_button(*c)) apply(*c, list, node_bloom_bits(c));
+}
+
 void SelectorDeps::state_changed(Node& n, StyleState state) const {
     if (state == StyleState::Value || state == StyleState::Checked || state == StyleState::Validity) validity_changed(n);
     if (state == StyleState::Validity) return;
@@ -371,6 +383,7 @@ void SelectorDeps::structure_changed(Node& parent) {
     _structure_marked = parent.id;
     if (!_empty.empty()) apply(parent, _empty, node_bloom_bits(&parent));
     validity_changed(parent);
+    default_button_changed(parent);
     if (!_has.empty() && (_has_args_changed || _has_any)) {
         // `parent` itself can be the anchor, too
         for (const Dep& d : _has)
@@ -380,7 +393,7 @@ void SelectorDeps::structure_changed(Node& parent) {
 }
 
 void SelectorDeps::connection_changed(Node& n) {
-    if (n.is_element() && n.has_attr_lower("form")) validity_changed(n);
+    if (n.is_element() && n.has_attr_lower("form")) validity_changed(n), default_button_changed(n);
     if (_has_args_changed || _has_args.empty() || !n.is_element()) return;
     const uint64_t bloom = node_bloom_bits(&n);
     if (std::none_of(_has_args.begin(), _has_args.end(), [&](uint64_t a) { return (a & ~bloom) == 0; })) return;

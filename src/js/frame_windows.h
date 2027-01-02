@@ -304,7 +304,7 @@ void init_frame_windows(DomBridge* b) {
         const uint32_t sender = context_document_id(r, br);
         WindowMessage m{{take_outgoing(br), port_list(r, a[2])}, origin_key(br, sender), r->toString(a[1]), br->window, 0};
         if (sender != br->root_document && isNum(r->alsContext))
-            if (const auto it = e.window_of.find(static_cast<uint32_t>(asNum(r->alsContext))); it != e.window_of.end()) m.source = it->second;
+            if (const auto it = e.window_of.find(document_of_context(r->alsContext)); it != e.window_of.end()) m.source = it->second;
         const Document* doc = window_document(e, window_argument(a, argc));
         if (!e.hub.release(br->realm, m.message.ports)) return JS_UNDEF;
         m.document = doc ? static_cast<uint32_t>(doc->root->id) : 0u;

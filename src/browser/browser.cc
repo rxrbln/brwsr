@@ -153,6 +153,12 @@ std::string document_type(const HttpResponse& res) {
 bool is_bitmap_type(std::string_view type) { return type.starts_with("image/") && type != "image/svg+xml"; }
 
 // Markup for the document that shows a response: what is no markup by its type is never read as such
+int64_t last_modified_of(const HttpResponse& res) {
+    int64_t at = 0;
+    const auto it = res.headers.find("last-modified");
+    return it != res.headers.end() && parse_http_date(it->second, at) ? at : 0;
+}
+
 std::string page_markup(const HttpResponse& res, const Url& url, Encoding& encoding, Encoding around = Encoding::None) {
     const std::string type = url.scheme == "about" ? "text/html" : document_type(res);
     if (type == "text/html" || type == "application/xhtml+xml" || type == "image/svg+xml") return page_text(res, url, encoding, around);
@@ -1426,16 +1432,17 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
     if (auto rit = res.headers.find("referrer-policy"); rit != res.headers.end()) {
         ref_pol = parse_referrer_policy(rit->second);
     }
-    return load_html(html, final_u, csp_hdr, ref_pol, encoding, referrer);
+    return load_html(html, final_u, csp_hdr, ref_pol, encoding, referrer, last_modified_of(res));
 }
 
 bool Page::load_html(std::string_view html, const Url& base_url, std::string_view csp_header,
-                        ReferrerPolicy referrer_policy, Encoding encoding, std::string_view referrer) {
+                        ReferrerPolicy referrer_policy, Encoding encoding, std::string_view referrer, int64_t last_modified) {
     leave_document(nullptr);
     _pending_nav = {};
     _page_dialogs = {};
     _loaded = false;
     _referrer = referrer;
+    _last_modified = last_modified;
     _current_url = base_url;
     _current_url.query_encoding = encoding;
     _base_url = _current_url;
@@ -1742,7 +1749,8 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             Url u = url_str.empty() ? _current_url : Url::parse(url_str);
             if (!u.valid) u = _current_url;
             _http.set_cookie_from_js(u, cookie);
-        });
+        },
+        [this](const std::string& url) { return _http.cookies_for_js(Url::parse(url)); });
     _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
     _js.set_markup_handlers({[this](Document& doc) { return open_markup(doc); },
                              [this](Document& doc, std::string_view text) { return write_markup(doc, text); },
@@ -5768,6 +5776,7 @@ void Page::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
     _doc = std::move(doc);
     _doc->encoding = encoding;
     _doc->referrer = _referrer;
+    _doc->last_modified = _last_modified;
     _doc->url_hash = _current_url.fragment;
     _scroll_to_fragment = !_doc->url_hash.empty();
     _autofocus_done = false;
@@ -8367,6 +8376,7 @@ bool Page::start_frame(PendingFrame& item, int64_t deadline, bool allow_remote) 
     sdoc->sandbox = item.sandbox;
     if (item.need_fetch && item.response && (item.url.scheme == "http" || item.url.scheme == "https")) {
         sdoc->referrer = item.response->referrer;
+        sdoc->last_modified = last_modified_of(*item.response);
     } else {
         const uint32_t around = _js.responsible_document_id(*n->owner_doc);
         sdoc->referrer = local_document_referrer(client_url(around).str(), element_referrer_policy(*n, client_referrer_policy(around)));
@@ -8888,6 +8898,7 @@ static void take_media(std::vector<NodeRef>& from, std::vector<NodeRef>& to) {
 
 void Page::run_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
     pause_removed_media(); // a timer may look whether it has
+    if (const uint64_t n = _http.cookie_changes(); n != _cookies_seen) _cookies_seen = n, _js.cookies_changed();
     _js.tick_timers(advance_ms, budget_ms, run_frames);
 }
 
@@ -12522,6 +12533,7 @@ void Page::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool de
     if (!frame_allows(containing_frame(static_cast<const Document*>(form->owner_doc)), "allow-forms"))
         return log_console("[security] Blocked form submission in a sandboxed frame");
     const bool unchecked = form->has_attr("novalidate") || (submitter && submitter->has_attr("formnovalidate"));
+    if (fire_event) for (Node* n : form_controls(form)) n->set_user_interacted(); // also without a check
     if (fire_event && !unchecked && (!_js.validate_form(form) || !form || !_doc)) return;
     if (fire_event && !_js.dispatch_submit_event(form, submitter)) return;
     if (!form || !in_page(*form) || (fire_event && has_pending_navigation())) return;
@@ -12639,7 +12651,7 @@ bool Page::flush_pending_navigation() {
         }
         Encoding encoding = Encoding::None;
         const std::string html = page_markup(res, final_u, encoding);
-        load_html(html, final_u, post_csp, ReferrerPolicy::StrictOriginWhenCrossOrigin, encoding, res.referrer);
+        load_html(html, final_u, post_csp, ReferrerPolicy::StrictOriginWhenCrossOrigin, encoding, res.referrer, last_modified_of(res));
         return true;
     }
     return false;

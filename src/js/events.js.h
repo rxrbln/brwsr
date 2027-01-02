@@ -59,23 +59,27 @@ R"JS(
 
   const _any = (v) => v, _bool = (v) => !!v, _long = (v) => v | 0, _text = String, _textOrNull = (v) => v === null ? null : String(v);
   const _double = (v) => { const n = +v; if (!isFinite(n)) throw new TypeError('The provided double value is non-finite.'); return n; };
-  // members: { name: [value without init, conversion] }
+  // members: { name: [value without init, conversion, whether init has to have it] }
   function _eventClass(name, Base, members, W = null) {
-    const names = Object.keys(members);
+    const names = Object.keys(members), needs = names.filter((k) => members[k][2]);
+    const missing = (k) => { throw new TypeError("Failed to construct '" + name + "': Failed to read the '" + k + "' property from '" + name + "Init': Required member is undefined."); };
     const C = class extends Base {
       constructor(type, init = undefined) {
         if (!arguments.length) throw new TypeError("Failed to construct '" + name + "': 1 argument required, but only 0 present.");
+        if (needs.length && arguments.length < 2) throw new TypeError("Failed to construct '" + name + "': 2 arguments required, but only 1 present.");
         super(type, init);
-        if (init) for (const k of names) { const v = init[k]; if (v !== undefined) _evSet(this, k, members[k][1](v)); }
+        if (init) for (const k of names) { const v = init[k]; if (v !== undefined) _evSet(this, k, members[k][1](v)); else if (members[k][2]) missing(k); }
+        else if (needs.length) missing(needs[0]);
       }
     };
     const all = { ..._evMembers.get(Base) };
     for (const k of names) { _evRead(C, k, members[k][0]); all[k] = members[k][1]; }
     _evMembers.set(C, all);
+    if (needs.length) Object.defineProperty(C, 'length', { value: 2, configurable: true });
     _evTag(C, name, W);
     return C;
   }
-  _H.__brwsr_event_class = (name, members) => _eventClass(name, Event, members); // for parts that load later
+  _H.__brwsr_event_class = (name, members, W) => _eventClass(name, Event, members, W); // for parts that load later
   const _keys = { ctrlKey: [false, _bool], shiftKey: [false, _bool], altKey: [false, _bool], metaKey: [false, _bool] };
   const _zero = [0, _long], _real = [0, _double], _empty = ['', _text], _nothing = [null, _any], _no = [false, _bool];
 
@@ -237,10 +241,11 @@ R"JS(
       });
     }
   }
+  _H.__brwsr_handler_attributes = _handlerAttributes;
   // An event that the browser sends
-  const _own = _H.__brwsr_own_event = (name, type, init) => {
+  const _own = _H.__brwsr_own_event = (name, type, init, C = _events[name]) => {
     _evMaking = name === 'BeforeUnloadEvent'; // scripts can not construct it
-    const ev = new _events[name](type, init);
+    const ev = new C(type, init);
     _evMaking = false;
     _evSet(ev, 'trusted', true); _evSet(ev, 'ofBrowser', true);
     return ev;

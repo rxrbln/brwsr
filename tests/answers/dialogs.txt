@@ -1,0 +1,22 @@
+show [[true,["beforetoggle,true,closed,open,false"]],["beforetoggle,true,closed,open,false","toggle,false,closed,open,false","beforetoggle,false,open,closed,false","toggle,false,open,closed,false","close,false,,,false"],"v",false]
+modal ["beforetoggle,true,closed,open,false","toggle,false,closed,open,false","beforetoggle,false,open,closed,false","toggle,false,open,closed,false","close,false,,,false"]
+show after modal ! InvalidStateError Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as a modal dialog, and therefore cannot be opened as a non-modal dialog.
+modal after show ! InvalidStateError Failed to execute 'showModal' on 'HTMLDialogElement': The dialog is already open as a non-modal dialog, and therefore cannot be opened as a modal dialog.
+show twice true
+prevent [false,["beforetoggle,true,closed,open,false"],null]
+request [false,["beforetoggle,true,closed,open,false","cancel,true,,,false","beforetoggle,false,open,closed,false","toggle,false,closed,closed,false","close,false,,,false"],"r"]
+request prevented [true,["beforetoggle,true,closed,open,false","cancel,true,,,false","toggle,false,closed,open,false"],""]
+request not modal [false,["beforetoggle,true,closed,open,false","cancel,true,,,false","beforetoggle,false,open,closed,false","toggle,false,closed,closed,false","close,false,,,false"],"r"]
+request none [false,["beforetoggle,true,closed,open,false","cancel,true,,,false","beforetoggle,false,open,closed,false","toggle,false,closed,closed,false","close,false,,,false"],"r"]
+form [false,["beforetoggle,true,closed,open,false","beforetoggle,false,open,closed,false","toggle,false,closed,closed,false","close,false,,,false"],"q"]
+removed [true,["beforetoggle,true,closed,open,false","toggle,false,closed,open,false"],false]
+attribute [false,["beforetoggle,true,closed,open,false","toggle,false,closed,open,false"],true]
+not connected ! InvalidStateError Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.
+show apart true
+matches [false,false,false,true,true,true]
+popover [1,["beforetoggle,true,closed,open","toggle,false,closed,open","beforetoggle,false,open,closed","toggle,false,open,closed"]]
+popover quick ["beforetoggle,true,closed,open","beforetoggle,false,open,closed","toggle,false,closed,closed"]
+popover hint ["hint","hint"]
+toggle event ["function",0,0]
+details ["ToggleEvent,closed,open"]
+end

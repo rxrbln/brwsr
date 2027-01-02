@@ -957,6 +957,12 @@ void FontFile::vmetrics(float em_px, float& ascent, float& descent, float& line_
     line_gap = static_cast<float>(g) * s;
 }
 
+float FontFile::em_ascent() const {
+    const auto share = [](int up, int down) { return up >= 0 && down >= 0 && up + down > 0 ? static_cast<float>(up) / static_cast<float>(up + down) : -1.0f; };
+    const float typo = _t->os2.n >= 74 ? share(_t->os2.s16(68), -_t->os2.s16(70)) : -1.0f;
+    return typo >= 0.0f ? typo : share(_t->hhea.s16(4), -_t->hhea.s16(6));
+}
+
 void FontFile::letter_heights(float em_px, float& cap, float& ex) const {
     const bool told = _t->os2.n >= 90 && _t->os2.u16(0) >= 2;
     const auto height = [&](size_t at, uint32_t letter, float& out) {

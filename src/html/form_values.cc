@@ -628,6 +628,30 @@ bool is_submit_button(const Node& n) {
     return n.tag == "button" && !ascii_ieq(n.attr_lower("type"), "reset") && !ascii_ieq(n.attr_lower("type"), "button");
 }
 
+bool can_be_required(const Node& n) {
+    if (n.tag == "select" || n.tag == "textarea") return true;
+    if (n.tag != "input") return false;
+    const InputType t = input_type(n);
+    return t != InputType::Hidden && t != InputType::Range && t != InputType::Color && t < InputType::Submit;
+}
+
+bool can_be_edited(const Node& n) {
+    if (n.tag != "input" && n.tag != "textarea") return is_contenteditable(&n);
+    if (n.tag == "input") if (const InputType t = input_type(n); t == InputType::Range || t >= InputType::Color) return false;
+    return !n.has_attr("readonly") && !n.is_disabled();
+}
+
+bool is_default(const Node& n) {
+    if (n.tag == "option") return n.has_attr("selected");
+    if (n.tag == "input") if (const InputType t = input_type(n); t == InputType::Checkbox || t == InputType::Radio) return n.has_attr("checked");
+    if (!is_submit_button(n)) return false;
+    const Node* form = form_owner(&n);
+    if (!form) return false;
+    const auto controls = form_controls(form);
+    const auto first = std::find_if(controls.begin(), controls.end(), [](const Node* c) { return is_submit_button(*c); });
+    return first != controls.end() && *first == &n;
+}
+
 std::vector<FormItem> form_items(const Node& form, const Node* submitter, std::string_view charset) {
     std::vector<FormItem> items;
     for (Node* n : form_controls(&form)) {

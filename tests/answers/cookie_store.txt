@@ -1,0 +1,75 @@
+empty []
+none null
+set undefined
+get {"domain":null,"expires":null,"name":"a","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"1"}
+doc a=1
+event [["change","CookieChangeEvent",[{"domain":null,"expires":null,"name":"a","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"1"}],[],false,true,true,true]]
+event doc [["change","CookieChangeEvent",[{"domain":null,"expires":null,"name":"b","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"2"}],[],false,true,true,true]]
+event same []
+event other [["change","CookieChangeEvent",[{"domain":null,"expires":null,"name":"b","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"3"}],[],false,true,true,true]]
+event gone [["change","CookieChangeEvent",[],[{"domain":null,"name":"b","partitioned":false,"path":"/","sameSite":"lax","secure":false}],false,true,true,true]]
+event two [["change","CookieChangeEvent",[{"domain":null,"expires":null,"name":"c","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"1"}],[],false,true,true,true],["change","CookieChangeEvent",[{"domain":null,"expires":null,"name":"d","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"1"}],[],false,true,true,true]]
+delete undefined
+event delete [["change","CookieChangeEvent",[],[{"domain":null,"name":"a","partitioned":false,"path":"/","sameSite":"strict","secure":true}],false,true,true,true]]
+delete none undefined
+event none []
+all [{"domain":null,"expires":null,"name":"c","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"1"},{"domain":null,"expires":null,"name":"d","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"1"}]
+all name [{"domain":null,"expires":null,"name":"c","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"1"}]
+all object [{"domain":null,"expires":null,"name":"d","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"1"}]
+all {} [{"domain":null,"expires":null,"name":"c","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"1"},{"domain":null,"expires":null,"name":"d","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"1"}]
+get {} ! TypeError Failed to execute 'get' on 'CookieStore': CookieStoreGetOptions must not be empty
+get nothing ! TypeError Failed to execute 'get' on 'CookieStore': CookieStoreGetOptions must not be empty
+url {"domain":null,"expires":null,"name":"c","partitioned":false,"path":"/","sameSite":"lax","secure":false,"value":"1"}
+url other ! TypeError Failed to execute 'get' on 'CookieStore': URL must match the document URL
+url origin ! TypeError Failed to execute 'get' on 'CookieStore': URL must match the document URL
+options undefined
+options read {"domain":null,"expires":true,"name":"e","partitioned":false,"path":"/","sameSite":"lax","secure":true,"value":"x y"}
+past undefined
+past read null
+date undefined
+null expires undefined
+set none ! TypeError Failed to execute 'set' on 'CookieStore': 1 argument required, but only 0 present.
+set one ! TypeError Failed to execute 'set' on 'CookieStore': The provided value is not of type 'CookieInit'.
+set semi ! TypeError Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.
+set semi name ! TypeError Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.
+set eq ! TypeError Failed to execute 'set' on 'CookieStore': Cookie name cannot contain '='
+set eq value [true,{"domain":null,"name":"x","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"a=b"}]
+set empty [true,{"domain":null,"name":"","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"v"}]
+set empty eq ! TypeError Failed to execute 'set' on 'CookieStore': Cookie value cannot contain '=' if the name is empty
+set empty both ! TypeError Failed to execute 'set' on 'CookieStore': Cookie name and value both cannot be empty
+set ctl ! TypeError Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.
+set nl ! TypeError Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.
+set tab [true,{"domain":null,"name":"x","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"a=b"}]
+set space [true,{"domain":null,"name":"sp","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"v"}]
+set uni [true,{"domain":null,"name":"ü","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"ö€"}]
+set path no slash ! TypeError Failed to execute 'set' on 'CookieStore': Cookie path must start with "/"
+set path slash [true,null]
+set path semi ! TypeError Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.
+set domain ! TypeError Failed to execute 'set' on 'CookieStore': Cookie domain must domain-match current host
+set domain dot ! TypeError Failed to execute 'set' on 'CookieStore': Cookie domain cannot start with "."
+set domain own [true,{"domain":null,"name":"q","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"1"}]
+set same ! TypeError Failed to execute 'set' on 'CookieStore': Failed to read the 'sameSite' property from 'CookieInit': The provided value 'x' is not a valid enum value of type CookieSameSite.
+set same none [true,{"domain":null,"name":"s","partitioned":false,"path":"/","sameSite":"none","secure":true,"value":"1"}]
+set secure [true,{"domain":null,"name":"__Secure-a","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"1"}]
+set host [true,{"domain":null,"name":"__Host-a","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"1"}]
+set host path ! TypeError Failed to execute 'set' on 'CookieStore': Cookies with "__Host-" prefix cannot have a non-"/" path
+set no value ! TypeError Failed to execute 'set' on 'CookieStore': Failed to read the 'value' property from 'CookieInit': Required member is undefined.
+set no name ! TypeError Failed to execute 'set' on 'CookieStore': Failed to read the 'name' property from 'CookieInit': Required member is undefined.
+set long ! TypeError Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.
+set fit [true,{"domain":null,"name":"x","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":4095}]
+set long path ! TypeError Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.
+set number [true,{"domain":null,"name":"5","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"6"}]
+set nul ! TypeError Failed to execute 'set' on 'CookieStore': Cookie was malformed and could not be stored, due to problem(s) while parsing.
+set part [true,{"domain":null,"name":"pt","partitioned":false,"path":"/","sameSite":"strict","secure":true,"value":"1"}]
+delete none ! TypeError Failed to execute 'delete' on 'CookieStore': 1 argument required, but only 0 present.
+delete path [true,["c","d","f","x","","sp","ü","q","s","__Secure-a","__Host-a","5","pt"]]
+delete path wrong [true,["c","d","f","x","","sp","ü","q","s","__Secure-a","__Host-a","5","pt"]]
+delete no name ! TypeError Failed to execute 'delete' on 'CookieStore': Failed to read the 'name' property from 'CookieStoreDeleteOptions': Required member is undefined.
+delete empty [true,["c","d","f","x","","sp","ü","q","s","__Secure-a","__Host-a","5","pt"]]
+made [[{"name":"a","value":"b"}],[],true]
+made bad ! TypeError Failed to construct 'CookieChangeEvent': 1 argument required, but only 0 present.
+illegal ! TypeError Failed to construct 'CookieStore': Illegal constructor
+names [["constructor","delete","get","getAll","onchange","set"],["changed","constructor","deleted"],0,0,1,1,true,"[object CookieStore]",1]
+illegal call ! TypeError Failed to execute 'get' on 'CookieStore': Illegal invocation
+both [true,1]
+end

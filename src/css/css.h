@@ -495,6 +495,7 @@ struct ParsedPseudo {
         Focus,
         FocusVisible,
         Modal,
+        Open,
         PopoverOpen,
         FocusWithin,
         Root,

@@ -460,6 +460,7 @@ struct DomBridge {
     };
     std::vector<std::unique_ptr<IdbArea>> idb_areas; // by the number that the prelude has
     JsEngine::CookieSetterHandler*     cookie_setter = nullptr;
+    JsEngine::CookieListHandler*       cookie_lister = nullptr;
     std::string                        clipboard_fallback;
     bool                        has_top_layer_open = false;
     // Kinds of mutations that are observed, by node id
@@ -3847,13 +3848,31 @@ bool default_passive(DomBridge* br, uint32_t nid, std::string_view type) {
     return d && (n == d->root.get() || n == d->document_element() || n == d->body());
 }
 
+// What promises carry on: the number of a document and above it, in units of 2^32, that of the task that
+// scheduler.yield() goes on with. Undefined: the page itself and no such task
+constexpr double kTaskUnit = 4294967296.0;
+constexpr double kMaxContext = 9007199254740992.0;
+
+uint32_t document_of_context(JSVal context) {
+    const double n = asNum(context);
+    return n >= 0 && n < kMaxContext ? static_cast<uint32_t>(static_cast<uint64_t>(n)) : ~0u;
+}
+
+// The context for what is no part of the task any more: timers, listeners, requests
+JSVal context_without_task(const JSRuntime* rt, const DomBridge* b) {
+    const JSVal now = rt->alsContext;
+    if (!isNum(now) || asNum(now) < kTaskUnit) return now;
+    const uint32_t id = document_of_context(now);
+    return b && id == b->root_document ? JS_UNDEF : fromNum(id);
+}
+
 void add_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
     if (!br || argc < 2) return;
     if (!isTag(a[1], TAG_FUNC) && !isTag(a[1], TAG_OBJ)) return;
     auto l = std::make_shared<EventListener>();
     l->type = r->toString(a[0]);
     l->fn = a[1];
-    l->als = r->alsContext;
+    l->als = context_without_task(r, br);
     JSVal passive = JS_UNDEF;
     if (argc >= 3) {
         if (isTag(a[2], TAG_OBJ) || isTag(a[2], TAG_FUNC)) {
@@ -4362,12 +4381,12 @@ uint32_t context_document_id(const JSRuntime* rt, const DomBridge* b) {
     if (b->worker) return b->worker->client.opaque_origin ? ~0u : b->worker->client_document;
     if (rt->alsContext == JS_UNDEF) return b->root_document;
     if (!isNum(rt->alsContext)) return ~0u; // not one of ours: nobody's document, never the page
-    return responsible_document_id(b, static_cast<uint32_t>(toNumber(rt->alsContext)));
+    return responsible_document_id(b, document_of_context(rt->alsContext));
 }
 
 // The document that runs itself, also if it has its origin from another one
 uint32_t running_document_id(const JSRuntime* rt, const DomBridge* b) {
-    return isNum(rt->alsContext) ? static_cast<uint32_t>(asNum(rt->alsContext)) : b->root_document;
+    return isNum(rt->alsContext) ? document_of_context(rt->alsContext) : b->root_document;
 }
 
 // The document that the prelude gives to a hook: its number, -1 for the one of the page, else the one that runs
@@ -4658,8 +4677,8 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             if (need) {
                 JSVal fn = get_hook(b, rt, "__brwsr_on_click_default");
                 if (isTag(fn, TAG_FUNC)) {
-                    JSVal arg = target_val;
-                    call_ce_hook_safe(*rt, fn, &arg, 1);
+                    JSVal arg[3] = {target_val, rt->getProp(ev_val, rt->internProp("clientX")), rt->getProp(ev_val, rt->internProp("clientY"))};
+                    call_ce_hook_safe(*rt, fn, arg, 3);
                 }
             }
         } else if (ev_type == "keydown" && b->has_top_layer_open) {
@@ -4931,7 +4950,7 @@ JSVal bind_context(JSRuntime* r, JSVal fn) {
     GcFrame gf{r->gcTop, &root, 1};
     r->gcTop = &gf;
     cl->upvals[0] = r->newUpval(fn);
-    cl->upvals[1] = r->newUpval(r->alsContext);
+    cl->upvals[1] = r->newUpval(context_without_task(r, get_bridge(r)));
     r->gcTop = gf.prev;
     return root;
 }
@@ -4976,7 +4995,7 @@ JSVal add_target_listener(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
         return false;
     };
     if (find_same()) return JS_UNDEF;
-    const JSVal stored = r->alsContext != JS_UNDEF ? bind_context(r, a[1]) : a[1]; // an unbound one belongs to the page
+    const JSVal stored = context_without_task(r, get_bridge(r)) != JS_UNDEF ? bind_context(r, a[1]) : a[1]; // an unbound one belongs to the page
     et->listeners[type].push_back({stored, once});
     JSRuntime::wbObj(asPtr<JSObject>(th));
     if (!has_signal) return JS_UNDEF;
@@ -5484,14 +5503,13 @@ R"JS(
     get popoverTargetElement() { return _getPopoverTargetEl(this); }
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
   }
-  const _modalDialogs = [];
   const _openPopovers = [];
   let _fullscreenEl = null;
   let _pipEl = null;
   let _pipWin = null;
   function _syncTopLayerFlag() {
     if (typeof _H.__brwsr_set_top_layer_open === 'function') {
-      _H.__brwsr_set_top_layer_open(_modalDialogs.length > 0 || _openPopovers.length > 0);
+      _H.__brwsr_set_top_layer_open(_closable.length > 0);
     }
   }
   const _activeIn = (el) => { // what its tree sees of the focus
@@ -5509,65 +5527,81 @@ R"JS(
     _focusIn.delete(dialog);
     if (old && (modal || (now && dialog.contains(now)))) old.focus({ preventScroll: true });
   };
+  // HTML 4.11.1, 4.11.4 and 6.12: one `toggle` for all changes until it is sent
+  const _toggles = new WeakMap();
+  const _tellToggle = (el, oldState, newState) => {
+    const due = _toggles.get(el);
+    if (due) { oldState = due.oldState; _sys.clearTimeout(due.timer); }
+    _toggles.set(el, { oldState, timer: _sys.setTimeout(() => { _toggles.delete(el); _H.__brwsr_dispatch.call(el, _own('ToggleEvent', 'toggle', { oldState, newState })); }, 0) });
+  };
+  const _beforeToggle = (el, oldState, newState, cancelable) => {
+    const ev = _own('ToggleEvent', 'beforetoggle', { cancelable, oldState, newState });
+    _H.__brwsr_dispatch.call(el, ev);
+    return !ev.defaultPrevented;
+  };
+  // What Esc and a click outside close: the last one first
+  const _closable = []; // open dialogs and popovers
+  const _opened = (el) => { _closed(el); _closable.push(el); _syncTopLayerFlag(); };
+  const _closed = (el) => { const i = _closable.indexOf(el); if (i >= 0) _closable.splice(i, 1); _syncTopLayerFlag(); };
+  const _endModal = (dialog) => {
+    dialog._isModal = false;
+    _H.__brwsr_set_top_layer(dialog, false);
+  };
   class HTMLDialogElement extends HTMLElement {
     get open() { return _hasAttribute(this, 'open'); }
-    set open(v) {
-      if (v) {
-        _setAttribute(this, 'open', '');
-      } else {
-        _removeAttribute(this, 'open');
-        if (this._isModal) {
-          this._isModal = false;
-          const idx = _modalDialogs.indexOf(this);
-          if (idx >= 0) _modalDialogs.splice(idx, 1);
-          _H.__brwsr_set_top_layer(this, false);
-          _syncTopLayerFlag();
-        }
-      }
-    }
+    set open(v) { if (v) _setAttribute(this, 'open', ''); else _removeAttribute(this, 'open'); }
     get returnValue() { return this._returnValue !== undefined ? this._returnValue : ''; }
     set returnValue(v) { this._returnValue = String(v); }
+    get closedBy() {
+      const v = String(_getAttribute(this, 'closedby') || '').toLowerCase();
+      return v === 'any' || v === 'none' || v === 'closerequest' ? v : this._isModal && _hasAttribute(this, 'open') ? 'closerequest' : 'none';
+    }
+    set closedBy(v) { _setAttribute(this, 'closedby', String(v)); }
     show() {
-      if (_hasAttribute(this, 'open')) return;
-      this._isModal = false;
+      if (_hasAttribute(this, 'open')) {
+        if (!this._isModal) return;
+        throw new G.DOMException("Failed to execute 'show' on 'HTMLDialogElement': The dialog is already open as a modal dialog, and therefore cannot be opened as a non-modal dialog.", 'InvalidStateError');
+      }
+      if (!_beforeToggle(this, 'closed', 'open', true) || _hasAttribute(this, 'open')) return;
+      _tellToggle(this, 'closed', 'open');
+      if (this._isModal) _endModal(this);
       _setAttribute(this, 'open', '');
+      _opened(this);
       _focusDialog(this);
     }
     showModal() {
+      const where = "Failed to execute 'showModal' on 'HTMLDialogElement': ";
       if (_hasAttribute(this, 'open')) {
-        throw new G.DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element already has an 'open' attribute, and therefore cannot be opened modally.", 'InvalidStateError');
+        if (this._isModal) return;
+        throw new G.DOMException(where + 'The dialog is already open as a non-modal dialog, and therefore cannot be opened as a modal dialog.', 'InvalidStateError');
       }
-      if (!this.isConnected) {
-        throw new G.DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.", 'InvalidStateError');
-      }
+      if (!this.isConnected) throw new G.DOMException(where + 'The element is not in a Document.', 'InvalidStateError');
+      if (this._brwsr_popover_open) throw new G.DOMException(where + 'The dialog is already open as a Popover, and therefore cannot be opened as a modal dialog.', 'InvalidStateError');
+      if (!_beforeToggle(this, 'closed', 'open', true) || _hasAttribute(this, 'open') || !this.isConnected || this._brwsr_popover_open) return;
+      _tellToggle(this, 'closed', 'open');
       _setAttribute(this, 'open', '');
       this._isModal = true;
-      const idx = _modalDialogs.indexOf(this);
-      if (idx >= 0) _modalDialogs.splice(idx, 1);
-      _modalDialogs.push(this);
       _H.__brwsr_set_top_layer(this, true);
-      _syncTopLayerFlag();
+      _opened(this);
       _focusDialog(this);
     }
-    close(returnValue) {
+    close(returnValue = undefined) {
       if (!_hasAttribute(this, 'open')) return;
-      if (returnValue !== undefined) this._returnValue = String(returnValue);
+      _beforeToggle(this, 'open', 'closed', false);
+      if (!_hasAttribute(this, 'open')) return;
+      _tellToggle(this, 'open', 'closed');
       _removeAttribute(this, 'open');
       const modal = !!this._isModal;
-      if (modal) {
-        this._isModal = false;
-        const idx = _modalDialogs.indexOf(this);
-        if (idx >= 0) _modalDialogs.splice(idx, 1);
-        _H.__brwsr_set_top_layer(this, false);
-        _syncTopLayerFlag();
-      }
+      if (modal) _endModal(this);
+      _closed(this);
+      if (returnValue !== undefined) this._returnValue = String(returnValue);
       _leaveDialog(this, modal);
-      setTimeout(() => { _H.__brwsr_dispatch.call(this, _own('Event', 'close')); }, 0);
+      _sys.setTimeout(() => { _H.__brwsr_dispatch.call(this, _own('Event', 'close')); }, 0);
     }
-    requestClose(returnValue) {
+    requestClose(returnValue = undefined) {
       if (!_hasAttribute(this, 'open')) return;
-      const ev = _own('Event', 'cancel', { bubbles: false, cancelable: true });
-      this.dispatchEvent(ev);
+      const ev = _own('Event', 'cancel', { cancelable: true });
+      _H.__brwsr_dispatch.call(this, ev);
       if (!ev.defaultPrevented) this.close(returnValue);
     }
   }
@@ -7493,17 +7527,9 @@ R"JS(
       this.dispatchEvent(new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, pointerId: -1 }));
     } finally { _clicking.delete(this); }
   };
-  // HTML 4.11.1: one event for all changes until it is sent; of those with the same name only one is open
-  const _detailsWas = new WeakMap();
+  // Of those with the same name only one is open
   _H.__brwsr_details_changed = (el, open) => {
-    if (!_detailsWas.has(el)) {
-      _detailsWas.set(el, open ? 'closed' : 'open');
-      _sys.setTimeout(() => {
-        const oldState = _detailsWas.get(el);
-        _detailsWas.delete(el);
-        el.dispatchEvent(_own('ToggleEvent', 'toggle', { oldState, newState: _hasAttribute(el, 'open') ? 'open' : 'closed' }));
-      }, 0);
-    }
+    _tellToggle(el, open ? 'closed' : 'open', open ? 'open' : 'closed');
     const name = open && _getAttribute(el, 'name');
     if (name) for (const other of el.getRootNode().querySelectorAll('details[name][open]')) if (other !== el && _getAttribute(other, 'name') === name) _removeAttribute(other, 'open');
   };
@@ -7518,11 +7544,12 @@ R"JS(
     }
     return false;
   }
-  function _hideAutoPopoversExcept(keepEl, invoker) {
+  const _hides = { auto: ['auto', 'hint'], hint: ['hint'] }; // which others one that opens closes
+  function _hidePopoversExcept(keepEl, invoker, kinds) {
     for (let i = _openPopovers.length - 1; i >= 0; i--) {
       const pop = _openPopovers[i];
       if (!pop || pop === keepEl) continue;
-      if (pop.popover !== 'auto') continue;
+      if (!kinds.includes(pop.popover)) continue;
       if (keepEl && _isAncestorPopover(pop, keepEl, invoker)) continue;
       pop.hidePopover();
     }
@@ -7533,7 +7560,7 @@ R"JS(
       if (!_hasAttribute(this, 'popover')) return null;
       const v = String(_getAttribute(this, 'popover') || '').toLowerCase();
       if (v === '' || v === 'auto') return 'auto';
-      return 'manual';
+      return v === 'hint' ? v : 'manual';
     },
     set(v) {
       if (v === null) {
@@ -7555,33 +7582,35 @@ R"JS(
     }
     if (this._brwsr_popover_open) return;
     const invoker = (opts && typeof opts === 'object' && opts.source) ? opts.source : null;
-    const bt = _own('ToggleEvent', 'beforetoggle', { bubbles: false, cancelable: true, oldState: 'closed', newState: 'open' });
-    this.dispatchEvent(bt);
-    if (bt.defaultPrevented) return;
-    if (mode === 'auto') _hideAutoPopoversExcept(this, invoker);
+    if (this.localName === 'dialog' && _hasAttribute(this, 'open')) {
+      throw new G.DOMException("Failed to execute 'showPopover' on 'HTMLElement': The dialog is already open as a dialog, and therefore cannot be opened as a popover.", 'InvalidStateError');
+    }
+    if (!_beforeToggle(this, 'closed', 'open', true) || this._brwsr_popover_open) return;
+    if (mode !== 'manual') _hidePopoversExcept(this, invoker, _hides[mode]);
+    if (!this.isConnected || this.popover !== mode) return;
     this._brwsr_popover_open = true;
     this._brwsr_popover_invoker = invoker;
     const idx = _openPopovers.indexOf(this);
     if (idx >= 0) _openPopovers.splice(idx, 1);
     _openPopovers.push(this);
     _H.__brwsr_set_top_layer(this, true);
-    _syncTopLayerFlag();
-    this.dispatchEvent(_own('ToggleEvent', 'toggle', { bubbles: false, cancelable: false, oldState: 'closed', newState: 'open' }));
+    _opened(this);
+    _tellToggle(this, 'closed', 'open');
   };
   HTMLElement.prototype.hidePopover = function() {
     if (this.popover === null) {
       throw new G.DOMException("Failed to execute 'hidePopover' on 'HTMLElement': Not supported on elements that are not popovers.", 'NotSupportedError');
     }
     if (!this._brwsr_popover_open) return;
-    const bt = _own('ToggleEvent', 'beforetoggle', { bubbles: false, cancelable: false, oldState: 'open', newState: 'closed' });
-    this.dispatchEvent(bt);
+    _beforeToggle(this, 'open', 'closed', false);
+    if (!this._brwsr_popover_open) return;
     this._brwsr_popover_open = false;
     this._brwsr_popover_invoker = null;
     const idx = _openPopovers.indexOf(this);
     if (idx >= 0) _openPopovers.splice(idx, 1);
     _H.__brwsr_set_top_layer(this, false);
-    _syncTopLayerFlag();
-    this.dispatchEvent(_own('ToggleEvent', 'toggle', { bubbles: false, cancelable: false, oldState: 'open', newState: 'closed' }));
+    _closed(this);
+    _tellToggle(this, 'open', 'closed');
   };
   HTMLElement.prototype.togglePopover = function(force) {
     if (this.popover === null) {
@@ -7601,7 +7630,7 @@ R"JS(
     }
     return !!this._brwsr_popover_open;
   };
-  _H.__brwsr_on_click_default = function(target) {
+  _H.__brwsr_on_click_default = function(target, x, y) {
     if (!target || target.nodeType !== 1) return;
     // Check popovertarget invoker walking up from click target
     let invoker = null;
@@ -7622,30 +7651,29 @@ R"JS(
         return;
       }
     }
-    // Light-dismiss open auto popovers if click is outside them
-    if (_openPopovers.length > 0) {
-      for (let i = _openPopovers.length - 1; i >= 0; i--) {
-        const pop = _openPopovers[i];
-        if (!pop || pop.popover !== 'auto') continue;
-        let inside = false;
-        for (let cur = target; cur; cur = cur.parentNode) {
-          if (cur === pop) { inside = true; break; }
-        }
-        if (!inside) pop.hidePopover();
-      }
+    // A click outside closes popovers and then a dialog that allows it; the backdrop of a dialog is outside of its box
+    const inside = (el) => { for (let cur = target; cur; cur = cur.parentNode || cur.host) if (cur === el) return true; return false; };
+    for (const pop of _openPopovers.slice().reverse()) if (pop.popover !== 'manual' && pop._brwsr_popover_open && !inside(pop)) pop.hidePopover();
+    for (const dialog of _closable.slice().reverse()) {
+      if (dialog.localName !== 'dialog' || dialog._brwsr_popover_open) continue;
+      if (!_hasAttribute(dialog, 'open') || !dialog.isConnected) { _closed(dialog); continue; }
+      const box = dialog.getBoundingClientRect(), out = x < box.left || x > box.right || y < box.top || y > box.bottom;
+      if (inside(dialog) && !(target === dialog && out)) break;
+      if (dialog.closedBy === 'any') dialog.requestClose();
+      break;
     }
   };
   _H.__brwsr_on_escape_default = function() {
-    for (let i = _openPopovers.length - 1; i >= 0; i--) {
-      const pop = _openPopovers[i];
-      if (pop && pop.popover === 'auto') {
-        pop.hidePopover();
+    for (const el of _closable.slice().reverse()) {
+      if (el._brwsr_popover_open) {
+        if (el.popover === 'manual') continue;
+        el.hidePopover();
         return;
       }
-    }
-    if (_modalDialogs.length > 0) {
-      const topDlg = _modalDialogs[_modalDialogs.length - 1];
-      if (topDlg && topDlg.open) topDlg.requestClose();
+      if (!_hasAttribute(el, 'open') || !el.isConnected) { _closed(el); continue; }
+      if (el.closedBy === 'none') { if (el._isModal) return; continue; }
+      el.requestClose();
+      return;
     }
   };
 
@@ -7682,6 +7710,9 @@ R"JS(
       return false;
     },
     configurable: true
+  });
+  Object.defineProperty(HTMLElement.prototype, 'inert', {
+    get() { return _hasAttribute(this, 'inert'); }, set(v) { if (v) _setAttribute(this, 'inert', ''); else _removeAttribute(this, 'inert'); }, enumerable: true, configurable: true
   });
   Object.defineProperty(HTMLElement.prototype, 'draggable', {
     enumerable: true,
@@ -8435,7 +8466,7 @@ R"JS(
       return frag ? (frag.textContent || '') : '';
     }
   }
-  Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
+  _evConst(Range, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
   // Selection API: one for each document. The browser shows the last one, and tells what the user selects
   const _selections = new WeakMap(), _rangeOwner = new WeakMap();
   let _selectionFor = null, _shownSelection = null;
@@ -9800,10 +9831,15 @@ R"JS(
 #include "navigator_media.js.h"
 #include "navigator_requests.js.h"
 R"JS(
+  // Runs fn with the document of a window, that of the page without `own`
+  _H.__brwsr_in_window = (own, fn) => {
+    const before = _setDocument(own ? _frameContext.get(own) : undefined);
+    try { return fn(); } finally { _setDocument(before); }
+  };
   // Interfaces and objects that each window has for itself: make(W, own) puts them into `W`, for a frame
   // `own` is its global object. Made for it when a script first asks for one of them
   const _ownParts = new Map(); // name -> makes them for the global object of a frame
-  const _perWindow = (make, fields = {}) => {
+  const _perWindow = _H.__brwsr_per_window = (make, fields = {}, replaceable = []) => {
     const first = {}, entered = new WeakSet();
     make(first, null);
     const enter = (own) => {
@@ -9820,7 +9856,7 @@ R"JS(
     for (const name of Object.keys(first)) {
       const value = first[name];
       _ownParts.set(name, enter);
-      Object.defineProperty(G, name, typeof value === 'function' ? { value, writable: true, enumerable: false, configurable: true } : { get() { return value; }, enumerable: true, configurable: true });
+      Object.defineProperty(G, name, typeof value === 'function' ? { value, writable: true, enumerable: false, configurable: true } : { get() { return value; }, set: replaceable.includes(name) ? (v) => Object.defineProperty(G, name, { value: v, writable: true, enumerable: true, configurable: true }) : undefined, enumerable: true, configurable: true });
     }
   };
 )JS"
@@ -9828,6 +9864,7 @@ R"JS(
 #include "web_crypto.js.h"
 R"JS(
   G.navigator = Object.create(Navigator.prototype);
+  Object.defineProperty(G, 'clientInformation', { get() { return G.navigator; }, set(value) { Object.defineProperty(G, 'clientInformation', { value, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 
   // --- Per-iframe Window Proxy factory (for live scripted <iframe>s) ---
   // Snapshot shared prototype descriptors on first iframe creation and restore them when an
@@ -9913,7 +9950,7 @@ R"JS(
     Object.defineProperties(proto, _navigatorMembers);
     _navigatorParts(made, proto, _frameContext.get(own), own);
     for (const name of Object.keys(made)) { _nameInterface(name, made[name]); _H.__brwsr_cloneable(made[name], null); }
-    made.navigator = Object.create(proto);
+    made.navigator = made.clientInformation = Object.create(proto);
     for (const name of Object.keys(made)) if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
   };
   // The members that the browser gives to each window, for the global objects of frames to inherit
@@ -9929,7 +9966,7 @@ R"JS(
     for (const [name, v] of _windowMembers) add(name, v);
     add('constructor', Window);
     const enter = new Map([..._intrinsics, 'console'].map((name) => [name, _enterRealm]));
-    for (const name of ['navigator', 'Navigator', ...Object.keys(_navigatorInterfaces)]) enter.set(name, _enterNavigator);
+    for (const name of ['navigator', 'clientInformation', 'Navigator', ...Object.keys(_navigatorInterfaces)]) enter.set(name, _enterNavigator);
     for (const [name, make] of _ownParts) enter.set(name, make);
     for (const name of ['alert', 'confirm', 'prompt', 'print']) enter.set(name, _enterDialogs);
     for (const [name, make] of enter) Object.defineProperty(base, name, {
@@ -10480,7 +10517,7 @@ R"JS(
     get redirectCount() { return 0; }
     toJSON() { return { type: this.type, redirectCount: 0 }; }
   }
-  Object.assign(PerformanceNavigation, { TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 });
+  _evConst(PerformanceNavigation, { TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 });
   const _isStep = (name) => !_H.__brwsr_worker_port && name in PerformanceTiming.prototype && name !== 'toJSON' && name !== 'constructor';
 
   // A mark by its name, a step of PerformanceTiming, or a time
@@ -10780,15 +10817,19 @@ R"JS(
         return signal;
       }
       static any(signals) {
-        const list = Array.from(signals), all = list.map(stateOf), signal = new AbortSignal(secret), s = states.get(signal);
-        const first = all.find((o) => o.aborted);
-        if (first) { s.aborted = true; s.reason = first.reason; return signal; }
-        s.sources = new Set();
-        // A signal that depends on others stands for these
-        list.forEach((one, i) => { for (const source of all[i].sources || [one]) { s.sources.add(source); states.get(source).dependents.add(signal); } });
+        const list = Array.from(signals), signal = new AbortSignal(secret);
+        follow(signal, list);
         return signal;
       }
     }
+    const follow = (signal, list) => {
+      const all = list.map(stateOf), s = states.get(signal), first = all.find((o) => o.aborted);
+      if (first) { s.aborted = true; s.reason = first.reason; return; }
+      s.sources = new Set();
+      // A signal that depends on others stands for these
+      list.forEach((one, i) => { for (const source of all[i].sources || [one]) { s.sources.add(source); states.get(source).dependents.add(signal); } });
+    };
+    _H.__brwsr_abort = { secret, follow };
     const stateOf = (signal) => {
       const s = states.get(signal);
       if (!s) throw new TypeError("The value is not of type 'AbortSignal'.");
@@ -10806,7 +10847,7 @@ R"JS(
     }
     _handlerAttributes(AbortSignal.prototype, ['abort']);
     class AbortController {
-      constructor() { states.set(this, new AbortSignal(secret)); }
+      constructor(...given) { states.set(this, given[0] === secret ? given[1] : new AbortSignal(secret)); }
       get signal() { return signalOf(this); }
       abort(reason) { signalAbort(signalOf(this), reason === undefined ? error('AbortError', 'signal is aborted without reason') : reason); }
     }
@@ -11144,13 +11185,23 @@ R"JS(
     enumerable: true, configurable: true
   });
   G.cancelAnimationFrame = _sys.cancelAnimationFrame = function(id) { _H.__brwsr_cancel_frame(id); };
+  const _idleEnds = new WeakMap();
+  const _idleEnd = (d) => { if (!_idleEnds.has(d)) throw new TypeError('Illegal invocation'); return _idleEnds.get(d); };
+  class IdleDeadline {
+    constructor(...given) { if (given[0] !== _idleEnds) throw new TypeError("Failed to construct 'IdleDeadline': Illegal constructor"); }
+    get didTimeout() { _idleEnd(this); return false; }
+    timeRemaining() { return Math.max(0, _idleEnd(this) - _perf.now()); }
+  }
+  for (const k of ['didTimeout', 'timeRemaining']) Object.defineProperty(IdleDeadline.prototype, k, { enumerable: true });
+  Object.defineProperty(G, 'IdleDeadline', { value: IdleDeadline, writable: true, enumerable: false, configurable: true });
   G.requestIdleCallback = function(cb, _opts) {
     if (typeof cb !== 'function') return 0;
     const id = _nextAnimId++;
     const h = _sys.setTimeout(() => {
       _animHandles.delete(id);
-      const start = _perf.now();
-      cb({ didTimeout: false, timeRemaining() { return Math.max(0, 50 - (_perf.now() - start)); } });
+      const deadline = new IdleDeadline(_idleEnds);
+      _idleEnds.set(deadline, _perf.now() + 50);
+      cb(deadline);
     }, 1);
     _animHandles.set(id, h);
     return id;
@@ -12871,6 +12922,13 @@ R"JS(
         get() { return this._defaultView || null; },
         enumerable: true, configurable: true
       },
+      lastModified: {
+        get() {
+          const ms = _H.__brwsr_last_modified(this), d = ms === undefined ? new Date() : new Date(ms), two = (n) => String(n).padStart(2, '0');
+          return two(d.getMonth() + 1) + '/' + two(d.getDate()) + '/' + String(d.getFullYear()).padStart(4, '0') + ' ' + [d.getHours(), d.getMinutes(), d.getSeconds()].map(two).join(':');
+        },
+        enumerable: true, configurable: true
+      },
       referrer: {
         get() { return _H.__brwsr_referrer(this); },
         enumerable: true, configurable: true
@@ -12915,7 +12973,7 @@ R"JS(
         set(v) {
           const s = String(v || '');
           if (this === doc) {
-            if (typeof _H.__brwsr_cookie_set === 'function' && _H.__brwsr_cookie_set(s, locationObj.href)) return;
+            if (typeof _H.__brwsr_cookie_set === 'function' && _H.__brwsr_cookie_set(s, locationObj.href)) { if (_H.__brwsr_cookies_changed) _H.__brwsr_cookies_changed(); return; }
             const semi = s.indexOf(';');
             const pair = (semi >= 0 ? s.slice(0, semi) : s).trim();
             const eq = pair.indexOf('=');
@@ -13870,7 +13928,12 @@ R"JS(
     });
     for (const c of [G.EventTarget, G.Event, G.Node, G.Request, G.Response, G.Headers, G.FormData, G.Range, G.Selection, G.Location, G.History,
                      G.Navigator, G.StorageManager, G.UserActivation, G.CredentialsContainer, G.Credential, G.MediaSession, G.MediaMetadata, G.ChapterInformation, G.MediaCapabilities, G.WakeLock, G.CSSStyleSheet, G.CSSStyleDeclaration, G.NodeList, G.HTMLCollection]) _H.__brwsr_cloneable(c, null);
-    regLazy(0, ['CanvasGradient', 'CanvasPattern', 'CanvasRenderingContext2D', 'Path2D', 'ImageBitmap', 'createImageBitmap', 'ImageData', 'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D']);
+    // Parts that use _perWindow(): a frame that asks for one of the names loads it and makes its own
+    const regLazyOwn = (chunkId, names) => {
+      regLazy(chunkId, names);
+      for (const name of names) _ownParts.set(name, (own) => { _H.__brwsr_load_lazy(chunkId); _ownParts.get(name)(own); });
+    };
+    regLazy(0, ['TextMetrics', 'CanvasGradient', 'CanvasPattern', 'CanvasRenderingContext2D', 'Path2D', 'ImageBitmap', 'createImageBitmap', 'ImageData', 'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D']);
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
     regLazy(3, ['DOMStringList', 'IDBKeyRange', 'IDBRequest', 'IDBOpenDBRequest', 'IDBObjectStore', 'IDBIndex', 'IDBCursor', 'IDBCursorWithValue', 'IDBTransaction', 'IDBDatabase', 'IDBFactory', 'indexedDB']);
@@ -13882,6 +13945,10 @@ R"JS(
     regLazy(8, ['SVGComponentTransferFunctionElement', 'SVGFEBlendElement', 'SVGFEColorMatrixElement', 'SVGFEComponentTransferElement', 'SVGFECompositeElement', 'SVGFEConvolveMatrixElement', 'SVGFEDiffuseLightingElement', 'SVGFEDisplacementMapElement', 'SVGFEDistantLightElement', 'SVGFEDropShadowElement', 'SVGFEFloodElement', 'SVGFEFuncAElement', 'SVGFEFuncBElement', 'SVGFEFuncGElement', 'SVGFEFuncRElement', 'SVGFEGaussianBlurElement', 'SVGFEImageElement', 'SVGFEMergeElement', 'SVGFEMergeNodeElement', 'SVGFEMorphologyElement', 'SVGFEOffsetElement', 'SVGFEPointLightElement', 'SVGFESpecularLightingElement', 'SVGFESpotLightElement', 'SVGFETileElement', 'SVGFETurbulenceElement']);
     _H.__brwsr_filter_interfaces = () => { void G.SVGFEBlendElement; _H.__brwsr_load_lazy(8); };
     regLazy(7, ['XPathResult', 'XPathExpression', 'XPathEvaluator']);
+    regLazyOwn(9, ['Scheduler', 'TaskController', 'TaskSignal', 'TaskPriorityChangeEvent', 'scheduler']);
+    regLazyOwn(10, ['URLPattern']);
+    if (_secure && !_H.__brwsr_worker_port) regLazyOwn(11, ['CookieStore', 'CookieChangeEvent', 'cookieStore']);
+    regLazyOwn(12, ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedTypePolicy', 'TrustedTypePolicyFactory', 'trustedTypes']);
     regLazy(5, ['ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamBYOBReader', 'ReadableStreamDefaultController', 'ReadableByteStreamController', 'ReadableStreamBYOBRequest',
       'WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
   }
@@ -13929,6 +13996,11 @@ constexpr const char* kLazyCanvas2D = R"JS(
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   const DOMMatrix = G.DOMMatrix;
   // --- HTMLCanvasElement & CanvasRenderingContext2D (real pixel-backed native 2D canvas) ---
+  const _metrics = new WeakMap(), _metricNames = ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'fontBoundingBoxAscent',
+    'fontBoundingBoxDescent', 'emHeightAscent', 'emHeightDescent', 'hangingBaseline', 'alphabeticBaseline', 'ideographicBaseline'];
+  class TextMetrics { constructor(...given) { if (given[0] !== _metrics) throw new TypeError("Failed to construct 'TextMetrics': Illegal constructor"); } }
+  _metricNames.forEach((name, i) => Object.defineProperty(TextMetrics.prototype, name, { get() { const m = _metrics.get(this); if (!m) throw new TypeError('Illegal invocation'); return m[i]; }, enumerable: true, configurable: true }));
+  G.TextMetrics = TextMetrics;
   class CanvasGradient {
     constructor(type, x0, y0, r0, x1, y1, r1) {
       const v = [x0, y0, r0, x1, y1, r1].map(Number);
@@ -14215,18 +14287,10 @@ constexpr const char* kLazyCanvas2D = R"JS(
     getLineDash() { return this._s.lineDash.slice(); }
     measureText(s) {
       this._syncDirection();
-      const m = this._op('measureText', String(s === undefined ? '' : s)) || [0, 0, 0, 0, 0, 0, 0];
-      return {
-        width: m[0],
-        actualBoundingBoxLeft: m[1],
-        actualBoundingBoxRight: m[2],
-        actualBoundingBoxAscent: m[3],
-        actualBoundingBoxDescent: m[4],
-        fontBoundingBoxAscent: m[5],
-        fontBoundingBoxDescent: m[6],
-        emHeightAscent: m[5],
-        emHeightDescent: m[6]
-      };
+      if (!arguments.length) throw new TypeError("Failed to execute 'measureText' on 'CanvasRenderingContext2D': 1 argument required, but only 0 present.");
+      const m = new TextMetrics(_metrics);
+      _metrics.set(m, this._op('measureText', String(s)) || _metricNames.map(() => 0));
+      return m;
     }
     _text(name, s, x, y, max) {
       if (max !== undefined && !(+max > 0)) return;
@@ -17512,6 +17576,22 @@ constexpr const char* kLazySvgFilters =
 #include "svg_filters.js.h"
 ;
 
+constexpr const char* kLazyScheduler =
+#include "scheduler.js.h"
+;
+
+constexpr const char* kLazyUrlPattern =
+#include "url_pattern.js.h"
+;
+
+constexpr const char* kLazyCookieStore =
+#include "cookie_store.js.h"
+;
+
+constexpr const char* kLazyTrustedTypes =
+#include "trusted_types.js.h"
+;
+
 constexpr const char* kLazyStreams = R"JS(
 (function(G, _H) {
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
@@ -18421,9 +18501,10 @@ struct CachedPreludeAst {
     const Ast* prog = nullptr;
 };
 
+constexpr int kLazyParts = 13;
+
 const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
-    static constexpr int kNumSlots = 10; // 0 = core prelude, 1..9 = lazy chunks 0..8
-    static constexpr const char* kSources[kNumSlots] = {
+    static constexpr const char* kSources[kLazyParts + 1] = { // the core prelude, then the lazy parts from 0 on
         kWebApiPrelude,
         kLazyCanvas2D,
         kLazyWebGL,
@@ -18434,7 +18515,12 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
         kLazySvgDom,
         kLazyXPath,
         kLazySvgFilters,
+        kLazyScheduler,
+        kLazyUrlPattern,
+        kLazyCookieStore,
+        kLazyTrustedTypes,
     };
+    constexpr int kNumSlots = kLazyParts + 1;
 #ifndef BRWSR_KRNL
     static std::once_flag flags[kNumSlots];
 #else
@@ -18475,7 +18561,7 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
 }
 
 void run_lazy_prelude_chunk(DomBridge* br, JSRuntime* rt, int chunk_id) {
-    if (!br || !rt || !br->internal_hooks || chunk_id < 0 || chunk_id >= 9) return;
+    if (!br || !rt || !br->internal_hooks || chunk_id < 0 || chunk_id >= kLazyParts) return;
     const uint32_t bit = 1u << static_cast<uint32_t>(chunk_id);
     if (br->loaded_lazy_mask & bit) return;
     br->loaded_lazy_mask |= bit;
@@ -20514,7 +20600,7 @@ JSVal start_timer(JSRuntime* rt, const JSVal* a, u32 argc, bool repeat) {
     tm.fireAtMs = vmNowMs() + tm.delayMs;
     tm.isInterval = repeat;
     if (repeat) tm.intervalMs = tm.delayMs;
-    tm.alsSnap = rt->alsContext;
+    tm.alsSnap = context_without_task(rt, get_bridge(rt));
     for (u32 i = 2; i < argc; ++i) tm.args.push_back(a[i]);
     const u32 id = tm.id;
     rt->gcTop = gf.prev;
@@ -21351,6 +21437,30 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_STR, r->newString(decode_view(cookies, Encoding::Utf8, text)));
     }, "__brwsr_cookie_get"));
 
+    // The cookies of the document that runs, for cookieStore: eight values each
+    set_hook(b, rt, "__brwsr_cookie_list", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        JSVal out = fromPtr(TAG_ARR, r->newArray(0));
+        const Url u = br && br->cookie_lister && *br->cookie_lister ? cookie_url(r, br, {}) : Url{};
+        if (!u.valid) return out;
+        GcFrame gf{r->gcTop, &out, 1};
+        r->gcTop = &gf;
+        std::string text;
+        const auto add = [&](JSVal v) { r->arrAppend(asPtr<JSArray>(out), v); };
+        const auto add_text = [&](const std::string& v) { add(fromPtr(TAG_STR, r->newString(decode_view(v, Encoding::Utf8, text)))); };
+        for (const ScriptCookie& c : (*br->cookie_lister)(u.str())) {
+            add_text(c.name);
+            add_text(c.value);
+            if (c.domain.empty()) add(JS_NULL); else add_text(c.domain);
+            add_text(c.path);
+            add(c.expires ? fromNum(static_cast<double>(c.expires) * 1000) : JS_NULL);
+            add_text(c.same_site == CookieSameSite::Strict ? "strict" : c.same_site == CookieSameSite::None ? "none" : "lax");
+            add(c.secure ? JS_TRUE : JS_FALSE);
+        }
+        r->gcTop = gf.prev;
+        return out;
+    }, "__brwsr_cookie_list"));
+
     set_hook(b, rt, "__brwsr_cookie_set", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->cookie_setter || !(*br->cookie_setter) || argc < 1) return JS_FALSE;
@@ -21532,6 +21642,10 @@ void init_dom_bindings(DomBridge* b) {
         if (argc > 1 && std::find(external.begin(), external.end(), root->id) != external.end()) return JS_FALSE;
         return script_running_in(br, root);
     }, "__brwsr_current_script"));
+    set_hook(b, rt, "__brwsr_last_modified", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return n && n->owner_doc && n->owner_doc->last_modified ? fromNum(static_cast<double>(n->owner_doc->last_modified) * 1000) : JS_UNDEF;
+    }, "__brwsr_last_modified"));
     set_hook(b, rt, "__brwsr_referrer", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const Node* root = argc ? unwrap_node(r, a[0]) : nullptr;
         const auto* doc = root ? static_cast<const Document*>(root->owner_doc) : nullptr;
@@ -22038,6 +22152,7 @@ void init_dom_bindings(DomBridge* b) {
         const auto* doc = form ? static_cast<const Document*>(form->owner_doc) : nullptr;
         if (!doc || !form->connected || (doc != br->doc && !br->iframe_root_to_el.count(doc->root->id))) return JS_UNDEF; // HTML 4.10.21.3: it cannot navigate
         if (fire_ev) {
+            for (Node* n : form_controls(form)) n->set_user_interacted();
             const bool unchecked = form->has_attr("novalidate") || (sub_ref && sub_ref->has_attr("formnovalidate"));
             if (!unchecked && (!validate_controls(*br, *r, form, true) || br->detached || !form_ref)) return JS_UNDEF;
             if (!fire_submit_event(*br, *r, form_ref.get(), sub_ref.get()) || br->detached) return JS_UNDEF;
@@ -22409,7 +22524,7 @@ void init_dom_bindings(DomBridge* b) {
             if (!cur) return JS_UNDEF;
             if (!br->canvas_fonts) br->canvas_fonts = std::make_shared<FontEngine>();
             const CanvasTextMetrics m = cur->measure_text(text, *br->canvas_fonts);
-            const float v[] = {m.width, m.left, m.right, m.ascent, m.descent, m.font_ascent, m.font_descent};
+            const float v[] = {m.width, m.left, m.right, m.ascent, m.descent, m.font_ascent, m.font_descent, m.em_ascent, m.em_descent, m.hanging, m.alphabetic, m.ideographic};
             JSArray* arr = r->newArray(static_cast<u32>(std::size(v)));
             for (u32 i = 0; i < std::size(v); ++i) arr->data[i] = fromNum(v[i]);
             return fromPtr(TAG_ARR, arr);
@@ -24567,7 +24682,7 @@ void init_dom_bindings(DomBridge* b) {
         if (argc < 6 || !isTag(a[5], TAG_FUNC)) return fromNum(0);
         const JsHttpRequest req = read_http_request(r, br, a, argc);
         FetchWaiter w;
-        w.done = a[5], w.als = r->alsContext, w.fail_key = fetch_fail_key(req), w.start_ms = vmNowMs(), w.keepalive = req.keepalive;
+        w.done = a[5], w.als = context_without_task(r, br), w.fail_key = fetch_fail_key(req), w.start_ms = vmNowMs(), w.keepalive = req.keepalive;
         if (fetch_is_backed_off(br, w.fail_key, req)) return JS_FALSE;
         const uint64_t handle = br->http_transport->start(br->runtime_id, req);
         if (handle) br->fetch_waiters.emplace(handle, std::move(w));
@@ -24625,6 +24740,25 @@ void init_dom_bindings(DomBridge* b) {
         return prev;
     }, "__brwsr_set_document"));
 
+    rt->codeForEval = [](JSRuntime* r, JSVal v) -> JSVal {
+        auto* br = get_bridge(r);
+        const JSVal text = br ? get_hook(br, r, "__brwsr_trusted_script") : JS_UNDEF;
+        return isTag(text, TAG_FUNC) ? r->call(text, JS_UNDEF, &v, 1) : JS_UNDEF;
+    };
+    // Number of the task that runs, 0 without one; a number given makes it that
+    set_hook(b, rt, "__brwsr_task", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const double now = isNum(r->alsContext) ? asNum(r->alsContext) : 0;
+        const double task = now >= kTaskUnit ? std::floor(now / kTaskUnit) : 0;
+        if (br && argc > 0 && isNum(a[0])) {
+            const double next = asNum(a[0]);
+            r->alsContext = context_without_task(r, br);
+            if (next > 0 && next < kMaxContext / kTaskUnit)
+                r->alsContext = fromNum(next * kTaskUnit + (isNum(r->alsContext) ? document_of_context(r->alsContext) : br->root_document));
+        }
+        return fromNum(task);
+    }, "__brwsr_task"));
+
     set_hook(b, rt, "__brwsr_elements_by_name", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         NodeRef root_ref((br && argc > 1) ? unwrap_node(r, a[0]) : nullptr);
@@ -24649,7 +24783,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || argc == 0 || !is_callable(a[0])) return fromNum(0.0);
         const uint32_t id = br->next_frame_id++;
-        br->frame_callbacks.push_back({id, a[0], r->alsContext, 0});
+        br->frame_callbacks.push_back({id, a[0], context_without_task(r, br), 0});
         return fromNum(static_cast<double>(id));
     }, "__brwsr_request_frame"));
     set_hook(b, rt, "__brwsr_frame_job", make_native_fn(rt, own_frame_job, "__brwsr_frame_job"));
@@ -26146,6 +26280,8 @@ struct JsEngine::Impl {
     WebStorage                        storage;
     std::shared_ptr<SessionAreas>     session; // of the tab, for the next page
     JsEngine::CookieSetterHandler     cookie_setter;
+    JsEngine::CookieListHandler       cookie_lister;
+    bool                              cookies_changed = false;
 
     // The one that has the node's document; null for a frame with a runtime of its own that is not started
     std::shared_ptr<RuntimeState> of(const Node* n) const {
@@ -26784,10 +26920,13 @@ void JsEngine::set_document_base_handler(DocumentBaseHandler h) {
     _impl->document_base = std::move(h);
 }
 
-void JsEngine::set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter) {
+void JsEngine::set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter, CookieListHandler lister) {
+    _impl->cookie_lister = std::move(lister);
     _impl->cookie_getter = std::move(getter);
     _impl->cookie_setter = std::move(setter);
 }
+
+void JsEngine::cookies_changed() { _impl->cookies_changed = true; }
 
 void JsEngine::set_media_append_handler(MediaAppendHandler fn) {
     _impl->media_append_handler = std::move(fn);
@@ -26879,6 +27018,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.cookie_getter = &cookie_getter;
     st->bridge.storage = &storage;
     st->bridge.cookie_setter = &cookie_setter;
+    st->bridge.cookie_lister = &cookie_lister;
     st->rt->hostMarkRoots = mark_dom_bridge_roots;
     st->rt->hostMarkStep = [](JSRuntime* rt, void* bridge) { return bridge && mark_reached_trees(rt, *static_cast<DomBridge*>(bridge)); };
     st->rt->hostPostGcSweep = sweep_dom_bridge_weak_refs;
@@ -27648,10 +27788,7 @@ bool validate_controls(DomBridge& br, JSRuntime& rt, Node* of, bool report) {
     std::vector<NodeRef> invalid;
     const auto check = [&](Node* n) { if (will_validate(*n) && validity(*n)) invalid.emplace_back(n); };
     if (of->tag != "form") check(of);
-    else for (Node* n : form_controls(of)) {
-        if (report) n->set_user_interacted();
-        check(n);
-    }
+    else for (Node* n : form_controls(of)) check(n);
     NodeRef first;
     for (const NodeRef& n : invalid) {
         if (!n || br.detached) continue;
@@ -29070,6 +29207,14 @@ void JsEngine::Impl::tick(double advance_ms, int64_t budget_ms, bool run_frames)
             return true;
         });
     }
+    if (std::exchange(cookies_changed, false)) {
+        for (const auto& st : all) host_call(st, false, [](DomBridge& br, JSRuntime& rt) {
+            const JSVal look = get_hook(&br, &rt, "__brwsr_cookies_changed"); // there if a page uses cookieStore
+            if (!isTag(look, TAG_FUNC)) return false;
+            rt.call(look, JS_UNDEF, nullptr, 0);
+            return true;
+        });
+    }
     storage.flush();
     if (storage.has_events()) {
         const auto events = storage.take_events();
@@ -29205,7 +29350,8 @@ void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}
 void JsEngine::set_fullscreen_handler(FullscreenHandler) {}
 void JsEngine::set_document_url_handler(DocumentUrlHandler) {}
 void JsEngine::set_document_base_handler(DocumentBaseHandler) {}
-void JsEngine::set_cookie_handlers(CookieGetterHandler, CookieSetterHandler) {}
+void JsEngine::set_cookie_handlers(CookieGetterHandler, CookieSetterHandler, CookieListHandler) {}
+void JsEngine::cookies_changed() {}
 void JsEngine::layout_changed() {}
 void JsEngine::run_observers() {}
 void JsEngine::attach(Document*, const std::string&, int, int, float, bool, std::shared_ptr<FontEngine>) {}

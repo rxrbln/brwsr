@@ -1,0 +1,133 @@
+"https://example.com/:category/*" https | * | * | example.com |  | /:category/* | * | * false
+"https://example.com:8080/a?b#c" https | * | * | example.com | 8080 | /a | b | c false
+"http{s}?://*.example.com/books/:id(\\d+)" http{s}? | * | * | *.example.com |  | /books/:id(\d+) | * | * true
+"https://user:pass@host/" https | user:pass | * | host |  | / | * | * false
+"https://:sub.example.com/" https | * | * | :sub.example.com |  | / | * | * false
+"/foo/:bar?" ! TypeError
+"*://*/*" * | * | * | * |  | /* | * | * false
+"data\\:foo*" data | * | * |  |  | foo* | * | * false
+"data:foo*" ! TypeError
+"foo:bar?x#y" ! TypeError
+"https://[\\:\\:1]/" https | * | * | [\:\:1] |  | / | * | * false
+"https://[::1]:80/x" ! TypeError
+"https://ex.com/a{/b}*" https | * | * | ex.com |  | /a{/b}* | * | * false
+"https://ex.com/(.*)" https | * | * | ex.com |  | /* | * | * false
+"https://ex.com/:a-:b" https | * | * | ex.com |  | /:a-:b | * | * false
+"https://ex.com/:a(x|y)+" https | * | * | ex.com |  | /:a(x|y)+ | * | * true
+"https://ex.com/{:a.js}?" https | * | * | ex.com |  | /{:a.js}? | * | * false
+"https://ex.com/?q=*" https | * | * | ex.com |  | / | q=* | * false
+"https://ex.com/x\\?q" https | * | * | ex.com |  | /x | q | * false
+"https://ex.com#h" https | * | * | ex.com |  | / |  | h false
+"https://ex.com?q" https | * | * | ex.com |  | / | q | * false
+":p://x/" :p | * | * | x |  | / | * | * false
+"https://ex.com/ü/ö" https | * | * | ex.com |  | /%C3%BC/%C3%B6 | * | * false
+"https://münchen.de/" https | * | * | xn--mnchen-3ya.de |  | / | * | * false
+"HTTPS://EX.com/A" https | * | * | ex.com |  | /A | * | * false
+"https://ex.com/%7Efoo" https | * | * | ex.com |  | /%7Efoo | * | * false
+"https://ex.com:443/" https | * | * | ex.com |  | / | * | * false
+"http://ex.com:443/" http | * | * | ex.com | 443 | / | * | * false
+"file:///a/*" file | * | * |  |  | /a/* | * | * false
+"https://(sub.)?example(.com/)foo" https | * | * | (sub.)?example(.com/)foo |  | * | * | * true
+"https://{sub.}?example.com/foo" https | * | * | {sub.}?example.com |  | /foo | * | * false
+"https://ex.com/:a:b" https | * | * | ex.com |  | /:a:b | * | * false
+"https://ex.com/:a/:a" ! TypeError
+"https://ex.com/(" ! TypeError
+"https://ex.com/{a" ! TypeError
+"https://ex.com/a}" ! TypeError
+"https://ex.com/(?:a)" ! TypeError
+"https://ex.com/((a))" ! TypeError
+"https://ex.com/(a(?:b))" https | * | * | ex.com |  | /(a(?:b)) | * | * true
+"" ! TypeError
+"https://ex.com/*/*" https | * | * | ex.com |  | /*/* | * | * false
+"https://ex.com/a*b" https | * | * | ex.com |  | /a*b | * | * false
+"https://ex.com/a+b" ! TypeError
+"https://ex.com/{}" https | * | * | ex.com |  | / | * | * false
+"https://ex.com/{a}" https | * | * | ex.com |  | /a | * | * false
+"https://ex.com/{a}+" https | * | * | ex.com |  | /{a}+ | * | * false
+"https://ex.com/{a:b}c" https | * | * | ex.com |  | /{a:b}c | * | * false
+"https://ex.com/:a{b}" https | * | * | ex.com |  | {/:a}b | * | * false
+"https://ex.com/:a\\b" https | * | * | ex.com |  | {/:a}b | * | * false
+"javascript:x" ! TypeError
+"about:blank" ! TypeError
+"a:b" ! TypeError
+":name*://ex.com/" :name* | * | * | ex.com |  | / | * | * false
+"https://*:*/" https | * | * | * | * | / | * | * false
+"https://ex.com/a//b/../c" https | * | * | ex.com |  | /a//c | * | * false
+"https://a b/" ! TypeError
+"https://ex.com/\\:x" https | * | * | ex.com |  | /\:x | * | * false
+"https://ex.com/::x" ! TypeError
+"ws://x:80/" ws | * | * | x |  | / | * | * false
+"https://x.com:80a/" ! TypeError
+"https://[1:2" ! TypeError
+"https://ex.com/{/:x}?" https | * | * | ex.com |  | //:x? | * | * false
+["/foo/:id","https://ex.com/a/b?q#h"] https | * | * | ex.com |  | /foo/:id | * | * false
+["foo/:id","https://ex.com/a/b?q#h"] https | * | * | ex.com |  | /a/foo/:id | * | * false
+["?x","https://ex.com/a/b?q#h"] https | * | * | ex.com |  | /a/b | x | * false
+["#x","https://ex.com/a/b?q#h"] https | * | * | ex.com |  | /a/b | q | x false
+["","https://ex.com/a/b?q#h"] https | * | * | ex.com |  | /a/ | * | * false
+["{/x}?","https://u:p@ex.com:81/a/b"] https | * | * | ex.com | 81 | {/x}? | * | * false
+["x","data:abc"] data | * | * |  |  | x | * | * false
+["x","bad"] ! TypeError
+["https://o.com/","https://ex.com/a"] https | * | * | o.com |  | / | * | * false
+["/a","https://ex.com/(x)/b"] https | * | * | ex.com |  | /a | * | * false
+["./x","https://ex.com/(x)/b"] https | * | * | ex.com |  | /\(x\)/x | * | * false
+{} * | * | * | * | * | * | * | * false
+undefined * | * | * | * | * | * | * | * false
+null * | * | * | * | * | * | * | * false
+{"pathname":"/a/:b"} * | * | * | * | * | /a/:b | * | * false
+{"pathname":"a/:b","baseURL":"https://ex.com/x/y"} https | * | * | ex.com |  | /x/a/:b | * | * false
+{"protocol":"https:","port":"443"} https | * | * | * |  | * | * | * false
+{"protocol":"http","port":"443"} http | * | * | * | 443 | * | * | * false
+{"port":"443"} * | * | * | * | 443 | * | * | * false
+{"port":"80a"} ! TypeError
+{"port":"99999"} ! TypeError
+{"hostname":"ex.com","search":"?a","hash":"#b"} * | * | * | ex.com | * | * | a | b false
+{"hostname":"bad host"} ! TypeError
+{"hostname":"a/b"} ! TypeError
+{"hostname":"[::AB]"} ! TypeError
+{"hostname":"{[::1]}"} ! TypeError
+{"hostname":"[::xy]"} ! TypeError
+{"protocol":"data","pathname":"a b"} data | * | * | * | * | a b | * | * false
+{"protocol":"(data|foo)","pathname":"/x y"} (data|foo) | * | * | * | * | /x y | * | * true
+{"protocol":"(https?)","pathname":"/x y"} (https?) | * | * | * | * | /x%20y | * | * true
+{"protocol":"1x"} ! TypeError
+{"username":"a b","password":"ü"} * | a%20b | %C3%BC | * | * | * | * | * false
+{"baseURL":"https://ex.com/x?q#h"} https | * | * | ex.com |  | /x | q | h false
+{"baseURL":""} ! TypeError
+{"pathname":"/(ü)"} ! TypeError
+{"pathname":"(a)(b)"} * | * | * | * | * | (a)(b) | * | * true
+{"pathname":"/:x(.*)"} * | * | * | * | * | /:x(.*) | * | * false
+{"pathname":"/:x([^\\/]+?)"} * | * | * | * | * | /:x | * | * false
+{"search":"a=:b&c=*"} * | * | * | * | * | * | a=:b&c=* | * false
+{"hash":":x?"} * | * | * | * | * | * | * | :x? false
+5 ! TypeError
+"x" ! TypeError
+symbol ! TypeError
+two ! TypeError
+options https | * | * | ex.com |  | /Ab | * | * false
+three https | * | * | ex.com |  | /Ab | * | * false
+none * | * | * | * | * | * | * | * false
+  string true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{},"input":"ex.com"},"inputs":["https://ex.com/books/12"],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"id":"12","part":"<undefined>"},"input":"/books/12"},"port":{"groups":{},"input":""},"protocol":{"groups":{},"input":"https"},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  part true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{},"input":"ex.com"},"inputs":["https://ex.com/books/12/x?q"],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"id":"12","part":"x"},"input":"/books/12/x"},"port":{"groups":{},"input":""},"protocol":{"groups":{},"input":"https"},"search":{"groups":{"0":"q"},"input":"q"},"username":{"groups":{"0":""},"input":""}}
+  no false null
+  base true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{},"input":"ex.com"},"inputs":["12","https://ex.com/books/"],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"id":"12","part":"<undefined>"},"input":"/books/12"},"port":{"groups":{},"input":""},"protocol":{"groups":{},"input":"https"},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  init false null
+  bad false null
+  both ! TypeError
+  b true {"hash":{"groups":{"0":"h"},"input":"h"},"hostname":{"groups":{"0":"h.com"},"input":"h.com"},"inputs":["https://u:p@h.com:8080/x/y/z?q#h"],"password":{"groups":{"0":"p"},"input":"p"},"pathname":{"groups":{"0":"y/z","a":"x"},"input":"/x/y/z"},"port":{"groups":{"0":"8080"},"input":"8080"},"protocol":{"groups":{"0":"https"},"input":"https"},"search":{"groups":{"0":"q"},"input":"q"},"username":{"groups":{"0":"u"},"input":"u"}}
+  b init true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{"0":""},"input":""},"inputs":[{"baseURL":"https://q.com/a/b?c","pathname":"/x/y","protocol":"https"}],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"0":"y","a":"x"},"input":"/x/y"},"port":{"groups":{"0":""},"input":""},"protocol":{"groups":{"0":"https"},"input":"https"},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  b url true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{"0":"q.com"},"input":"q.com"},"inputs":[{"hash":"","hostname":"q.com","password":"","pathname":"/x/y","port":"","protocol":"https:","search":"","username":""}],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"0":"y","a":"x"},"input":"/x/y"},"port":{"groups":{"0":""},"input":""},"protocol":{"groups":{"0":"https"},"input":"https"},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  b rel false null
+  none true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{"0":""},"input":""},"inputs":[{}],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"0":""},"input":""},"port":{"groups":{"0":""},"input":""},"protocol":{"groups":{"0":""},"input":""},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  empty true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{"0":""},"input":""},"inputs":[{}],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"0":""},"input":""},"port":{"groups":{"0":""},"input":""},"protocol":{"groups":{"0":""},"input":""},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  case true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{},"input":"ex.com"},"inputs":["https://ex.com/aB"],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{},"input":"/aB"},"port":{"groups":{},"input":""},"protocol":{"groups":{},"input":"https"},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  case no false null
+  many true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{"0":""},"input":""},"inputs":[{"pathname":"/a/b/c"}],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"x":"a/b/c"},"input":"/a/b/c"},"port":{"groups":{"0":""},"input":""},"protocol":{"groups":{"0":""},"input":""},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  star true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{"0":""},"input":""},"inputs":[{"pathname":"/a/b/c"}],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"x":"a/b/c"},"input":"/a/b/c"},"port":{"groups":{"0":""},"input":""},"protocol":{"groups":{"0":""},"input":""},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  star 0 true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{"0":""},"input":""},"inputs":[{"pathname":"/a"}],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"x":"<undefined>"},"input":"/a"},"port":{"groups":{"0":""},"input":""},"protocol":{"groups":{"0":""},"input":""},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  v6 true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{},"input":"[::1]"},"inputs":["http://[::1]/"],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"0":"/"},"input":"/"},"port":{"groups":{"0":""},"input":""},"protocol":{"groups":{"0":"http"},"input":"http"},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  port true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{"0":"x"},"input":"x"},"inputs":["https://x:8080/"],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"0":"/"},"input":"/"},"port":{"groups":{"0":"080"},"input":"8080"},"protocol":{"groups":{"0":"https"},"input":"https"},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  data true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{},"input":""},"inputs":["data:text/plain,x y"],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{"0":"text/plain,x y"},"input":"text/plain,x y"},"port":{"groups":{},"input":""},"protocol":{"groups":{},"input":"data"},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+  enc true {"hash":{"groups":{"0":""},"input":""},"hostname":{"groups":{"0":"x"},"input":"x"},"inputs":["https://x/ü"],"password":{"groups":{"0":""},"input":""},"pathname":{"groups":{},"input":"/%C3%BC"},"port":{"groups":{"0":""},"input":""},"protocol":{"groups":{"0":"https"},"input":"https"},"search":{"groups":{"0":""},"input":""},"username":{"groups":{"0":""},"input":""}}
+0;URLPattern;0;0;exec,hasRegExpGroups,hash,hostname,password,pathname,port,protocol,search,test,username;[object URLPattern];true
+end
