@@ -1831,8 +1831,8 @@ TextAlign text_align_of(std::string_view v) {
          : ascii_ieq(v, "justify") ? TextAlign::Justify : ascii_ieq(v, "end") ? TextAlign::End : TextAlign::Start;
 }
 
-// CSS Logical 1: the property that a logical one means with this direction, or the two of a pair
-struct PhysicalProp { PropId first, second = PropId::Unknown; };
+} // namespace
+
 PhysicalProp physical_prop(PropId id, const ComputedStyle& st) {
     using P = PropId;
     const bool rtl = st.direction == Direction::Rtl, upright = st.writing_mode == WritingMode::HorizontalTb;
@@ -1876,9 +1876,17 @@ PhysicalProp physical_prop(PropId id, const ComputedStyle& st) {
     case P::BorderStartEndRadius: return corner(block_start, inline_end);
     case P::BorderEndStartRadius: return corner(block_end, inline_start);
     case P::BorderEndEndRadius: return corner(block_end, inline_end);
+    case P::InlineSize: return {upright ? P::Width : P::Height};
+    case P::BlockSize: return {upright ? P::Height : P::Width};
+    case P::MinInlineSize: return {upright ? P::MinWidth : P::MinHeight};
+    case P::MinBlockSize: return {upright ? P::MinHeight : P::MinWidth};
+    case P::MaxInlineSize: return {upright ? P::MaxWidth : P::MaxHeight};
+    case P::MaxBlockSize: return {upright ? P::MaxHeight : P::MaxWidth};
     default: return {id};
     }
 }
+
+namespace {
 
 size_t corner_index(PropId pid) {
     return pid == PropId::BorderTopLeftRadius ? 0 : pid == PropId::BorderTopRightRadius ? 1 : pid == PropId::BorderBottomRightRadius ? 2 : 3;
@@ -2049,7 +2057,6 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     const ComputedStyle& inh = parent ? *parent : initial;
     const ComputedStyle& reset_src = (kw == CssWideKw::Inherit) ? inh : initial;
     const ComputedStyle& inh_src = (kw == CssWideKw::Initial) ? initial : inh;
-    const bool vertical = st.writing_mode != WritingMode::HorizontalTb;
     set_anchor_value(st, pid, {});
     auto reset = [&](auto... f) { ((st.*f = reset_src.*f), ...); };
     auto inherit = [&](auto... f) { ((st.*f = inh_src.*f), ...); };
@@ -2120,8 +2127,6 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Content: reset(&S::has_content, &S::content, &S::content_parts); break;
     case PropId::Width: reset(&S::width); break;
     case PropId::Height: reset(&S::height); break;
-    case PropId::InlineSize: reset(vertical ? &S::height : &S::width); break;
-    case PropId::BlockSize: reset(vertical ? &S::width : &S::height); break;
     case PropId::MinWidth:
         st.min_width = (kw == CssWideKw::Inherit && parent) ? parent->min_width : Length::auto_len();
         break;
@@ -2130,16 +2135,6 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         st.min_height = (kw == CssWideKw::Inherit && parent) ? parent->min_height : Length::auto_len();
         break;
     case PropId::MaxHeight: reset(&S::max_height); break;
-    case PropId::MinInlineSize:
-        if (vertical) st.min_height = (kw == CssWideKw::Inherit && parent) ? parent->min_height : Length::auto_len();
-        else st.min_width = (kw == CssWideKw::Inherit && parent) ? parent->min_width : Length::auto_len();
-        break;
-    case PropId::MaxInlineSize: reset(vertical ? &S::max_height : &S::max_width); break;
-    case PropId::MinBlockSize:
-        if (vertical) st.min_width = (kw == CssWideKw::Inherit && parent) ? parent->min_width : Length::auto_len();
-        else st.min_height = (kw == CssWideKw::Inherit && parent) ? parent->min_height : Length::auto_len();
-        break;
-    case PropId::MaxBlockSize: reset(vertical ? &S::max_width : &S::max_height); break;
     case PropId::Top: reset(&S::top); break;
     case PropId::Right: reset(&S::right); break;
     case PropId::Bottom: reset(&S::bottom); break;
@@ -3913,6 +3908,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     if (val.empty()) return;
     if (const PhysicalProp physical = physical_prop(pid, st); physical.first != pid) {
+        if (!g_unitless_px && has_plain_number(val) && length_use(pid) != LengthUse::Other) return; // the quirk is not for logical names
         // Pairs have one value for both sides or one for each; all of a border is for both
         const auto parts = split_css_tokens(val);
         const bool each = physical.second != PropId::Unknown && parts.size() == 2 && pid != PropId::BorderInline && pid != PropId::BorderBlock;
@@ -3984,6 +3980,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::BorderBlockColor: case PropId::BorderBlockStartColor: case PropId::BorderBlockEndColor: case PropId::BorderInlineWidth: case PropId::BorderInlineStartWidth: case PropId::BorderInlineEndWidth:
     case PropId::BorderInlineStyle: case PropId::BorderInlineStartStyle: case PropId::BorderInlineEndStyle: case PropId::BorderInlineColor: case PropId::BorderInlineStartColor: case PropId::BorderInlineEndColor:
     case PropId::BorderStartStartRadius: case PropId::BorderStartEndRadius: case PropId::BorderEndStartRadius: case PropId::BorderEndEndRadius:
+    case PropId::InlineSize: case PropId::BlockSize: case PropId::MinInlineSize: case PropId::MinBlockSize: case PropId::MaxInlineSize: case PropId::MaxBlockSize:
         break;
     case PropId::Display: {
         const std::string_view one = single_display(val);
@@ -4291,12 +4288,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::Height:
         parse_size(val, st.height, fp, root_font, vw, vh);
         break;
-    case PropId::InlineSize:
-        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.height : st.width, fp, root_font, vw, vh);
-        break;
-    case PropId::BlockSize:
-        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.width : st.height, fp, root_font, vw, vh);
-        break;
     case PropId::MinWidth:
         parse_size(val, st.min_width, fp, root_font, vw, vh);
         break;
@@ -4308,18 +4299,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::MaxHeight:
         parse_size(val, st.max_height, fp, root_font, vw, vh);
-        break;
-    case PropId::MinInlineSize:
-        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.min_height : st.min_width, fp, root_font, vw, vh);
-        break;
-    case PropId::MaxInlineSize:
-        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.max_height : st.max_width, fp, root_font, vw, vh);
-        break;
-    case PropId::MinBlockSize:
-        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.min_width : st.min_height, fp, root_font, vw, vh);
-        break;
-    case PropId::MaxBlockSize:
-        parse_size(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.max_width : st.max_height, fp, root_font, vw, vh);
         break;
     case PropId::Top:
         parse_length(val, st.top, fp, root_font, vw, vh);
@@ -6308,25 +6287,31 @@ static bool show_missing_picture(const Node& node, ComputedStyle& st, const Comp
     return true;
 }
 
+// Those that may be written in the size of the font or in percent
+template <typename F>
+void each_length(ComputedStyle& st, F&& f) {
+    for (Length* l : {&st.width, &st.height, &st.min_width, &st.min_height, &st.max_width, &st.max_height, &st.top, &st.right, &st.bottom, &st.left, &st.margin.top, &st.margin.right,
+                      &st.margin.bottom, &st.margin.left, &st.padding.top, &st.padding.right, &st.padding.bottom, &st.padding.left, &st.text_indent, &st.vertical_align_len, &st.flex_basis,
+                      &st.row_gap, &st.col_gap, &st.column_width}) f(*l);
+    if (CornerStyle c = st.corners.get(); st.corners) {
+        for (size_t i = 0; i < 4; ++i) f(c.x[i]), f(c.y[i]);
+        st.corners.set(c);
+    }
+}
+
 // For a style that is inherited from into another zoom
 void scale_lengths(ComputedStyle& st, float by) {
     const auto scale = [&](Length& l) {
         const Length::Unit u = l.unit;
         if (u == Length::Unit::Px || u == Length::Unit::Rem || u == Length::Unit::Vw || u == Length::Unit::Vh || (u == Length::Unit::Calc && !l.math)) l.value *= by;
     };
-    for (Length* l : {&st.width, &st.height, &st.min_width, &st.min_height, &st.max_width, &st.max_height, &st.top, &st.right, &st.bottom, &st.left, &st.margin.top, &st.margin.right,
-                      &st.margin.bottom, &st.margin.left, &st.padding.top, &st.padding.right, &st.padding.bottom, &st.padding.left, &st.text_indent, &st.vertical_align_len, &st.flex_basis,
-                      &st.row_gap, &st.col_gap, &st.column_width}) scale(*l);
+    each_length(st, scale);
     for (float* f : {&st.font_size, &st.letter_spacing, &st.word_spacing, &st.border_spacing, &st.border_spacing_y, &st.border_top, &st.border_right, &st.border_bottom, &st.border_left,
                      &st.outline_width, &st.outline_offset, &st.column_rule_width}) *f *= by;
     if (st.line_height_px > 0.0f) st.line_height_px *= by;
     if (st.tab_size_px) st.tab_size *= by;
     for (float* f : {&st.underline_offset, &st.decoration_thickness}) if (*f != TextLines::kAuto) *f *= by;
     for (BoxShadow& s : st.shadows) for (float* f : {&s.offset_x, &s.offset_y, &s.blur, &s.spread}) *f *= by;
-    if (CornerStyle c = st.corners.get(); st.corners) {
-        for (size_t i = 0; i < 4; ++i) scale(c.x[i]), scale(c.y[i]);
-        st.corners.set(c);
-    }
     if (st.text_ink) {
         TextInk ink = *st.text_ink;
         ink.stroke *= by;
@@ -7457,6 +7442,19 @@ void StyleWalker::run_stack() {
 }
 
 } // namespace
+
+void font_lengths_in_px(ComputedStyle& st) {
+    const auto in_px = [&](Length& l) { if (l.unit == Length::Unit::Em) l = Length::px(l.value * st.font_size); };
+    each_length(st, in_px);
+    for (Length* l : {&st.transform_origin_x, &st.transform_origin_y, &st.perspective_origin_x, &st.perspective_origin_y}) in_px(*l);
+    for (FillStyleRef* fill : {&st.bg, &st.mask}) {
+        if (!fill->p) continue;
+        FillStyle own = *fill->p;
+        for (std::vector<Length>* list : {&own.pos_x, &own.pos_y}) for (Length& l : *list) in_px(l);
+        for (FillSize& size : own.sizes) in_px(size.w), in_px(size.h);
+        if (!(own == *fill->p)) fill->p = std::make_shared<const FillStyle>(std::move(own));
+    }
+}
 
 // CSS Content 3: strings and attributes that follow each other are one string, the other functions stay
 std::string content_text(const ComputedStyle& st, const Node* node) {

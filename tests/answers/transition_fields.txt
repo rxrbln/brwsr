@@ -1,0 +1,60 @@
+em alone: font-size,width | 20px | 15px
+em and em: font-size,padding-left,width | 20px 40px | 60px 30px
+em only width listed: width | 20px 10px | 60px 10px
+translate: font-size,transform,translate | matrix(1, 0, 0, 1, 20, 0) 20px | matrix(1, 0, 0, 1, 30, 0) 15px
+shadow: box-shadow,font-size | rgb(255, 0, 0) 20px 0px 0px 0px | rgb(255, 0, 0) 30px 0px 0px 0px
+calc: font-size,margin-left,width | 22px | 17px
+radius: border-bottom-left-radius,border-bottom-right-radius,border-bottom-width,border-left-width,border-right-width,border-top-left-radius,border-top-right-radius,border-top-width,font-size,letter-spacing,line-height | 20px 20px 20px 40px | 15px 15px 15px 30px
+number line: font-size | 40px | 30px
+grid gap: column-gap,font-size,row-gap | 20px | 15px
+inset: font-size,left | 20px | 15px
+one listed: border-top-left-radius | 5px 10px 10px 10px
+shorthand: border-bottom-left-radius,border-bottom-right-radius,border-top-left-radius,border-top-right-radius | 5px 10px 5px 10px
+two times: border-bottom-left-radius,border-bottom-right-radius,border-top-left-radius,border-top-right-radius | 5px 5px 5px 2.5px
+one changes: border-top-right-radius,font-size,left | 4px 6px 4px 4px
+logical: border-top-left-radius | 6px 8px 8px 8px
+logical rtl: border-bottom-right-radius,border-top-right-radius | 8px 6px 6px 8px
+logical vertical: border-bottom-right-radius | 8px 8px 6px 8px
+ellipse: border-bottom-left-radius,border-bottom-right-radius,border-top-left-radius,border-top-right-radius,font-size,left | calc(5% + 2px) calc(25% + 4px) calc(5% + 2px) calc(25% + 4px) calc(5% + 2px) calc(25% + 4px) calc(5% + 2px) calc(25% + 4px)
+two animations: 15px 10px 25px 10px
+ltr size: width,, | 15px 20px
+ltr block size: height,, | 20px 15px
+ltr max: max-width,, | 15px 20px
+ltr margin start: margin-left,, | 20px 20px 20px 15px
+ltr padding end: padding-bottom,, | 20px 20px 15px
+ltr inset: left,, | 20px 20px 20px 15px
+ltr border: border-right-width,border-top-color,, | 20px 15px 20px 20px rgb(128, 0, 128) rgb(0, 0, 255) rgb(0, 0, 255)
+ltr border pair: border-left-width,border-right-width,, | 20px 15px
+ltr set logical: font-size,left,min-height,width,, | 15px 10px 0px 10px
+ltr keyframes 20px | 5px | 0px 0px 0px 6px | 10px 10px 3px
+rtl size: width,, | 15px 20px
+rtl block size: height,, | 20px 15px
+rtl max: max-width,, | 15px 20px
+rtl margin start: margin-right,, | 20px 15px 20px 20px
+rtl padding end: padding-bottom,, | 20px 20px 15px
+rtl inset: right,, | 20px 15px 20px 20px
+rtl border: border-left-width,border-top-color,, | 20px 20px 20px 15px rgb(128, 0, 128) rgb(0, 0, 255) rgb(0, 0, 255)
+rtl border pair: border-left-width,border-right-width,, | 20px 15px
+rtl set logical: font-size,left,min-height,width,, | 15px 10px 0px 10px
+rtl keyframes 20px | 5px | 0px 6px 0px 0px | 10px 10px 10px 3px
+vertical size: height,, | 20px 15px
+vertical block size: width,, | 15px 20px
+vertical max: max-height,, | 20px 15px
+vertical margin start: margin-top,, | 15px 20px 20px
+vertical padding end: padding-left,, | 20px 20px 20px 15px
+vertical inset: top,, | 15px 20px 20px 20px
+vertical border: border-bottom-width,border-right-color,, | 20px 20px 15px rgb(0, 0, 255) rgb(128, 0, 128) rgb(0, 0, 255) rgb(0, 0, 255)
+vertical border pair: border-bottom-width,border-top-width,, | 15px 20px
+vertical set logical: font-size,height,left,min-width,, | 10px 15px 10px 0px
+vertical keyframes 5px | 20px | 6px 0px 0px | 10px 10px 10px 3px
+vertical lr size: height,, | 20px 15px
+vertical lr block size: width,, | 15px 20px
+vertical lr max: max-height,, | 20px 15px
+vertical lr margin start: margin-bottom,, | 20px 20px 15px
+vertical lr padding end: padding-right,, | 20px 15px 20px 20px
+vertical lr inset: bottom,, | 20px 20px 15px 20px
+vertical lr border: border-left-color,border-top-width,, | 15px 20px 20px rgb(0, 0, 255) rgb(0, 0, 255) rgb(0, 0, 255) rgb(128, 0, 128)
+vertical lr border pair: border-bottom-width,border-top-width,, | 15px 20px
+vertical lr set logical: font-size,height,left,min-width,, | 10px 15px 10px 0px
+vertical lr keyframes 5px | 20px | 0px 0px 6px | 10px 3px 10px 10px
+end

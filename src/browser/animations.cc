@@ -826,7 +826,8 @@ void Page::note_transition_event(const Node* n, size_t field, const char* type, 
 bool Page::is_in_transition(const Node* n, std::string_view property) const {
     const auto it = _transitions.find(n);
     if (it == _transitions.end()) return false;
-    const FieldSet fields = transition_fields(property);
+    if (it->second.empty()) return false;
+    const FieldSet fields = transition_fields(property, *it->second.begin()->second.to);
     return std::any_of(it->second.begin(), it->second.end(), [&](const auto& t) { return fields.has(t.first); });
 }
 
@@ -858,16 +859,21 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
         return;
     }
     ComputedStyle& st = at.styles->edit(n);
-    const auto after = std::make_shared<const ComputedStyle>(st);
-    std::shared_ptr<const ComputedStyle> from;
+    // Each side with the size of its own font
+    const auto in_px = [](const ComputedStyle& s) {
+        auto own = std::make_shared<ComputedStyle>(s);
+        font_lengths_in_px(*own);
+        return std::shared_ptr<const ComputedStyle>(std::move(own));
+    };
+    const std::shared_ptr<const ComputedStyle> after = in_px(st), from = in_px(before);
     static const TransitionStyle none;
     const TransitionStyle& list = after->transition.p ? *after->transition.p : none;
     std::vector<FieldSet> covers; // by the items of the list
-    for (const std::string& p : list.properties) covers.push_back(transition_fields(p));
-    if (list.properties.empty()) covers.push_back(transition_fields("all"));
+    for (const std::string& p : list.properties) covers.push_back(transition_fields(p, *after));
+    if (list.properties.empty()) covers.push_back(transition_fields("all", *after));
 
     const float root_font = root_font_size(at);
-    const FieldSet differing = differing_fields(before, *after);
+    const FieldSet differing = differing_fields(*from, *after);
     FieldSet todo = differing;
     for (const auto& [field, t] : running) todo |= FieldSet::of(field);
     for (size_t field = 0; field < FieldSet::kSize; ++field) {
@@ -887,7 +893,7 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
         }
         ComputedStyle probe = *after;
         const bool starts = differing.has(field) && t.duration + delay > 0.0 &&
-                            (mix_fields(probe, before, *after, bit, 0.5f, root_font, at.env) || (item > 0 && AnimationStyle::at(list.discrete, item - 1, false)));
+                            (mix_fields(probe, *from, *after, bit, 0.5f, root_font, at.env) || (item > 0 && AnimationStyle::at(list.discrete, item - 1, false)));
         if (starts && was_running && !differing_fields(*old->second.from, *after).has(field)) {
             // Back to where it came from: only as long as it was on the way
             const RunningTransition& o = old->second;
@@ -901,7 +907,6 @@ void Page::update_transitions_of(const Node* n, const ComputedStyle& before, Old
             running.erase(old);
         }
         if (!starts) continue;
-        if (!from) from = std::make_shared<const ComputedStyle>(before);
         t.from = from;
         t.to = after;
         t.start = _anim_time_sec + delay;

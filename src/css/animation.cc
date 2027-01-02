@@ -731,16 +731,6 @@ FillStyleRef mix(const FillStyleRef& a, const FillStyleRef& b, float t, const Mi
     return {std::make_shared<const FillStyle>(std::move(out))};
 }
 
-CornerStyleRef mix(const CornerStyleRef& a, const CornerStyleRef& b, float t, const MixContext& c) {
-    const CornerStyle from = a.get(), to = b.get();
-    CornerStyle out;
-    for (std::array<Length, 4> CornerStyle::*m : {&CornerStyle::x, &CornerStyle::y})
-        for (size_t i = 0; i < 4; ++i) (out.*m)[i] = mix((from.*m)[i], (to.*m)[i], t, c);
-    CornerStyleRef ref;
-    ref.set(out);
-    return ref;
-}
-
 template <auto... M>
 void mix_members(S& out, const S& a, const S& b, float t, const MixContext& c) {
     if (t == 0.0f || t == 1.0f) ((out.*M = (t == 0.0f ? a : b).*M), ...);
@@ -1120,11 +1110,34 @@ constexpr FieldOps edge(const char* name) {
             [](S& out, const S& a, const S& b, bool accumulate, const MixContext& c) { (out.*Box).*Side = add((a.*Box).*Side, (b.*Box).*Side, accumulate, c); }};
 }
 
+// One of the corners, clockwise
+template <size_t I>
+constexpr FieldOps corner(const char* name) {
+    return {name, [](S& out, const S& a, const S& b, float t, const MixContext& c) {
+                const CornerStyle from = a.corners.get(), to = b.corners.get();
+                CornerStyle all = out.corners.get();
+                for (std::array<Length, 4> CornerStyle::*m : {&CornerStyle::x, &CornerStyle::y})
+                    (all.*m)[I] = t == 0.0f ? (from.*m)[I] : t == 1.0f ? (to.*m)[I] : mix((from.*m)[I], (to.*m)[I], t, c);
+                out.corners.set(all);
+            },
+            [](const S& a, const S& b) {
+                if (a.corners.p == b.corners.p) return true;
+                const CornerStyle x = a.corners.get(), y = b.corners.get();
+                return x.x[I] == y.x[I] && x.y[I] == y.y[I];
+            },
+            [](S& out, const S& a, const S& b, bool accumulate, const MixContext& c) {
+                const CornerStyle from = a.corners.get(), to = b.corners.get();
+                CornerStyle all = out.corners.get();
+                for (std::array<Length, 4> CornerStyle::*m : {&CornerStyle::x, &CornerStyle::y}) (all.*m)[I] = add((from.*m)[I], (to.*m)[I], accumulate, c);
+                out.corners.set(all);
+            }};
+}
+
 // Properties that only make sense together share a field
 enum Field : uint8_t {
     kOpacity, kBackgroundColor, kBackgroundImage, kColor, kTransform, kTranslate, kRotate, kScale, kTransformOrigin, kPerspective, kPerspectiveOrigin, kClipPath, kFilter, kBackdrop, kMask,
     kShadow, kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor, kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth,
-    kBorderLeftWidth, kRadius, kOutline, kOutlineWidth, kOutlineOffset, kWidth, kHeight, kMinWidth, kMaxWidth, kMinHeight, kMaxHeight, kTop, kRight, kBottom, kLeft,
+    kBorderLeftWidth, kTopLeftRadius, kTopRightRadius, kBottomRightRadius, kBottomLeftRadius, kOutline, kOutlineWidth, kOutlineOffset, kWidth, kHeight, kMinWidth, kMaxWidth, kMinHeight, kMaxHeight, kTop, kRight, kBottom, kLeft,
     kMarginTop, kMarginRight, kMarginBottom, kMarginLeft, kPaddingTop, kPaddingRight, kPaddingBottom, kPaddingLeft,
     kVisibility, kLetterSpacing, kWordSpacing, kTextIndent, kFontSize, kLineHeight, kFontWeight, kZIndex, kFill, kFlexGrow, kFlexShrink,
     kFlexBasis, kRowGap, kColGap, kPointerEvents, kDisplay, kFields
@@ -1156,7 +1169,10 @@ constexpr FieldOps kOps[] = {
     field<&S::border_right>("border-right-width"),
     field<&S::border_bottom>("border-bottom-width"),
     field<&S::border_left>("border-left-width"),
-    field<&S::corners>("border-top-left-radius"),
+    corner<0>("border-top-left-radius"),
+    corner<1>("border-top-right-radius"),
+    corner<2>("border-bottom-right-radius"),
+    corner<3>("border-bottom-left-radius"),
     field<&S::outline_color>("outline-color"),
     field<&S::outline_width, &S::outline_style>("outline-width"),
     field<&S::outline_offset>("outline-offset"),
@@ -1222,7 +1238,9 @@ void for_each_field(const FieldSet& fields, F&& f) {
         for (uint64_t left = fields.bits[i]; left; left &= left - 1) f(i * 64 + static_cast<size_t>(__builtin_ctzll(left)));
 }
 
-FieldSet fields_of(PropId pid, std::string_view name) {
+FieldSet fields_of(PropId pid, std::string_view name, const ComputedStyle& st) {
+    if (const PhysicalProp physical = physical_prop(pid, st); physical.first != pid)
+        return fields_of(physical.first, {}, st) | (physical.second != PropId::Unknown ? fields_of(physical.second, {}, st) : FieldSet{});
     if (const size_t text = text_property_index(name); text < text_property_count() && pid != PropId::Visibility && pid != PropId::PointerEvents)
         return FieldSet::of(FieldSet::kTextField + text);
     auto bits = [](auto... f) { return (FieldSet::of(f) | ...); };
@@ -1258,51 +1276,40 @@ FieldSet fields_of(PropId pid, std::string_view name) {
     case P::BorderRight: return bits(kBorderRightColor, kBorderRightWidth);
     case P::BorderBottom: return bits(kBorderBottomColor, kBorderBottomWidth);
     case P::BorderLeft: return bits(kBorderLeftColor, kBorderLeftWidth);
-    // Logical ones by the direction; what does not change does not move
-    case P::BorderBlock: case P::BorderBlockStart: case P::BorderBlockEnd: case P::BorderInline: case P::BorderInlineStart: case P::BorderInlineEnd:
-        return bits(kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor, kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth, kBorderLeftWidth);
-    case P::BorderBlockColor: case P::BorderBlockStartColor: case P::BorderBlockEndColor: case P::BorderInlineColor: case P::BorderInlineStartColor: case P::BorderInlineEndColor:
-        return bits(kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor);
-    case P::BorderBlockWidth: case P::BorderBlockStartWidth: case P::BorderBlockEndWidth: case P::BorderInlineWidth: case P::BorderInlineStartWidth: case P::BorderInlineEndWidth:
-        return bits(kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth, kBorderLeftWidth);
     case P::BorderTopWidth: return bits(kBorderTopWidth);
     case P::BorderRightWidth: return bits(kBorderRightWidth);
     case P::BorderBottomWidth: return bits(kBorderBottomWidth);
     case P::BorderLeftWidth: return bits(kBorderLeftWidth);
-    case P::BorderStartStartRadius: case P::BorderStartEndRadius: case P::BorderEndStartRadius: case P::BorderEndEndRadius:
-    case P::BorderRadius: case P::BorderTopLeftRadius: case P::BorderTopRightRadius: case P::BorderBottomLeftRadius: case P::BorderBottomRightRadius:
-        return bits(kRadius);
+    case P::BorderRadius: return bits(kTopLeftRadius, kTopRightRadius, kBottomRightRadius, kBottomLeftRadius);
+    case P::BorderTopLeftRadius: return bits(kTopLeftRadius);
+    case P::BorderTopRightRadius: return bits(kTopRightRadius);
+    case P::BorderBottomRightRadius: return bits(kBottomRightRadius);
+    case P::BorderBottomLeftRadius: return bits(kBottomLeftRadius);
     case P::Outline: return bits(kOutline, kOutlineWidth);
     case P::OutlineColor: return bits(kOutline);
     case P::OutlineWidth: case P::OutlineStyle: return bits(kOutlineWidth);
     case P::OutlineOffset: return bits(kOutlineOffset);
-    case P::Width: case P::InlineSize: return bits(kWidth);
-    case P::Height: case P::BlockSize: return bits(kHeight);
-    case P::MinWidth: case P::MinInlineSize: return bits(kMinWidth);
-    case P::MaxWidth: case P::MaxInlineSize: return bits(kMaxWidth);
-    case P::MinHeight: case P::MinBlockSize: return bits(kMinHeight);
-    case P::MaxHeight: case P::MaxBlockSize: return bits(kMaxHeight);
-    case P::Top: case P::InsetBlockStart: return bits(kTop);
-    case P::Bottom: case P::InsetBlockEnd: return bits(kBottom);
+    case P::Width: return bits(kWidth);
+    case P::Height: return bits(kHeight);
+    case P::MinWidth: return bits(kMinWidth);
+    case P::MaxWidth: return bits(kMaxWidth);
+    case P::MinHeight: return bits(kMinHeight);
+    case P::MaxHeight: return bits(kMaxHeight);
+    case P::Top: return bits(kTop);
+    case P::Bottom: return bits(kBottom);
     case P::Right: return bits(kRight);
     case P::Left: return bits(kLeft);
     case P::Inset: return bits(kTop, kRight, kBottom, kLeft);
-    case P::InsetInline: case P::InsetInlineStart: case P::InsetInlineEnd: return bits(kLeft, kRight); // by the direction
-    case P::InsetBlock: return bits(kTop, kBottom);
     case P::Margin: return bits(kMarginTop, kMarginRight, kMarginBottom, kMarginLeft);
-    case P::MarginTop: case P::MarginBlockStart: return bits(kMarginTop);
-    case P::MarginBottom: case P::MarginBlockEnd: return bits(kMarginBottom);
+    case P::MarginTop: return bits(kMarginTop);
+    case P::MarginBottom: return bits(kMarginBottom);
     case P::MarginRight: return bits(kMarginRight);
     case P::MarginLeft: return bits(kMarginLeft);
-    case P::MarginBlock: return bits(kMarginTop, kMarginBottom);
-    case P::MarginInline: case P::MarginInlineStart: case P::MarginInlineEnd: return bits(kMarginLeft, kMarginRight);
     case P::Padding: return bits(kPaddingTop, kPaddingRight, kPaddingBottom, kPaddingLeft);
-    case P::PaddingTop: case P::PaddingBlockStart: return bits(kPaddingTop);
-    case P::PaddingBottom: case P::PaddingBlockEnd: return bits(kPaddingBottom);
+    case P::PaddingTop: return bits(kPaddingTop);
+    case P::PaddingBottom: return bits(kPaddingBottom);
     case P::PaddingRight: return bits(kPaddingRight);
     case P::PaddingLeft: return bits(kPaddingLeft);
-    case P::PaddingBlock: return bits(kPaddingTop, kPaddingBottom);
-    case P::PaddingInline: case P::PaddingInlineStart: case P::PaddingInlineEnd: return bits(kPaddingLeft, kPaddingRight);
     case P::Visibility: return bits(kVisibility);
     case P::LetterSpacing: return bits(kLetterSpacing);
     case P::WordSpacing: return bits(kWordSpacing);
@@ -1349,7 +1356,7 @@ KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunct
                 auto it = std::find_if(out.customs.begin(), out.customs.end(), [&](const KeyframeEffect::Custom& c) { return c.name == d.property; });
                 if (it == out.customs.end()) it = out.customs.insert(it, {d.property, false, false, {}});
                 it->stops.push_back({s.offset, stop.timing, std::move(value)});
-            } else if (const FieldSet f = fields_of(d.prop_id, d.property)) {
+            } else if (const FieldSet f = fields_of(d.prop_id, d.property, base)) {
                 stop.fields |= f;
                 decls.push_back(&d);
             }
@@ -1425,8 +1432,8 @@ void reset_animated(ComputedStyle& st, const ComputedStyle& base, const FieldSet
 }
 
 bool are_effects(const FieldSet& fields) {
-    constexpr uint64_t effects = uint64_t{1} << kOpacity | uint64_t{1} << kTransform | uint64_t{1} << kTranslate | uint64_t{1} << kRotate | uint64_t{1} << kScale;
-    return !(fields.bits[0] & ~effects) && !fields.bits[1];
+    constexpr FieldSet effects = FieldSet::of(kOpacity) | FieldSet::of(kTransform) | FieldSet::of(kTranslate) | FieldSet::of(kRotate) | FieldSet::of(kScale);
+    return !(fields & ~effects);
 }
 
 void copy_effects(ComputedStyle& to, const ComputedStyle& from) {
@@ -1444,11 +1451,11 @@ bool same_place(const ComputedStyle& a, const ComputedStyle& b) {
     return kOps[kFlexBasis].same(a, b);
 }
 
-FieldSet transition_fields(std::string_view property) {
-    if (ascii_ieq(property, "all")) return {{~uint64_t{0}, ~uint64_t{0}}};
+FieldSet transition_fields(std::string_view property, const ComputedStyle& st) {
+    if (ascii_ieq(property, "all")) return FieldSet::all();
     const std::string name = ascii_lower(property);
     if (name == "display") return FieldSet::of(kDisplay);
-    return fields_of(lookup_prop_id(name), name);
+    return fields_of(lookup_prop_id(name), name, st);
 }
 
 FieldSet differing_fields(const ComputedStyle& a, const ComputedStyle& b) {

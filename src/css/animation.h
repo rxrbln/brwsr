@@ -7,6 +7,7 @@
 #include "css/css.h"
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -115,15 +116,18 @@ AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double l
 
 // A set of numbered parts of a style: its fields, and from kTextField on the properties of svg_values.h
 struct FieldSet {
-    static constexpr size_t kTextField = 64, kSize = 128;
-    uint64_t bits[2] = {};
+    static constexpr size_t kTextField = 72, kWords = 3, kSize = kWords * 64;
+    std::array<uint64_t, kWords> bits = {};
 
     static constexpr FieldSet of(size_t f) { FieldSet s; s.bits[f / 64] = uint64_t{1} << (f % 64); return s; }
+    static constexpr FieldSet all() { FieldSet s; for (uint64_t& w : s.bits) w = ~uint64_t{0}; return s; }
     constexpr bool has(size_t f) const { return bits[f / 64] >> (f % 64) & 1u; }
-    constexpr explicit operator bool() const { return bits[0] || bits[1]; }
-    constexpr FieldSet operator|(const FieldSet& o) const { FieldSet s; s.bits[0] = bits[0] | o.bits[0]; s.bits[1] = bits[1] | o.bits[1]; return s; }
-    constexpr FieldSet operator&(const FieldSet& o) const { FieldSet s; s.bits[0] = bits[0] & o.bits[0]; s.bits[1] = bits[1] & o.bits[1]; return s; }
-    constexpr FieldSet& operator|=(const FieldSet& o) { return *this = *this | o; }
+    constexpr explicit operator bool() const { for (const uint64_t w : bits) if (w) return true; return false; }
+    constexpr FieldSet& operator|=(const FieldSet& o) { for (size_t i = 0; i < kWords; ++i) bits[i] |= o.bits[i]; return *this; }
+    constexpr FieldSet& operator&=(const FieldSet& o) { for (size_t i = 0; i < kWords; ++i) bits[i] &= o.bits[i]; return *this; }
+    constexpr FieldSet operator|(FieldSet o) const { return o |= *this; }
+    constexpr FieldSet operator&(FieldSet o) const { return o &= *this; }
+    constexpr FieldSet operator~() const { FieldSet s; for (size_t i = 0; i < kWords; ++i) s.bits[i] = ~bits[i]; return s; }
 };
 
 // What the keyframes make of the style of one element
@@ -161,7 +165,7 @@ bool same_transform(const ComputedStyle& a, const ComputedStyle& b);
 bool same_place(const ComputedStyle& a, const ComputedStyle& b); // and size
 
 // The parts of a style that change over time are numbered; those of a property that `transition-property` names.
-FieldSet transition_fields(std::string_view property);
+FieldSet transition_fields(std::string_view property, const ComputedStyle& st);
 FieldSet differing_fields(const ComputedStyle& a, const ComputedStyle& b);
 std::string_view field_name(size_t field);
 // Sets the fields to a value between two styles; false if there is none, so that one of both was taken.

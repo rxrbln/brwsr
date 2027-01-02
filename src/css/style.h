@@ -1152,6 +1152,11 @@ bool replace_vars(std::string_view val, const CustomPropMap* props, std::string&
 
 // CSS Color Adjustment 1 §2.1: the value as it is serialized, empty if invalid
 std::string color_scheme_text(std::string_view val);
+// CSS Logical 1: the property that a logical one means with this direction, or the two of a pair
+struct PhysicalProp { PropId first, second = PropId::Unknown; };
+PhysicalProp physical_prop(PropId id, const ComputedStyle& st);
+// Gives lengths in the size of the font in pixels, for a comparison with a style of another font size
+void font_lengths_in_px(ComputedStyle& st);
 // CSS Fonts 4 §7.6: the shorthand from and to what is off
 bool parse_font_synthesis(std::string_view val, uint8_t& off);
 bool parse_font_stretch(std::string_view val, float& percent);
