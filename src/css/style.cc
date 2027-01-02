@@ -256,6 +256,20 @@ bool length_unit(std::string_view unit, float font_px, float root_px, float vw, 
     return false;
 }
 
+// While it exists the lengths within numbers are those of an element
+struct NumberUnits : CssNumberUnits {
+    float font_px, root_px, vw, vh;
+    const CssNumberUnits* const outer;
+    NumberUnits(float font, float root, float w, float h)
+        : CssNumberUnits{[](const CssNumberUnits& u, std::string_view unit, double& value) {
+              const NumberUnits& n = static_cast<const NumberUnits&>(u);
+              return length_unit(unit, n.font_px, n.root_px, n.vw, n.vh, value);
+          }}, font_px(font), root_px(root), vw(w), vh(h), outer(std::exchange(g_css_number_units, this)) {}
+    ~NumberUnits() { g_css_number_units = outer; }
+    NumberUnits(const NumberUnits&) = delete;
+    NumberUnits& operator=(const NumberUnits&) = delete;
+};
+
 bool has_matching_outer_paren(std::string_view s, size_t open_pos) {
     if (open_pos >= s.size() || s[open_pos] != '(' || s.back() != ')') return false;
     int d = 0;
@@ -2963,6 +2977,7 @@ bool parse_svg_property(std::string_view prop, std::string_view val, float font_
 
 void apply_svg_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop, std::string_view val, float root_font, float vw, float vh) {
     const LengthScale unzoomed(1.0f); // the whole picture is scaled
+    const NumberUnits units(st.font_size, root_font, vw, vh);
     if (prop == "marker") {
         for (const char* part : {"marker-start", "marker-mid", "marker-end"}) apply_svg_decl(st, parent, part, val, root_font, vw, vh);
         return;
@@ -3075,11 +3090,12 @@ bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, flo
     ContainerUnits above = g_container_units ? *g_container_units : ContainerUnits{}; // lh is that of the parent here
     above.rules = nullptr;
     const ContainerUnitsScope use_above(g_container_units ? &above : nullptr);
-    const bool number = is_unitless(val);
+    float times = 0.0f;
+    const bool number = is_unitless(val) || (is_math_function(val) && parse_number(val, times)); // calc(20px / 1em)
     const UnitlessScope unitless(number);
     const LengthScale scale(number ? 1.0f : g_length_scale);
     if (!parse_length(val, l, font_px, root_px, vw, vh) || l.is_auto()) return false;
-    const float v = l.resolve(font_px, font_px, root_px, vw, vh);
+    const float v = times != 0.0f ? times : l.resolve(font_px, font_px, root_px, vw, vh);
     if (!(v >= 0.0f) || !std::isfinite(v)) return false;
     if (number) {
         st.line_height = v;
@@ -3864,6 +3880,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     const UnitlessScope unitless(use == LengthUse::Quirky && g_container_units && g_container_units->node->owner_doc && g_container_units->node->owner_doc->quirks);
     if (use != LengthUse::Other && !g_unitless_px && has_plain_number(val)) return;
     const float fp = st.font_size;
+    const NumberUnits units(pid == PropId::Font && g_final_font_px >= 0.0f ? g_final_font_px : pid == PropId::FontSize || pid == PropId::Font ? parent_font : fp, root_font, vw, vh);
     const bool anchored_inset = pid == PropId::Left || pid == PropId::Right || pid == PropId::Top || pid == PropId::Bottom || pid == PropId::Inset;
     const bool anchored = (anchored_inset || pid == PropId::Width || pid == PropId::Height) && has_anchor_call(val);
     if (anchored && pid == PropId::Inset) {

@@ -17,6 +17,20 @@ namespace {
 using Type = CssNumber::Type;
 constexpr double kDegrees = 57.29577951308232;
 
+bool usual_length(std::string_view unit, double& value) {
+    struct Unit { std::string_view name; double px; };
+    static constexpr Unit kUnits[] = {
+        {"px", 1.0}, {"em", 16.0}, {"rem", 16.0}, {"vw", 12.8}, {"vh", 7.2}, {"in", 96.0}, {"cm", 96.0 / 2.54}, {"mm", 96.0 / 25.4}, {"q", 96.0 / 101.6}, {"pt", 96.0 / 72.0}, {"pc", 16.0},
+        {"ch", 8.9}, {"ex", 8.3}, {"cap", 11.2}, {"ic", 16.0}, {"lh", 18.4}, {"rch", 8.9}, {"rex", 8.3}, {"rcap", 11.2}, {"ric", 16.0}, {"rlh", 18.4},
+        {"vi", 12.8}, {"vb", 7.2}, {"vmin", 7.2}, {"vmax", 12.8}, {"cqw", 12.8}, {"cqh", 7.2}, {"cqi", 12.8}, {"cqb", 7.2}, {"cqmin", 7.2}, {"cqmax", 12.8},
+    };
+    for (const Unit& u : kUnits) {
+        const bool of_window = u.name[0] == 'v' && unit.size() == u.name.size() + 1 && (ascii_istarts_with(unit, "s") || ascii_istarts_with(unit, "l") || ascii_istarts_with(unit, "d"));
+        if (ascii_ieq(of_window ? unit.substr(1) : unit, u.name)) return value *= u.px, true;
+    }
+    return false;
+}
+
 // The unit of a product is only known when all of it is read: 1deg * 2deg / 1deg is an angle
 struct Value {
     double v = 0.0;
@@ -180,12 +194,14 @@ private:
             if (unit.size() == 2) out.v *= 0.001;
             return true;
         }
-        out.angle = 1;
-        if (ascii_ieq(unit, "deg")) return true;
-        if (ascii_ieq(unit, "rad")) out.v *= kDegrees;
-        else if (ascii_ieq(unit, "grad")) out.v *= 0.9;
-        else if (ascii_ieq(unit, "turn")) out.v *= 360.0;
-        else return false;
+        for (const auto& [name, degrees] : {std::pair<std::string_view, double>{"deg", 1.0}, {"rad", kDegrees}, {"grad", 0.9}, {"turn", 360.0}})
+            if (ascii_ieq(unit, name)) {
+                out.angle = 1;
+                out.v *= degrees;
+                return true;
+            }
+        if (_unit || _depth < 2 || !(g_css_number_units ? g_css_number_units->read(*g_css_number_units, unit, out.v) : usual_length(unit, out.v))) return false;
+        out.length = 1;
         return true;
     }
 
@@ -256,6 +272,12 @@ private:
             return true;
         }
         if (is("atan2")) { out = {std::atan2(a[0].v, n == 2 ? a[1].v : 0.0) * kDegrees, 0, 1, 0}; return n == 2 && same; }
+        if (is("progress")) { // CSS Values 5, 10.6: a range without a length is jumped over
+            if (n != 3 || !same) return false;
+            const double length = a[2].v - a[1].v;
+            out = {length != 0.0 ? (v - a[1].v) / length : v < a[1].v ? 0.0 : v > a[1].v ? 1.0 : 0.0};
+            return true;
+        }
         if (is("hypot")) {
             v = 0.0;
             for (const Value& x : a) v = std::hypot(v, x.v);
@@ -323,9 +345,9 @@ bool parse_css_number(std::string_view s, CssNumber& out, const CssKeyword* keys
 
 bool is_math_function(std::string_view s) {
     const size_t open = s.find('(');
-    if (open == std::string_view::npos || open < 3 || open > 5 || s.back() != ')') return false;
+    if (open == std::string_view::npos || open < 3 || open > 8 || s.back() != ')') return false;
     const std::string_view name = s.substr(0, open);
-    for (const char* f : {"calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp"})
+    for (const char* f : {"calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp", "progress"})
         if (ascii_ieq(name, f)) return true;
     return false;
 }

@@ -19,6 +19,16 @@ struct CssNumber {
     Type type = Type::Number;
 };
 
+// What lengths are within a number, as in calc(20px / 1em); without one they have the sizes of an ordinary page
+struct CssNumberUnits {
+    bool (*read)(const CssNumberUnits& units, std::string_view unit, double& value); // multiplies the value to get px
+};
+#ifndef BRWSR_KRNL
+inline thread_local const CssNumberUnits* g_css_number_units = nullptr;
+#else
+inline const CssNumberUnits* g_css_number_units = nullptr;
+#endif
+
 // A word that stands for a number, as the parts of a relative color
 struct CssKeyword {
     std::string_view name;
