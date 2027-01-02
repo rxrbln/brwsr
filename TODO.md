@@ -164,7 +164,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `sort()` ignores elements of the prototype in holes.
 - [ ] [checked] Resizable ArrayBuffers: a typed array without a fixed length does not grow beyond its first length after resize(), and compiled code still stores at an index that is outside since the buffer became smaller.
 - [ ] [checked] Attributes of a single array element have no effect: after `Object.defineProperty(a, 1, {enumerable: false})` or `{writable: false}` it is listed and can be changed as before, and a getter at the end of an array does not count for its length.
-- [ ] [checked] A private name belongs to the text of a class, not to each evaluation of it: a mixin with `#fields` that is applied twice in one prototype chain throws a TypeError.
 - [ ] [checked] `queueMicrotask()` refuses a proxy of a function.
 - [ ] Regular expressions in functions that never run are not checked early.
 - [ ] `src/net/content_decoder.cc` has a loop of its own for the blocks of DEFLATE, since it works in parts; rivr/lib/deflate/inflate.h could offer that.
