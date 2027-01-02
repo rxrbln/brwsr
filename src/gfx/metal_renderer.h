@@ -13,8 +13,9 @@
 
 namespace brwsr {
 
-// Composites cached page tiles as Metal textures. Sticky, fixed and chrome commands are
-// painted by the software rasterizer into one premultiplied overlay texture on top.
+// Composites cached page tiles as Metal textures. Above them, layers of their own are pictures that
+// the GPU moves, turns and fades; the other sticky and fixed layers and the chrome are painted by the
+// software rasterizer into premultiplied planes between them.
 class MetalRenderer {
 public:
     MetalRenderer();

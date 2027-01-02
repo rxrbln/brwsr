@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/metal_renderer.h"
-#include "gfx/sw_raster.h"
+#include "gfx/gpu_layers.h"
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -44,44 +44,14 @@ fragment float4 tile_fragment(VOut in [[stage_in]], texture2d<float> tex [[textu
 }
 
 fragment float4 overlay_fragment(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]],
-                                 sampler smp [[sampler(0)]]) {
-    return tex.sample(smp, in.uv);
+                                 sampler smp [[sampler(0)]], constant float& opacity [[buffer(0)]]) {
+    return tex.sample(smp, in.uv) * opacity;
 }
 )";
 
 struct QuadVert {
     float x, y, u, v;
 };
-
-struct RowSpan {
-    int y0 = 0, y1 = 0;
-    bool empty() const { return y1 <= y0; }
-    RowSpan unite(RowSpan o) const {
-        if (empty()) return o;
-        if (o.empty()) return *this;
-        return {std::min(y0, o.y0), std::max(y1, o.y1)};
-    }
-};
-
-bool row_clear(const uint8_t* p, size_t n) {
-    size_t i = 0;
-    uint64_t acc = 0;
-    for (; i + 8 <= n; i += 8) {
-        uint64_t v;
-        std::memcpy(&v, p + i, 8);
-        acc |= v;
-    }
-    for (; i < n; ++i) acc |= p[i];
-    return acc == 0;
-}
-
-uint64_t mix(uint64_t h, uint64_t v) { return (h ^ v) * 0x100000001b3ull; }
-
-uint64_t mix_f(uint64_t h, float f) {
-    uint32_t bits;
-    std::memcpy(&bits, &f, 4);
-    return mix(h, bits);
-}
 
 } // namespace
 
@@ -91,10 +61,14 @@ struct MetalRenderer::Impl {
         int      w = 0, h = 0;
         uint64_t used = 0; // last frame that samples it
     };
-    struct OverlaySlot {
+    struct PlaneSlot {
         id<MTLTexture> tex = nil;
+        int      w = 0, h = 0;
         uint64_t version = 0;
         RowSpan  rows;     // rows that may hold content
+    };
+    struct PlaneTextures {
+        PlaneSlot slots[kFramesInFlight];
     };
 
     CAMetalLayer* layer = nil;
@@ -113,12 +87,9 @@ struct MetalRenderer::Impl {
     std::vector<uint32_t> spare;    // IDs free for reuse, their textures kept
     std::vector<uint32_t> retired_scratch;
 
-    std::vector<uint8_t> overlay;   // premultiplied RGBA8 at drawable size
-    int      overlay_w = 0, overlay_h = 0;
-    uint64_t overlay_key = 0;
-    uint64_t overlay_version = 0;
-    RowSpan  overlay_rows;
-    OverlaySlot slots[kFramesInFlight];
+    GpuLayers layers;                      // what is drawn above the tiles
+    std::vector<PlaneTextures>  plane_tex;  // of each plane, one for each frame in flight
+    std::vector<id<MTLTexture>> pictures;   // picture ID - 1
 
     bool ready = false;
 
@@ -126,10 +97,6 @@ struct MetalRenderer::Impl {
         if (f == 0 || completed.load(std::memory_order_acquire) >= f) return;
         id<MTLCommandBuffer> cb = submitted[f % kFramesInFlight];
         if (cb) [cb waitUntilCompleted];
-    }
-
-    void wait_idle() {
-        for (uint64_t f = frame > kFramesInFlight ? frame - kFramesInFlight + 1 : 1; f <= frame; ++f) wait_frame(f);
     }
 
     id<MTLTexture> new_texture(int w, int h) {
@@ -220,68 +187,45 @@ struct MetalRenderer::Impl {
         return &t;
     }
 
-    void resize_overlay(int w, int h) {
-        if (w == overlay_w && h == overlay_h) return;
-        wait_idle();
-        overlay_w = w;
-        overlay_h = h;
-        overlay.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
-        overlay_rows = {};
-        overlay_key = 0;
-        ++overlay_version;
-        for (OverlaySlot& s : slots) {
-            s.tex = new_texture(w, h);
+    // Textures of new pictures; they do not change afterwards.
+    void sync_pictures() {
+        for (uint32_t id : layers.dropped())
+            if (id > 0 && id <= pictures.size()) pictures[id - 1] = nil;
+        for (const GpuLayers::NewPicture& p : layers.added()) {
+            if (pictures.size() < p.id) pictures.resize(p.id);
+            id<MTLTexture> t = new_texture(p.w, p.h);
+            [t replaceRegion:MTLRegionMake2D(0, 0, static_cast<NSUInteger>(p.w), static_cast<NSUInteger>(p.h))
+                 mipmapLevel:0
+                   withBytes:p.rgba
+                 bytesPerRow:static_cast<NSUInteger>(p.w) * 4u];
+            pictures[p.id - 1] = t;
+        }
+    }
+
+    // Brings the texture of a plane in this frame's slot up to date; the slot's last frame is complete.
+    id<MTLTexture> sync_plane(size_t index, uint64_t this_frame) {
+        GpuLayers::Plane& plane = layers.planes()[index];
+        if (plane_tex.size() <= index) plane_tex.resize(index + 1);
+        PlaneSlot& s = plane_tex[index].slots[this_frame % kFramesInFlight];
+        if (!s.tex || s.w != plane.w || s.h != plane.h) {
+            s.tex = new_texture(plane.w, plane.h);
+            s.w = plane.w;
+            s.h = plane.h;
             s.version = 0;
-            s.rows = {0, h}; // undefined until written
+            s.rows = {0, plane.h}; // undefined until written
         }
-    }
-
-    // Paints sticky, fixed and chrome commands again when they or the view changed.
-    void update_overlay(const DisplayList& dl, FontEngine& fonts, const ViewTransform& vt,
-                        const std::vector<DrawCmd>& chrome, float scale) {
-        uint64_t key = 0xcbf29ce484222325ull;
-        for (const DrawCmd& c : chrome) key = hash_draw_cmd(key, c);
-        if (!dl.layers.empty()) {
-            key = mix(key, reinterpret_cast<uintptr_t>(&dl));
-            key = mix(key, dl.generation);
-            key = mix_f(key, vt.scroll_x);
-            key = mix_f(key, vt.scroll_y);
-            key = mix_f(key, vt.zoom);
-            key = mix_f(key, vt.overscroll_x);
-            key = mix_f(key, vt.overscroll_y);
-        }
-        key = mix_f(key, vt.chrome_y);
-        key = mix_f(key, scale);
-        if (key == overlay_key && overlay_version != 0) return;
-        overlay_key = key;
-
-        const size_t row_bytes = static_cast<size_t>(overlay_w) * 4u;
-        if (!overlay_rows.empty()) {
-            std::memset(overlay.data() + static_cast<size_t>(overlay_rows.y0) * row_bytes, 0,
-                        static_cast<size_t>(overlay_rows.y1 - overlay_rows.y0) * row_bytes);
-        }
-        SoftwareRenderer::render_overlays(dl, fonts, vt, chrome, overlay.data(), overlay_w, overlay_h, scale);
-        int y0 = 0, y1 = overlay_h;
-        while (y0 < y1 && row_clear(overlay.data() + static_cast<size_t>(y0) * row_bytes, row_bytes)) ++y0;
-        while (y1 > y0 && row_clear(overlay.data() + static_cast<size_t>(y1 - 1) * row_bytes, row_bytes)) --y1;
-        overlay_rows = {y0, y1};
-        ++overlay_version;
-    }
-
-    // Brings the overlay texture of this frame's slot up to date.
-    id<MTLTexture> sync_overlay(OverlaySlot& s) {
-        if (s.version != overlay_version) {
-            const RowSpan rows = s.rows.unite(overlay_rows);
+        if (s.version != plane.version) {
+            const RowSpan rows = s.rows.unite(plane.rows);
             if (!rows.empty()) {
                 [s.tex replaceRegion:MTLRegionMake2D(0, static_cast<NSUInteger>(rows.y0),
-                                                     static_cast<NSUInteger>(overlay_w),
+                                                     static_cast<NSUInteger>(plane.w),
                                                      static_cast<NSUInteger>(rows.y1 - rows.y0))
                          mipmapLevel:0
-                           withBytes:overlay.data() + static_cast<size_t>(rows.y0) * static_cast<size_t>(overlay_w) * 4u
-                         bytesPerRow:static_cast<NSUInteger>(overlay_w) * 4u];
+                           withBytes:plane.rgba.data() + static_cast<size_t>(rows.y0) * static_cast<size_t>(plane.w) * 4u
+                         bytesPerRow:static_cast<NSUInteger>(plane.w) * 4u];
             }
-            s.rows = overlay_rows;
-            s.version = overlay_version;
+            s.rows = plane.rows;
+            s.version = plane.version;
         }
         return s.tex;
     }
@@ -359,10 +303,9 @@ void MetalRenderer::shutdown() {
     for (auto& cb : m.submitted) cb = nil;
     m.textures.clear();
     m.spare.clear();
-    for (auto& s : m.slots) s = {};
-    m.overlay.clear();
-    m.overlay_w = m.overlay_h = 0;
-    m.overlay_version = 0;
+    m.plane_tex.clear();
+    m.pictures.clear();
+    m.layers.clear();
     m.tile_pipe = m.overlay_pipe = nil;
     m.linear = m.nearest = nil;
     m.queue = nil;
@@ -406,8 +349,8 @@ void MetalRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEn
         cache.prepare(dl, fonts, tile_w, vt.scroll_y, vis_css_h, vt.scroll_dir, overscan_budget, tscale);
 
         const std::vector<DrawCmd>& chrome = chrome_override ? *chrome_override : dl.chrome_cmds;
-        m.resize_overlay(pw, ph);
-        m.update_overlay(dl, fonts, vt, chrome, s);
+        m.layers.plan(dl, fonts, vt, chrome, pw, ph, s);
+        m.sync_pictures();
 
         id<CAMetalDrawable> drawable = [m.layer nextDrawable];
         if (!drawable) {
@@ -464,22 +407,40 @@ void MetalRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEn
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
 
-        Impl::OverlaySlot& slot = m.slots[this_frame % kFramesInFlight];
-        id<MTLTexture> over = m.sync_overlay(slot);
-        if (!m.overlay_rows.empty()) {
-            const float y0 = static_cast<float>(m.overlay_rows.y0);
-            const float y1 = static_cast<float>(m.overlay_rows.y1);
-            const float v0 = y0 / static_cast<float>(ph), v1 = y1 / static_cast<float>(ph);
-            const QuadVert q[4] = {
-                {0.0f, y0, 0.0f, v0}, {size[0], y0, 1.0f, v0},
-                {0.0f, y1, 0.0f, v1}, {size[0], y1, 1.0f, v1},
-            };
-            const MTLScissorRect full{0, 0, static_cast<NSUInteger>(pw), static_cast<NSUInteger>(ph)};
-            [enc setScissorRect:full];
-            [enc setRenderPipelineState:m.overlay_pipe];
-            [enc setFragmentSamplerState:m.nearest atIndex:0];
+        [enc setRenderPipelineState:m.overlay_pipe];
+        for (const GpuLayers::Step& st : m.layers.steps()) {
+            id<MTLTexture> tex = nil;
+            QuadVert q[4];
+            float opacity = 1.0f;
+            if (st.plane >= 0) {
+                const GpuLayers::Plane& plane = m.layers.planes()[static_cast<size_t>(st.plane)];
+                tex = m.sync_plane(static_cast<size_t>(st.plane), this_frame);
+                if (plane.rows.empty()) continue;
+                const float y0 = static_cast<float>(plane.rows.y0), y1 = static_cast<float>(plane.rows.y1);
+                const float v0 = y0 / static_cast<float>(plane.h), v1 = y1 / static_cast<float>(plane.h);
+                const float w = static_cast<float>(plane.w);
+                q[0] = {0.0f, y0, 0.0f, v0};
+                q[1] = {w, y0, 1.0f, v0};
+                q[2] = {0.0f, y1, 0.0f, v1};
+                q[3] = {w, y1, 1.0f, v1};
+            } else {
+                if (st.picture == 0 || st.picture > m.pictures.size()) continue;
+                tex = m.pictures[st.picture - 1];
+                const float uv[4][2] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}};
+                for (int k = 0; k < 4; ++k) q[k] = {st.x[k], st.y[k], uv[k][0], uv[k][1]};
+                opacity = st.opacity;
+            }
+            if (!tex) continue;
+            const int x0 = std::clamp(st.clip[0], 0, pw), y0 = std::clamp(st.clip[1], 0, ph);
+            const int x1 = std::clamp(st.clip[2], x0, pw), y1 = std::clamp(st.clip[3], y0, ph);
+            if (x1 <= x0 || y1 <= y0) continue;
+            const MTLScissorRect clip{static_cast<NSUInteger>(x0), static_cast<NSUInteger>(y0),
+                                      static_cast<NSUInteger>(x1 - x0), static_cast<NSUInteger>(y1 - y0)};
+            [enc setScissorRect:clip];
+            [enc setFragmentSamplerState:(st.plane >= 0 || st.exact ? m.nearest : m.linear) atIndex:0];
             [enc setVertexBytes:q length:sizeof(q) atIndex:0];
-            [enc setFragmentTexture:over atIndex:0];
+            [enc setFragmentBytes:&opacity length:sizeof(opacity) atIndex:0];
+            [enc setFragmentTexture:tex atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
         [enc endEncoding];

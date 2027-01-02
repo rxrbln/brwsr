@@ -2059,6 +2059,7 @@ void AsyncBrowserHost::render_gl(GlRenderer& gl) {
 
 #ifdef BRWSR_HAS_METAL
 void AsyncBrowserHost::render_metal(MetalRenderer& metal) {
+    _on_gpu.store(true, std::memory_order_relaxed);
     if (_dirty_chrome || _chrome_cmds.empty()) {
         paint_chrome_into(_chrome_cmds);
         _dirty_chrome = false;

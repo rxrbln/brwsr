@@ -341,7 +341,7 @@ private:
     enum Close : uint8_t { CloseWaits, CloseAgreed, CloseRefused };
     std::atomic<uint8_t>    _close{CloseWaits};
     std::atomic<bool>       _async_wakeup{false};
-    std::atomic<bool>       _on_gpu{false}; // render_gl() draws the window
+    std::atomic<bool>       _on_gpu{false}; // render_gl() or render_metal() draws the window
     std::atomic<uint64_t>   _cancel_gen{0}; // a load with an older number ends
     std::atomic<uint64_t>   _quit_gen{0};
     uint64_t                _last_gen = 0, _user_gen = 0; // under _cmd_mu, and the second one is changed by the window alone

@@ -54,6 +54,11 @@ public:
     static void render_overlays(const DisplayList& dl, FontEngine& fonts, const ViewTransform& vt,
                                 const std::vector<DrawCmd>& chrome, uint8_t* dst_rgba, int dst_w, int dst_h,
                                 float px_scale = 1.0f);
+    // One of those layers, and the chrome, alone
+    static void render_moving_layer(const MovingLayer& layer, FontEngine& fonts, const ViewTransform& vt,
+                                    uint8_t* dst_rgba, int dst_w, int dst_h, float px_scale = 1.0f);
+    static void render_window_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
+                                   uint8_t* dst_rgba, int dst_w, int dst_h, float px_scale = 1.0f);
     // Draws the layer starting at command `push` with its filters, but without its opacity and blend
     // mode. The result covers `visible`, which is in command coordinates.
     static bool render_layer(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,

@@ -101,7 +101,7 @@ endif
 ifeq ($(USE_METAL),1)
 	HOST_CXXFLAGS += -DBRWSR_HAS_METAL
 	HOST_LDFLAGS  += -framework Metal -framework QuartzCore -framework CoreGraphics -framework Foundation
-	METAL_OBJ     := $(BUILD)/host/src/gfx/metal_renderer.o
+	METAL_OBJ     := $(BUILD)/host/src/gfx/metal_renderer.o $(BUILD)/host/src/gfx/gpu_layers.o
 endif
 ifeq ($(USE_FREETYPE),1)
 	HOST_CXXFLAGS += -DBRWSR_HAS_FREETYPE -I/usr/include/freetype2

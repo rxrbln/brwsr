@@ -1577,28 +1577,35 @@ void SoftwareRenderer::render_overlays(const DisplayList& dl, FontEngine& fonts,
                                        const std::vector<DrawCmd>& chrome, uint8_t* fb, int w, int h,
                                        float s) {
     if (!fb || w <= 0 || h <= 0) return;
+    for (const auto& sl : dl.layers) render_moving_layer(sl, fonts, vt, fb, w, h, s);
+    render_window_cmds(chrome, fonts, fb, w, h, s);
+}
+
+void SoftwareRenderer::render_moving_layer(const MovingLayer& sl, FontEngine& fonts, const ViewTransform& vt,
+                                           uint8_t* fb, int w, int h, float s) {
+    if (!fb || w <= 0 || h <= 0) return;
     const float zoom = std::clamp(vt.zoom, 0.2f, 6.0f);
     const int page_y0 = std::clamp(static_cast<int>(std::round(vt.chrome_y * s)), 0, h);
-    if (page_y0 < h) {
-        const auto draw_layer = [&](const MovingLayer& sl) {
-            IClip sclip{0, page_y0, w, h};
-            if (sl.has_clip) {
-                float sx0 = (sl.clip_rect.x * zoom - vt.scroll_x * zoom + vt.overscroll_x) * s;
-                float sy0 = ((sl.clip_rect.y - vt.scroll_y) * zoom + vt.chrome_y + vt.overscroll_y) * s;
-                sclip = sclip.intersect({static_cast<int>(std::floor(sx0)),
-                                         static_cast<int>(std::floor(sy0)),
-                                         static_cast<int>(std::ceil(sx0 + sl.clip_rect.w * (zoom * s))),
-                                         static_cast<int>(std::ceil(sy0 + sl.clip_rect.h * (zoom * s)))});
-                if (sclip.empty()) return;
-            }
-            float sticky_shift_y = (sl.shift(vt.scroll_y) * zoom + vt.chrome_y + vt.overscroll_y) * s;
-            render_cmds(sl.cmds, &fonts, fb, w, h, sticky_shift_y,
-                        sclip, zoom * s, (-vt.scroll_x * zoom + vt.overscroll_x) * s);
-        };
-        for (const auto& sl : dl.layers) draw_layer(sl);
+    if (page_y0 >= h) return;
+    IClip sclip{0, page_y0, w, h};
+    if (sl.has_clip) {
+        float sx0 = (sl.clip_rect.x * zoom - vt.scroll_x * zoom + vt.overscroll_x) * s;
+        float sy0 = ((sl.clip_rect.y - vt.scroll_y) * zoom + vt.chrome_y + vt.overscroll_y) * s;
+        sclip = sclip.intersect({static_cast<int>(std::floor(sx0)),
+                                 static_cast<int>(std::floor(sy0)),
+                                 static_cast<int>(std::ceil(sx0 + sl.clip_rect.w * (zoom * s))),
+                                 static_cast<int>(std::ceil(sy0 + sl.clip_rect.h * (zoom * s)))});
+        if (sclip.empty()) return;
     }
+    float sticky_shift_y = (sl.shift(vt.scroll_y) * zoom + vt.chrome_y + vt.overscroll_y) * s;
+    render_cmds(sl.cmds, &fonts, fb, w, h, sticky_shift_y,
+                sclip, zoom * s, (-vt.scroll_x * zoom + vt.overscroll_x) * s);
+}
 
-    render_cmds(chrome, &fonts, fb, w, h, 0.0f, {0, 0, w, h}, s);
+void SoftwareRenderer::render_window_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
+                                          uint8_t* fb, int w, int h, float s) {
+    if (!fb || w <= 0 || h <= 0) return;
+    render_cmds(cmds, &fonts, fb, w, h, 0.0f, {0, 0, w, h}, s);
 }
 
 } // namespace brwsr
