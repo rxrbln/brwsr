@@ -497,7 +497,15 @@ bool Page::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTre
                 if (same != old.end()) {
                     r = std::move(*same);
                     old.erase(same);
-                    if (r.paused != paused) r.time = _anim_time_sec - r.time; // from the start to the time that passed, or back
+                    if (r.paused != paused) {
+                        r.time = _anim_time_sec - r.time; // from the start to the time that passed, or back
+                        r.fresh |= !r.own_state;
+                        if (r.clock && !r.own_state && !r.clock->canceled()) { // the time of a script, the state of the style
+                            const double at = r.clock->current(_timeline_ms);
+                            r.clock->hold = paused ? at : std::nan("");
+                            r.clock->start = paused || r.clock->rate == 0.0 ? std::nan("") : _timeline_ms - at / r.clock->rate;
+                        }
+                    }
                 } else {
                     r.name = a.names[k];
                     r.time = paused ? 0.0 : _anim_time_sec;
@@ -795,6 +803,7 @@ bool Page::tick_css_animations(float dt_sec, double at_ms) {
                     follow_scroller(n, *part, r, tick.at);
                 }
                 const AnimationMoment m = moment_of(*part, r);
+                r.fresh = false;
                 running |= !r.script && r.line.state == RunningAnimation::Line::State::Time && (r.clock ? std::isnan(r.clock->hold) && !r.clock->canceled() : !r.paused) && (m.phase != AnimationMoment::Phase::After || (r.clock && r.clock->rate < 0.0));
                 moved |= m.in_effect != r.shown.in_effect || m.phase != r.shown.phase || m.iteration != r.shown.iteration || (m.in_effect && m.progress != r.shown.progress);
             }
@@ -1173,6 +1182,7 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
                 a.easing = t.timing.str();
                 a.transition = true;
                 a.paused = t.clock && !std::isnan(t.clock->hold);
+                a.pending = !t.told_run && (!t.clock || std::isnan(t.clock->start));
                 a.duration = t.duration * 1000.0;
                 a.delay = t.delay * 1000.0;
                 a.current = (passed_of(t) + t.delay) * 1000.0;
@@ -1205,7 +1215,8 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
                 a.pseudo = part_name(i);
                 a.name = r.name;
                 a.easing = "linear"; // that of the style holds from one keyframe to the next
-                a.paused = r.clock ? !std::isnan(r.clock->hold) : r.paused;
+                a.paused = r.own_state ? !std::isnan(r.clock->hold) : r.paused;
+                a.pending = r.fresh;
                 a.duration = s.duration_at(index) * 1000.0;
                 a.delay = delay * 1000.0;
                 a.iterations = AnimationStyle::at(s.iterations, index, 1.0f);
@@ -1218,7 +1229,7 @@ void Page::list_style_animations(Node& root, bool subtree, std::vector<JsEngine:
     }
 }
 
-void Page::steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock) {
+void Page::steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock, bool state) {
     _has_active_animations = true;
     for (auto& [n, e] : _animations) {
         for (const auto& part : e.parts) {
@@ -1226,6 +1237,8 @@ void Page::steer_style_animation(uint64_t number, const JsEngine::AnimationClock
             for (RunningAnimation& r : part->running) {
                 if (r.number != number) continue;
                 r.clock = clock;
+                r.own_state |= state;
+                r.fresh &= std::isnan(clock.start); // a start time ends the waiting
                 if (n->owner_doc) n->owner_doc->mark_style_dirty(const_cast<Node*>(n), false);
                 return;
             }

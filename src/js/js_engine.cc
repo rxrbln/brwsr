@@ -7470,6 +7470,7 @@ R"JS(
       this._remade();
     }
     get ready() {
+      this._restyle();
       if (!this._ready) {
         this._ready = _animLater();
         if (!this._pend) this._ready.resolve(this);
@@ -7477,7 +7478,10 @@ R"JS(
       return this._ready.promise;
     }
     get finished() { return this._finished.promise; }
-    get pending() { return !!this._pend; }
+    get pending() {
+      this._restyle();
+      return !!this._pend;
+    }
     _wait(what) {
       if (!this._pend) this._ready = null;
       this._pend = what;
@@ -7492,6 +7496,7 @@ R"JS(
       this._nextRate = null;
     }
     _ripen() {
+      if (!this._steered) this._restyle(); // the styles know when it began
       const what = this._pend, now = _animClock();
       if (!what) return;
       if (what === PAUSE) {
@@ -7505,7 +7510,8 @@ R"JS(
         this._hold = this._rate ? null : at;
       }
       this._through();
-      this._changed(false);
+      this._quiet = !this._steered;
+      try { this._changed(false); } finally { this._quiet = false; }
     }
     _end() { return this._effect ? this._effect._end() : 0; }
     get currentTime() { return this._hold !== null ? this._hold : this._start === null ? null : (_animClock() - this._start) * this._rate; }
@@ -7531,6 +7537,7 @@ R"JS(
     get startTime() { return this._start; }
     set startTime(v) {
       if (v !== null) v = _animNumber(v, 'startTime');
+      if ((v === null) !== (this._state() === 'paused')) this._driven = true; // CSS Animations 2, 4: from now on without animation-play-state
       const now = this.currentTime;
       this._takeRate();
       this._start = v;
@@ -7571,6 +7578,21 @@ R"JS(
     }
     // CSS Animations 2, 4: one of the styles is as they are now
     _restyle() { if (this._style && !this._apart && this._effect) _animStyled(this._effect._target, !!this._effect._pseudo); }
+    // The times of the style, as long as no script gave others
+    _follow(paused, pending, current) {
+      if (this._driven || (this._steered && this._pend)) return;
+      const waited = this._pend;
+      if (pending) {
+        if (!waited) this._ready = null;
+        this._pend = paused ? PAUSE : PLAY;
+        if (paused && this._start !== null) this._hold = null;
+        else { this._start = null; this._hold = current; }
+        return _animNextFrame(this);
+      }
+      if (paused) { this._hold = current; this._start = null; }
+      else if (waited || this._start === null) { this._hold = null; this._start = _animClock() - current / (this._rate || 1); }
+      if (waited) this._through();
+    }
     // After a change of the effect. That of a style shows itself on its element; any other effect is shown as from animate()
     _remade() {
       const e = this._effect;
@@ -7587,7 +7609,7 @@ R"JS(
       this._quiet = true;
       try { this._changed(false); } finally { this._quiet = false; }
     }
-    play() { this._play(true); }
+    play() { this._driven = true; this._play(true); }
     _play(rewind) {
       const end = this._end(), rate = this._toRate(), now = this.currentTime;
       let to = null;
@@ -7603,6 +7625,7 @@ R"JS(
       this._changed(false);
     }
     pause() {
+      this._driven = true;
       if (this._state() === 'paused') return;
       if (this.currentTime === null) {
         const to = this._toRate() >= 0 ? 0 : this._end();
@@ -7614,12 +7637,14 @@ R"JS(
     }
     reverse() {
       const before = this._nextRate;
+      if (this._state() === 'paused') this._driven = true;
       this._nextRate = -this._toRate();
       try { this._play(true); } catch (e) { this._nextRate = before; throw e; }
     }
     finish() {
       const end = this._end(), rate = this._toRate();
       if (!rate || (rate > 0 && end === Infinity)) throw new G.DOMException('The animation has no end', 'InvalidStateError');
+      if (this._state() === 'paused') this._driven = true;
       this._takeRate();
       this._seek(rate > 0 ? end : 0);
       if (this._start === null) this._start = _animClock() - (rate > 0 ? end : 0) / rate;
@@ -7705,7 +7730,7 @@ R"JS(
           const idle = state === 'idle', number = this._style;
           if (idle) { _animOfStyles.delete(number); _animRunning.delete(number); }
           else _animRunning.set(number, this);
-          _H.__brwsr_steer_animation(number, idle || this._hold !== null ? NaN : this._start, idle || this._hold === null ? NaN : this._hold, this._rate);
+          _H.__brwsr_steer_animation(number, idle || this._hold !== null ? NaN : this._start, idle || this._hold === null ? NaN : this._hold, this._rate, !!this._driven);
         }
         if (!this._apart) return;
       }
@@ -7740,11 +7765,11 @@ R"JS(
     get transitionProperty() { return this._name; }
   }
   function _animOfStyle(r) {
-    const [target, number, transition, paused, current, duration, delay, iterations, direction, fill, pseudo, name, easing] = r;
+    const [target, number, transition, paused, pending, current, duration, delay, iterations, direction, fill, pseudo, name, easing] = r;
     let a = _animOfStyles.get(number);
     const frames = () => {
       const list = [];
-      for (let i = 13; i < r.length;) {
+      for (let i = 14; i < r.length;) {
         const f = { offset: r[i], easing: r[i + 1], composite: r[i + 2] };
         let n = r[i + 3];
         for (i += 4; n-- > 0; i += 2) f[r[i]] = r[i + 1];
@@ -7760,8 +7785,7 @@ R"JS(
         e._timing = _animTiming(e._timing, t);
         if (!e._reframed) e._frames = _animKeyframes(frames());
       }
-      if (!a._steered && paused) { a._hold = current; a._start = null; }
-      else if (!a._steered && a._start === null) { a._hold = null; a._start = _animClock() - current; }
+      a._follow(paused, pending, current);
       return a;
     }
     a = new (transition ? CSSTransition : CSSAnimation)(_animMade);
@@ -7773,9 +7797,8 @@ R"JS(
     a._effect = e;
     e._animation = a;
     const end = e._end();
-    if (paused || current >= end) a._hold = paused ? current : end;
-    if (!paused) a._start = _animClock() - current;
-    if (!paused && current >= end) { a._finished.done = true; a._finished.resolve(a); }
+    a._follow(paused, pending, current);
+    if (!paused && !pending && current >= end) { a._hold = end; a._finished.done = true; a._finished.resolve(a); }
     _animOfStyles.set(number, a);
     _animRunning.set(number, a);
     return a;
@@ -21162,7 +21185,7 @@ JSVal js_style_animations(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
         JSArray* item = asPtr<JSArray>(roots[1]);
         const auto text = [&](const std::string& s) { r->arrAppend(item, fromPtr(TAG_STR, r->newString(s))); };
         r->arrAppend(item, wrap_node(br, f.target));
-        for (const double v : {static_cast<double>(f.number), f.transition ? 1.0 : 0.0, f.paused ? 1.0 : 0.0, f.current, f.duration, f.delay, f.iterations, static_cast<double>(f.direction), static_cast<double>(f.fill)})
+        for (const double v : {static_cast<double>(f.number), f.transition ? 1.0 : 0.0, f.paused ? 1.0 : 0.0, f.pending ? 1.0 : 0.0, f.current, f.duration, f.delay, f.iterations, static_cast<double>(f.direction), static_cast<double>(f.fill)})
             r->arrAppend(item, fromNum(v));
         for (const std::string* s : {&f.pseudo, &f.name, &f.easing}) text(*s);
         for (const auto& frame : f.frames) {
@@ -25523,7 +25546,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || !br->animations || !br->animations->steer || argc < 4) return JS_UNDEF;
         const JsEngine::AnimationClock clock{toNumber(a[1]) - after_page_ms(*r, *br), toNumber(a[2]), toNumber(a[3])};
-        br->animations->steer(static_cast<uint64_t>(toNumber(a[0])), clock);
+        br->animations->steer(static_cast<uint64_t>(toNumber(a[0])), clock, argc > 4 && a[4] == JS_TRUE);
         return JS_UNDEF;
     }, "__brwsr_steer_animation"));
     // (number or 0, element, pseudo-element, keyframes or null, timing, easing, [start, hold, rate, end]) -> number

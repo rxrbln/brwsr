@@ -2107,7 +2107,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
                                 [this](uint64_t id, JsEngine::ScriptAnimation&& a) { return set_script_animation(id, std::move(a)); },
                                 [this](uint64_t id) { drop_script_animation(id); },
                                 [this](Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out) { list_style_animations(root, subtree, out); },
-                                [this](uint64_t number, const JsEngine::AnimationClock& clock) { steer_style_animation(number, clock); },
+                                [this](uint64_t number, const JsEngine::AnimationClock& clock, bool state) { steer_style_animation(number, clock, state); },
                                 [this](uint64_t number, JsEngine::EffectChange&& change) { return change_style_animation(number, std::move(change)); },
                                 [this](double at_ms) { begin_frame(at_ms); }});
     _js.set_font_handler([this](Document& doc, JsEngine::FontQuery& q) { return script_font(doc, q); });

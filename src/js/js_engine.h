@@ -288,7 +288,7 @@ public:
         uint64_t number = 0;
         Node* target = nullptr;
         std::string pseudo, name, easing; // the name of the keyframes, or the property
-        bool transition = false, paused = false;
+        bool transition = false, paused = false, pending = false; // pending: no frame has seen it yet
         double duration = 0.0, delay = 0.0, iterations = 1.0, current = 0.0; // ms
         AnimationDirection direction = AnimationDirection::Normal;
         AnimationFill fill = AnimationFill::None;
@@ -299,7 +299,7 @@ public:
         std::function<uint64_t(uint64_t id, ScriptAnimation&& a)> set; // 0 = a new one; returns its number
         std::function<void(uint64_t id)> drop;
         std::function<void(Node& root, bool subtree, std::vector<StyleAnimation>& out)> list;
-        std::function<void(uint64_t number, const AnimationClock& clock)> steer;
+        std::function<void(uint64_t number, const AnimationClock& clock, bool state)> steer; // `state`: no longer that of the style
         std::function<bool(uint64_t number, EffectChange&& change)> change; // false if there is none any more
         std::function<void(double at_ms)> frame{}; // one begins within tick_timers()
         std::function<double()> origin{}; // of the page clock, set by the engine

@@ -744,6 +744,8 @@ private:
         size_t index = 0;    // in the lists of the style
         double time = 0.0;   // when it started, or what had passed when it was paused
         bool   paused = false;
+        bool   own_state = false; // a script played or paused it
+        bool   fresh = true;      // no frame has seen it since it began, was paused or went on
         uint64_t script = 0; // number of the one from animate() that it belongs to
         uint64_t number = 0; // for scripts that asked for it
         std::optional<JsEngine::AnimationClock> clock; // once a script steers it
@@ -847,7 +849,7 @@ private:
     AnimationMoment moment_of(const RunningTransition& t) const;
     double passed_of(const RunningTransition& t) const { return t.clock ? (t.clock->current(_timeline_ms) - t.delay * 1000.0) * 0.001 : _anim_time_sec - t.start; }
     void list_style_animations(Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out);
-    void steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock);
+    void steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock, bool state);
     bool change_style_animation(uint64_t number, JsEngine::EffectChange&& change);
     struct FoundTransition { const Node* node; size_t part; PartTransitions* running; size_t field; };
     FoundTransition find_transition(uint64_t number);

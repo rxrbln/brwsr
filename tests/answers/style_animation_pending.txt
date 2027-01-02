@@ -1,0 +1,25 @@
+animation: true  begins running
+paused: true  begins paused
+transition: true  begins running
+animation later: false number begins running | 3
+paused later: false  begins paused | 3
+transition later: false number begins running | 3
+paused by the style: true number begins paused
+later: false  begins paused
+running again: true  begins running
+later: false number begins running
+pause() at once: true  begins paused
+ready: false  begins paused
+play(): true  begins running
+ready: false number begins running
+a time at once: true  30000 running | 30px
+ready: false | true
+a time, then the style: paused | paused | 30 | 30 | running | running | 30 | 30
+a rate, then the style: paused | paused | 30 | 30 | running | running | 30 | 30
+play(), then the style: running | running | 30 | 30 | running | running | 30 | 30
+a start, then the style: paused | paused | 30 | 30 | running | running | 30 | 30
+a start at once: false | 20 | running
+taken away: false |  |  | AbortError
+finish() at once: false | finished | 100000
+a rate at once: true  begins running
+end
