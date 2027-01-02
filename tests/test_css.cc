@@ -6975,6 +6975,139 @@ ifl: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0
 }
 
 // CSS Sizing 4, 6.1: `stretch` as width, height, limit and flex basis. The boxes are those of Chromium, from the corner of the parent
+// CSS Sizing 4, 5, CSS Flexbox 4.5 and 9.2, CSS Grid 6.2: what Chromium 140 makes of these
+void test_ratio_sizes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><body style="margin:0"><style>#a .r{display:flex;width:200px;font:16px/20px monospace;margin-bottom:5px}#a .r>*{box-sizing:content-box}#a p{margin:0}#a i{display:block;height:10px}
+#b .r{width:200px;font:16px/20px monospace;margin-bottom:5px;position:relative}#b p{margin:0}#b i{display:block;height:10px;width:30px}#b .r>*{height:80px;aspect-ratio:1}
+#c .r{width:200px;font:16px/20px monospace;margin-bottom:5px;position:relative;height:100px}#c i{display:block;height:50px;width:30px}#c .c{display:flex;flex-direction:column}#c .c>*{height:80px}#c .a>*{position:absolute;inset:0;height:80px;aspect-ratio:1}
+#d .r{width:200px;font:16px/20px monospace;margin-bottom:5px;position:relative;height:100px}#d .a>*{position:absolute;inset:0;aspect-ratio:1}#d i{display:block;height:10px;width:30px}</style>
+<div id=a>
+<div class=r><div style="height:75px;aspect-ratio:1"></div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="height:75px;aspect-ratio:1;padding:5px"><i style="width:100px"></i></div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="height:75px;aspect-ratio:1"><i style="width:20px"></i></div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="height:75px;aspect-ratio:1;min-width:0"><i style="width:20px"></i></div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="height:75px;aspect-ratio:1;overflow:hidden"><i style="width:20px"></i></div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r style="height:75px"><div style="aspect-ratio:1"><i style="width:20px"></i></div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r style="height:75px"><div style="aspect-ratio:1;height:50%"><i style="width:20px"></i></div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="aspect-ratio:1;max-height:50px"><i style="width:120px"></i></div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="max-width:75px">aa aa aa aa aa aa aa aa aa aa</div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="max-width:75px;padding:0 5px">aa aa aa aa aa aa aa aa aa aa</div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="min-width:50px;flex-grow:1">aa</div><p style="flex-grow:1">aa aa</p></div>
+<div class=r><div style="min-width:50px;flex:1 1 auto;padding:0 5px;box-sizing:border-box">aa</div><p style="flex-grow:1">aa aa</p></div>
+<div class=r><div style="max-width:50%">aa aa aa aa aa aa aa aa aa aa</div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="max-width:50%;width:fit-content">aa aa aa aa aa aa aa aa aa aa</div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="max-width:50%;width:max-content">aa aa aa aa aa aa aa aa aa aa</div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="max-width:60px;flex-basis:content">aa aa aa aa aa aa aa aa aa aa</div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><img style="max-width:100px;min-width:0" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='200'/%3E"><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><img style="max-width:50%" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='200'/%3E"><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><img style="max-width:100px;max-height:30px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='200'/%3E"><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><img style="min-width:0;max-height:30px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='200'/%3E"><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r style="flex-wrap:wrap"><div style="max-width:75px">aa aa aa aa aa aa aa aa aa aa</div><p style="max-width:120px">aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+<div class=r><div style="max-width:120px;display:flex"><p>aa aa aa aa aa</p><p>aa aa aa aa aa</p></div><p>aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa</p></div>
+</div>
+<div id=b>
+<div class=r style="display:grid"><div></div></div>
+<div class=r style="display:grid;grid-template-columns:auto auto"><div></div><div><i style="width:100px"></i></div></div>
+<div class=r style="display:grid;grid-template-columns:min-content 1fr"><div></div><div></div></div>
+<div class=r style="display:grid;grid-template-rows:60px"><div style="height:auto"></div></div>
+<div class=r style="display:grid;grid-template-rows:60px"><div style="height:100%"></div></div>
+<div class=r style="display:grid;justify-items:center"><div></div></div>
+<div class=r style="display:grid;justify-items:stretch"><div></div></div>
+<div class=r style="display:flex;flex-direction:column"><div></div><div style="align-self:center"></div></div>
+<div class=r style="display:flex;flex-direction:column;height:200px"><div style="height:50%"></div><div style="height:auto;flex:1"></div></div>
+<div class=r><div></div><div style="min-width:0;height:10px"><i></i></div><div style="height:10px"><i></i></div><div style="height:10px;overflow:hidden"><i></i></div><div style="height:10px;max-width:20px"><i></i></div></div>
+<div class=r><div style="float:left"></div><div style="display:inline-block"></div><div style="position:absolute;right:0;top:0;height:20px"></div><div style="position:absolute;right:0;top:0;height:20px"><i></i></div></div>
+<div class=r><div style="float:left;height:auto;aspect-ratio:auto"><div style="height:40px;aspect-ratio:2"></div></div><div style="display:inline-block;height:auto;aspect-ratio:auto"><div style="height:10px;aspect-ratio:2"><i></i></div></div><div style="display:inline-block;width:min-content;height:auto;aspect-ratio:auto"><div style="height:40px;aspect-ratio:2"></div></div></div>
+<div class=r><div style="aspect-ratio:auto 2;box-sizing:border-box;padding:10px"></div><div style="aspect-ratio:2;box-sizing:border-box;padding:10px"></div><div style="aspect-ratio:2;padding:10px;max-height:40px"></div><div style="height:10px;min-height:40px"></div></div>
+<div class=r><button style="height:40px;padding:0"></button><button style="height:10px;padding:0">abcdef</button><textarea style="height:40px;padding:0;border:0"></textarea><select style="height:30px;padding:0;border:0;min-width:0"></select><input style="height:30px;padding:0;border:0;min-width:0"></div>
+<div class=r><div style="display:flex"><i></i><i></i></div><div style="display:grid;height:10px"><i></i></div><div style="display:inline-flex;height:10px"><i></i><i></i></div></div>
+<div class=r><div style="display:table;height:50px"></div><div style="height:5em"></div><div style="height:calc(10px + 10%)"></div><div style="width:fit-content"></div><div style="width:max-content;height:40px"><i></i></div><div style="width:min-content;height:20px"><i></i></div></div>
+</div>
+<div id=c>
+<div class="r c"><div><i></i></div><div><i></i></div></div>
+<div class="r c"><div style="overflow:hidden"><i></i></div><div><i></i></div></div>
+<div class="r c"><div style="min-height:0"><i></i></div><div><i></i></div></div>
+<div class="r c"><div style="padding:10px"><i></i></div><div style="box-sizing:border-box;padding:10px"><i></i></div></div>
+<div class="r c"><div style="height:30px"><i></i></div><div style="height:100%"><i></i></div></div>
+<div class="r c"><div style="height:10px;flex-basis:80px"><i></i></div><div style="height:auto"><i></i></div></div>
+<div class="r c"><div style="height:80px;flex-basis:20px"><i></i></div><div style="height:auto"><i></i></div></div>
+<div class="r c"><div style="max-height:40px"><i></i></div><div style="display:flex"><i></i></div></div>
+<div class="r c"><div style="display:flex;flex-direction:column"><i></i></div><div style="display:grid"><i></i></div></div>
+<div class="r a"><div></div><div style="left:auto"></div><div style="height:auto"></div><div style="height:auto;width:50px"></div><div style="inset:0 auto"></div><div style="inset:0 auto;height:auto"></div><div style="justify-self:stretch"></div><div style="inset:0 20px;height:auto;max-height:50px"></div></div>
+</div>
+<div id=d>
+<div class="r"><div style="aspect-ratio:1;max-height:50px"></div><div style="aspect-ratio:1;min-height:250px"></div><div style="aspect-ratio:1;float:left;max-height:50px"><i style="width:100px"></i></div><div style="aspect-ratio:1;display:inline-block;min-height:50px"><i></i></div><div style="aspect-ratio:1;width:80px;max-height:50px"></div></div>
+<div class="r a"><div style="max-height:50px"></div><div style="min-height:250px"></div><div style="max-width:50px"></div><div style="height:20px;max-width:10px"></div><div style="height:20px"><i></i></div><div style="height:20px;padding:5px"></div><div style="height:20px;padding:5px;box-sizing:border-box"></div><div style="align-self:stretch"></div><div style="align-self:stretch;justify-self:stretch"></div><div style="justify-self:stretch"></div><div style="width:20px;align-self:stretch"></div><div style="right:auto"></div><div style="right:auto;bottom:auto"><i></i></div><div style="bottom:auto"></div><div style="inset:0;margin:auto;height:50px"></div><div style="inset:0;margin:auto;width:50px"></div><div style="inset:0;width:10px;"><i style="height:30px"></i></div><div style="inset:0;width:10px;overflow:hidden"><i style="height:30px"></i></div></div>
+<div class="r" style="display:flex"><div style="aspect-ratio:1;max-height:50px"></div><div style="aspect-ratio:1;max-height:50px;align-self:start"><i></i></div><div style="aspect-ratio:1;align-self:start"><i></i></div><div style="aspect-ratio:1;min-height:50px;align-self:start"><i></i></div></div>
+<div class="r" style="display:grid;justify-items:start"><div style="aspect-ratio:1;max-height:50px"><i style="width:100px"></i></div><div style="aspect-ratio:1;min-height:50px"><i></i></div></div>
+<div class="r" style="display:grid;"><div style="aspect-ratio:1;max-height:50px"><i style="width:100px"></i></div><div style="aspect-ratio:1;min-height:50px"><i></i></div></div>
+</div>)_", Url{});
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.r')].map((r,i)=>i+': '+[...r.querySelectorAll('*')].filter(e=>e.tagName!='I').map(e=>{const c=e.getBoundingClientRect();return Math.round(c.width)+'x'+Math.round(c.height)}).join(' ')).join('\n'))_", &got, &e);
+    const std::string want = R"_(0: 75x75 125x100
+1: 110x85 90x120
+2: 75x75 125x100
+3: 26x75 174x75
+4: 26x75 174x75
+5: 75x75 125x75
+6: 38x38 163x75
+7: 50x50 150x80
+8: 71x100 129x100
+9: 77x100 123x100
+10: 86x20 114x20
+11: 91x20 109x20
+12: 71x100 129x100
+13: 56x100 144x100
+14: 71x100 129x100
+15: 60x100 140x100
+16: 74x100 126x100
+17: 100x120 100x120
+18: 45x30 155x80
+19: 16x30 184x60
+20: 75x100 120x100
+21: 69x100 35x100 35x100 131x100
+22: 80x80
+23: 80x80 100x80
+24: 80x80 80x80
+25: 200x200
+26: 60x60
+27: 80x80
+28: 200x80
+29: 200x80 80x80
+30: 200x100 200x200
+31: 80x80 10x10 30x10 10x10 20x10
+32: 80x80 80x80 20x20 30x20
+33: 80x40 80x40 30x10 30x10 80x40 80x40
+34: 140x80 160x80 100x60 40x40
+35: 40x40 44x10 40x40 30x30 30x30
+36: 80x80 30x10 60x10
+37: 50x50 80x80 200x200 80x80 40x40 30x20
+38: 200x50 200x50
+39: 200x50 200x50
+40: 200x50 200x50
+41: 200x70 200x70
+42: 200x30 200x70
+43: 200x50 200x50
+44: 200x50 200x50
+45: 200x40 200x60
+46: 200x50 200x50
+47: 80x80 80x80 200x200 50x50 80x80 100x100 200x80 50x50
+48: 50x50 250x250 50x50 50x50 80x50
+49: 50x50 250x250 50x50 10x20 30x20 30x30 20x20 100x100 200x100 200x200 20x100 100x100 30x30 200x200 50x50 50x50 10x30 10x10
+50: 50x50 30x30 30x30 50x50
+51: 50x50 50x50
+52: 50x50 200x200)_";
+    size_t from = 0;
+    for (size_t at = 0; at < want.size(); at = from) { // line by line, to name the one that differs
+        from = std::min(want.find('\n', at), want.size()) + 1;
+        const std::string line = want.substr(at, from - at - 1);
+        const bool there = ("\n" + got + "\n").find("\n" + line + "\n") != std::string::npos;
+        CHECK(there);
+        if (!there) std::printf("  not there: %s\n", line.c_str());
+    }
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13210,6 +13343,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_ratio_sizes();
     test_timing_functions();
     test_css_animations();
     test_hover_events();

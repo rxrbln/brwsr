@@ -6957,19 +6957,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             s.justify_content = pack == "center" ? JustifyContent::Center : pack == "end" ? JustifyContent::FlexEnd : pack == "justify" ? JustifyContent::SpaceBetween : JustifyContent::FlexStart;
             s.align_items = align == "center" ? AlignItems::Center : align == "start" ? AlignItems::FlexStart : align == "end" ? AlignItems::FlexEnd : align == "baseline" ? AlignItems::Baseline : AlignItems::Stretch;
         };
-        // CSS Sizing 4: a height and the ratio give the width; layout does it for heights that depend on something else
-        auto finalize_ratio = [&](ComputedStyle& s) {
-            const auto fixed = [](const Length& l) {
-                return !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Percent && l.unit != Length::Unit::Stretch && l.calc_pct == 0.0f && !l.math;
-            };
-            const auto known = [&](const Length& l) { return l.is_auto() || l.is_intrinsic() || fixed(l); };
-            if (s.aspect_ratio <= 0.0f || (s.aspect_ratio_auto && s.box_sizing == BoxSizing::BorderBox) || !s.width.is_auto() || !fixed(s.height) || !known(s.max_height) || !known(s.min_height)) return;
-            const auto px = [&](const Length& l) { return l.resolve(0.0f, s.font_size, root_font, vw, vh); };
-            float h = px(s.height);
-            if (fixed(s.max_height)) h = std::min(h, px(s.max_height));
-            if (fixed(s.min_height)) h = std::max(h, px(s.min_height));
-            s.width = Length::px(h * s.aspect_ratio);
-        };
         const auto system_frame = [](const ComputedStyle& s, const std::vector<MatchedDecl>& decls, bool background) {
             return !s.appearance_none && std::none_of(decls.begin(), decls.end(), [&](const MatchedDecl& m) { return m.origin != 0 && is_frame_prop(m.decl->prop_id, background); });
         };
@@ -6991,7 +6978,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_line_height(st);
         finalize_clip(st);
         finalize_font_list(st, env);
-        if (const std::string_view t = node->tag; t != "img" && t != "video" && t != "canvas" && t != "iframe" && t != "svg" && t != "input") finalize_ratio(st);
         set_animation_tree(st, matched);
         if (st.anchor && !st.anchor->tries.empty()) set_position_tries(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
@@ -7003,7 +6989,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
             if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
             node->shows_alt = show_missing_picture(*node, st, parent);
-            if (node->shows_alt) finalize_ratio(st);
 
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
             // The element itself is a container for them
@@ -7065,7 +7050,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 finalize_line_height(*ps);
                 finalize_clip(*ps);
                 finalize_font_list(*ps, env);
-                finalize_ratio(*ps);
                 set_animation_tree(*ps, pdecls);
                 if (ps->display == Display::Inline && node->tag == "input" && ascii_ieq(node->attr("type"), "range")) ps->display = Display::InlineBlock; // beside the track
                 if (pe == PseudoElement::FileButton) ps->native_frame = system_frame(*ps, pdecls, true);
