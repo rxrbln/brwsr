@@ -7179,6 +7179,29 @@ return [...document.querySelectorAll('.c,td')].map(c=>{const p=c.getBoundingClie
 13 5 380 18)");
 }
 
+// A line that is higher than its text field goes over both edges alike: the ink of Chromium, without the font's own room
+void test_lines_over_fields() {
+    Browser b(1000, 300, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}input,button{position:absolute;top:0;width:60px;border:1px solid;font:16px Arial}</style>
+        <input placeholder=H style="height:50px;box-sizing:border-box;padding:7px;line-height:50px">
+        <input value=H style="height:32px;box-sizing:border-box;padding:16px 4px;line-height:28px">
+        <input placeholder=H style="height:20px;padding:0;line-height:60px">
+        <input value=H style="height:40px;padding:0;line-height:10px">
+        <input placeholder=H style="height:10px;padding:0 0 10px;line-height:18px">
+        <button style="height:20px;box-sizing:border-box;padding:0;line-height:60px">H</button>)_", Url{});
+    b.update();
+    std::string tops;
+    for (const char* tag : {"input", "button"})
+        for (const Node* n : b.document()->get_elements_by_tag(tag)) {
+            const LayoutBox* f = b.layout_root()->find_box(n);
+            while (f && f->inline_runs.empty() && !f->children.empty()) f = f->children[0].get();
+            const Rect r = f && !f->inline_runs.empty() ? f->inline_runs[0].rect : Rect{};
+            tops += std::to_string(std::lround(r.y + r.h * 0.5f)) + " ";
+        }
+    if (tops != "25 17 11 21 6 31 ") std::fprintf(stderr, "%s\n", tops.c_str());
+    CHECK(tops == "25 17 11 21 6 31 ");
+}
+
 // CSSOM 9: the resolved value of a margin is the used one, with what an automatic one takes; the values are those of Chromium
 void test_used_margins() {
     Browser b(1000, 800, true);
@@ -13088,6 +13111,7 @@ void run_css_tests() {
     test_painted_texts();
     test_clip_path_mixes();
     test_used_margins();
+    test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
     test_timing_functions();
