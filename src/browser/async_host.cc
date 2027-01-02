@@ -273,6 +273,73 @@ void AsyncBrowserHost::publish_snapshot(Browser& browser, EngineSnapCache& cache
     publish(std::move(snap));
 }
 
+DialogAnswer AsyncBrowserHost::ask_user(const Dialog& dialog, uint64_t nav_gen) {
+    auto asking = std::make_shared<Asking>();
+    asking->dialog = dialog;
+    std::unique_lock<std::mutex> lk(_cmd_mu);
+    _asking = asking;
+    PlatformWindow::wake_event_loop();
+    _cmd_cv.wait(lk, [&] {
+        return asking->answered || _quit.load(std::memory_order_acquire) || _tab_commands.load(std::memory_order_relaxed) > 0 ||
+               _cancel_gen.load(std::memory_order_acquire) != nav_gen;
+    });
+    _asking = nullptr;
+    PlatformWindow::wake_event_loop();
+    return std::move(asking->answer);
+}
+
+void AsyncBrowserHost::sync_dialog() {
+    std::shared_ptr<Asking> now;
+    {
+        const std::lock_guard<std::mutex> lk(_cmd_mu);
+        if (_asking && !_asking->answered) now = _asking;
+    }
+    if (now == _shown_asking) return;
+    _shown_asking = std::move(now);
+    _box = _shown_asking ? std::make_unique<DialogBox>(_shown_asking->dialog) : nullptr;
+    if (_box) {
+        _url_focused = _find_focused = _pointer_captured_by_page = false;
+        _autocomplete_items.clear();
+    }
+    _dirty_chrome = _dirty_present = true;
+}
+
+void AsyncBrowserHost::answer_dialog(DialogAnswer answer) {
+    {
+        const std::lock_guard<std::mutex> lk(_cmd_mu);
+        if (_asking && _asking == _shown_asking) {
+            _asking->answer = std::move(answer);
+            _asking->answered = true;
+        }
+    }
+    _cmd_cv.notify_one();
+    sync_dialog();
+}
+
+// The page below gets nothing while a dialog is open; the bars of the window go on
+bool AsyncBrowserHost::dialog_takes(const InputEvent& ev) {
+    if (!_box || ev.type == EventType::Quit || ev.type == EventType::Resize) return false;
+    const bool pointer = ev.type == EventType::MouseDown || ev.type == EventType::MouseUp || ev.type == EventType::MouseMove;
+    if (pointer && ev.y < static_cast<int>(chrome_height())) return false;
+    if (ev.type == EventType::KeyDown || ev.type == EventType::KeyUp || ev.type == EventType::TextInput) {
+        if (_url_focused || _find_focused) return false;
+        const bool edits = ev.key == KeyCode::CharA || ev.key == KeyCode::CharC || ev.key == KeyCode::CharV || ev.key == KeyCode::CharX;
+        if (ev.type == EventType::KeyDown && (((ev.ctrl || ev.alt) && !edits) || ev.key == KeyCode::F5)) {
+            handle_chrome_key(ev);
+            return true;
+        }
+    }
+    if (ev.type == EventType::MouseDown || ev.type == EventType::TouchDown) _url_focused = _find_focused = false;
+    _dirty_chrome = _dirty_present = true;
+    if (_box->handle(*_fonts, ev)) answer_dialog(_box->answer());
+    return true;
+}
+
+bool AsyncBrowserHost::closed() const {
+    constexpr int64_t kPatienceMs = 1500; // for a page that is busy
+    return _closing_since && (_close.load(std::memory_order_acquire) == CloseAgreed || (!_shown_asking && now_monotonic_ms() - _closing_since > kPatienceMs));
+}
+
 void AsyncBrowserHost::engine_loop() {
     // Engine Thread owns the Browser instance exclusively (DOM, CSS, Layout, JS/rivr, HTTP).
     // Uses headless=false so interactive async image streaming, media players, and device
@@ -297,6 +364,7 @@ void AsyncBrowserHost::engine_loop() {
         return _quit.load(std::memory_order_acquire) ||
                _cancel_gen.load(std::memory_order_acquire) != active_nav_gen;
     });
+    browser->set_dialog_handler([this, &active_nav_gen](const Dialog& dialog) { return ask_user(dialog, active_nav_gen); });
     browser->set_leave_check([this] { return _tab_commands.load(std::memory_order_relaxed) > 0; });
     browser->set_begin_navigation_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_loading, &last_pub_nav_gen](std::string_view url) {
         if (_quit.load(std::memory_order_acquire)) return;
@@ -594,6 +662,10 @@ void AsyncBrowserHost::engine_loop() {
                 browser->find_next(cmd.w != 0);
                 batch_needs_update = true;
                 force_publish = true;
+                break;
+            case CmdKind::CloseWindow:
+                _close.store(browser->close_page() ? CloseAgreed : CloseRefused, std::memory_order_release);
+                PlatformWindow::wake_event_loop();
                 break;
             case CmdKind::ToggleDevTools:
                 browser->toggle_devtools();
@@ -1016,6 +1088,7 @@ void AsyncBrowserHost::paint_chrome_into(std::vector<DrawCmd>& dst) const {
     if (_active_snap && _active_snap->overlay_cmds && !_active_snap->overlay_cmds->empty()) {
         dst.insert(dst.end(), _active_snap->overlay_cmds->begin(), _active_snap->overlay_cmds->end());
     }
+    if (_box) _box->paint(dst, *_fonts, {0, ch, static_cast<float>(_w), std::max(0.0f, static_cast<float>(_h) - ch)});
     _address.paint_menu(dst);
 }
 
@@ -1660,6 +1733,7 @@ void AsyncBrowserHost::handle_touch_up(const InputEvent& ev, bool cancelled) {
 }
 
 bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
+    if (dialog_takes(ev)) return true;
     if (_address.handle_drag(*_fonts, ev)) {
         _dirty_chrome = _dirty_present = true;
         return true;
@@ -1682,8 +1756,17 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         return true;
     }
     switch (ev.type) {
-    case EventType::Quit:
-        return false;
+    case EventType::Quit: {
+        if (_closing_since) return false; // the user insists
+        if (_box) answer_dialog({});
+        if (_local_loading) stop_load();
+        _close.store(CloseWaits, std::memory_order_release);
+        _closing_since = now_monotonic_ms();
+        UiCmd c;
+        c.kind = CmdKind::CloseWindow;
+        enqueue(std::move(c));
+        break;
+    }
     case EventType::Resize: {
         _w = std::max(1, ev.x);
         _h = std::max(1, ev.y);
@@ -1784,6 +1867,9 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
 
 bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) {
     sync_snapshot_on_main();
+    sync_dialog();
+    if (_box && _box->tick(std::clamp(dt_sec, 0.001f, 0.05f))) _dirty_chrome = _dirty_present = true;
+    if (_close.load(std::memory_order_acquire) == CloseRefused) _closing_since = 0;
     settle_wheels();
     settle_touches();
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
@@ -1930,7 +2016,7 @@ int AsyncBrowserHost::idle_wait_ms() const {
         std::fabs(_overscroll_y) >= 0.25f) {
         return 0;
     }
-    if (_scroll_sync_pending || !_wheels.empty() || !_waiting_touches.empty() || _address.scrolling_selection()) return 16;
+    if (_scroll_sync_pending || !_wheels.empty() || !_waiting_touches.empty() || _address.scrolling_selection() || (_box && _box->selecting())) return 16;
     if (_local_loading) return 66;
     return 250;
 }

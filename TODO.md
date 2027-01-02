@@ -60,8 +60,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 
 ### Scripts and DOM
 - [ ] [checked] `window.open()` returns `null`: no new windows, no sign-in in popups. Only frames and windows that exist are reached.
-- [ ] [checked] `alert()`, `confirm()`, `prompt()` and `print()` do nothing.
-- [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
+- [ ] `print()` sends its events and says that there is no printer: pages are not laid out for paper, and nothing writes a PDF.
+- [ ] Requests that a page starts when the window closes (`sendBeacon()` in `pagehide`) may not be sent any more.
 - [ ] [checked] `Selection.modify()` is missing; setting a selection inside of editable text does not give it the focus.
 - [ ] [checked] The XML parser drops processing instructions and makes text of CDATA sections; `createCDATASection()` and `createProcessingInstruction()` are missing.
 - [ ] [checked] SVG: animations (`<animate>`, `SVGAnimateElement` and others) are missing, and `calc()` in lengths that scripts read.
@@ -90,12 +90,21 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Frames of the same origin have the built-in objects of ECMAScript and `console` of their own, but share those of the browser: `frame.HTMLElement === HTMLElement`, also `URL`
       and `WebAssembly`. What a frame adds to their prototypes is seen in the page and can keep the frame in memory. The browser's own scripts have to
       run once for each window, or its interfaces have to be made for each. Until then they are interpreted in such frames, compiled only for the page (`JSRuntime::mayRunCompiled`).
+      `navigator` and the interfaces of storage, activation, credentials, media session, media capabilities and wake lock are their own since 2 January, those of `permissions`, `clipboard`, `geolocation`, `locks`, `plugins` and others on it are not.
+      What the page calls at an object of a frame answers with promises and errors of the page, Chromium with those of the frame.
 - [ ] `importScripts()` runs on the engine thread and holds up the page.
 - [ ] A Worker runs on the thread of its page, in turn with it (`JsEngine::Impl::tick`). Several Workers never run at the same time: JetStream's bomb-workers
       did not end within 100 s. A Worker that computes holds up timers, events and drawing of its page, so its tasks end after `kWorkerTaskMs` (1 minute; 10 for a page).
       In the way of a thread of its own: the message hub (`realm_hub.h`), the list of runtimes, storage and the request queue have no locks; a Worker reads
       `blob:` addresses right in the heap of the page (`blob_of_runtime`); leaving a page would have to end its threads and wait for them.
-- [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, CookieStore, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Scheduler, URLPattern, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU, Trusted Types, StorageManager.
+- [ ] WebAuthn: no `PublicKeyCredential`, because there is no way to an authenticator (CTAP over USB HID, or one of our own). `navigator.credentials` answers every request with NotSupportedError.
+- [ ] `navigator.userActivation` follows HTML (five seconds after an event of the user); new tabs, downloads and the navigation of the page by a frame still ask `Browser::_user_activation`, which is only true while the click runs. One rule for all is missing, also for `requestFullscreen()`.
+- [ ] `navigator.storage.getDirectory()` (files of the origin) is missing.
+- [ ] `navigator.mediaSession` keeps what the page says, but nothing shows it, and no key for media calls its handlers.
+- [ ] `navigator.wakeLock` refuses. The window could hold one: `SDL_DisableScreenSaver()` while the page is visible, with WakeLockSentinel.
+- [ ] Permissions Policy is missing, the header as well as `allow` on `<iframe>`. It would decide about `getGamepads()`, `mediaSession`, geolocation, full screen and others.
+- [ ] No key system: Encrypted Media wants Clear Key in every browser, `requestMediaKeySystemAccess()` refuses it, too.
+- [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, CookieStore, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Scheduler, URLPattern, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU, Trusted Types.
 
 ### CSS and layout
 - [ ] Text from right to left: Left and Right keys go by the order of the text, no reordering for Indic scripts, no special final forms for Syriac. Tabs in lines of both directions are placed approximately, and the rectangles of a text that `text-overflow: ellipsis` cuts differ from Chromium.

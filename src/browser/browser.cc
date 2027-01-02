@@ -272,7 +272,7 @@ bool is_supported_image_type(std::string_view type) {
 int64_t mono_ms() {
     struct timespec ts{};
     ::clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000);
+    return static_cast<int64_t>(ts.tv_sec) * 1000 + static_cast<int64_t>(ts.tv_nsec / 1000000) - paused_ms();
 }
 
 constexpr int64_t kInitialLoadTotalBudgetMs  = 60000;
@@ -569,7 +569,9 @@ void Browser::leave_document(Node* frame) {
     const std::shared_ptr<Document> inner = frame ? frame->iframe_doc : nullptr;
     Document* doc = frame ? inner.get() : _doc.get();
     if (!doc || !doc->root || !_js.available() || std::exchange(doc->leaving, true)) return;
+    ++_unloading;
     _js.page_step("leave", frame);
+    --_unloading;
     std::vector<NodeRef> frames;
     if (doc->_has_iframes) walk_nodes(doc->root.get(), true, [&](Node* n) {
         if (n->iframe_doc) frames.emplace_back(n);
@@ -1003,21 +1005,13 @@ bool Browser::may_navigate_top(const Node* frame) const {
 
 bool Browser::script_may_navigate_page() const {
     const uint32_t id = _js.active_document_id();
-    if (id == 0) return true;
-    for (const auto& kv : _iframes) {
-        const Node* n = _doc->find_by_node_id(kv.first);
-        if (n && n->iframe_doc && n->iframe_doc->root && n->iframe_doc->root->id == id) return may_navigate_top(n);
-    }
-    return false;
+    const Node* frame = frame_of_document(id);
+    return !id || (frame && may_navigate_top(frame));
 }
 
 // HTML "allowed by sandboxing to navigate"
 bool Browser::script_may_navigate_frame(uint32_t document_id, const Node& frame) const {
-    const Node* own = nullptr;
-    for (const auto& kv : _iframes) {
-        const Node* n = _doc->find_by_node_id(kv.first);
-        if (n && n->iframe_doc && n->iframe_doc->root && n->iframe_doc->root->id == document_id) own = n;
-    }
+    const Node* own = frame_of_document(document_id);
     if (!own) return document_id == 0;
     for (const Node* n = &frame; n; n = containing_frame(static_cast<const Document*>(n->owner_doc)))
         if (n == own) return true;
@@ -1307,16 +1301,18 @@ bool Browser::convert_page_response(HttpResponse&& res, JsHttpResponse& out) {
 }
 
 bool Browser::open_typed(std::string_view text) {
+    if (!_handlers.page_for(text).empty()) return navigate(text); // mailto: and the like, if a page opens them
     const TypedAddress to = typed_address(text);
-    return navigate(to.url, true, {}, to.search);
+    return navigate(to.url, true, {}, true, to.search);
 }
 
-bool Browser::navigate(std::string_view url_str, bool push_history, const RequestPolicy& policy, std::string_view search) {
+bool Browser::navigate(std::string_view url_str, bool push_history, const RequestPolicy& policy, bool ask, std::string_view search) {
     std::string trimmed = trim(url_str);
     if (trimmed.empty()) return false;
     if (is_javascript_url(trimmed)) {
         return execute_javascript_url(trimmed);
     }
+    if (std::string page = _handlers.page_for(trimmed); !page.empty()) trimmed = std::move(page);
     if (trimmed.find("://") == std::string::npos &&
         !ascii_istarts_with(trimmed, "about:") &&
         !ascii_istarts_with(trimmed, "data:") &&
@@ -1327,6 +1323,11 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
     Url u = Url::parse(trimmed);
     if (!u.valid) {
         _status_text = "Invalid URL: " + trimmed;
+        return false;
+    }
+    if (ask && !may_leave()) {
+        _address.set(_current_url.for_display());
+        _dirty_chrome = true;
         return false;
     }
 
@@ -1402,6 +1403,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                         ReferrerPolicy referrer_policy, Encoding encoding, std::string_view referrer) {
     leave_document(nullptr);
     _pending_nav = {};
+    _page_dialogs = {};
+    _loaded = false;
     _referrer = referrer;
     _current_url = base_url;
     _current_url.query_encoding = encoding;
@@ -1758,7 +1761,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!script_may_navigate_frame(client, frame)) return log_console("[security] Blocked navigation of a frame by another one");
         PendingNavigation nav;
         nav.kind = PendingNavigation::Kind::Get;
-        nav.url = Url::parse(url);
+        nav.url = openable(Url::parse(url), url);
         nav.fragment = !reload && nav.url.has_fragment;
         if (nav.url.valid && !is_javascript_url(url)) navigate_frame(frame, nav, client);
     }, [this](Node& frame, std::string_view url) {
@@ -1776,6 +1779,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         return false;
     });
     _js.set_frame_fragment_handler([this](Node& frame, const std::string& fragment) { show_in_frame(frame, fragment); });
+    _js.set_dialog_handlers({[this](const JsEngine::DialogCall& call) { return script_dialog(call); }, [this](uint32_t document) { print(document); },
+                             [this](std::string scheme, std::string url, bool add) { protocol_handler(std::move(scheme), std::move(url), add); }});
     _js.set_history_handlers({[this](int delta) {
         if (is_leaving(_doc.get())) return;
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
@@ -1797,7 +1802,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             _pending_nav.url = _current_url;
             return;
         }
-        Url target = Url::resolve(this->base_url(), trim_view(url));
+        Url target = openable(Url::resolve(this->base_url(), trim_view(url)), url);
         if (!target.valid || is_javascript_url(url) || target.scheme == "blob" || !is_url_allowed_from(_current_url, target)) return;
         _pending_nav = {};
         _pending_nav.kind = PendingNavigation::Kind::Get;
@@ -3019,6 +3024,8 @@ void Browser::finish_document_load() {
     _js.dispatch_window_event("load");
     _js.page_step("loadEventEnd");
     _js.dispatch_window_event("pageshow");
+    _loaded = true;
+    print_loaded(0);
 }
 
 void Browser::collect_resources(Node* root) {
@@ -6370,13 +6377,14 @@ void Browser::traverse_history(int delta, bool from_page) {
     const int64_t to = static_cast<int64_t>(_history_idx) + delta;
     if (!in_history(_history_idx) || !in_history(to)) return;
     const bool leaves = leaves_document(to);
+    if (leaves && !may_leave()) return;
     _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
     _history_idx = static_cast<int>(to);
     const SessionEntry entry = _history[static_cast<size_t>(to)];
     if (leaves) {
         if (from_page && _on_begin_navigation) _on_begin_navigation(entry.url.str());
         _nav_kind = "back_forward";
-        const bool ok = navigate(entry.url.str(), false, history_policy());
+        const bool ok = navigate(entry.url.str(), false, history_policy(), false);
         _nav_kind = "navigate";
         if (ok && _history_idx == to && _current_url.str() == entry.url.str()) {
             _scroll_to_fragment = false;
@@ -6408,12 +6416,13 @@ RequestPolicy Browser::history_policy() const {
 }
 
 void Browser::reload(bool from_page) {
-    if (_current_url.valid) {
+    if (_current_url.valid && may_leave()) {
+        if (from_page && _on_begin_navigation) _on_begin_navigation(_current_url.str());
         _http.clear_cache();
         sheet_cache_clear();
         cross_nav_img_clear();
         _nav_kind = "reload";
-        navigate(_current_url.str(), false, from_page ? navigation_policy(_current_url, _referrer_policy) : history_policy());
+        navigate(_current_url.str(), false, from_page ? navigation_policy(_current_url, _referrer_policy) : history_policy(), false);
         _nav_kind = "navigate";
     }
 }
@@ -6721,6 +6730,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     _js.run_animation_frame();
     for (const NodeRef& link : std::exchange(_script_links, {}))
         if (link && _doc) execute_javascript_url(link->attr("href"), link);
+    if (!_asked_handlers.empty()) ask_for_handlers();
     if (has_any_pending_navigation()) {
         flush_pending_navigation();
         return true;
@@ -8187,6 +8197,13 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
         if (n && n->connected) _js.dispatch_event(n, "load");
     }
 
+    std::erase_if(host.pending, [&](PendingFrame& item) { // the document that is there may ask to stay
+        const auto it = item.node ? _iframes.find(item.node->id) : _iframes.end();
+        if (it == _iframes.end() || !item.script.empty() || may_leave(item.node)) return false;
+        it->second.loaded_key = item.key;
+        it->second.loaded_nav_gen = item.nav_gen;
+        return true;
+    });
     std::stable_sort(host.pending.begin(), host.pending.end(), [](const PendingFrame& a, const PendingFrame& b) { return a.priority < b.priority; });
     const auto fetch = [&](bool hidden, int at_once) {
         std::vector<HttpRequest> reqs;
@@ -8500,6 +8517,7 @@ void Browser::finish_frames() {
         it->second.load_waits = false;
         host.doc = it->second.doc_keepalive;
         finish_frame(host);
+        if (host.doc && host.doc->root) print_loaded(static_cast<uint32_t>(host.doc->root->id));
     }
 }
 
@@ -12094,7 +12112,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
         // Middle-click (button == 1): open link in a new background tab
         for (Node* cur = hit; cur; cur = cur->parent) {
             if (cur->is_element() && cur->tag == "a" && cur->has_attr("href")) {
-                Url next = Url::resolve(document_base(*cur), cur->attr("href"));
+                Url next = openable(Url::resolve(document_base(*cur), cur->attr("href")), cur->attr("href"));
                 const uint32_t client_id = node_document_id(*cur);
                 const Url& client = client_url(client_id);
                 if (next.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(client, next)) {
@@ -12211,7 +12229,7 @@ void Browser::follow_link(NodeRef link, bool by_script) {
     }
     PendingNavigation nav;
     nav.kind = PendingNavigation::Kind::Get;
-    nav.url = Url::resolve(document_base(*link), raw_href);
+    nav.url = openable(Url::resolve(document_base(*link), raw_href), raw_href);
     nav.fragment = raw_href.find('#') != std::string_view::npos;
     if (!nav.url.valid) return;
     if (nav.url.scheme == "blob" && link->has_attr("download")) return log_console("blob: addresses cannot be downloaded yet: " + nav.url.str());
@@ -12527,7 +12545,6 @@ bool Browser::flush_pending_navigation() {
     const ReferrerPolicy referrer_policy = nav.referrer_policy.value_or(_referrer_policy);
 
     if (nav.kind == PendingNavigation::Kind::Reload) {
-        if (_on_begin_navigation) _on_begin_navigation(_current_url.str());
         reload(true);
         return true;
     }
@@ -12545,12 +12562,14 @@ bool Browser::flush_pending_navigation() {
             new_tab(nav.url.str(), true, navigation_policy(client, referrer_policy));
             return true;
         }
+        if (!may_leave()) return false;
         if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
-        navigate(nav.url.str(), nav.push_history, navigation_policy(client, referrer_policy));
+        navigate(nav.url.str(), nav.push_history, navigation_policy(client, referrer_policy), false);
         return true;
     }
     if (nav.kind == PendingNavigation::Kind::PostForm) {
         if (!is_url_allowed_from(client, nav.url)) return true;
+        if (!may_leave()) return false;
         if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
         if (_on_progress) _on_progress(0.08f, false);
         if (_is_cancelled && _is_cancelled()) return true;
@@ -13399,7 +13418,7 @@ int Browser::new_tab(std::string_view url, bool switch_to, const RequestPolicy& 
         _history.clear();
         _history_idx = -1;
         if (had_bar != show_tab_bar()) update_viewport_metrics();
-        navigate(u.str(), true, policy);
+        navigate(u.str(), true, policy, false);
     } else {
         if (had_bar != show_tab_bar()) {
             update_viewport_metrics();
@@ -13416,13 +13435,14 @@ void Browser::close_tab(int index) {
     if (_tabs.empty()) return;
     if (index < 0) index = _active_tab;
     if (index < 0 || index >= static_cast<int>(_tabs.size())) return;
+    if (index == _active_tab && !may_leave()) return;
 
     if (_tabs.size() == 1) {
         _tabs[0] = TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, _base_zoom};
         _active_tab = 0;
         _history.clear();
         _history_idx = -1;
-        navigate(kHomePage, true);
+        navigate(kHomePage, true, {}, false);
         _dirty_chrome = true;
         return;
     }
@@ -13448,7 +13468,7 @@ void Browser::close_tab(int index) {
         if (!target.html_cache.empty()) {
             load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, history_policy().referrer);
         } else {
-            navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy);
+            navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
         }
         if (target.zoom > 0.0f) {
             _zoom = _target_zoom = std::clamp(target.zoom, _zoom_min, _zoom_max);
@@ -13470,7 +13490,7 @@ void Browser::switch_tab(int index) {
     if (!target.html_cache.empty()) {
         load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, history_policy().referrer);
     } else {
-        navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy);
+        navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
     }
     if (target.zoom > 0.0f) {
         _zoom = _target_zoom = std::clamp(target.zoom, _zoom_min, _zoom_max);
@@ -13667,6 +13687,14 @@ void Browser::load_persistent_data() {
         }
     }
     _http.load_cookies(_config_dir + "/cookies.tsv");
+    _handlers.load(_config_dir + "/handlers.tsv");
+#endif
+}
+
+void Browser::save_handlers() const {
+#ifndef BRWSR_KRNL
+    if (_config_dir.empty() || (_headless && !_config_dir_explicit) || !ensure_dir_recursive(_config_dir)) return;
+    _handlers.save(_config_dir + "/handlers.tsv");
 #endif
 }
 
@@ -13859,7 +13887,7 @@ void Browser::open_context_menu(int mx, int my, Node* hit) {
     for (Node* cur = hit; cur; cur = cur->parent) {
         if (!cur->is_element()) continue;
         if (_ctx_link_url.empty() && cur->tag == "a" && cur->has_attr("href")) {
-            Url u = Url::resolve(document_base(*cur), cur->attr("href"));
+            Url u = openable(Url::resolve(document_base(*cur), cur->attr("href")), cur->attr("href"));
             if (u.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(_current_url, u)) _ctx_link_url = u.str();
         }
         if (_ctx_image_url.empty() && cur->tag == "img") {

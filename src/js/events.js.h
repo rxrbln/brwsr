@@ -166,7 +166,13 @@ R"JS(
   _eventClass('RTCTrackEvent', Event, { receiver: _nothing, track: _nothing, streams: [Object.freeze([]), (v) => Object.freeze(Array.from(v))], transceiver: _nothing });
   _eventClass('RTCPeerConnectionIceEvent', Event, { candidate: _nothing });
   _eventClass('RTCDataChannelEvent', Event, { channel: _nothing });
-  const BeforeUnloadEvent = _eventClass('BeforeUnloadEvent', Event, {});
+  class BeforeUnloadEvent extends Event {
+    constructor(type, init) {
+      if (!_evMaking) throw new TypeError("Failed to construct 'BeforeUnloadEvent': Illegal constructor");
+      super(type, init);
+    }
+  }
+  _evTag(BeforeUnloadEvent, 'BeforeUnloadEvent');
   Object.defineProperty(BeforeUnloadEvent.prototype, 'returnValue', {
     get() { return _evGet(this, 'answer') || ''; }, set(v) { _evSet(this, 'answer', String(v)); }, enumerable: true, configurable: true
   });
@@ -232,7 +238,9 @@ R"JS(
   }
   // An event that the browser sends
   const _own = _H.__brwsr_own_event = (name, type, init) => {
+    _evMaking = name === 'BeforeUnloadEvent'; // scripts can not construct it
     const ev = new _events[name](type, init);
+    _evMaking = false;
     _evSet(ev, 'trusted', true); _evSet(ev, 'ofBrowser', true);
     return ev;
   };

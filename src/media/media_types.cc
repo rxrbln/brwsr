@@ -151,4 +151,14 @@ bool decodes_video(CodecId codec) {
     return codec >= CodecId::RawRgba8 && codec <= CodecId::RawYuy2;
 }
 
+bool video_codec_of(std::string_view mime, CodecId& codec) {
+    const MediaType t = parse_media_type(mime);
+    if (!t.container) return false;
+    if (t.has_codecs)
+        return !all_codecs(t.codecs, [&](CodecId id) { return !decodes_video(codec = id); });
+    for (const CodecId id : t.container->usual)
+        if (decodes_video(codec = id)) return true;
+    return false;
+}
+
 } // namespace brwsr

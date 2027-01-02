@@ -37,9 +37,6 @@ bool decode_audio_bytes(const uint8_t* data, size_t len,
                         std::vector<float>& out_pcm);
 
 // Native MediaSource Extensions (MSE) stream & SourceBuffer registry (per-document, no global state).
-// Whether video of so many pixels per second is decoded without dropping frames, by what it has cost here until now
-bool decodes_smoothly(double pixels_per_second);
-
 class MseRegistry {
 public:
     struct SourceBufferEntry {

@@ -9,8 +9,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -29,6 +27,8 @@ using ::cbrt;
 #include "net/http.h"
 
 #ifndef BRWSR_KRNL
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -1555,25 +1555,7 @@ bool plays_video(const media::MediaPipeline& pipe) {
     return pipe.has_video_decoder() && vs && decodes_video(vs->codec);
 }
 
-// What the frames decoded so far have cost
-std::atomic<uint64_t> video_pixels{0}, video_ns{0};
-
-bool step_video(media::MediaPipeline& pipe, media::VideoFrame& out, bool& got) {
-    const auto start = std::chrono::steady_clock::now();
-    const bool ok = pipe.step(nullptr, nullptr, &out, &got);
-    video_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()));
-    if (ok && got) video_pixels.fetch_add(static_cast<uint64_t>(out.width) * out.height);
-    return ok;
-}
-
 } // namespace
-
-bool decodes_smoothly(double pixels_per_second) {
-    constexpr uint64_t kEnough = 20u * 1280 * 720;            // before that the time to compile the decoder counts
-    constexpr double kAssumed = 60.0 * 1280 * 720, kSpare = 1.5; // the rest is for the page
-    const uint64_t pixels = video_pixels, ns = video_ns;
-    return pixels_per_second * kSpare <= (pixels >= kEnough && ns ? static_cast<double>(pixels) * 1e9 / static_cast<double>(ns) : kAssumed);
-}
 
 struct MediaElementPlayer::AudioStepResult {
     std::vector<float> pcm;
@@ -1691,7 +1673,7 @@ struct MediaElementPlayer::AsyncVideoState {
         while (decoded_new < max_new_frames && steps < max_steps) {
             if ((!allow_first_over_budget || decoded_new > 0) && res.total_bytes >= max_new_bytes) break;
             if (decoded_new >= 1 && max_ms > 0 && (mono_ms() - t0) >= max_ms) break;
-            if (!step_video(pipe, vf, got_v)) {
+            if (!pipe.step(nullptr, nullptr, &vf, &got_v)) {
                 res.eof = true;
                 break;
             }
@@ -2729,7 +2711,7 @@ bool MediaElementPlayer::decode_video_initial(const std::vector<uint8_t>& buf,
         while (_video_frames.size() < win_frames && decoded_here < cap_frames) {
             if (!_video_frames.empty() && _video_window_bytes >= win_bytes) break;
             if (decoded_here >= 1 && max_video_ms > 0 && (mono_ms() - t0) >= max_video_ms) break;
-            if (!step_video(*pipe, vf, got_v)) {
+            if (!pipe->step(nullptr, nullptr, &vf, &got_v)) {
                 hit_eof = true;
                 break;
             }

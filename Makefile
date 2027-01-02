@@ -68,6 +68,7 @@ CORE_SRC := \
 	src/gfx/paint_damage.cc \
 	src/gfx/gl_gpu_accel.cc \
 	src/gfx/gl_renderer.cc \
+	src/media/codec_speed.cc \
 	src/media/media_types.cc \
 	src/media/player.cc src/media/audio_output.cc \
 	src/media/live_stream.cc \
@@ -75,6 +76,7 @@ CORE_SRC := \
 	src/browser/animations.cc \
 	src/browser/script_fonts.cc src/browser/svg_query.cc \
 	src/browser/rendered_text.cc src/browser/typed_address.cc \
+	src/browser/dialog.cc src/browser/page_dialogs.cc src/browser/protocol_handlers.cc \
 	src/browser/browser.cc
 
 EXTRA_CXXFLAGS ?=

@@ -7,6 +7,7 @@
 #include "browser/address_bar.h"
 
 #include "browser/browser.h"
+#include "browser/dialog.h"
 #include "gfx/font.h"
 #include "gfx/gl_renderer.h"
 #include "gfx/sw_raster.h"
@@ -105,6 +106,10 @@ public:
     uint64_t published_snapshots() const { return _n_published.load(std::memory_order_acquire); }
     std::shared_ptr<const FrameSnapshot> latest_snapshot() const;
 
+    bool asks() const { return _box != nullptr; } // a dialog of the page is open
+    bool closing() const { return _closing_since != 0; }
+    bool closed() const; // the page was left, after the user wanted to close the window
+
     void shutdown();
 
 private:
@@ -132,6 +137,7 @@ private:
         SetFindQuery,
         FindNext,
         ToggleDevTools,
+        CloseWindow,
     };
     // Who scrolls for a wheel or touch event that a script may stop. The window takes it back when the script is slow.
     struct InputTicket {
@@ -183,6 +189,17 @@ private:
         std::shared_ptr<const std::vector<DrawCmd>>       empty_overlay;
         std::vector<DrawCmd> scratch_overlay;
     };
+
+    // A dialog of a page: the engine waits for the answer, unless the user goes on with something else
+    struct Asking {
+        Dialog dialog;
+        DialogAnswer answer;
+        bool answered = false;
+    };
+    DialogAnswer ask_user(const Dialog& dialog, uint64_t nav_gen); // on the engine thread
+    void sync_dialog();
+    void answer_dialog(DialogAnswer answer);
+    bool dialog_takes(const InputEvent& ev);
 
     void engine_loop();
     // The state now; reuses the lists of `last` that did not change
@@ -280,6 +297,10 @@ private:
     float    _pan_x = 0.0f, _pan_y = 0.0f;   // where the gesture began, on the page
     bool     _pan_in_container = false;
 
+    std::shared_ptr<Asking>    _shown_asking;
+    std::unique_ptr<DialogBox> _box;
+    int64_t  _closing_since = 0; // 0: nobody closes the window
+
     std::vector<ActiveTouch> _touches;
     bool     _touch_dragging = false;
     bool     _pinch_active = false;
@@ -296,6 +317,9 @@ private:
     std::mutex              _cmd_mu;
     std::condition_variable _cmd_cv;
     std::deque<UiCmd>       _cmds;
+    std::shared_ptr<Asking> _asking; // with _cmd_mu
+    enum Close : uint8_t { CloseWaits, CloseAgreed, CloseRefused };
+    std::atomic<uint8_t>    _close{CloseWaits};
     std::atomic<bool>       _async_wakeup{false};
     std::atomic<bool>       _on_gpu{false}; // render_gl() draws the window
     std::atomic<uint64_t>   _cancel_gen{0};

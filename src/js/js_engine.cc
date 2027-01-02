@@ -22,6 +22,7 @@
 #include "gfx/webgl.h"
 #include "html/form_values.h"
 #include "html/parser.h"
+#include "media/codec_speed.h"
 #include "media/media_types.h"
 #include "media/player.h"
 #include "media/web_audio.h"
@@ -406,6 +407,7 @@ struct DomBridge {
     JsEngine::FrameFragmentHandler* frame_fragment_handler = nullptr;
     bool placing_frame = false; // the browser sets the address of a frame
     JsEngine::HistoryHandlers* history = nullptr;
+    JsEngine::DialogHandlers* dialogs = nullptr;
     JsEngine::ScrollHandlers* scrolling = nullptr;
     JsEngine::AnimationHandlers* animations = nullptr;
     JsEngine::FontHandler* font_handler = nullptr;
@@ -509,6 +511,8 @@ struct DomBridge {
     std::vector<NodeRef> old_choices;  // <select> elements whose <selectedcontent> waits for a microtask
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::unordered_map<uint64_t, FetchWaiter> fetch_waiters; // by handle of the transport
+    std::map<uint32_t, std::shared_ptr<std::atomic<bool>>> thread_jobs; // true = done, __brwsr_job_done is due
+    uint32_t next_thread_job = 1;
     std::unordered_map<uint32_t, SseParser> sse_parsers;     // of the EventSources
     uint32_t next_sse_id = 1;
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
@@ -770,11 +774,18 @@ inline DomBridge* get_bridge(JSRuntime* rt);
 double task_limit(JSRuntime& rt);
 double task_patience(JSRuntime& rt);
 
+// The time that dialogs took; no script pays for it
+double& dialogs_held_ms() {
+    static thread_local double ms = 0.0;
+    return ms;
+}
+
 // One task of a script; within another one it shares the time of that
 struct ScopedExecDeadline {
     JSRuntime& rt;
     double prev_deadline;
     bool prev_timed_out;
+    double held = dialogs_held_ms();
     // Only restores at its end; an error that leaves a frame with longjmp() skips the guards inside
     explicit ScopedExecDeadline(JSRuntime& r) : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {
         const double now = vmNowMs();
@@ -785,7 +796,7 @@ struct ScopedExecDeadline {
         rt.execTimedOut = false;
     }
     void restore() const {
-        rt.execDeadlineMs = prev_deadline;
+        rt.execDeadlineMs = prev_deadline > 0.0 ? prev_deadline + (dialogs_held_ms() - held) : prev_deadline;
         rt.execTimedOut = prev_timed_out;
     }
     ~ScopedExecDeadline() { restore(); }
@@ -3970,13 +3981,21 @@ JSVal call_onerror(JSRuntime& rt, JSVal fn, JSVal window, JSObject* ev) {
     return ret;
 }
 
-// Compilation of WebAssembly modules on other threads
-struct ModuleJobs {
+// What other threads do for scripts: compile WebAssembly modules, measure codecs
+struct ThreadJobs {
     std::mutex mutex;
     std::condition_variable done;
-    static ModuleJobs& get() {
-        static ModuleJobs* const jobs = new ModuleJobs; // threads may end after the last engine
+    static ThreadJobs& get() {
+        static ThreadJobs* const jobs = new ThreadJobs; // threads may end after the last engine
         return *jobs;
+    }
+    static void start(std::function<void()> work) {
+        global_thread_pool().submit([work = std::move(work)] {
+            work();
+            ThreadJobs& jobs = get();
+            { const std::lock_guard lock(jobs.mutex); }
+            jobs.done.notify_all();
+        });
     }
 };
 
@@ -4287,6 +4306,12 @@ uint32_t context_document_id(const JSRuntime* rt, const DomBridge* b) {
 // The document that runs itself, also if it has its origin from another one
 uint32_t running_document_id(const JSRuntime* rt, const DomBridge* b) {
     return isNum(rt->alsContext) ? static_cast<uint32_t>(asNum(rt->alsContext)) : b->root_document;
+}
+
+// The document that the prelude gives to a hook: its number, -1 for the one of the page, else the one that runs
+uint32_t document_argument(const JSRuntime* rt, const DomBridge* b, const JSVal* a, u32 argc) {
+    if (!argc || !isNum(a[0])) return running_document_id(rt, b);
+    return asNum(a[0]) < 0 ? b->root_document : static_cast<uint32_t>(asNum(a[0]));
 }
 
 // The document that contains an iframe element, or the one that runs while the element is in no document
@@ -4719,6 +4744,13 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                     if (ret == (is_report ? JS_TRUE : JS_FALSE) && !passive && (is_report || nid != kWinNodeId || ev_type != "error") && ev_type != "beforeunload" &&
                         isTruthy(rt->getObjProp(ev, b->pid_ev_cancelable)))
                         rt->setObjProp(ev, b->pid_ev_defaultPrevented, JS_TRUE);
+                    if (nid == kWinNodeId && ev_type == "beforeunload" && instance_of_event(*b, ev, "BeforeUnloadEvent")) {
+                        JSVal args[3] = {roots[0], ret, get_hook(b, rt, "__brwsr_unload_answer")};
+                        GcFrame gf{rt->gcTop, args, 3};
+                        rt->gcTop = &gf;
+                        if (is_callable(args[2])) rt->call(args[2], rt->globalThisVal, args, 2);
+                        rt->gcTop = gf.prev;
+                    }
                     handled = true;
                 }
                 if (rt->callDepth == 0 && !b->detached) rt->drainMicrotasks();
@@ -9970,6 +10002,18 @@ R"JS(
       if (Object.hasOwn(made, name) && !Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
     if (!Object.hasOwn(own, 'console')) Object.defineProperty(own, 'console', { value: Object.create({}, _consoleMembers), writable: true, enumerable: false, configurable: true });
   };
+  // `navigator` of a frame and its interfaces, made when they are first asked for
+  let _navigatorMembers = null; // as the browser made them
+  const _enterNavigator = (own) => {
+    if (own._hasNavigator) return;
+    own._hasNavigator = true;
+    const made = { Navigator: class Navigator {} }, proto = made.Navigator.prototype;
+    Object.defineProperties(proto, _navigatorMembers);
+    _navigatorParts(made, proto, _frameContext.get(own), own);
+    for (const name of Object.keys(made)) { _nameInterface(name, made[name]); _H.__brwsr_cloneable(made[name], null); }
+    made.navigator = Object.create(proto);
+    for (const name of Object.keys(made)) if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
+  };
   // The members that the browser gives to each window, for the global objects of frames to inherit
   let _frameBase = null;
   function _makeFrameBase() {
@@ -9982,8 +10026,11 @@ R"JS(
     for (const name of Object.getOwnPropertyNames(Window.prototype)) add(name);
     for (const [name, v] of _windowMembers) add(name, v);
     add('constructor', Window);
-    for (const name of [..._intrinsics, 'console']) Object.defineProperty(base, name, {
-      get() { const own = this._brwsr_own; if (own) _enterRealm(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
+    const enter = new Map([..._intrinsics, 'console'].map((name) => [name, _enterRealm]));
+    for (const name of ['navigator', 'Navigator', ...Object.keys(_navigatorInterfaces)]) enter.set(name, _enterNavigator);
+    for (const name of ['alert', 'confirm', 'prompt', 'print']) enter.set(name, _enterDialogs);
+    for (const [name, make] of enter) Object.defineProperty(base, name, {
+      get() { const own = this._brwsr_own; if (own) make(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
       set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: false, configurable: true });
     for (const [name, value] of [['Infinity', 1 / 0], ['NaN', 0 / 0], ['undefined', undefined]]) Object.defineProperty(base, name, { value });
     Object.defineProperty(base, Symbol.toStringTag, { value: 'Window', configurable: true });
@@ -10154,7 +10201,11 @@ R"JS(
           if (typeof onProp === 'function') {
             _evSet(ev, 'inPassive', _iPassive(k));
             const report = k === 'error' && ev instanceof G.ErrorEvent;
-            try { if ((report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev)) === report) ev.preventDefault(); } catch (e) { _H.__brwsr_report(e); }
+            try {
+              const ret = report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev);
+              if (k === 'beforeunload') { if (ev instanceof _events.BeforeUnloadEvent) _H.__brwsr_unload_answer(ev, ret); }
+              else if (ret === report) ev.preventDefault();
+            } catch (e) { _H.__brwsr_report(e); }
           }
           const arr = iListeners.get(k);
           if (arr) {
@@ -10301,8 +10352,9 @@ R"JS(
   G.scrollBy = function scrollBy(x, y) { _H.__brwsr_scroll_call(G.document, arguments, true); };
   G.open = _openWindow; G.close = function() {};
   G.focus = function() {}; G.blur = function() {};
-  G.alert = function() {}; G.confirm = function() { return false; };
-  G.prompt = function() { return null; }; G.print = function() {};
+)JS"
+#include "dialogs.js.h"
+R"JS(
   function _camelToKebab(k) {
     return String(k).replace(/^webkit(?=[A-Z])/, '-webkit').replace(/[A-Z]/g, m => '-' + m.toLowerCase());
   }
@@ -10710,8 +10762,8 @@ R"JS(
   }
 
   // --- structuredClone(): realm_message.h copies the built-in types, classes of the prelude register here ---
-  const _hostClasses = new Map(), _hostNames = new Map(); // by prototype; by name
-  _hostClasses.get = Map.prototype.get; _hostNames.get = Map.prototype.get;
+  const _hostClasses = new WeakMap(), _hostNames = new Map(); // by prototype; by name
+  _hostClasses.get = WeakMap.prototype.get; _hostNames.get = Map.prototype.get;
   const _protoOf = Object.getPrototypeOf, _setProto = Object.setPrototypeOf, _heir = Object.create;
   // state: the fields that make up an instance, or a function that returns its state; null refuses the class.
   // read makes an instance of a copied state, it is not needed for fields. Classes with a release can be
@@ -11953,8 +12005,7 @@ R"JS(
     cache: ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached']
   };
   // The address that relative URLs of the running script refer to
-  function _apiBase() {
-    const own = _H.__brwsr_frame_global();
+  function _apiBase(own = _H.__brwsr_frame_global()) {
     if (own && own.location && own.location.href && own.location.href !== 'about:blank') return own.location.href;
     return (G.document && G.document.baseURI) || G.location.href;
   }
@@ -13901,6 +13952,8 @@ R"JS(
       configurable: !!_H.__brwsr_worker_port
     });
   }
+  _navigatorMembers = Object.getOwnPropertyDescriptors(G.Navigator.prototype);
+  delete _navigatorMembers.constructor;
   // Lazy globals stay unread
   for (const name of Object.getOwnPropertyNames(G)) {
     const d = Object.getOwnPropertyDescriptor(G, name);
@@ -20954,6 +21007,7 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 #include "frame_windows.h"
 #include "worker_scope.h"
 #include "navigator.h"
+#include "dialogs.h"
 
 #include "modules.h"
 
@@ -23534,9 +23588,27 @@ void init_dom_bindings(DomBridge* b) {
         return MseRegistry::is_type_supported(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_mse_is_supported"));
 
-    set_hook(b, rt, "__brwsr_decodes_smoothly", make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        return argc && isNum(a[0]) && decodes_smoothly(asNum(a[0])) ? JS_TRUE : JS_FALSE;
-    }, "__brwsr_decodes_smoothly"));
+    // (type, recorded instead of played): starts to measure and gives the number of the job, 0 if the speed is known
+    set_hook(b, rt, "__brwsr_measure_video", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const VideoWork work = argc > 1 ? video_work(r->toString(a[0]), a[1] == JS_TRUE) : VideoWork{};
+        if (!br || !work.valid || known_cost(work)) return fromNum(0);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        const uint32_t id = br->next_thread_job++;
+        br->thread_jobs.emplace(id, done);
+        ThreadJobs::start([done, work] {
+            measure_cost(work);
+            done->store(true, std::memory_order_release);
+        });
+        return fromNum(static_cast<double>(id));
+    }, "__brwsr_measure_video"));
+    // (type, recorded, pixels a second, bits a second), by what was measured
+    set_hook(b, rt, "__brwsr_video_is_smooth", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 4 || !isNum(a[2]) || !isNum(a[3])) return JS_FALSE;
+        const VideoWork work = video_work(r->toString(a[0]), a[1] == JS_TRUE);
+        const CodecCost* cost = work.valid ? known_cost(work) : nullptr;
+        return cost && runs_smoothly(*cost, asNum(a[2]), asNum(a[3])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_video_is_smooth"));
     set_hook(b, rt, "__brwsr_can_play_type", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const MediaSupport s = argc < 1 ? MediaSupport::No : play_support(r->toString(a[0]));
         return fromPtr(TAG_STR, r->newString(s == MediaSupport::Probably ? "probably" : s == MediaSupport::Maybe ? "maybe" : ""));
@@ -25268,7 +25340,7 @@ void init_dom_bindings(DomBridge* b) {
 
     set_hook(b, rt, "__brwsr_document_shown", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const auto* br = get_bridge(r);
-        return br && !br->detached && argc && isNum(a[0]) && document_shown(br, static_cast<uint32_t>(asNum(a[0]))) ? JS_TRUE : JS_FALSE;
+        return br && !br->detached && document_shown(br, document_argument(r, br, a, argc)) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_document_shown"));
 
     set_hook(b, rt, "__brwsr_idb_damaged", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -25399,6 +25471,7 @@ void init_dom_bindings(DomBridge* b) {
 
     init_worker_hooks(b);
     init_navigator(b);
+    init_dialogs(b);
 
 #ifndef RIVR_JS_WASM
     // --- Fallback WebAssembly 1.0 interpreter hooks (superseded by rivr Wasm 2.0 JIT when RIVR_JS_WASM is enabled) ---
@@ -26070,6 +26143,7 @@ struct JsEngine::Impl {
     JsEngine::EvalPolicy eval_policy;
     JsEngine::FrameFragmentHandler frame_fragment_handler;
     JsEngine::HistoryHandlers history;
+    JsEngine::DialogHandlers dialogs;
     JsEngine::ScrollHandlers scrolling;
     JsEngine::AnimationHandlers animations;
     JsEngine::FontHandler font_handler;
@@ -26397,6 +26471,10 @@ uint32_t JsEngine::running_document_id() const {
 }
 
 void JsEngine::note_user_activation(const Document& doc) { note_activation(_impl->state, doc); }
+bool JsEngine::was_activated(const Document& doc) const {
+    const EngineState& e = _impl->state;
+    return e.page && doc.root && e.activated.count(shown_document_id(e, doc));
+}
 
 void JsEngine::consume_user_activation() {
     for (auto& [document, when] : _impl->state.activated) when = -std::numeric_limits<double>::infinity();
@@ -26493,6 +26571,8 @@ void JsEngine::set_animation_handlers(AnimationHandlers handlers) {
 }
 
 void JsEngine::set_font_handler(FontHandler fn) { _impl->font_handler = std::move(fn); }
+
+void JsEngine::set_dialog_handlers(DialogHandlers fns) { _impl->dialogs = std::move(fns); }
 
 void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
@@ -26794,6 +26874,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.eval_policy = &eval_policy;
     st->bridge.frame_fragment_handler = &frame_fragment_handler;
     st->bridge.history = &history;
+    st->bridge.dialogs = &dialogs;
     st->bridge.scrolling = &scrolling;
     st->bridge.animations = &animations;
     st->bridge.font_handler = &font_handler;
@@ -26836,14 +26917,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
         if (b && b->engine && b->engine->cancel_check && b->engine->cancel_check()) rt->execTimedOut = true;
     };
     st->rt->hostMarkData = &st->bridge;
-    st->rt->hostScheduleAsync = [](std::function<void()> work, void*) {
-        global_thread_pool().submit([work = std::move(work)] {
-            work();
-            ModuleJobs& jobs = ModuleJobs::get();
-            { const std::lock_guard lock(jobs.mutex); }
-            jobs.done.notify_all();
-        });
-    };
+    st->rt->hostScheduleAsync = [](std::function<void()> work, void*) { ThreadJobs::start(std::move(work)); };
     st->rt->hostScheduleAsyncData = nullptr;
     st->bridge.engine = &state;
     return st;
@@ -28232,6 +28306,22 @@ void JsEngine::page_step(std::string_view step, Node* iframe) {
     });
 }
 
+bool JsEngine::before_unload(Node* iframe) {
+    if (iframe && !iframe->iframe_doc) return false;
+    const auto state = iframe ? _impl->of(iframe->iframe_doc->root.get()) : _impl->runtimes.page();
+    if (iframe && state && state->bridge.doc == iframe->iframe_doc.get()) iframe = nullptr; // the page of its own runtime
+    return host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_before_unload"), JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 2};
+        rt.gcTop = &gf;
+        if (iframe) roots[1] = wrap_node(&br, iframe);
+        const bool wants = isTag(roots[0], TAG_FUNC) && rt.call(roots[0], rt.globalThisVal, &roots[1], 1) == JS_TRUE;
+        if (!br.detached && rt.callDepth == 0) rt.drainMicrotasks();
+        rt.gcTop = gf.prev;
+        return wants;
+    });
+}
+
 bool JsEngine::dispatch_window_event(std::string_view event_type) {
     return event_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
         return fire_window_event(br, rt, event_type);
@@ -28584,18 +28674,35 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
     return go_on;
 }
 
-void wait_for_module(const JSRuntime& rt, double ms) {
-    ModuleJobs& jobs = ModuleJobs::get();
-    std::unique_lock lock(jobs.mutex);
-    jobs.done.wait_for(lock, std::chrono::duration<double, std::milli>(ms), [&] { return rt.hasReadyWasmAsync(); });
+bool has_thread_jobs(const JSRuntime& rt, const DomBridge& br) { return rt.hasPendingWasmAsync() || !br.thread_jobs.empty(); }
+
+bool thread_job_ended(const JSRuntime& rt, const DomBridge& br) {
+    return rt.hasReadyWasmAsync() || std::any_of(br.thread_jobs.begin(), br.thread_jobs.end(), [](const auto& job) { return job.second->load(std::memory_order_acquire); });
 }
 
-void take_modules(JSRuntime& rt, DomBridge& br) {
+void wait_for_thread_job(const JSRuntime& rt, const DomBridge& br, double ms) {
+    ThreadJobs& jobs = ThreadJobs::get();
+    std::unique_lock lock(jobs.mutex);
+    jobs.done.wait_for(lock, std::chrono::duration<double, std::milli>(ms), [&] { return thread_job_ended(rt, br); });
+}
+
+void take_thread_jobs(JSRuntime& rt, DomBridge& br) {
 #ifdef RIVR_JS_WASM
-    const ScopedExecDeadline task(rt);
-    drainWasmAsyncJobs(&rt);
-    if (!br.detached) drain_microtasks_safe(rt);
+    if (rt.hasReadyWasmAsync()) {
+        const ScopedExecDeadline task(rt);
+        drainWasmAsyncJobs(&rt);
+        if (!br.detached) drain_microtasks_safe(rt);
+    }
 #endif
+    std::vector<uint32_t> ended;
+    for (const auto& [id, done] : br.thread_jobs)
+        if (done->load(std::memory_order_acquire)) ended.push_back(id);
+    for (const uint32_t id : ended) {
+        if (br.detached) return;
+        br.thread_jobs.erase(id);
+        JSVal arg = fromNum(static_cast<double>(id));
+        run_message_task(br, "__brwsr_job_done", &arg, 1);
+    }
 }
 
 // How long virtual time may stand still for the requests on the wire; 0 = nothing to wait for
@@ -28637,7 +28744,7 @@ static bool runtime_has_work(const JSRuntime& rt, const DomBridge& br) {
     if (!rt.microtasks.empty() || !rt.nextTicks.empty()) return true;
     if (rt.hasActiveTimers() || frame_is_due(br)) return true;
     if (!br.websockets.empty() || !br.dirty_webgl_nodes.empty()) return true;
-    if (rt.hasPendingWasmAsync()) return true;
+    if (has_thread_jobs(rt, br)) return true;
     // In real time the transport wakes the host up
     return br.virtual_time && fetch_wait_ms(br, vmNowMs()) > 0.0;
 }
@@ -28790,15 +28897,15 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
         }
     }
 
-    if (rt_ptr->hasReadyWasmAsync()) {
-        take_modules(*rt_ptr, br);
+    if (thread_job_ended(*rt_ptr, br)) {
+        take_thread_jobs(*rt_ptr, br);
         if (br.detached) return;
     }
     double volatile advance_vol = br.virtual_time ? std::max(0.0, advance_ms) : 0.0;
     // Zero-cost idle fast path: skip clock/syscall/setjmp work when completely idle
     if (br.websockets.empty() && rt_ptr->timers.empty() && rt_ptr->microtasks.empty() &&
         rt_ptr->nextTicks.empty() && br.dirty_webgl_nodes.empty() && !frame_is_due(br) && br.fetch_waiters.empty() &&
-        !(br.virtual_time && rt_ptr->hasPendingWasmAsync())) {
+        !(br.virtual_time && has_thread_jobs(*rt_ptr, br))) {
         advance_clock(*rt_ptr, br, advance_vol);
         return;
     }
@@ -28871,7 +28978,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
 
     // Fire due timers via O(1) min-heap peek / O(log N) pop with bounded interactive budgets.
     // In virtual time the clock then moves to the next timer or frame, until `advance` is used up;
-    // while requests are on the wire or modules are compiled it runs at real speed and the tick waits for them.
+    // while requests are on the wire or other threads work for a script it runs at real speed and the tick waits for them.
     {
         constexpr int kMaxTimersPerTick = 128;
         const double tick_start_ms = vmNowMs();
@@ -28887,10 +28994,10 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 --fired; // the callbacks of a waiting tick are limited by time only
                 if (!poll_fetches(rt, br, 0) || br.detached) break;
             }
-            const bool compiling = br.virtual_time && rt.hasPendingWasmAsync();
-            if (compiling && rt.hasReadyWasmAsync()) {
+            const bool threads = br.virtual_time && has_thread_jobs(rt, br);
+            if (threads && thread_job_ended(rt, br)) {
                 --fired;
-                take_modules(rt, br);
+                take_thread_jobs(rt, br);
                 continue;
             }
             const bool frames = br.virtual_time && run_frames && frame_is_due(br);
@@ -28904,8 +29011,8 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 double due = rt.timers.empty() ? std::numeric_limits<double>::infinity() : rt.timers.front().fireAtMs;
                 if (frames) due = std::min(due, br.next_frame_ms);
                 const double wait = std::max(0.0, due - now_ms);
-                if (compiling) {
-                    wait_for_module(rt, std::min({wait, fetch_wait > 0.0 ? 5.0 : wait, loop_deadline - now_ms}));
+                if (threads) {
+                    wait_for_thread_job(rt, br, std::min({wait, fetch_wait > 0.0 ? 5.0 : wait, loop_deadline - now_ms}));
                     --fired;
                     continue;
                 }
@@ -29048,6 +29155,7 @@ uint32_t JsEngine::running_document_id() const { return 0; }
 uint32_t JsEngine::blank_frame_owner(const Node&) const { return 0; }
 Node* JsEngine::frame_element(const Document&) const { return nullptr; }
 void JsEngine::note_user_activation(const Document&) {}
+bool JsEngine::was_activated(const Document&) const { return false; }
 void JsEngine::consume_user_activation() {}
 uint32_t JsEngine::responsible_document_id(const Document& doc) const { return doc.root ? static_cast<uint32_t>(doc.root->id) : 0u; }
 void JsEngine::detach() {}
@@ -29077,6 +29185,8 @@ bool JsEngine::runtimes_are_separate() { return true; }
 JsEngine::Census JsEngine::census() const { return {}; }
 void JsEngine::set_ready_state(Node*, std::string_view) {}
 void JsEngine::set_url_handler(UrlHandler) {}
+void JsEngine::set_dialog_handlers(DialogHandlers) {}
+bool JsEngine::before_unload(Node*) { return false; }
 void JsEngine::set_history_handlers(HistoryHandlers) {}
 void JsEngine::set_scroll_handlers(ScrollHandlers) {}
 void JsEngine::set_animation_handlers(AnimationHandlers) {}

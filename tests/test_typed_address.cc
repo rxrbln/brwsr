@@ -121,7 +121,7 @@ void test_search_for_unreachable() {
     const std::string search = "http://127.0.0.1:" + server.port + "/?q=word";
     const auto open = [](const std::string& url, const std::string& words) {
         Browser b(400, 300, true);
-        b.navigate(url, true, {}, words);
+        b.navigate(url, true, {}, true, words);
         return b.window_title() + " " + b.current_url().str();
     };
     CHECK(open(closed, search).find("found") != std::string::npos);
