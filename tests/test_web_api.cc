@@ -335,8 +335,8 @@ void test_document_members() {
                    "true,1,1,html,text/html,false"));
     CHECK(p.expect("document.dir = 'rtl'; document.documentElement.getAttribute('dir') + document.dir", "rtlrtl"));
     // :root is the element of any document, as in a feed
-    CHECK(p.expect("const x = new DOMParser().parseFromString('<feed><entry/><x><entry/></x><entry/></feed>', 'application/xml'), f = document.createDocumentFragment(), e = document.createElement('div'); f.append(e);"
-                   "[x.querySelectorAll(':root > entry').length, x.documentElement.matches(':root'), x.querySelector('x').matches(':root'), e.matches(':root'), document.documentElement.matches(':root'), document.body.matches(':root')].join()",
+    CHECK(p.expect("{ const x = new DOMParser().parseFromString('<feed><entry/><x><entry/></x><entry/></feed>', 'application/xml'), f = document.createDocumentFragment(), e = document.createElement('div'); f.append(e);"
+                   "[x.querySelectorAll(':root > entry').length, x.documentElement.matches(':root'), x.querySelector('x').matches(':root'), e.matches(':root'), document.documentElement.matches(':root'), document.body.matches(':root')].join() }",
                    "2,true,false,false,true,false"));
     CHECK(p.expect("const d = document.implementation.createHTMLDocument('x'), x = new DOMParser().parseFromString('<r/>', 'text/xml');"
                    " [d.scrollingElement === d.documentElement, d.children.length, d.charset, d.contentType, x.contentType].join()", "true,1,UTF-8,text/html,application/xml"));
@@ -1329,7 +1329,7 @@ void test_lists_of_nodes() {
     CHECK(p.expect("all.map(String).join()", "[object HTMLCollection],[object NodeList],[object NodeList],[object HTMLFormControlsCollection],[object HTMLOptionsCollection],[object NodeList]"));
     CHECK(p.expect("all.map((l) => l.length + Object.keys(l).join('')).join()", "3012,3012,3012,3012,201,201"));
     CHECK(p.expect("Object.getOwnPropertyNames(c).join() + ' ' + ('a' in c) + (c.a === d.firstChild) + (c.b === c[1]) + (c.item === HTMLCollection.prototype.item) + (c.namedItem('b') === c[1])", "0,1,2,a,b truetruetruetruetrue"));
-    CHECK(p.expect("const o = []; for (const k in q) o.push(k); o.sort().join()", "0,1,2,entries,forEach,item,keys,length,values"));
+    CHECK(p.expect("{ const o = []; for (const k in q) o.push(k); o.sort().join() }", "0,1,2,entries,forEach,item,keys,length,values"));
     CHECK(p.expect("[NodeList.prototype.forEach === Array.prototype.forEach, HTMLCollection.prototype[Symbol.iterator] === Array.prototype.values, HTMLCollection.prototype.forEach,"
                    "Object.getPrototypeOf(NodeList.prototype) === Object.prototype, Reflect.get(NodeList.prototype, 'length', q)].join()", "true,true,,true,3"));
     CHECK(p.expect("[() => new NodeList(), () => new HTMLCollection(), () => NodeList.prototype.length, () => q.item(), () => strict(q, 0, 1), () => strict(c, 'a', 1), () => strict(q, 'length', 0), () => q.push(1),"
@@ -1338,7 +1338,7 @@ void test_lists_of_nodes() {
                    "1,3,3,2,ppp,{\"0\":{},\"1\":{},\"2\":{}},,true"));
     // A name goes to the first element that has it, and leaves with it
     CHECK(p.expect("var e = document.createElement('i'), a = c.a; e.id = 'a'; d.prepend(e); const r = [c.a === e, c.length]; e.remove(); r.push(c.a === a, c.length); a.id = 'z'; r.push(c.a, c.z === a, q.length); r.join()", "true,4,true,3,,true,3"));
-    CHECK(p.expect("const g = f.elements.r; [g instanceof RadioNodeList, String(g), g.length, g.value, f.r.value, f.elements.x === f[0]].join()", "true,[object RadioNodeList],2,2,2,true"));
+    CHECK(p.expect("{ const g = f.elements.r; [g instanceof RadioNodeList, String(g), g.length, g.value, f.r.value, f.elements.x === f[0]].join() }", "true,[object RadioNodeList],2,2,2,true"));
     // Its setter checks the button with that value, other names become own properties
     CHECK(p.expect("const g = f.elements.r, seen = () => o.push(f[1].checked, f[2].checked), o = []; g.value = '1'; seen(); g['val' + 'ue'] = '2'; seen(); Reflect.set(g, 'value', 1); seen(); strict(g, 'value', '2'); seen();"
                    "g.value = 'none'; o.push(g.value, Object.hasOwn(g, 'value')); g.zz = 6; o.push(g.zz, Object.hasOwn(g, 'zz')); o.join()", "true,false,false,true,true,false,false,true,2,false,6,true"));
@@ -1494,7 +1494,7 @@ void test_disabled_sheets() {
 
 void test_document_title() {
     Page p("<!doctype html><html><head><title> a \n b</title></head><body><svg><title>s</title></svg></body></html>");
-    CHECK(p.expect("const t = document.querySelector('title'); const o = [document.title, t.text]; t.textContent = ' c  d '; o.push(document.title); document.title = ' e '; o.push(document.title, t.text, t.childNodes.length); o.join('|')", "a b| a \n b|c d|e| e |1"));
+    CHECK(p.expect("{ const t = document.querySelector('title'); const o = [document.title, t.text]; t.textContent = ' c  d '; o.push(document.title); document.title = ' e '; o.push(document.title, t.text, t.childNodes.length); o.join('|') }", "a b| a \n b|c d|e| e |1"));
     CHECK(p.doc->title() == "e");
     CHECK(p.expect("document.querySelector('head title').remove(); const o = [document.title]; document.title = 'f'; o.push(document.head.innerHTML, document.title); o.join('|')", "|<title>f</title>|f"));
     CHECK(p.expect("const n = document.createElement('title'); n.append('g', document.createElement('i'), 'h'); document.head.prepend(n); document.title", "gh"));

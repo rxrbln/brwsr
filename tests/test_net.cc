@@ -3435,7 +3435,7 @@ void test_worker_requests() {
                 "say('stopped', (async () => { const c = new AbortController(), p = see('/closed/stopped', { signal: c.signal }); c.abort(); return p; })())]);", js + "Referrer-Policy: unsafe-url\r\n");
         if (is("/import.js"))
             return http_ok("const at = (f) => { try { return f(); } catch (e) { return e.name; } };"
-                "const got = [at(() => { importScripts('" + other + "/lib.js', 'lib.js'); return shared + typeof Lib + count; }), at(() => importScripts('/lib.txt')), at(() => importScripts('/lib.none')), at(() => importScripts('/gone.js')),"
+                "const got = [at(() => { importScripts('" + other + "/lib.js'); return shared + typeof Lib + count; }), at(() => importScripts('lib.js')), at(() => importScripts('/lib.txt')), at(() => importScripts('/lib.none')), at(() => importScripts('/gone.js')),"
                 "at(() => importScripts('http://:x')), at(() => importScripts('" + other + "/lib.txt')), at(() => importScripts('/throws.js', '/lib.js')), before + ' ' + count, typeof wrong, at(() => importScripts())]; postMessage('import ' + got); postMessage('ended');", js);
         if (is("/frame ")) return html("<script>const w = new Worker('/frame.js'); w.onmessage = e => console.log('frame ' + e.data);</script>");
         if (is("/frame.js")) return http_ok(say + "ended([say('own', fetch('/closed/frame').then(r => r.type)), say('page', fetch('" + own + "/closed/page', { credentials: 'include' }).then(r => r.type)), say('mine', fetch('" + own + "/mine/page', { credentials: 'include' }).then(r => r.type))]);", js);
@@ -3464,7 +3464,7 @@ void test_worker_requests() {
                                  "net opaque opaque,0,false,false,0,,,", "net same-origin TypeError", "net omit basic,200,true,false,4,text/plain,s,", "net include TypeError",
                                  "net away TypeError", "net manual opaqueredirect,0,false,false,0,,,", "net stop TypeError", "net forged basic,200,true,false,4,text/plain,s,",
                                  "net trace TypeError", "net mode TypeError", "net file TypeError", "net post basic,200,true,false,4,text/plain,s,", "net body TypeError", "net stopped AbortError",
-                                 "net import constfunction2,NetworkError,NetworkError,NetworkError,SyntaxError,NetworkError,TypeError,1 2,undefined,", "text refused", "foreign refused",
+                                 "net import constfunction1,SyntaxError,NetworkError,NetworkError,NetworkError,SyntaxError,NetworkError,TypeError,1 1,undefined,", "text refused", "foreign refused",
                                  "blob own basic", "blob open cors", "blob relative TypeError", "data own TypeError", "data open cors", "data relative TypeError", "address SyntaxError",
                                  "net own same-origin basic,200,true,false,4,text/plain,s,", "net own include basic,200,true,false,4,text/plain,s,", "net mine cors,200,true,false,4,text/plain,,", "net go cors,200,true,true,4,text/plain,,",
                                  "frame own basic", "frame page TypeError", "frame mine cors", "box net refused", "box own TypeError", "box open cors"})
