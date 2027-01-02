@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
@@ -6984,19 +6985,29 @@ colw: U0,0,1000,490 L0,0,306,490 I0,0,306,490 L336.7,0,306,490 I336.7,0,306,490 
 ifl: U0,0,948,490 L0,0,306,490 I0,0,306,490 L316,0,306,490 I316,0,306,490 L632,0,306,490 I632,0,306,490)");
 }
 
-// What a script says about a page, line by line to name those that differ
+// What a script says about a page, line by line to name those that differ. Numbers may be rounded to the next tenth
 void check_lines(const std::string& page, std::string_view script, const std::string& want) {
     Browser b(1265, 744, true);
     b.load_html(page, Url{});
     std::string got, e;
     b.js_engine().eval(script, &got, &e);
-    size_t from = 0;
-    for (size_t at = 0; at < want.size(); at = from) {
-        from = std::min(want.find('\n', at), want.size()) + 1;
-        const std::string line = want.substr(at, from - at - 1);
-        const bool there = ("\n" + got + "\n").find("\n" + line + "\n") != std::string::npos;
-        CHECK(there);
-        if (!there) std::printf("  not there: %s\n", line.c_str());
+    const auto same = [](const std::string& x, const std::string& y) {
+        const char *p = x.c_str(), *q = y.c_str();
+        while (*p && *q) {
+            char *after = nullptr, *there = nullptr;
+            const double v = std::strtod(p, &after), w = std::strtod(q, &there);
+            if ((after == p) != (there == q) || (after == p && *p != *q) || std::fabs(v - w) > 0.11) return false;
+            p = after == p ? p + 1 : after;
+            q = there == q ? q + 1 : there;
+        }
+        return !*p && !*q;
+    };
+    std::istringstream all(want), ours(got);
+    for (std::string line, own; std::getline(all, line);) {
+        own.clear();
+        std::getline(ours, own);
+        CHECK(same(line, own));
+        if (!same(line, own)) std::printf("  wanted: %s\n  is:     %s\n", line.c_str(), own.c_str());
     }
 }
 
@@ -7420,6 +7431,72 @@ void test_grid_ceiling() {
 3: 0,0,200,30 0,0,200,30 0,0,200,20 0,25,200,5
 4: 0,0,200,56 0,0,200,56 0,0,200,20 0,20,200,36
 5: 0,0,200,30 0,0,200,30 2,2,196,20 2,22,196,6)_");
+}
+
+// CSS 2.1 10.8.1: tables in atomic inlines: what Chromium 140 makes of these
+void test_table_baselines() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:40px;position:relative;display:flow-root}table{border-spacing:0}td{padding:0}</style>
+<section>x<div style="display:inline-block;"><div style="display:table">tt</div></div></section>
+<section>x<div style="display:inline-block;"><div>aa</div><div style="display:table">tt</div></div></section>
+<section>x<div style="display:inline-block;"><div style="display:table">tt</div><div>bb</div></div></section>
+<section>x<div style="display:inline-block;"><div><div style="display:table">tt</div></div></div></section>
+<section>x<div style="display:inline-block;"><table><tr><td>a<tr><td>b</table></div></section>
+<section>x<div style="display:inline-block;overflow:hidden"><div style="display:table">tt</div></div></section>
+<section>x<div style="display:inline-table">tt</div></section>
+<section>x<div style="display:inline-flex"><div style="display:table">tt</div></div></section>
+<section>x<div style="display:inline-grid"><div style="display:table">tt</div></div></section>
+<section><div style="display:flex;align-items:baseline"><div style="padding-top:5px">x</div><div style="display:table">tt</div></div></section>
+<section><div style="display:flex;align-items:baseline"><div style="padding-top:5px">x</div><div><div style="display:table">tt</div></div></div></section>
+<section>x<div style="display:inline-block;">aa<br>bb<div style="display:table">tt</div></div></section>
+<section>x<div style="display:inline-block;"><table><tr><td>a</table><div style="height:5px"></div></div></section>
+<section>x<div style="display:inline-flex;flex-direction:column"><div>a</div><div style="display:table">tt</div></div></section>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,15 6,0,12,12 6,0,12,12
+1: 0,0,200,24 6,0,12,24 6,0,12,12 6,12,12,12
+2: 0,0,200,24 6,0,12,24 6,0,12,12 6,12,12,12
+3: 0,0,200,15 6,0,12,12 6,0,12,12 6,0,12,12
+4: 0,0,200,27 6,0,6,24
+5: 0,0,200,15 6,0,12,12 6,0,12,12
+6: 0,0,200,12 6,0,12,12
+7: 0,0,200,12 6,0,12,12 6,0,12,12
+8: 0,0,200,12 6,0,12,12 6,0,12,12
+9: 0,0,200,17 0,0,200,17 0,0,6,17 6,5,12,12
+10: 0,0,200,17 0,0,200,17 0,0,6,17 6,5,12,12 6,5,12,12
+11: 0,0,200,36 6,0,12,36 6,24,12,12
+12: 0,0,200,20 6,0,6,17 6,12,6,5
+13: 0,0,200,24 6,0,12,24 6,0,12,12 6,12,12,12)_");
+}
+
+// CSS Flexbox 9.8: percentages of the height of an item: what Chromium 140 makes of these
+void test_percentages_in_items() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:40px;position:relative;display:flow-root}table{border-spacing:0}td{padding:0}</style>
+<section><div style="display:flex;flex-direction:column"><div style="height:80px;flex:1"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="flex:1 0 50px"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="flex:0 0 50px"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:50px"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:50px;flex:none"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column;height:100px"><div style="flex:1"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column;height:100px"><div style="flex:0 0 50px"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column;min-height:100px"><div style="flex:1"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column;max-height:30px"><div style="height:50px"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="min-height:50px"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="flex:1 0 50px;height:20px"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column;min-height:100px"><div style="height:50px;flex:1"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column;min-height:100px"><div style="height:50px;flex:1 1 auto"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column;min-height:100px"><div style="height:50px;flex:none"><div style="height:50%">aa</div></div></div></section>
+<section><div style="display:flex;flex-direction:column"><div style="height:50px;min-height:60px;flex:none"><div style="height:50%">aa</div></div></div></section>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,12 0,0,200,12 0,0,200,12 0,0,200,12
+1: 0,0,200,50 0,0,200,50 0,0,200,50 0,0,200,25
+2: 0,0,200,50 0,0,200,50 0,0,200,50 0,0,200,25
+3: 0,0,200,50 0,0,200,50 0,0,200,50 0,0,200,25
+4: 0,0,200,50 0,0,200,50 0,0,200,50 0,0,200,25
+5: 0,0,200,100 0,0,200,100 0,0,200,100 0,0,200,50
+6: 0,0,200,100 0,0,200,100 0,0,200,50 0,0,200,25
+7: 0,0,200,100 0,0,200,100 0,0,200,100 0,0,200,12
+8: 0,0,200,30 0,0,200,30 0,0,200,30 0,0,200,15
+9: 0,0,200,50 0,0,200,50 0,0,200,50 0,0,200,12
+10: 0,0,200,50 0,0,200,50 0,0,200,50 0,0,200,25
+11: 0,0,200,100 0,0,200,100 0,0,200,100 0,0,200,12
+12: 0,0,200,100 0,0,200,100 0,0,200,100 0,0,200,50
+13: 0,0,200,100 0,0,200,100 0,0,200,50 0,0,200,25
+14: 0,0,200,60 0,0,200,60 0,0,200,60 0,0,200,30)_");
 }
 
 void test_stretch_sizes() {
@@ -13657,6 +13734,8 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_percentages_in_items();
+    test_table_baselines();
     test_grid_ceiling();
     test_flex_by_content();
     test_moved_baselines();

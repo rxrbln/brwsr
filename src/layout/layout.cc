@@ -855,6 +855,7 @@ struct LayoutCtx {
 
     // The item that gets a second layout if it awaits its height; its own items need none in the first one
     const Node* stretched_later = nullptr;
+    const Node* high_by_content = nullptr; // LayoutBox::Item::Made::by_content
     bool stretches(const Node* item, const ComputedStyle& parent) const {
         if (!item->is_element() || is_img(item)) return false;
         const ComputedStyle& st = style_of(item);
@@ -1969,6 +1970,7 @@ struct LayoutCtx {
             if (atomic && d != Display::Inline && is_flex_or_grid(b.style->display)) add((find_baseline(*ch, last, v) ? v : ch->border_box.y + ch->border_box.h) - ch->rel_y); // blocks there
             else if (atomic) add(ch->border_box.y - ch->rel_y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
             else if (ch->node && ch->node->is_element() && replaced(ch->node)) continue;
+            else if (last && d == Display::Table) continue; // as Blink: a table has a first baseline only
             else if (last && has_scroll_overflow(ch->style) && !is_flex_or_grid(d)) add(ch->border_box.y - ch->rel_y + ch->border_box.h + ch->mar_b); // CSS Align 9.1
             else if (find_baseline(*ch, last, v)) add(seen_baseline(*ch, v) - ch->rel_y);
         }
@@ -4663,8 +4665,9 @@ struct LayoutCtx {
         auto* const saved_abs = std::exchange(cur_pending_abs, &abs);
         auto* const saved_fixed = std::exchange(cur_pending_fixed, &fixed);
         if (made.later) stretched_later = n;
+        if (made.by_content) high_by_content = n;
         auto box = layout_element_impl(n, made.w, made.h, 0.0f, 0.0f, made.shrink, made.forced_w, made.forced_h);
-        stretched_later = nullptr;
+        stretched_later = high_by_content = nullptr;
         cur_pending_abs = saved_abs;
         cur_pending_fixed = saved_fixed;
         if (!box) return box;
@@ -4747,7 +4750,8 @@ struct LayoutCtx {
         const bool later = std::exchange(stretched_later, nullptr) == box.node;
         // Percentages of the items: the height by aspect-ratio is definite, though the box can grow over it
         const float by_ratio = content_h < 0.0f ? ratio_height(box, st) : -1.0f;
-        const float base_h = by_ratio < 0.0f ? content_h : within_min_max_h(box, by_ratio, container_containing_h);
+        const bool open = std::exchange(high_by_content, nullptr) == box.node;
+        const float base_h = open ? -1.0f : by_ratio < 0.0f ? content_h : within_min_max_h(box, by_ratio, container_containing_h);
         const float row_gap = gap_of(st.row_gap, base_h, st), col_gap = gap_of(st.col_gap, content_w, st);
         const bool is_row = (st.flex_dir == FlexDir::Row || st.flex_dir == FlexDir::RowReverse);
         const bool reversed = (st.flex_dir == FlexDir::RowReverse || st.flex_dir == FlexDir::ColumnReverse);
@@ -4793,6 +4797,7 @@ struct LayoutCtx {
                 bool  mar_l_auto = false, mar_r_auto = false;
                 bool  shrink_x = false;
                 bool  has_def_basis = false;
+                bool  by_content = false; // flex-basis
                 float least_of = -1.0f; // its height if the automatic minimum is that of the content at most, which is not measured yet
                 float forced_w = -1.0f;
                 AlignItems align = AlignItems::Stretch;
@@ -4863,6 +4868,7 @@ struct LayoutCtx {
                                                       has_definite_h(cst.height, base_h) &&
                                                       cst.display != Display::Table && n->tag != "table";
                     const bool definite = has_definite_h(cst.height, base_h);
+                    ci.by_content = !has_explicit_basis && !has_def_height_basis;
                     const bool by_content = definite && !has_explicit_basis && !cst.flex_basis.is_auto(); // 7.2.3: also a percentage of no height
                     ci.has_def_basis = has_explicit_basis || has_def_height_basis || by_content;
                     auto natural_h = [&]() {
@@ -4963,7 +4969,7 @@ struct LayoutCtx {
                             ci.laid->content_box.h += delta;
                         } else {
                             const float w = ci.forced_w < 0.0f && ci.shrink_x ? width_by_ratio(ci.node, style_of(ci.node), target_h[i], content_w) : ci.forced_w;
-                            ci.laid = layout_item(ci.node, {content_w, has_main_h ? eff_main_h : base_h, ci.shrink_x, w, std::max(0.0f, target_h[i])}, ci.pending_abs, ci.pending_fixed, std::move(ci.laid));
+                            ci.laid = layout_item(ci.node, {content_w, has_main_h ? eff_main_h : base_h, ci.shrink_x, w, std::max(0.0f, target_h[i]), false, ci.by_content && base_h < 0.0f}, ci.pending_abs, ci.pending_fixed, std::move(ci.laid));
                         }
                     } else if (!ci.laid) {
                         ci.laid = layout_item(ci.node, {content_w, base_h, ci.shrink_x, ci.forced_w}, ci.pending_abs, ci.pending_fixed);
@@ -8423,6 +8429,10 @@ struct LayoutCtx {
         if (by_ratio) child_ch = ratio_height(*box, st);
         if (by_ratio && child_ch >= 0.0f) child_ch = within_min_max_h(*box, child_ch, containing_h);
         const bool ratio_h = by_ratio && child_ch >= 0.0f;
+        if (high_by_content == node && !flex) {
+            high_by_content = nullptr;
+            if (!grid && !is_replaced) child_ch = -1.0f;
+        }
         // Quirks 3.5-3.7: percentages look past boxes of automatic height up to the window, which html and body fill
         const bool quirky_h = child_ch < 0.0f && st.height.is_auto() && containing_h >= 0.0f && node->owner_doc && node->owner_doc->quirks &&
                               !is_out_of_flow(st) && (st.display == Display::Block || st.display == Display::ListItem || st.display == Display::InlineBlock);

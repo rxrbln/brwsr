@@ -130,6 +130,7 @@ struct LayoutBox {
             bool shrink = false;
             float forced_w = -1.0f, forced_h = -1.0f;
             bool later = false; // it gets its height in the next step
+            bool by_content = false; // forced_h comes from the content, so percentages of it are auto
             bool operator==(const Made&) const = default;
         } made;
         bool closed = false; // the box depends on nothing else
