@@ -181,8 +181,22 @@ Costs are instructions of the whole process (M = million, G = billion) or second
       new type of `changeType()` have no effect, and each append reads the whole stream again. Each SourceBuffer needs a buffer of
       coded frames of its own (MSE, 3.5.7 and following). A SourceBuffer without data does not count for `buffered` of the element.
 - [ ] [checked] The Opus encoder does not return for a stereo sine at 128 kbit/s.
-- [ ] [checked] AAC: the first second of a file differs from the reference (39 dB, later 136 dB). HE-AAC is missing.
-- [ ] Vorbis has no decoder. MP3 is decoded in brwsr, not in krnl. FLAC, MP3 and PCM are not compared with a reference.
+- [ ] [checked] AAC: the first second of a file differs from ffmpeg (39 to 40 dB in two files, later 136 dB). The cause is not known yet.
+- [ ] AAC: only AAC-LC is decoded; HE-AAC (SBR, PS) is missing. The tools of AAC-LC (short windows, TNS, PNS, intensity, M/S) are not
+      compared one by one with a reference.
+- [ ] Vorbis has no decoder, the demuxers of Ogg and WebM know it. In Ogg only the first of its three header packets is handed on, and
+      packets of Vorbis and FLAC have the time of their page instead of their own.
+- [ ] MP3 is decoded in brwsr (`Mp3StreamDecoder`, player.cc); it belongs into krnl/lib/media, used through `AudioDecoder` and the demuxers.
+      FLAC, MP3, PCM and ADPCM are not compared with a reference.
+- [ ] `MediaRecorder` (js_engine.cc, `BrowserMediaSession::record_chunk()` in live_stream.cc) does not follow MediaStream Recording, found by
+      reading: `start(timeslice)` ignores the time; each chunk has encoders, a header and time stamps of its own, so that the chunks together
+      are no recording; a chunk has at most 40 ms of sound (MP4: 2048 samples) and two pictures, however long it lasted; the bit rates,
+      `pause()` and most exceptions are missing. Needed: one recording from start to stop with one set of encoders, one muxer and one clock,
+      a hook that names the recorder and the step, `DiscardPadding` and an edit list for the exact start and end.
+- [ ] `getUserMedia()` gives a made-up tone of 440 Hz instead of a microphone, and a made-up picture if no V4L2 camera opens; a page can not
+      tell them from real ones (found by reading: `create_audio_capture()` gets no device). Needed: capture through the platform layer,
+      `NotFoundError` without a device, and the permission of the user. The made-up sources are for tests only.
+- [ ] `enumerateDevices()` lists these made-up devices (found by reading).
 - [ ] More than two channels: what is above two is not mixed down.
 - [ ] Web Audio is rendered on the thread of the page, 100 ms ahead: a longer script interrupts it. Its effects belong into krnl/lib/media.
 
