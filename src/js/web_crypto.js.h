@@ -4,7 +4,9 @@
 // Part of kWebApiPrelude in js_engine.cc
 
 R"JS(
-  {
+  // Each window has these interfaces and objects for itself: `W` takes them, `own` is the global object of a frame
+  const _cryptoParts = (W, own) => {
+  const TypeError = (own || G).TypeError;
   // --- Interfaces ---
   const _noKey = (key) => { if (key !== _make) throw new TypeError('Illegal constructor'); };
   const _usageOrder = ['encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'deriveBits', 'wrapKey', 'unwrapKey'];
@@ -42,8 +44,8 @@ R"JS(
     return bytes;
   };
   const _keyArgument = (v, where, n) => {
-    if (!(v instanceof CryptoKey) || !v._own) throw new TypeError(where + 'parameter ' + n + " is not of type 'CryptoKey'.");
-    return v._own;
+    if (!v || typeof v !== 'object' || !v._own || !v._own.raw) throw new TypeError(where + 'parameter ' + n + " is not of type 'CryptoKey'.");
+    return v._own; // also of a key from another window
   };
   const _formatArgument = (v, where) => {
     v = `${v}`;
@@ -382,12 +384,15 @@ R"JS(
     _H.__brwsr_crypto_random(array);
     return array;
   });
-  Object.assign(G, { Crypto });
-  Object.defineProperty(G, 'crypto', { get() { return _crypto; }, enumerable: true, configurable: true });
+  W.Crypto = Crypto;
   if (_secure) { // the rest is not there for pages that came over an open line
     const uuid = _method(Crypto, _crypto, 'randomUUID', 0, { randomUUID() { uuid(this, 0); return _H.__brwsr_crypto_uuid(); } }.randomUUID);
     Object.defineProperty(Crypto.prototype, 'subtle', { get() { if (this !== _crypto) throw new TypeError('Illegal invocation'); return _subtle; }, enumerable: true, configurable: true });
-    Object.assign(G, { CryptoKey, SubtleCrypto });
+    Object.assign(W, { CryptoKey, SubtleCrypto });
   }
-  }
+  return _crypto;
+  };
+  const _cryptoInterfaces = {}, _pageCrypto = _cryptoParts(_cryptoInterfaces);
+  Object.assign(G, _cryptoInterfaces);
+  Object.defineProperty(G, 'crypto', { get() { return _pageCrypto; }, enumerable: true, configurable: true });
 )JS"

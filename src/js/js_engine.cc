@@ -9919,6 +9919,15 @@ R"JS(
     made.navigator = Object.create(proto);
     for (const name of Object.keys(made)) if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
   };
+  const _cryptoKeyState = 'own type extractable algorithm usages'.split(' ').map((n) => _hidden + n);
+  const _enterCrypto = (own) => {
+    if (own._hasCrypto) return;
+    own._hasCrypto = true;
+    const made = {}, crypto = _cryptoParts(made, own);
+    for (const name of Object.keys(made)) { _nameInterface(name, made[name]); _H.__brwsr_cloneable(made[name], name === 'CryptoKey' ? _cryptoKeyState : null); }
+    made.crypto = crypto;
+    for (const name of Object.keys(made)) if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
+  };
   // The members that the browser gives to each window, for the global objects of frames to inherit
   let _frameBase = null;
   function _makeFrameBase() {
@@ -9933,6 +9942,7 @@ R"JS(
     add('constructor', Window);
     const enter = new Map([..._intrinsics, 'console'].map((name) => [name, _enterRealm]));
     for (const name of ['navigator', 'Navigator', ...Object.keys(_navigatorInterfaces)]) enter.set(name, _enterNavigator);
+    for (const name of ['crypto', ...Object.keys(_cryptoInterfaces)]) enter.set(name, _enterCrypto);
     for (const name of ['alert', 'confirm', 'prompt', 'print']) enter.set(name, _enterDialogs);
     for (const [name, make] of enter) Object.defineProperty(base, name, {
       get() { const own = this._brwsr_own; if (own) make(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
@@ -13832,7 +13842,7 @@ R"JS(
     const state = (names) => names.split(' ').map((n) => _hidden + n), blob = 'u8 ab text size type';
     _H.__brwsr_cloneable(G.Blob, state(blob));
     _H.__brwsr_cloneable(G.File, state(blob + ' name lastModified webkitRelativePath'));
-    _H.__brwsr_cloneable(G.CryptoKey, state('own type extractable algorithm usages'));
+    _H.__brwsr_cloneable(G.CryptoKey, _cryptoKeyState);
     for (const c of [G.DOMRectReadOnly, G.DOMRect]) _H.__brwsr_cloneable(c, state('x y width height'));
     for (const c of [G.DOMPointReadOnly, G.DOMPoint]) _H.__brwsr_cloneable(c, state('x y z w'));
     for (const c of [G.DOMMatrixReadOnly, G.DOMMatrix]) _H.__brwsr_cloneable(c, (v) => v.toJSON(), (v) => c.fromMatrix(v));
