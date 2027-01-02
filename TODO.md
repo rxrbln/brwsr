@@ -31,7 +31,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] A frame with a runtime of its own costs 8.5 ms and 6.5 MB (31 December), mostly the JavaScript prelude.
 
 ### rivr
-- [ ] [checked] Code in nested `finally` blocks doubles with each level: 18 levels take 113 MB to compile, about 25 take all memory.
 - [ ] WebAssembly: instances share the code of their module within one thread; a Worker compiles its own.
 - [ ] zalando: 61 to 65 G with the JIT, 50.7 G without. Functions are compiled more than once; the thresholds are not the cause.
 - [ ] Compiling takes 44 % of all processor time on kick.com, on four helper threads: optimiser 45 %, registers 21 %, code output 10 %.
