@@ -598,6 +598,7 @@ struct RuntimeState {
             rt->hostPostGcSweep = nullptr;
             rt->hostUnhandledRejection = nullptr;
             rt->hostPoll = nullptr;
+            rt->hostResponseBytes = nullptr;
             rt->hostMarkData = nullptr;
             rt->hostScheduleAsync = nullptr;
             rt->hostScheduleAsyncData = nullptr;
@@ -12783,6 +12784,15 @@ R"JS(
     }
   }
   _mixBody(Response);
+  // WebAssembly Web API 5: a promise of the bytes of what compileStreaming() and instantiateStreaming() got
+  _H.__brwsr_response_bytes = (r) => {
+    if (r === null || typeof r !== 'object' || r._redirected === undefined || r._statusText === undefined) // also from another window
+      throw new TypeError('An argument must be provided, which must be a Response or Promise<Response> object');
+    if (!(r._status >= 200 && r._status < 300)) throw new TypeError('HTTP status code is not ok');
+    if (!/^[\t ]*application\/wasm[\t ]*$/i.test(r._headers.get('content-type') || '')) throw new TypeError("Incorrect response MIME type. Expected 'application/wasm'.");
+    if (_bodyUnusable(r)) throw new TypeError('Cannot compile WebAssembly.Module from an already read Response');
+    return _consumeBody(r, (bytes) => bytes);
+  };
   // A response with any status, from { status, statusText, url, headers, type, redirected, body: text, bodyBuffer, live: _Incoming }
   function _netResponse(f) {
     const r = new Response(null);
@@ -27339,6 +27349,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->rt->hostMarkStep = [](JSRuntime* rt, void* bridge) { return bridge && mark_reached_trees(rt, *static_cast<DomBridge*>(bridge)); };
     st->rt->hostPostGcSweep = sweep_dom_bridge_weak_refs;
     st->rt->hostUnhandledRejection = report_unhandled_rejection;
+    st->rt->hostResponseBytes = [](JSRuntime* rt, JSVal given) { return rt->call(get_hook(get_bridge(rt), rt, "__brwsr_response_bytes"), JS_UNDEF, &given, 1); };
     st->rt->hostPoll = [](JSRuntime* rt) {
         rt->hostPollAtMs = vmNowMs() + 100.0;
         const DomBridge* b = get_bridge(rt);

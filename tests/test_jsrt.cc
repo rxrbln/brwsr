@@ -1212,6 +1212,35 @@ void test_given_buffers() {
     for (const char* k : {"gl sub", "gl image", "gl read"}) CHECK(p.expect(("said('" + std::string(k) + "')").c_str(), "ok | The provided ArrayBufferView value must not be resizable. | ok"));
 }
 
+// What compileStreaming() and instantiateStreaming() take, as in Chromium
+void test_streamed_modules() {
+    FakeTransport net;
+    Page p("<body></body>", false);
+    p.js.set_http_transport(net.transport());
+    p.eval("var code = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0), log = [], res = (type, body = code, init = {}) => new Response(body, { headers: type ? { 'Content-Type': type } : {}, ...init });"
+           "var ask = (name, v) => WebAssembly.compileStreaming(v).then(m => log.push(name + (m instanceof WebAssembly.Module ? ' ok' : ' ?')), e => log.push(name + ' ' + e.name + (/must be a Response|not ok|MIME|already read/.exec(e.message) || '')));"
+           "var odd = res('application/wasm'); odd.arrayBuffer = () => { log.push('called'); return code.buffer; }; var used = res('application/wasm'); used.text(); var locked = res('application/wasm'); locked.body.getReader(); var wrong = res('text/html');");
+    const std::vector<std::array<std::string, 3>> cases = {
+        {"plain", "res('application/wasm')", "ok"}, {"case", "res(' Application/WASM\t')", "ok"}, {"promise", "Promise.resolve(res('application/wasm'))", "ok"},
+        {"thenable", "({ then(f) { f(res('application/wasm')); } })", "ok"}, {"replaced", "odd", "ok"},
+        {"parameter", "res('application/wasm;charset=x')", "TypeErrorMIME"}, {"semicolon", "res('application/wasm;')", "TypeErrorMIME"}, {"none", "res()", "TypeErrorMIME"}, {"html", "wrong", "TypeErrorMIME"},
+        {"status", "res('application/wasm', code, { status: 404, headers: { 'Content-Type': 'application/wasm' } })", "TypeErrornot ok"}, {"error", "Response.error()", "TypeErrornot ok"},
+        {"used", "used", "TypeErroralready read"}, {"locked", "locked", "TypeErroralready read"}, {"empty", "res('application/wasm', null)", "CompileError"}, {"short", "res('application/wasm', code.subarray(0, 5))", "CompileError"},
+        {"bytes", "code", "TypeErrormust be a Response"}, {"buffer", "code.buffer", "TypeErrormust be a Response"}, {"like one", "({ arrayBuffer: () => code.buffer, ok: true, status: 200 })", "TypeErrormust be a Response"},
+        {"null", "null", "TypeErrormust be a Response"}, {"undefined", "undefined", "TypeErrormust be a Response"}, {"rejected", "Promise.reject(new RangeError('x'))", "RangeError"},
+    };
+    for (const auto& c : cases) p.eval(("ask('" + c[0] + "', " + c[1] + ")").c_str());
+    p.eval("WebAssembly.instantiateStreaming(res('application/wasm'), 5).catch(e => log.push('import ' + e.name));"
+           "WebAssembly.instantiateStreaming(res('application/wasm')).then(r => log.push('instance ' + (r.instance instanceof WebAssembly.Instance && r.module instanceof WebAssembly.Module)));"
+           "WebAssembly.instantiateStreaming(wrong).catch(() => log.push('kept ' + wrong.bodyUsed)); fetch('/m.wasm').then(r => ask('fetched', r));");
+    CHECK(net.pending.size() == 1);
+    net.finish(net.last, std::string("\0asm\1\0\0\0", 8));
+    net.done.back().response.headers = {{"Content-Type", "application/wasm"}};
+    for (int i = 0; i < 20; ++i) p.js.tick_timers(0.01);
+    for (const auto& c : cases) CHECK(p.expect(("log.includes('" + c[0] + " " + c[2] + "') || log.find(l => l.startsWith('" + c[0] + " '))").c_str(), "true"));
+    CHECK(p.expect("['import TypeError', 'instance true', 'kept false', 'fetched ok'].filter(l => !log.includes(l)).join() + log.includes('called') + log.length", "false25"));
+}
+
 void test_async_xhr() {
     FakeTransport net;
     Page p("<html><body></body></html>", false);
@@ -1607,6 +1636,7 @@ void run_jsrt_tests() {
     test_async_fetch();
     test_request_bodies();
     test_given_buffers();
+    test_streamed_modules();
     test_async_xhr();
     test_fetch_context_and_teardown();
     test_fetch_runtimes();
