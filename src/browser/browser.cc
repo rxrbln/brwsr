@@ -3438,20 +3438,27 @@ std::unique_ptr<LayoutBox> Page::make_layout(Document& doc, const StyleMap& styl
     return root;
 }
 
+// Keeps what the one before made, but for what was marked since. `fonts`: FontEngine::state() for it
+void Page::make_next_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox>& layout, uint64_t& fonts) {
+    const uint64_t had = std::exchange(fonts, _fonts.state());
+    std::unique_ptr<LayoutBox> last = !doc.dirty_layout.all() && fonts == had ? std::move(layout) : nullptr;
+    layout = make_layout(doc, styles, images, w, h, std::move(last));
+    doc.dirty_layout = false; // what comes now until the end of the round marks its nodes
+    doc.dirty_layout.by_nodes();
+}
+
 void Page::layout_page() {
+    if (_doc->skips_far != _doc->has_auto_content) _doc->dirty_layout = true;
     _doc->skips_far = _doc->has_auto_content;
     _doc->page_x = _scroll_x;
     _doc->page_y = _scroll_y;
-    const uint64_t fonts = _fonts.state();
-    const bool keeps = !_doc->dirty_layout.all() && !_doc->skips_far && _doc->containers.empty() && fonts == _layout_fonts;
-    _layout_fonts = fonts;
-    std::unique_ptr<LayoutBox> last = keeps ? std::move(_layout) : nullptr;
+    const auto lay_out = [&] { make_next_layout(*_doc, _styles, _images, _layout_w, _layout_h, _layout, _layout_fonts); };
     do {
-        _layout = make_layout(*_doc, _styles, _images, _layout_w, _layout_h, std::move(last));
+        lay_out();
         // Every round settles one more level of nested containers
         for (size_t round = 0; _layout && update_containers(*_doc, *_layout, _fresh_containers) && round <= _doc->containers.size(); ++round) {
             recompute_styles();
-            _layout = make_layout(*_doc, _styles, _images, _layout_w, _layout_h);
+            lay_out();
         }
     } while (show_near_content());
     if (snap_after_layout()) _layout = make_layout(*_doc, _styles, _images, _layout_w, _layout_h);
@@ -3486,6 +3493,7 @@ bool Page::show_near_content() {
         scrolled_by(*_layout, _styles, n, sx, sy);
         if (r.y - sy > vis_h + margin || r.y + r.h - sy < -margin) continue;
         more = n->near_view = true;
+        _doc->mark_layout_dirty(n);
     }
     return more;
 }
@@ -3497,7 +3505,7 @@ void Page::show_content_of(const Node& n) {
         const auto st = _styles.find(p);
         if (st == _styles.end() || st->second.content_visibility != ContentVisibility::Auto) continue;
         p->asked_view = true;
-        _doc->dirty_layout = true;
+        _doc->mark_layout_dirty(p);
     }
 }
 
@@ -3505,7 +3513,7 @@ void Page::view_moved() {
     if (_has_deferred_lazy_images && !_headless && _layout && std::fabs(_scroll_y - _last_lazy_check_scroll_y) >= 150.0f) collect_visible_images();
     if (_doc && _doc->anchored_to_page && (_doc->page_x != _scroll_x || _doc->page_y != _scroll_y)) _doc->dirty_layout = true;
     if (!_doc || !_doc->skips_far || _doc->dirty_layout || std::fabs(_scroll_y - _last_near_check_y) < 150.0f || layout_has_dead_nodes()) return;
-    if (show_near_content()) _doc->dirty_layout = true;
+    show_near_content();
 }
 
 // Brings style and layout up to date if, and only if, something changed

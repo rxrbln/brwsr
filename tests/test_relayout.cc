@@ -257,30 +257,47 @@ void test_cases() {
 }
 
 // Changes anywhere in a page with a bit of everything, always the same ones
-void test_any_changes() {
-    std::string html = "<style>.c0 { float: left; width: 30% } .c1 { position: relative } .c2 { position: absolute; top: 3px } .c3 { display: flex } .c4 { margin: 25px 10px } .c5 { overflow: hidden } .c6 { clear: both }"
+void test_any_changes(const std::string& more, int kinds) {
+    std::string html = "<style>" + more + ".c0 { float: left; width: 30% } .c1 { position: relative } .c2 { position: absolute; top: 3px } .c3 { display: flex } .c4 { margin: 25px 10px } .c5 { overflow: hidden } .c6 { clear: both }"
                        ".c7 { display: inline-block } .c8 { text-decoration: underline } .c9 { display: list-item } .c10 { height: 40px } .c11 { columns: 2 } .c12 { display: grid } .c13 { display: none } .c14 { padding: 5% }"
                        ".c15 { display: contents } .c16 { position: sticky; top: 0 } .c17 { overflow: auto; height: 50px } .c18 { transform: translateY(9px) } .c19 { min-height: 50% } .c20::before { content: counter(list-item) ' ' }</style><div id=all>";
-    for (int i = 0; i < 60; ++i) html += std::string(i % 7 == 3 ? "<ul>" : "<div>") + "<p class=c" + std::to_string(i % 21) + ">text " + std::to_string(i) + " <b>bold</b> and <span>more<i>x</i></span></p><li>item<div><p>deep</p></div>" + (i % 7 == 3 ? "</ul>" : "</div>") + (i % 11 == 5 ? "<table><tr><td>a<td><p>b</p></table>" : "");
+    for (int i = 0; i < 60; ++i) html += std::string(i % 7 == 3 ? "<ul>" : "<div>") + "<p class=c" + std::to_string(i % kinds) + ">text " + std::to_string(i) + " <b>bold</b> and <span>more<i>x</i></span></p><li>item<div><p>deep</p></div>" + (i % 7 == 3 ? "</ul>" : "</div>") + (i % 11 == 5 ? "<table><tr><td>a<td><p>b</p></table>" : "");
     TestPage p(html + "</div>");
-    p.after(R"JS(
+    p.after("var kinds = " + std::to_string(kinds) + ";" + R"JS(
         var seed = 7, next = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
         var any = () => { const l = at('all').getElementsByTagName('*'); return l[next(l.length)]; };
         var change = () => {
             const e = any(), o = any(), how = next(9);
-            if (how == 0) e.className = 'c' + next(21);
+            if (how == 0) e.className = 'c' + next(kinds);
             else if (how == 1) e.textContent = 'word '.repeat(next(30));
             else if (how == 2) e.remove();
             else if (how == 3) { if (!e.contains(o)) o.append(e); }
             else if (how == 4) { if (!e.contains(o)) o.before(e); }
             else if (how == 5) e.style.width = next(300) + 'px';
             else if (how == 6) e.style.color = next(2) ? 'red' : '';
-            else if (how == 7) e.append(Object.assign(document.createElement('div'), {className: 'c' + next(21), innerHTML: '<p>new</p>text'}));
+            else if (how == 7) e.append(Object.assign(document.createElement('div'), {className: 'c' + next(kinds), innerHTML: '<p>new</p>text'}));
             else e.style.cssText = '';
             return how;
         };
     )JS");
     for (int i = 0; i < 400; ++i) p.after(i % 3 ? "change()" : "change(); change(); document.body.offsetHeight; change()");
+}
+
+// Query containers and contents that wait for the window do not make the rest of the page change
+void test_kept_containers() {
+    std::string html = "<style>.q { container-type: inline-size } @container (min-width: 200px) { .row { padding: 7px } } .far { content-visibility: auto; contain-intrinsic-height: 2000px }</style>";
+    for (const char* kind : {"q", "far"}) {
+        std::string body = html;
+        for (int i = 0; i < 6; ++i) body += "<div class=" + std::string(kind) + " id=o" + std::to_string(i) + "><p id=i" + std::to_string(i) + ">text</p>" + (i ? "" : rows(50)) + "</div>";
+        TestPage p(body + "<p id=x>end</p>");
+        CHECK(p.after("at('x').textContent = 'changed'") < 20);
+        CHECK(p.after("at('i0').textContent = 'changed'") < 20);
+        CHECK(p.after("at('i5').textContent = 'changed'") < 20);
+        CHECK(p.after("at('i5').getBoundingClientRect().height") < 20);
+        CHECK(p.after("at('o1').style.width = '100px'") < 40);
+        CHECK(p.after("scrollTo(0, 7000)") < 40);
+        CHECK(p.after("at('o0').style.width = '100px'") > 100);
+    }
 }
 
 // The user types into a text deep inside the element that is edited
@@ -349,7 +366,10 @@ void run_relayout_tests() {
     test_insets();
     test_insets_picture();
     test_cases();
-    test_any_changes();
+    test_any_changes("", 21);
+    test_any_changes(".c21 { container-type: inline-size } .c22 { container: box / size; height: 90px; display: flex } .c23 { width: 50cqw; height: 9cqh } @container (min-width: 300px) { p { padding: 7px } .c3 { gap: 20px } } @container box (height > 50px) { i { font-size: 30px } }", 24);
+    test_any_changes(".c21 { content-visibility: auto; contain-intrinsic-size: 70px } .c22 { content-visibility: auto; display: flex } .c23 { content-visibility: hidden }", 24);
+    test_kept_containers();
     test_many_moves();
     test_many_rounds();
     test_typing();

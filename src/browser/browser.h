@@ -1327,6 +1327,7 @@ private:
     float _last_lazy_check_scroll_y = 0.0f;
     std::unique_ptr<LayoutBox> _layout;
     LayoutStats _layout_stats;
+    void make_next_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox>& layout, uint64_t& fonts);
     uint64_t _layout_fonts = 0; // FontEngine::state() for _layout
     std::shared_ptr<DisplayList> _page_dl = std::make_shared<DisplayList>();
     std::shared_ptr<DisplayList> _paint_seen; // by note_first_paint()

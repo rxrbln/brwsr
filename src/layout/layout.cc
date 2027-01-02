@@ -8313,7 +8313,7 @@ struct LayoutCtx {
     static bool is_plain(const LayoutBox& b) {
         const ComputedStyle& st = *b.style;
         if (st.has_any_transform() || st.makes_3d_space() || st.position == Position::Sticky || st.position == Position::Fixed || st.anchor || st.refers_to_svg() ||
-            st.container_type != ContainerType::Normal || st.content_visibility != ContentVisibility::Visible) return false;
+            st.content_visibility != ContentVisibility::Visible) return false;
         if (b.slice || b.next_part || b.spans_columns || b.top_layer || b.in_picture || b.marks || !b.line_spans.empty() || !b.column_rules.empty()) return false;
         if (!b.node || !b.node->is_element() || b.generated) return true;
         if (has_scroll_overflow(st) || b.node->shadow_root) return false;
@@ -9563,7 +9563,7 @@ bool update_containers(Document& doc, const LayoutBox& root, bool& fresh) {
         const bool same = was != doc.containers.end() && std::fabs(was->second.w - size.w) < 0.01f &&
                           (b.style->container_type != ContainerType::Size || std::fabs(was->second.h - size.h) < 0.01f);
         if (!now.emplace(b.node, size).second || same) continue;
-        doc.mark_style_dirty(const_cast<Node*>(b.node));
+        doc.mark_style_dirty(const_cast<Node*>(b.node), false); // the restyle marks what moves
         changed = true;
         fresh |= was == doc.containers.end();
     }
