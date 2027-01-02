@@ -2044,7 +2044,7 @@ void MediaElementPlayer::harvest_audio_worker() {
 size_t MediaElementPlayer::take_decoded_audio(const AudioStepResult& res) {
     const double rate = static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
     if (res.begins_us >= 0 && _audio_pcm.empty()) _audio_base_frame = static_cast<size_t>(static_cast<double>(res.begins_us) * 1e-6 * rate);
-    _audio_pcm.insert(_audio_pcm.end(), res.pcm.begin(), res.pcm.end());
+    for (const float v : res.pcm) _audio_pcm.push_back(v);
     const size_t end_frame = _audio_base_frame + buffered_audio_frames();
     _audio_decoded_end_us = static_cast<int64_t>(static_cast<double>(end_frame) * 1e6 / rate);
     if (!res.pcm.empty() && end_frame > _audio_decoded_total_frames) _audio_decoded_total_frames = end_frame;
