@@ -1976,7 +1976,9 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         pause_removed_media();
         step_in_document();
     });
-    _js.set_cancel_check([this] { return is_cancelled() || (!_hidden && _page_is_left && _page_is_left()); });
+    _js.set_cancel_check([this] { const auto& ends = in_front() ? _page_is_left : _shared._user_waits;
+        return is_cancelled() || (ends && ends());
+    });
     _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) -> std::string {
         if (!n) return {};
         MediaElementPlayer* mp = ensure_media_player(n);
@@ -13667,6 +13669,7 @@ void Browser::show(int index) {
     now->come_to_front();
     if (!kept || _page != now) return;
     now->_history = std::move(kept->history);
+    now->_last_document = kept->last_document;
     Page::Navigation nav;
     nav.request.url = kept->url;
     nav.request.policy = now->history_policy(kept->history_idx);
@@ -13748,6 +13751,7 @@ std::unique_ptr<KeptPage> Page::give_up() {
     if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
     kept->history = std::move(_history);
     kept->history_idx = _history_idx;
+    kept->last_document = _last_document;
     if (std::fabs(_zoom - _base_zoom) > 0.04f) kept->zoom = _zoom;
     return kept;
 }

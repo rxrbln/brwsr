@@ -172,6 +172,7 @@ private:
         int        w = 0, h = 0;
         float      fx = 0.0f, fy = 0.0f, fz = 1.0f;
         uint64_t   gen = 0;
+        uint64_t   turn = 0; // _tab_turn
         bool       typed = false; // Navigate: text is what stood in the address bar
         InputEvent ev;
         std::shared_ptr<InputTicket> ticket; // Wheel, Touch: null if nobody waits
@@ -335,6 +336,7 @@ private:
     std::atomic<uint64_t>   _cancel_gen{0}; // a load with an older number ends
     std::atomic<uint64_t>   _quit_gen{0};
     uint64_t                _last_gen = 0, _user_gen = 0; // under _cmd_mu, and the second one is changed by the window alone
+    uint64_t                _tab_turn = 0, _user_turn = 0; // tab commands so far; those at the time of _user_gen
     std::atomic<int>        _tab_commands{0}; // that wait for the engine
     std::atomic<bool>       _quit{false};
     std::thread             _engine_thread;

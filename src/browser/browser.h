@@ -89,6 +89,7 @@ struct KeptPage {
     std::string title;
     std::vector<SessionEntry> history;
     int history_idx = -1;
+    uint64_t last_document = 0; // number in the history
     float zoom = 0.0f; // if the user has changed it
 };
 
@@ -222,7 +223,7 @@ struct BrowserShared {
     AddressBar _address;
     ProgressCallback _on_progress;
     BeginNavigationCallback _on_begin_navigation;
-    CancelCheck _is_cancelled, _page_is_left;
+    CancelCheck _is_cancelled, _page_is_left, _user_waits;
     bool _navigate_async = false;
     CancelToken _cancel, _quit; // of the page in front, and of those behind
     struct BgDownloadState {
@@ -1548,6 +1549,8 @@ public:
     void set_cancel_check(CancelCheck cb) { _shared._is_cancelled = std::move(cb); }
     // Ends a script that keeps the user from another tab; the load of the page goes on
     void set_leave_check(CancelCheck cb) { _shared._page_is_left = std::move(cb); }
+    // The same for a page behind, which keeps the user from everything
+    void set_wait_check(CancelCheck cb) { _shared._user_waits = std::move(cb); }
     void set_async_wakeup_callback(AsyncWakeupCallback cb);
     // Without one nobody can be asked: confirm() is false, prompt() null, and a page is left without a question
     void set_dialog_handler(DialogHandler cb) { _shared._dialogs = std::move(cb); }

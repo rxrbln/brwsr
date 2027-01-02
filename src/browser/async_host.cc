@@ -101,6 +101,7 @@ bool AsyncBrowserHost::changes_tab(const UiCmd& cmd) {
 uint64_t AsyncBrowserHost::user_gen() {
     const std::lock_guard<std::mutex> lk(_cmd_mu);
     _user_gen = ++_last_gen;
+    _user_turn = _tab_turn;
     if (_tab_commands.load(std::memory_order_relaxed) == 0) _cancel_gen.store(_last_gen, std::memory_order_release);
     return _last_gen;
 }
@@ -112,10 +113,10 @@ uint64_t AsyncBrowserHost::engine_gen() {
     return _last_gen;
 }
 
-// False if the user has started something newer meanwhile
+// False if the user has started something newer meanwhile, in the same tab
 bool AsyncBrowserHost::take_gen(const UiCmd& cmd, uint64_t& active) {
     const std::lock_guard<std::mutex> lk(_cmd_mu);
-    if (cmd.gen < _user_gen) return false;
+    if (cmd.turn == _user_turn && cmd.gen < _user_gen) return false;
     active = _cancel_gen.load(std::memory_order_relaxed);
     return true;
 }
@@ -157,7 +158,8 @@ void AsyncBrowserHost::enqueue(UiCmd cmd) {
                 return;
             }
         }
-        if (changes_tab(cmd)) ++_tab_commands;
+        if (changes_tab(cmd)) ++_tab_commands, ++_tab_turn;
+        cmd.turn = _tab_turn;
         _cmds.push_back(std::move(cmd));
     }
     _cmd_cv.notify_one();
@@ -396,6 +398,10 @@ void AsyncBrowserHost::engine_loop() {
     });
     browser->set_dialog_handler([this, &active_nav_gen](const Dialog& dialog) { return ask_user(dialog, active_nav_gen); });
     browser->set_leave_check([this] { return _tab_commands.load(std::memory_order_relaxed) > 0; });
+    browser->set_wait_check([this] {
+        const std::lock_guard<std::mutex> lk(_cmd_mu);
+        return !_cmds.empty();
+    });
     browser->set_begin_navigation_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_loading, &last_pub_nav_gen](std::string_view) {
         if (_quit.load(std::memory_order_acquire)) return;
         active_nav_gen = engine_gen();

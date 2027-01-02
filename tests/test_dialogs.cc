@@ -175,7 +175,7 @@ void test_leaving() {
         Asked p({{}, {true, false, {}}});
         p.b.navigate(a);
         p.b.new_tab(b, false);
-        p.turn();
+        for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20); p.b.tab_label(1) != "there" && std::chrono::steady_clock::now() < end; std::this_thread::sleep_for(std::chrono::milliseconds(1))) p.turn();
         p.click();
         p.b.close_tab(0);
         CHECK(p.b.tab_count() == 2);
