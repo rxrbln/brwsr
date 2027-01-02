@@ -559,17 +559,16 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const Fill
     DisplayList::pop_clip_into(out);
 }
 
-// Paints the mask of a box as a layer that keeps only the part of its group where the mask is.
-void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
-    const FillStyle& m = *box.style->mask;
-    const FillArea area(box);
-    auto open = [&](LayerComposite how, bool luminance) {
-        auto lp = std::make_shared<LayerParams>();
-        lp->composite = how;
-        lp->luminance = luminance;
-        out.push_back(DisplayList::push_layer_cmd(std::move(lp)));
-    };
-    open(LayerComposite::DstIn, false);
+void open_composite(std::vector<DrawCmd>& out, LayerComposite how, bool luminance = false) {
+    auto lp = std::make_shared<LayerParams>();
+    lp->composite = how;
+    lp->luminance = luminance;
+    out.push_back(DisplayList::push_layer_cmd(std::move(lp)));
+}
+
+// Paints the layers of a mask, each by paint(number, whether it is a <mask>), and combines them.
+template <class Paint>
+void paint_mask_layers(const FillStyle& m, std::vector<DrawCmd>& out, Paint&& paint) {
     for (size_t i = m.images.size(); i-- > 0;) {
         // The operator of a layer combines it with those below; there are none below the last one
         const MaskComposite op = i + 1 < m.images.size() ? FillStyle::at(m.composites, i, MaskComposite::Add) : MaskComposite::Add;
@@ -577,8 +576,19 @@ void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
         const bool luminance = !element && FillStyle::at(m.modes, i, MaskMode::MatchSource) == MaskMode::Luminance;
         const bool own_layer = op != MaskComposite::Add || luminance;
         if (own_layer)
-            open(op == MaskComposite::Subtract ? LayerComposite::SrcOut : op == MaskComposite::Intersect ? LayerComposite::DstIn
+            open_composite(out, op == MaskComposite::Subtract ? LayerComposite::SrcOut : op == MaskComposite::Intersect ? LayerComposite::DstIn
                  : op == MaskComposite::Exclude ? LayerComposite::Xor : LayerComposite::SrcOver, luminance);
+        paint(i, element);
+        if (own_layer) DisplayList::pop_layer_into(out);
+    }
+}
+
+// Paints the mask of a box as a layer that keeps only the part of its group where the mask is.
+void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
+    const FillStyle& m = *box.style->mask;
+    const FillArea area(box);
+    open_composite(out, LayerComposite::DstIn);
+    paint_mask_layers(m, out, [&](size_t i, bool element) {
         const std::shared_ptr<Image> image = i < box.mask_images.size() ? box.mask_images[i] : nullptr;
         if (!element) {
             const Rect all = FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? compute_subtree_bounds(box, false) : Rect{};
@@ -592,15 +602,12 @@ void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
             cmd.image = image;
             out.push_back(std::move(cmd));
         }
-        if (own_layer) DisplayList::pop_layer_into(out);
-    }
+    });
     DisplayList::pop_layer_into(out);
 }
 
 void paint_clip_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
-    auto lp = std::make_shared<LayerParams>();
-    lp->composite = LayerComposite::DstIn;
-    out.push_back(DisplayList::push_layer_cmd(std::move(lp)));
+    open_composite(out, LayerComposite::DstIn);
     if (box.clip_mask->image) {
         DrawCmd cmd;
         cmd.op = DrawOp::Image;
@@ -1715,6 +1722,17 @@ std::shared_ptr<Image> draw_box_picture(const LayoutBox& box, const Rect& area, 
     canvas.resize(w, h);
     canvas.render(list, fonts);
     return canvas.image();
+}
+
+void draw_gradient_mask(const FillStyle& m, const Rect& stroke, const Rect& fill, const Rect& all, float font_size, const Planar& to_px, FontEngine& fonts, uint8_t* rgba, int w, int h) {
+    FillArea area(stroke, {});
+    area.padding = area.content = fill;
+    area.font_size = font_size;
+    DisplayList dl;
+    DisplayList::push_transform_into(dl.cmds, to_px);
+    paint_mask_layers(m, dl.cmds, [&](size_t i, bool) { paint_fill_layer(dl.cmds, area, m, i, nullptr, 1.0f, FillBox::Border, FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? &all : nullptr); });
+    DisplayList::pop_transform_into(dl.cmds);
+    SoftwareRenderer::render_band(dl, fonts, rgba, w, h, 0.0f);
 }
 
 } // namespace brwsr

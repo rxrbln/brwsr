@@ -1126,6 +1126,22 @@ void test_clip_path_references() {
     CHECK(p.out() == "-di-i--d-d-rr");
 }
 
+// Gradients as the mask of elements of an <svg>; the pixels are those of Chromium
+void test_svg_gradient_masks() {
+    Page p(R"_(<svg width=600 height=400 viewBox="0 0 300 200" style="display:block">
+        <rect x=20 y=20 width=40 height=40 fill=red style="mask:linear-gradient(to right,#000 50%,transparent 50%)"/>
+        <rect x=80 y=20 width=40 height=40 fill=red style="-webkit-mask-image:linear-gradient(to bottom,#000 50%,transparent 50%)"/>
+        <g style="mask:linear-gradient(#000,#000) 0 0/10px 10px no-repeat"><rect x=140 y=20 width=40 height=40 fill=red /></g>
+        <rect x=200 y=20 width=40 height=40 fill=red stroke=blue stroke-width=10 style="mask:linear-gradient(#000,#000) content-box"/>
+        <rect x=260 y=20 width=30 height=40 fill=red style="mask:url(#nomask)"/></svg>)_");
+    const struct { int x, y, r, g, b; } is[] = {
+        {45, 60, 255, 0, 0}, {75, 110, 255, 0, 0}, {85, 60, 255, 255, 255}, {170, 45, 255, 0, 0}, {230, 75, 255, 0, 0}, {200, 85, 255, 255, 255},
+        {290, 50, 255, 0, 0}, {305, 50, 255, 255, 255}, {290, 65, 255, 255, 255},
+        {403, 80, 0, 0, 255}, {440, 80, 255, 0, 0}, {395, 80, 255, 255, 255}, {440, 45, 0, 0, 255}, {440, 35, 255, 255, 255}, {550, 80, 255, 0, 0},
+    };
+    for (const auto& e : is) CHECK(p.is(e.x, e.y, e.r, e.g, e.b));
+}
+
 void test_svg_default_fill() {
     Page p("<style>svg{display:block} .cur{fill:currentColor} .none{fill:none}</style><div style=\"color:red\">"
            "<svg width=300 height=20><rect width=100 height=20 /><rect x=100 width=100 height=20 fill=currentColor />"
@@ -3975,6 +3991,7 @@ void run_gfx_tests() {
     test_svg_filter();
     test_svg_filter_functions();
     test_clip_path_references();
+    test_svg_gradient_masks();
     test_svg_default_fill();
     test_svg_fill_change();
     test_canvas_size();

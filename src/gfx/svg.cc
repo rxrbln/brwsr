@@ -14,6 +14,7 @@
 #include "gfx/glyph_outline.h"
 #include "gfx/image_sampler.h"
 #include "gfx/layer_ops.h"
+#include "gfx/paint.h"
 #include "gfx/path_raster.h"
 #include "gfx/pixel_ops.h"
 #include "gfx/svg_file.h"
@@ -162,6 +163,7 @@ struct SvgEffects {
     std::shared_ptr<const ClipPath> clip_shape;
     bool clipped() const { return clip_shape || !clip_path.empty(); }
     MaskMode mask_mode = MaskMode::MatchSource;
+    FillStyleRef mask_fill; // of gradients
 };
 
 // Effects that a call of render_svg_rec leaves to its caller, from the outermost to the innermost.
@@ -892,6 +894,24 @@ std::shared_ptr<const ClipPath> parse_clip_shape(std::string_view value, const S
     return clip.kind == ClipPath::Kind::None || clip.kind == ClipPath::Kind::Url ? nullptr : std::make_shared<const ClipPath>(clip);
 }
 
+// The gradients that are the mask of an element, none if pictures are among them
+FillStyleRef parse_mask_fill(const std::vector<SvgRule>& entries, const SvgStyle& st, const SvgContext& ctx) {
+    std::deque<Declaration> decls;
+    std::vector<const Declaration*> list;
+    for (const SvgRule& e : entries) {
+        if (!ascii_istarts_with(e.prop, "mask") && !ascii_istarts_with(e.prop, "-webkit-mask")) continue;
+        const std::string name = ascii_lower(e.prop);
+        decls.push_back({name, std::string(e.val), false, lookup_prop_id(name)});
+        list.push_back(&decls.back());
+    }
+    ComputedStyle own;
+    own.font_size = st.font.size;
+    own.color = st.current_color;
+    apply_declarations(own, nullptr, list, 16.0f, MediaEnv{ctx.vb_w, ctx.vb_h});
+    if (own.mask) for (const FillImage& i : own.mask->images) if (!i.element.empty() || !i.url.empty()) return {};
+    return own.mask;
+}
+
 // The functions and references of `filter`; those of an <svg> with a box are drawn with the box unless it has references too.
 void parse_filters(std::string_view value, const SvgStyle& st, const SvgContext& ctx, bool boxed, std::vector<FilterStep>& out) {
     std::vector<FilterStep> steps;
@@ -967,6 +987,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         }
     }
 
+    bool gradient_mask = false;
     // Pass 2: apply remaining paint, stroke, opacity, visibility, clip-path, and rule properties.
     for (const auto& e : entries) {
         std::string_view k = e.prop;
@@ -1015,6 +1036,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
             fx.clip_shape = fx.clip_path.empty() ? parse_clip_shape(v, st, ctx) : nullptr;
         } else if (ascii_ieq(k, "mask") || ascii_ieq(k, "mask-image")) {
             fx.mask = extract_url_or_ref_id(v);
+            gradient_mask = gradient_mask || v.find("gradient(") != v.npos;
             if (k.size() == 4) fx.mask_mode = MaskMode::MatchSource;
         } else if (ascii_ieq(k, "mask-mode")) {
             fx.mask_mode = ascii_ieq(v, "alpha") ? MaskMode::Alpha : ascii_ieq(v, "luminance") ? MaskMode::Luminance : MaskMode::MatchSource;
@@ -1038,6 +1060,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
             (ascii_ieq(k, "text-anchor") ? st.anchor : st.baseline) = ascii_lower(v);
         }
     }
+    if (gradient_mask && !st.clip) fx.mask_fill = parse_mask_fill(entries, st, ctx);
     if (st.clip) {
         st.fill = Color::white();
         st.fill_grad = nullptr;
@@ -1047,6 +1070,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         st.evenodd = st.clip_evenodd;
         for (auto& marker : st.markers) marker = nullptr;
         fx.mask.clear();
+        fx.mask_fill = {};
         fx.filters.clear();
     }
     if (node->svg_font) {
@@ -2300,7 +2324,7 @@ SvgPlace place_in_svg(const Node* n, const Node* root, const Mat2D& root_to, con
         apply_svg_style(e, p.st, ctx, fx);
         p.shown = p.shown && !fx.display_none;
         for (const char* tag : {"defs", "symbol", "clippath", "mask", "pattern", "marker"}) p.drawn = p.drawn && e->tag != tag;
-        p.cut = p.cut || (i > 0 && (fx.clipped() || !fx.mask.empty() || !fx.filters.empty() || fx.opacity < 0.999f || (e->tag == "svg" && !fx.open)));
+        p.cut = p.cut || (i > 0 && (fx.clipped() || !fx.mask.empty() || fx.mask_fill || !fx.filters.empty() || fx.opacity < 0.999f || (e->tag == "svg" && !fx.open)));
         Mat2D m = own_transform(e, ctx);
         if (i == 0 && e->tag == "svg") {
             m = root_to.mul(m);
@@ -2440,6 +2464,30 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             render_masked(n, xf, orig_st, ctx, rgba, w, h, is_ref_root, done, mk, fx.mask_mode, m);
             return;
         }
+    }
+    if (!(done & kMaskDone) && fx.mask_fill && ctx.fonts) {
+        const Rect fill = object_bbox(n, m, ctx, is_ref_root), stroke = stroke_bbox(n, orig_st, m.max_scale(), ctx, is_ref_root);
+        const auto& clips = fx.mask_fill->clips;
+        PixelRect b{0, 0, w, h};
+        if (std::find(clips.begin(), clips.end(), FillBox::None) == clips.end()) b = path_bounds(rect_poly(stroke, m)).intersect(b);
+        if (b.empty()) return;
+        const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+        const LayerScope scope(ctx, bw, bh, 2);
+        if (!scope.ok) return;
+        const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)}, to = shift.mul(m);
+        std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u), mask(layer.size());
+        Rect all = stroke;
+        if (Mat2D from; to.invert(from)) {
+            Bounds seen;
+            const std::vector<Subpath> edge = rect_poly({0.0f, 0.0f, static_cast<float>(bw), static_cast<float>(bh)}, from);
+            for (const auto& [x, y] : edge[0].pts) seen.add(Bounds{x, y, x, y});
+            all = {seen.x0, seen.y0, seen.x1 - seen.x0, seen.y1 - seen.y0};
+        }
+        const float v[6] = {to.a, to.b, to.c, to.d, to.e, to.f};
+        draw_gradient_mask(*fx.mask_fill, stroke, fill, all, st.font.size, v, *ctx.fonts, mask.data(), bw, bh);
+        render_svg_rec(n, shift.mul(xf), orig_st, ctx, layer.data(), bw, bh, is_ref_root, done | kClipDone | kMaskDone);
+        composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
+        return;
     }
     std::vector<FilterUse> filters;
     if (!(done & kFilterDone)) filters = filters_of(fx, ctx);

@@ -131,13 +131,13 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] No line breaks by dictionary for Thai, Lao, Khmer and Burmese; `text-transform` ignores `lang`.
 
 ### Drawing, SVG and forms
+- [ ] `mask-image: url(picture)` on the elements inside of an `<svg>` is ignored; gradients and `<mask>` work.
 - [ ] `backdrop-filter`: no `url()`, `drop-shadow()` draws nothing; at the outer edge of a blur Chromium fades into the page, ours repeats the last pixels.
 - [ ] Canvas 2D: no `fontVariantCaps`, no `lang`; text with "A " or " T" is 1 to 2 px narrower than in Chromium, as we kern with the space.
 - [ ] `<foreignObject>` is drawn above the whole SVG, and not inside `<use>` or SVG files of `<img>`.
 - [ ] [checked] `filter: url(#id)` does nothing on HTML elements, in canvas filters the value is refused. In `backdrop-filter`, too. Not known whether a site of the list uses it.
 - [ ] `<feImage>` sends no `load` and no `error`.
 - [ ] Cells with collapsed borders have whole pixels, in Chromium the halves of the borders; a collapsed table without rows is as large as its borders, there it is 0.
-- [ ] The computed `margin` of a flex item with an automatic one is `0px`, not the used size.
 - [ ] The blue part of a slider with `::before` goes up to the knob, in Chromium it ends before it.
 - [ ] No input methods (IME) for Chinese, Japanese and others.
 
