@@ -7278,6 +7278,18 @@ void test_beside_floats() {
 27: 0,0,200,20 0,0,50,0 0,0,30,10 -10,10,60,10)_");
 }
 
+// CSS 2.1 9.5.1, 10.8.1: a float below a line, and raised text: what Chromium 140 makes of these
+void test_line_before_float() {
+    check_lines(R"_(<!DOCTYPE html><style>section{font:10px/12px monospace;width:200px;margin-bottom:40px;position:relative;display:flow-root}</style>
+<section><div style="width:100px"><div style="display:inline-block;width:50px;height:20px"></div><div style="display:inline-block;width:40px;height:30px"></div><div style="float:right;width:30px;height:10px"></div></div></section>
+<section><div style="width:100px"><div style="display:inline-block;width:50px;height:20px"></div> <div style="display:inline-block;width:80px;height:30px"></div><div style="float:right;width:30px;height:10px"></div></div></section>
+<section><div style="width:100px"><div style="display:inline-block;width:50px;height:20px"></div><div style="float:right;width:60px;height:10px"></div><div style="display:inline-block;width:80px;height:30px"></div></div></section>
+<section><div style="width:60px">aa<sup>bb</sup><div style="float:left;width:50px;height:10px"></div></div></section>)_", R"_([...document.querySelectorAll('section')].map((s,i)=>{const o=s.getBoundingClientRect();return i+': '+[s,...s.querySelectorAll('div,p')].map(e=>{const r=e.getBoundingClientRect();return [r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' ')}).join('\n'))_", R"_(0: 0,0,200,43 0,0,100,33 0,10,50,20 50,0,40,30 70,33,30,10
+1: 0,0,200,66 0,0,100,56 0,0,50,20 0,23,80,30 70,56,30,10
+2: 0,0,200,66 0,0,100,66 0,0,50,20 40,23,60,10 0,33,80,30
+3: 0,0,200,26.3 0,0,60,16.3 0,16.3,50,10)_");
+}
+
 void test_stretch_sizes() {
     const auto check = [](const char* page, const char* script, const std::string& want) {
         Browser b(1280, 744, true);
@@ -13513,6 +13525,7 @@ void run_css_tests() {
     test_lines_over_fields();
     test_float_heights();
     test_stretch_sizes();
+    test_line_before_float();
     test_beside_floats();
     test_picture_items();
     test_item_sizes();

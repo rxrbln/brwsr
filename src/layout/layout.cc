@@ -1907,8 +1907,8 @@ struct LayoutCtx {
     // CSS 2.1 10.8.1: how far vertical-align raises an inline box in its parent
     float baseline_shift(const ComputedStyle& st, const ComputedStyle& parent, float above, float below) const {
         switch (st.vertical_align) {
-        case VerticalAlign::Sub: return -parent.font_size * 0.2f;
-        case VerticalAlign::Super: return parent.font_size / 3.0f;
+        case VerticalAlign::Sub: return -(parent.font_size * 0.2f + 1.0f); // as Blink
+        case VerticalAlign::Super: return parent.font_size / 3.0f + 1.0f;
         case VerticalAlign::Middle: return metrics_of(parent).ex * 0.5f - (above - below) * 0.5f;
         case VerticalAlign::TextTop: return metrics_of(parent).ascent - above;
         case VerticalAlign::TextBottom: return below - metrics_of(parent).descent;
@@ -2911,6 +2911,9 @@ struct LayoutCtx {
         const std::unique_ptr<LineOrder> order = end_of ? nullptr : line_order(ps, pieces, carried, plain);
         const float indent = len(ps.text_indent, containing_w, ps.font_size);
         const float strut_h = line_height_of(ps);
+        float strut_up = 0.0f, strut_down = 0.0f;
+        text_extent(ps, strut_up, strut_down);
+        const bool quirks = parent.node && parent.node->owner_doc && parent.node->owner_doc->quirks && ps.display != Display::ListItem;
         float cur_y = start_y, cur_x = 0.0f;
         std::vector<BuiltLine> lines(1);
         line_bounds_at(cur_y, lines[0].lx, lines[0].avail);
@@ -2921,9 +2924,17 @@ struct LayoutCtx {
         }
         bool content = false; // on the line so far
         auto line_height = [&]() {
-            float h = strut_h;
-            for (const auto& it : lines.back().items) if (it.is_content()) h = std::max(h, it.above + it.below);
-            return h;
+            float h = strut_h, up = -1e9f, down = -1e9f;
+            bool text = !quirks;
+            for (const auto& it : lines.back().items) {
+                if (!it.is_content()) continue;
+                text = text || it.is_text();
+                h = std::max(h, it.above + it.below);
+                if (it.piece->valign != VerticalAlign::Baseline) continue;
+                up = std::max(up, it.above + it.piece->shift);
+                down = std::max(down, it.below - it.piece->shift);
+            }
+            return std::max(h, text ? std::max(up, strut_up) + std::max(down, strut_down) : up + down);
         };
         // box-decoration-break: clone: the open elements with edges of their own on each line, and the room for their ends
         struct Clone { const InlinePiece* piece; float left, right; };
@@ -3289,7 +3300,6 @@ struct LayoutCtx {
             ellipsize_line(lines.back(), true);
         }
 
-        const bool quirks = parent.node && parent.node->owner_doc && parent.node->owner_doc->quirks && ps.display != Display::ListItem;
         // Inline elements that are open, with their box on the current line; none goes on between lines with an order
         struct OpenBox { InlinePiece* piece; LayoutBox* box; float x; };
         std::vector<OpenBox> open;
