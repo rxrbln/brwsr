@@ -1404,11 +1404,6 @@ inline JSVal get_hook_pid(const DomBridge* b, JSRuntime* rt, u32 pid) {
     return rt->getObjProp(b->internal_hooks, pid);
 }
 
-inline void set_hook_pid(DomBridge* b, JSRuntime* rt, u32 pid, JSVal val) {
-    if (!b || !b->internal_hooks || !rt || pid == UINT32_MAX) return;
-    rt->setObjProp(b->internal_hooks, pid, val);
-}
-
 inline JSVal get_mo_callback(JSRuntime* r, const DomBridge* br) {
     return get_hook_pid(br, r, br ? br->pid_on_mutation : UINT32_MAX);
 }

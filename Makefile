@@ -164,7 +164,7 @@ $(BUILD)/host/generated/examples/vm/jsjit.cc: rivr/examples/vm/jsjit.cc $(BUILD)
 
 $(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB) $(if $(filter 1,$(USE_RIVR_JS)),$(BUILD)/host/generated/examples/vm/jsjit.cc)
 	@mkdir -p $(dir $@)
-	$(CXX) $(RIVR_JS_CXXFLAGS) $(if $(filter 1,$(USE_RIVR_JS)),-Wno-clobbered,) -c -o $@ $<
+	$(CXX) $(RIVR_JS_CXXFLAGS) $(if $(filter 1,$(USE_RIVR_JS)),-Wno-clobbered -Wno-unknown-warning-option,) -c -o $@ $<
 
 $(BUILD)/host/src/media/jit_dsp.o: src/media/jit_dsp.cc $(RIVR_LIB)
 	@mkdir -p $(dir $@)
