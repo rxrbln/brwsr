@@ -1729,6 +1729,7 @@ void draw_gradient_mask(const FillStyle& m, const Rect& stroke, const Rect& fill
     area.padding = area.content = fill;
     area.font_size = font_size;
     DisplayList dl;
+    dl.clear_color = Color::clear();
     DisplayList::push_transform_into(dl.cmds, to_px);
     paint_mask_layers(m, dl.cmds, [&](size_t i, bool) { paint_fill_layer(dl.cmds, area, m, i, nullptr, 1.0f, FillBox::Border, FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? &all : nullptr); });
     DisplayList::pop_transform_into(dl.cmds);

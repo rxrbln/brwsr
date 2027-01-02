@@ -15,6 +15,7 @@
 #include "core/text.h"
 #include "core/url.h"
 #include "gfx/form_controls.h"
+#include "gfx/layer_ops.h"
 #include "gfx/paint.h"
 #include "gfx/path_raster.h"
 #include "gfx/svg.h"
@@ -10109,15 +10110,25 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 for (size_t i = 0; i < masks; ++i) {
                     const std::string& id = b.style->mask->images[i].element;
                     if (id.empty()) continue;
-                    SvgMaskUse use = use_of(b.node->owner_doc->get_element_by_id(id));
+                    SvgMaskUse use = use_of(masks_as(id, "mask"));
                     use.mode = FillStyle::at(b.style->mask->modes, i, MaskMode::MatchSource);
                     b.mask_images[i] = draw_svg_mask_cached(use, fonts, b.mask_areas[i]);
                 }
+                const auto masks_as = [&](std::string_view id, std::string_view tag) {
+                    const Node* const n = b.node->owner_doc->get_element_by_id(id);
+                    return n && n->tag == tag ? n : nullptr;
+                };
                 b.clip_mask = nullptr;
-                const Node* const clip = b.style->clip_path->kind == ClipPath::Kind::Url ? b.node->owner_doc->get_element_by_id(std::string_view(b.style->clip_path->path).substr(b.style->clip_path->path.starts_with("#") ? 1 : 0)) : nullptr;
-                if (clip && clip->tag == "clippath") {
+                const std::string_view id = b.style->clip_path->kind == ClipPath::Kind::Url ? std::string_view(b.style->clip_path->path) : "";
+                const Node* const clip = id.empty() ? nullptr : masks_as(id.substr(id.starts_with("#") ? 1 : 0), "clippath");
+                if (clip) {
                     auto drawn = std::make_unique<LayoutBox::ClipMask>();
-                    drawn->image = draw_svg_mask_cached(use_of(clip), fonts, drawn->at);
+                    SvgMaskUse use = use_of(clip);
+                    if (b.style->filters) { // they come before the clip
+                        const float o = filter_outset(*b.style->filters);
+                        use.limit = {use.limit.x - o, use.limit.y - o, use.limit.w + 2.0f * o, use.limit.h + 2.0f * o};
+                    }
+                    drawn->image = draw_svg_mask_cached(use, fonts, drawn->at);
                     if (!drawn->image || drawn->image->width > 0) b.clip_mask = std::move(drawn);
                 }
             }
