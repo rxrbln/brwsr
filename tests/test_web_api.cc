@@ -430,6 +430,8 @@ void test_names_of_new_elements() {
 
 void test_navigator() {
     Page p("<html><body></body></html>");
+    CHECK(p.expect("[menubar.visible, menubar === window.menubar, String(toolbar), external.AddSearchProvider(), String(external), crossOriginIsolated, originAgentCluster, 'set' in Object.getOwnPropertyDescriptor(window, 'originAgentCluster'),"
+                   "(menubar = 5, menubar), (() => { try { new BarProp; } catch (e) { return e.name; } })()].join()", "true,true,[object BarProp],,[object External],false,true,true,5,TypeError"));
     CHECK(p.expect("const d = navigator.userAgentData; [navigator.javaEnabled(), JSON.stringify(d) === JSON.stringify({ brands: d.brands, mobile: d.mobile, platform: d.platform }), Object.keys(d.toJSON())].join()",
                    "false,true,brands,mobile,platform"));
 }

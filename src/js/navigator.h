@@ -38,6 +38,10 @@ void init_navigator(DomBridge* b) {
     // HTML "secure context": the address of the page decides, also for its frames and Workers
     set_hook(b, rt, "__brwsr_secure", is_trustworthy_url(Url::parse(document_url(b, 0))) ? JS_TRUE : JS_FALSE);
 
+    hook("__brwsr_same_site", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc > 1 && urls_same_site(Url::parse(r->toString(a[0])), Url::parse(r->toString(a[1]))) ? JS_TRUE : JS_FALSE;
+    });
+
     // Of a document: 0 never, 1 has been, 2 is active
     hook("__brwsr_user_activation", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const auto* br = get_bridge(r);

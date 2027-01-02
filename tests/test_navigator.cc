@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "file_server.h"
 #include "core/defaults.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
@@ -136,6 +137,28 @@ struct Input {
 };
 
 // HTML 6.4.2: the document, those around it, and those of its origin inside; before the event is sent
+// Storage Access API. Answers of Chromium, but for the frame of the same site, which needs no leave by the standard
+void test_storage_access() {
+    const std::string ask = "<script>const ask = async (d) => [await d.hasStorageAccess().catch(e => e.name), await d.requestStorageAccess().then(() => 'ok', (e) => e.name)].join();</script>";
+    const FileServer other({{"/f", {"text/html", "<!doctype html>" + ask + "<script>ask(document).then((v) => parent.postMessage(v, '*'));</script>"}}});
+    const std::string elsewhere = "http://localhost" + other.origin.substr(other.origin.rfind(':'));
+    const FileServer own({{"/", {"text/html", "<!doctype html>" + ask + "<body><script>const out = [], frame = (src, box) => new Promise((done) => { const f = document.createElement('iframe'); if (box) f.sandbox = box; onmessage = (e) => done(e.data); f.src = src; document.body.append(f); });"
+                                "(async () => { out.push(await ask(document), await ask(new Document), await frame('/f'), await frame('/f', 'allow-scripts'), await frame('" + elsewhere + "/f')); out.done = true; })();</script>"}},
+                          {"/f", {"text/html", "<!doctype html>" + ask + "<script>ask(document).then((v) => parent.postMessage(v, '*'));</script>"}}});
+    Browser b(400, 300, true);
+    if (!b.js_engine().available() || !b.navigate(own.origin + "/")) return CHECK(!b.js_engine().available());
+    std::string got;
+    for (int i = 0; i < 1000 && got != "true"; ++i) {
+        b.tick_frame(true, 0.016f);
+        ::usleep(1000);
+        b.js_engine().eval("String(!!out.done)", &got);
+    }
+    b.js_engine().eval("out.join('|')", &got);
+    const std::string want = "true,ok|InvalidStateError,InvalidStateError|true,ok|false,NotAllowedError|true,NotAllowedError";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  storage access: %s\n", got.c_str());
+}
+
 void test_user_activation() {
     const int top = static_cast<int>(Browser(400, 300, true).chrome_height());
     {
@@ -290,6 +313,7 @@ void run_navigator_tests() {
     test_storage_manager();
     test_credentials();
     test_user_activation();
+    test_storage_access();
     test_media_session();
     test_media_capabilities();
     test_codec_speed();

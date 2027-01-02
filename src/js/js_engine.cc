@@ -10687,6 +10687,21 @@ R"JS(
     s._colorDepth = s._pixelDepth = 24; s._orientation = orientation;
   }
   G.devicePixelRatio = _dpr;
+  // HTML 7.2.3.4 and 8.9.1.6: all bars are there in a window that is no popup
+  const _barKey = {};
+  class BarProp { constructor(key) { if (key !== _barKey) throw new TypeError('Illegal constructor'); } get visible() { return true; } }
+  class External { constructor(key) { if (key !== _barKey) throw new TypeError('Illegal constructor'); } AddSearchProvider() {} IsSearchProviderInstalled() {} }
+  for (const C of [BarProp, External]) {
+    for (const name of Object.getOwnPropertyNames(C.prototype)) if (name !== 'constructor') Object.defineProperty(C.prototype, name, { enumerable: true });
+    Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+    G[C.name] = C;
+  }
+  for (const name of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar', 'external']) { // [Replaceable]
+    const bar = new (name === 'external' ? External : BarProp)(_barKey);
+    Object.defineProperty(G, name, { enumerable: true, configurable: true, get() { return bar; }, set(value) { Object.defineProperty(G, name, { value, writable: true, enumerable: true, configurable: true }); } });
+  }
+  // Each origin has its own heap here, and document.domain changes nothing
+  for (const [name, value] of [['originAgentCluster', true], ['crossOriginIsolated', false]]) Object.defineProperty(G, name, { enumerable: true, configurable: true, get() { return value; } });
   class VisualViewport extends G.EventTarget {
     constructor(w, h) {
       super();
@@ -13746,6 +13761,20 @@ R"JS(
     for (const name of ['importNode', 'adoptNode']) _docMethod(name, _H['__brwsr_' + name]);
     const _isFrameDocument = (d) => d !== doc && !!d._defaultView;
     Document.prototype.hasFocus = function() { return true; };
+    // Storage Access API: documents of other sites have their cookies here, but those without an origin have none
+    const _accessRefused = (d, name) => !(d instanceof Document) ? new TypeError("Failed to execute '" + name + "' on 'Document': Illegal invocation")
+      : !d.defaultView ? new G.DOMException(name + ': Cannot be used unless the document is fully active.', 'InvalidStateError') : null;
+    Document.prototype.hasStorageAccess = function() {
+      const refused = _accessRefused(this, 'hasStorageAccess');
+      return refused ? Promise.reject(refused) : Promise.resolve(this.defaultView.origin !== 'null');
+    };
+    Document.prototype.requestStorageAccess = function() {
+      const refused = _accessRefused(this, 'requestStorageAccess'), win = !refused && this.defaultView;
+      if (refused) return Promise.reject(refused);
+      const near = win.origin !== 'null' && (win.parent === win || _H.__brwsr_same_site(win.origin, [...win.location.ancestorOrigins].pop()));
+      if (near || (win.origin !== 'null' && win.isSecureContext && win.navigator.userActivation.isActive)) return Promise.resolve();
+      return Promise.reject(new G.DOMException('requestStorageAccess not allowed', 'NotAllowedError'));
+    };
     const _written = new WeakMap(); // script -> the last node that it wrote
     const _takesMarkup = (d) => { if (d.contentType !== 'text/html') throw new G.DOMException('The document is not an HTML document.', 'InvalidStateError'); };
     Document.prototype.write = function() {
