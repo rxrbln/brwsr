@@ -180,7 +180,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] MediaSource (`kLazyMedia` in js_engine.cc, `append_bytes()` in player.cc): `timestampOffset`, `appendWindowStart/End`, `mode` and the
       new type of `changeType()` have no effect, and each append reads the whole stream again. Each SourceBuffer needs a buffer of
       coded frames of its own (MSE, 3.5.7 and following). A SourceBuffer without data does not count for `buffered` of the element.
-- [ ] [checked] The Opus encoder does not return for a stereo sine at 128 kbit/s.
 - [ ] [checked] AAC: the first second of a file differs from ffmpeg (39 to 40 dB in two files, later 136 dB). The cause is not known yet.
 - [ ] AAC: only AAC-LC is decoded; HE-AAC (SBR, PS) is missing. The tools of AAC-LC (short windows, TNS, PNS, intensity, M/S) are not
       compared one by one with a reference.
