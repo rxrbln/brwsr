@@ -8,10 +8,19 @@
 #include "gfx/font.h"
 #include "gfx/path_raster.h"
 
+#if !defined(_WIN32) && !defined(BRWSR_KRNL)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define BRWSR_FONT_MMAP 1
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <tuple>
 #include <utility>
@@ -443,7 +452,12 @@ static std::atomic<size_t> g_font_files{0};
 
 struct FontFile::Tables {
     Tables() { g_font_files.fetch_add(1, std::memory_order_relaxed); }
-    ~Tables() { g_font_files.fetch_sub(1, std::memory_order_relaxed); }
+    ~Tables() {
+#ifdef BRWSR_FONT_MMAP
+        if (mapped) ::munmap(const_cast<uint8_t*>(data), size);
+#endif
+        g_font_files.fetch_sub(1, std::memory_order_relaxed);
+    }
     Tables(const Tables&) = delete;
     Tables& operator=(const Tables&) = delete;
 
@@ -451,6 +465,9 @@ struct FontFile::Tables {
     struct Axis { uint32_t tag; float min, def, max; };
 
     std::vector<uint8_t> bytes;
+    const uint8_t* data = nullptr; // of `bytes` or of the mapped file
+    size_t size = 0;
+    bool mapped = false;
     FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, gpos, gdef, cblc, cbdt, sbix, colr, cpal;
     std::vector<uint32_t> kern_lookups; // of gpos, in order
     std::vector<uint32_t> liga_lookups; // of gsub, in order
@@ -462,7 +479,7 @@ struct FontFile::Tables {
     uint32_t map_format = 0;
 
     bool load(uint32_t index) {
-        const FontBytes all{bytes.data(), bytes.size()};
+        const FontBytes all{data, size};
         size_t dir = 0;
         if (all.u32(0) == tag("ttcf")) {
             if (index >= all.u32(8)) return false;
@@ -882,11 +899,49 @@ FontFile::~FontFile() = default;
 std::shared_ptr<const FontFile> FontFile::load(std::vector<uint8_t> bytes, uint32_t index) {
     auto t = std::make_shared<Tables>();
     t->bytes = std::move(bytes);
+    t->data = t->bytes.data();
+    const size_t hashed = t->size = t->bytes.size();
+    return finish(std::move(t), index, hashed);
+}
+
+std::shared_ptr<const FontFile> FontFile::open(const std::string& path, uint32_t index) {
+#ifdef BRWSR_FONT_MMAP
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return nullptr;
+    struct stat st{};
+    void* at = ::fstat(fd, &st) == 0 && st.st_size > 12 ? ::mmap(nullptr, static_cast<size_t>(st.st_size), PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    ::close(fd);
+    if (at == MAP_FAILED) return nullptr;
+    auto t = std::make_shared<Tables>();
+    t->data = static_cast<const uint8_t*>(at);
+    t->size = static_cast<size_t>(st.st_size);
+    t->mapped = true;
+    // The table directory with the checksums of all tables tells files apart without reading all of them
+    const FontBytes all{t->data, t->size};
+    const size_t dir = all.u32(0) == tag("ttcf") ? all.u32(12 + size_t{index} * 4) : 0;
+    const size_t hashed = std::min(t->size, dir + 12 + size_t{all.u16(dir + 4)} * 16);
+    return finish(std::move(t), index, hashed);
+#else
+    std::vector<uint8_t> bytes;
+    if (FILE* fp = std::fopen(path.c_str(), "rb")) {
+        if (std::fseek(fp, 0, SEEK_END) == 0) {
+            const long n = std::ftell(fp);
+            std::fseek(fp, 0, SEEK_SET);
+            if (n > 12) bytes.resize(static_cast<size_t>(n));
+            if (std::fread(bytes.data(), 1, bytes.size(), fp) != bytes.size()) bytes.clear();
+        }
+        std::fclose(fp);
+    }
+    return bytes.empty() ? nullptr : load(std::move(bytes), index);
+#endif
+}
+
+std::shared_ptr<const FontFile> FontFile::finish(std::shared_ptr<Tables> t, uint32_t index, size_t hashed) {
     if (!t->load(index)) return nullptr;
-    uint64_t hash = t->bytes.size() * 31u + index;
-    for (size_t i = 0; i < t->bytes.size(); i += 8) {
+    uint64_t hash = t->size * 31u + index;
+    for (size_t i = 0; i < hashed; i += 8) {
         uint64_t word = 0;
-        std::memcpy(&word, t->bytes.data() + i, std::min<size_t>(8, t->bytes.size() - i));
+        std::memcpy(&word, t->data + i, std::min<size_t>(8, hashed - i));
         hash = (hash ^ word) * 0x9E3779B97F4A7C15ull;
         hash ^= hash >> 32;
     }
@@ -934,7 +989,7 @@ std::shared_ptr<const FontFile> FontFile::instance(float weight, bool italic, fl
     return f;
 }
 
-const std::vector<uint8_t>& FontFile::bytes() const { return _t->bytes; }
+FontBytes FontFile::bytes() const { return {_t->data, _t->size}; }
 
 FontSynthesis FontFile::own_style() const {
     const FontBytes &os2 = _t->os2, &head = _t->head;

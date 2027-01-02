@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,8 @@ class FontFile {
 public:
     // Null if the data has no usable font; `index` selects one of a collection.
     static std::shared_ptr<const FontFile> load(std::vector<uint8_t> bytes, uint32_t index = 0);
+    // The same for a file on disk, which is mapped into memory where the system can, so that only the parts drawn are read.
+    static std::shared_ptr<const FontFile> open(const std::string& path, uint32_t index = 0);
     ~FontFile();
     static std::vector<std::pair<uint32_t, uint32_t>> coverage_of(FontBytes cmap);
 
@@ -58,7 +61,7 @@ public:
     // The instance of a variable font for this style, null if the font is not variable.
     std::shared_ptr<const FontFile> instance(float weight, bool italic, float em_px, const FontAxes& axes = {}) const;
 
-    const std::vector<uint8_t>& bytes() const;
+    FontBytes bytes() const;
     float scale(float em_px) const { return em_px / _upem; }
     void vmetrics(float em_px, float& ascent, float& descent, float& line_gap) const;
     float em_ascent() const; // part of the em box above the baseline, negative if the font does not tell
@@ -105,6 +108,7 @@ private:
     struct Outline;
 
     FontFile() = default;
+    static std::shared_ptr<const FontFile> finish(std::shared_ptr<Tables> t, uint32_t index, size_t hashed);
     bool outline(uint32_t gid, float em_px, FontSynthesis synth, Outline& out) const;
 
     std::shared_ptr<const Tables> _t; // shared by all instances
