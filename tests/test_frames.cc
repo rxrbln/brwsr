@@ -1223,7 +1223,7 @@ void test_frame_scope() {
     CHECK(p.expect(p.eval("[typeof w.onmessage, w.onmessage === onmessage, w.onclick, 'onclick' in w, Object.keys(w).includes('onclick')].join()"), "function,false,,true,false"));
     // Handlers in attributes, text for the frame from the page, and names that come later
     CHECK(p.expect(p.eval("w.go.click(); w.go.click(); [w.v, v, w.clicked, typeof clicked].join()"), "27,100,undefinedtruetrue,undefined"));
-    CHECK(p.expect(p.eval("[w.eval('a + v'), w.eval('var late = a; typeof pageVar'), w.late, typeof late, w.made, w.Function === Function, w.eval(5)].join()"), "28,undefined,1,undefined,1,true,5"));
+    CHECK(p.expect(p.eval("[w.eval('a + v'), w.eval('var late = a; typeof pageVar'), w.late, typeof late, w.made, w.Function === Function, w.eval(5)].join()"), "28,undefined,1,undefined,1,false,5"));
     CHECK(p.expect(p.in_frame("x", "pageVar2 = 1; return [late, typeof pageVar2, typeof top.pageVar2, delete window.late, typeof late].join()"), "1,number,undefined,true,undefined"));
     // An error names what is missing, and a second declaration is one
     CHECK(p.expect(p.in_frame("x", "try { return pageVar; } catch (e) { return e; }"), "ReferenceError: pageVar is not defined"));
@@ -1360,9 +1360,11 @@ void test_shared_frames_are_collected() {
                               "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; parent.postMessage(1, '*', [c.port2])</script>",
                               "<script>(win => { class A { get of() { return win; } } class B extends A {} B.prototype.kind = [Array, Map, Set, Date, RegExp, Promise][parent.turn = (parent.turn | 0) + 1]; })(window)</script>", // a function does not keep what it is put on
                               "<script>(win => { class Lost extends Error { get of() { return win; } } try { throw new Lost; } catch { } })(window)</script>", // nor the runtime the last error
+                              "<script>(win => { console.log = () => win; Math.random = () => win; Object.prototype.own = () => win; Array.prototype.at = () => win; })(window)</script>", // the built-in objects are its own
+                              "<script>const s = document.createElement('script'); s.text = 'const hold = window; function late() { return [hold, document]; } late()'; document.head.append(s)</script>", // nor the code that it ran
                               "<iframe srcdoc='<script>window.deep = parent.document</script>'></iframe>"})
         for (const char* use : {"", "f.contentWindow.seen = f", "f.contentDocument.body.append('text')"}) {
-            Framed p("<div id=box></div><script>var refs = [];</script>");
+            Framed p("<div id=box></div><script>var refs = [], realms = [];</script>");
             // The first frame that a page loads stays with it, one and no more; the others count
             p.eval("box.innerHTML = " + quoted(Framed::box("f", "", inner)) + "; 0");
             p.settle();
@@ -1370,14 +1372,14 @@ void test_shared_frames_are_collected() {
             p.settle();
             p.eval("for (let i = 0; i < 4; i++) box.insertAdjacentHTML('beforeend', " + quoted(Framed::box("f", "", inner)) + "); (() => refs.push(...[...box.children].map(f => new WeakRef(f))))(); 0");
             p.settle();
-            p.eval("(() => { for (const f of box.children) { " + std::string(use) + "; } })(); 0");
-            CHECK(p.browser.js_engine().runtimes_are_separate() && p.expect(p.eval("refs.filter(r => r.deref()).length"), "4"));
+            p.eval("(() => { for (const f of box.children) { " + std::string(use) + "; realms.push(new WeakRef(f.contentWindow.Array.prototype)); } })(); 0");
+            CHECK(p.browser.js_engine().runtimes_are_separate() && p.expect(p.eval("[refs, realms].map(l => l.filter(r => r.deref()).length).join()"), "4,4"));
             p.eval("box.textContent = ''; 0");
             p.settle();
             for (int i = 0; i < 2; ++i) CHECK(p.browser.js_engine().runtimes_are_separate());
-            const std::string left = p.eval("refs.filter(r => r.deref()).length");
-            if (left != "0") std::fprintf(stderr, "  %s with %s\n", inner, use);
-            CHECK(p.expect(left, "0"));
+            const std::string left = p.eval("[refs, realms].map(l => l.filter(r => r.deref()).length).join()");
+            if (left != "0,0") std::fprintf(stderr, "  %s with %s\n", inner, use);
+            CHECK(p.expect(left, "0,0"));
         }
     Framed p(Framed::box("f", "", "<p id=p>text</p>"));
     p.eval("var f = document.getElementById('f'), node = f.contentDocument.getElementById('p'), doc = f.contentDocument; doc.expando = 5; f.remove(); f = null; 0");
@@ -1387,6 +1389,40 @@ void test_shared_frames_are_collected() {
     p.eval("doc = null; 0");
     CHECK(p.browser.js_engine().runtimes_are_separate());
     CHECK(p.expect(p.eval("[node.textContent, node.ownerDocument.nodeType, node.ownerDocument.getElementById('p') === node, node.parentNode.localName].join()"), "text,9,true,body"));
+}
+
+// ECMA-262 9.3: each window has built-in objects of its own, also a frame of the same origin
+void test_frame_has_own_intrinsics() {
+    Framed p(Framed::box("f", "", "<script>var list = [1, 2], made = { a: 1 }, buffer = new Uint8Array([104, 105]).buffer, when = new Date(0); function fails() { return null.x; }"
+                                  "Object.prototype.leak = Array.prototype.leak = Function.prototype.leak = 1; Math.leak = JSON.leak = Reflect.leak = 1; console.log = null; Promise.prototype.then.leak = 1;</script>") +
+             "<iframe id=blank></iframe>");
+    p.eval("var w = document.getElementById('f').contentWindow, blank = document.getElementById('blank').contentWindow; 0");
+    CHECK(p.expect(p.eval("['Object', 'Array', 'Function', 'Promise', 'Error', 'TypeError', 'Map', 'Uint8Array', 'RegExp', 'Date', 'Math', 'JSON', 'Reflect', 'Intl', 'eval', 'parseInt', 'console']"
+                          ".filter(n => w[n] === window[n] || blank[n] === window[n] || w[n] === blank[n] || w[n] !== w[n] || typeof w[n] !== typeof window[n]).join()"), ""));
+    CHECK(p.expect(p.eval("[{}.leak, [].leak, (() => 1).leak, Math.leak, JSON.leak, Reflect.leak, typeof console.log, Promise.prototype.then.leak, w.Math.leak, blank.Math.leak].join()"), ",,,,,,function,,1,"));
+    CHECK(p.expect(p.eval("[w.list instanceof Array, w.list instanceof w.Array, Array.isArray(w.list), w.list.map(x => x * 2) instanceof w.Array, w.list.concat([3]).join('+'), w.made.constructor === w.Object,"
+                          "w.eval('[]') instanceof w.Array, new w.Function('return []')() instanceof w.Array, blank.eval('[]') instanceof blank.Array].join()"), "false,true,true,true,1+2+3,true,true,true,true"));
+    CHECK(p.expect(p.eval("(() => { try { w.fails(); } catch (e) { return [e instanceof TypeError, e instanceof w.TypeError, e.name].join(); } })()"), "false,true,TypeError"));
+    CHECK(p.expect(p.in_frame("f", "return [list instanceof Array, window.Array === Array, {}.leak, [] instanceof parent.Array, (() => []).constructor === Function, Object.getPrototypeOf(parent.document) !== null,"
+                                   "(function () { return [].flat.call(arguments).join('+'); })(1, [2]), eval('var inner = [1]; inner instanceof Array')].join()"), "true,true,1,false,true,true,1+2,true"));
+    // eval() called from outside has the document of the frame, also after an error
+    CHECK(p.expect(p.eval("(() => { try { w.eval('null.x'); } catch (e) { } return [w.eval(\"open('', '_self') === window\"), w.eval === w.eval, w.eval.name, w.eval.length, w.eval instanceof w.Function, open('', '_self') === window].join(); })()"), "true,true,eval,1,true,true"));
+    // What the browser takes and gives works with objects of each window
+    CHECK(p.expect(p.eval("[new TextDecoder().decode(w.buffer), new Blob([w.buffer]).size, new Response(w.buffer).body !== null].join()"), "hi,2,true"));
+    CHECK(p.expect(p.in_frame("f", "return [new TextDecoder().decode(buffer), new Blob([buffer, 'x']).size, document.querySelectorAll('script').length, getComputedStyle(document.body).display].join()"), "hi,3,1,block"));
+}
+
+// What a frame adds to its Array.prototype is not in the arrays of the next frame and of the page
+void test_frame_keeps_its_additions() {
+    brwsr::Browser b(800, 600, true);
+    b.load_html(R"(<body><script>var log = []; const fr = c => { const f = document.createElement('iframe'); document.body.append(f); f.contentDocument.open(); f.contentDocument.write('<script>' + c + '</scr' + 'ipt>'); f.contentDocument.close(); };
+                window.say = x => log.push(x); fr("Array.prototype.extra = function () {}; let r = ''; for (const i in [1, 2]) r += i; parent.say('first ' + r)"); fr("let r = ''; for (const i in [1, 2]) r += i; parent.say('second ' + r)");
+                { let r = ''; for (const i in [1, 2]) r += i; log.push('page ' + r); }</script>)", brwsr::Url::parse("http://127.0.0.1:1/page"));
+    for (int i = 0; i < 10; ++i) b.tick_frame(true, 0.016f);
+    std::string got;
+    CHECK(b.js_engine().eval("log.join(' | ')", &got));
+    if (got != "first 01extra | second 01 | page 01") std::fprintf(stderr, "  got: %s\n", got.c_str());
+    CHECK(got == "first 01extra | second 01 | page 01"); // as Chromium
 }
 
 // HTML: a frame that is taken out of the page while it loads is destroyed, so no script of it runs and no event comes
@@ -2024,6 +2060,8 @@ void run_frame_tests() {
     test_frame_drag();
     test_frame_leaves_nothing();
     test_shared_frames_are_collected();
+    test_frame_has_own_intrinsics();
+    test_frame_keeps_its_additions();
     test_iframe_properties();
     test_removed_frame_is_silent();
     test_frame_after_scripts();

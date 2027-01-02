@@ -350,7 +350,8 @@ void test_scripts_on_arrival() {
         for (const bool headless : {true, false}) {
             const FileServer server({{"/page", {"text/html", page}}, {"/frame", {"text/html", frame}}, {"/late.js", {js, "log.push('late')", "/done"}}, {"/any.js", {js, "log.push('any'); fetch('/done')"}},
                                      {"/outer.js", {js, "log.push('outer'); add('/inner.js')"}}, {"/inner.js", {js, "log.push('inner'); fetch('/done')"}}, {"/first.js", {js, "log.push('first')", "/done"}},
-                                     {"/second.js", {js, "log.push('second')"}}, {"/done", {"text/plain", "x"}}, {"/late.svg", {"image/svg+xml", svg, "/done"}}, {"/any.svg", {"image/svg+xml", svg}}});
+                                     {"/second.js", {js, "log.push('second')"}}, {"/done", {"text/plain", "x"}}, {"/late.svg", {"image/svg+xml", svg, "/done"}}, {"/any.svg", {"image/svg+xml", svg}},
+                                     {"/realm.js", {js, "log.push([[].constructor === Array, Array !== parent.Array, Object.getPrototypeOf({}) === Object.prototype, [].extra].join('+')); fetch('/done')"}}});
             Browser b(800, 600, headless);
             b.navigate(server.origin + "/page");
             std::string res, err;
@@ -369,6 +370,7 @@ void test_scripts_on_arrival() {
         run(c.name, start + "<iframe src=/frame onload=\"log.push('frame')\"></iframe>", c.log + std::string(",frame,load"), "<!doctype html>" + tell + c.markup);
     }
     const auto inner = [&](const char* src) { return "<iframe srcdoc=\"" + tell + "<script>add('" + src + "')</script>\"></iframe>"; };
+    run("built-in objects of the frame", start + "<iframe src=/frame onload=\"log.push('frame')\"></iframe>", "true+true+true+own,frame,load", "<!doctype html>" + tell + "<script>Array.prototype.extra = 'own'; add('/realm.js')</script>");
     run("two frames", start + inner("/late.js") + inner("/any.js"), "any,late,load", "");
     const auto picture = [](const char* name, const char* then) { return std::string("<iframe srcdoc=\"<img src=/") + name + ".svg onload='parent.log.push(&quot;" + name + "&quot;); " + then + "'>\"></iframe>"; };
     run("pictures of two frames", start + picture("late", "") + picture("any", "fetch(&quot;/done&quot;)"), "any,late,load", "");
