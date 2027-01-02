@@ -5147,6 +5147,9 @@ struct LayoutCtx {
                 } else if (!cst.width.is_auto() && !cst.width.is_intrinsic()) {
                     fi.basis = width_of(cst, cst.width, content_w);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.basis += hpb;
+                } else if (by_ratio < 0.0f && ratio_w < 0.0f && (!cst.max_width.is_auto() || !cst.min_width.is_auto()) && !fills_room(n, cst)) { // 9.2.3: before its own limits
+                    fi.basis = width_by_content(n, cst.width.is_auto() ? Length::max_content() : cst.width, content_w);
+                    if (ratio) fi.basis = within_ratio_limits(nullptr, cst, fi.basis, base_h, content_w, hpb, vpb);
                 } else if (cst.width.unit == Length::Unit::MinContent) {
                     fi.basis = item_width(LeastWidth, n, content_w);
                 } else {
