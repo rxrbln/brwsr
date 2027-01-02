@@ -30,7 +30,7 @@ R"JS(
     if (ev.returnValue === '') ev.returnValue = text;
   };
   _H.__brwsr_before_unload = (iframe) => {
-    const frame = iframe && _iframeState.get(iframe);
+    const frame = iframe && _H.__brwsr_shown_state(iframe);
     if (iframe && !frame) return false;
     const ev = _own('BeforeUnloadEvent', 'beforeunload', { cancelable: true });
     if (frame) frame.win.dispatchEvent(ev); else _H.__brwsr_dispatch.call(G, ev);

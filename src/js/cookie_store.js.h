@@ -7,7 +7,7 @@ R"JS(
 (function(G, _H) {
   'use strict';
   const _own = _H.__brwsr_own_event, dispatch = _H.__brwsr_dispatch, _sys = _H.__brwsr_sys;
-  const read = (own) => _H.__brwsr_in_window(own, () => {
+  const read = (own) => _H.__brwsr_in_document(own, () => {
     const all = _H.__brwsr_cookie_list(), out = [];
     for (let i = 0; i < all.length; i += 7)
       out.push({ domain: all[i + 2], expires: all[i + 4], name: all[i], partitioned: false, path: all[i + 3], sameSite: all[i + 5], secure: all[i + 6], value: all[i + 1] });
@@ -73,7 +73,7 @@ R"JS(
       if (c.partitioned) line += '; partitioned';
       if (c.gone) line += '; max-age=0';
       else if (c.expires !== null) line += '; expires=' + new Date(Math.min(c.expires, 8.64e15)).toUTCString();
-      _H.__brwsr_in_window(own, () => _H.__brwsr_cookie_set(line, ''));
+      _H.__brwsr_in_document(own, () => _H.__brwsr_cookie_set(line, ''));
       _H.__brwsr_cookies_changed();
     };
     const member = (where, type, v, key, otherwise, convert = text) => {

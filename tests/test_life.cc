@@ -1893,7 +1893,7 @@ void test_frame_location_changes() {
     Node* f = b.document()->get_element_by_id("f");
     const Document* doc = f->iframe_doc.get();
     eval("var w = document.getElementById('f').contentWindow, log = ''; w.addEventListener('hashchange', function(e) {"
-         " log += (e instanceof HashChangeEvent) + e.oldURL.replace(/^[^#]*/, '') + '>' + e.newURL.replace(/^[^#]*/, '') + ' ' })");
+         " log += (e instanceof w.HashChangeEvent && !(e instanceof HashChangeEvent)) + e.oldURL.replace(/^[^#]*/, '') + '>' + e.newURL.replace(/^[^#]*/, '') + ' ' })");
     CHECK(eval("w.location.hash + w.scrollY") == "#b1000"); // while it was loading
     struct Case {
         const char* code;

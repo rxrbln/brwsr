@@ -785,7 +785,7 @@ void test_performance_of_frames() {
     CHECK(is("names(P)", "navigation https://example.com/app/,visibility-state visible,mark outer"));
     CHECK(is("names(F)", "navigation about:srcdoc,visibility-state visible,mark inner,measure m"));
     CHECK(is("seen.sort().join()", "frame about:srcdoc,frame inner,page outer"));
-    CHECK(is("[F instanceof Performance, F.timeOrigin > P.timeOrigin, Math.abs(F.timeOrigin + F.now() - P.timeOrigin - P.now()) < 50, F.timing !== P.timing, F.timing.navigationStart >= P.timing.navigationStart].join()", "true,true,true,true,true"));
+    CHECK(is("[F instanceof f.contentWindow.Performance && !(F instanceof Performance), F.timeOrigin > P.timeOrigin, Math.abs(F.timeOrigin + F.now() - P.timeOrigin - P.now()) < 50, F.timing !== P.timing, F.timing.navigationStart >= P.timing.navigationStart].join()", "true,true,true,true,true"));
     CHECK(is("var n = F.getEntriesByType('navigation')[0]; [n.domInteractive > 0, n.domInteractive <= n.domContentLoadedEventStart, n.domContentLoadedEventStart <= n.domContentLoadedEventEnd, n.domContentLoadedEventEnd <= n.domComplete,"
              "n.domComplete <= n.loadEventStart, n.loadEventStart <= n.loadEventEnd, n.duration === n.loadEventEnd, F.timing.loadEventEnd >= F.timing.domInteractive].join()", "true,true,true,true,true,true,true,true"));
     CHECK(is("F.clearMarks(); [F.getEntriesByType('mark').length, P.getEntriesByType('mark').length].join()", "0,1"));

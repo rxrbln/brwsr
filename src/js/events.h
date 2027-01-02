@@ -59,9 +59,9 @@ JSObject* event_proto(DomBridge& b, std::string_view cls) {
     return isTag(proto, TAG_OBJ) ? asPtr<JSObject>(proto) : nullptr;
 }
 
-bool instance_of_event(DomBridge& b, const JSObject* ev, std::string_view cls) {
-    const JSObject* proto = event_proto(b, cls);
-    for (const JSObject* p = ev->proto; p && proto; p = p->proto) if (p == proto) return true;
+bool instance_of_event(DomBridge& b, JSObject* ev, std::string_view cls) {
+    JSObject* const proto = event_proto(b, cls); // events of frames have a copy of it
+    for (JSObject* p = ev->proto; p && proto; p = p->proto) if (b.rt->hostOrigin(fromPtr(TAG_OBJ, p)) == fromPtr(TAG_OBJ, proto)) return true;
     return false;
 }
 
@@ -126,6 +126,7 @@ void init_event_hooks(DomBridge* b) {
             if (!event) rr->throwTypeError("Illegal invocation");
             return self->upvals[1]->val;
         }, 2);
+        if (r->curRealm) cl->realm = r->curRealm; // of a class that this window has for itself
         JSVal root = fromPtr(TAG_FUNC, cl);
         GcFrame gf{r->gcTop, &root, 1};
         r->gcTop = &gf;

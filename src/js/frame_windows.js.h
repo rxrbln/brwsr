@@ -53,7 +53,7 @@ R"JS(
   }
   // As the document of the running script sees it
   function _navigationUrl(url) {
-    try { return new G.URL(String(url), _scriptDocument().baseURI || _loc.href).href; }
+    try { return new G.URL(String(url), _H.__brwsr_base_uri()).href; }
     catch (_) { throw new G.DOMException("Failed to navigate: '" + url + "' is not a valid URL.", 'SyntaxError'); }
   }
   function _navigateWindow(w, url, replace) {

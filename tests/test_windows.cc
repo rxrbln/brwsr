@@ -76,24 +76,11 @@ const std::map<std::string, std::string> kNotOfFrame = {
 
 // Still wrong here (TODO.md): who corrects one takes it out
 const std::set<std::string> kOpen = {
-    "fetch", "setTimeout", "addEventListener", "document.addEventListener", "new URL(\"a:b\")", "new URL(\"a:b\").searchParams", "new Blob([])",
-    "new Blob([]).stream()", "new Response(\"\")", "new Headers", "new FormData",
-    "new AbortController().signal", "new Event(\"x\")", "new MessageChannel().port1", "new TextEncoder().encode(\"a\")",
-    "performance", "performance.mark(\"m\")", "navigator.languages", "location", "history",
-    "screen", "localStorage", "customElements", "document", "document.body", "document.body.childNodes",
-    "document.querySelectorAll(\"p\")", "document.body.attributes", "document.body.classList", "document.body.style", "document.body.dataset",
-    "document.body.getBoundingClientRect()", "getComputedStyle(document.body)", "document.createRange()", "getSelection()", "matchMedia(\"all\")",
-    "document.styleSheets", "document.fonts", "document.createElement(\"canvas\").getContext(\"2d\")",
-    "document.createEvent(\"Event\")", "document.implementation", "new DOMParser().parseFromString(\"a\", \"text/html\")", "new XMLHttpRequest",
-    "indexedDB", "new ReadableStream", "throws new URL(\"\")", "throws atob(\"*\")",
-    "throws localStorage.setItem()",
-    "in microtask", "in animation frame", "in event", "in message", "in sizes", "in wasm import", "made by the page, appended", "adopted",
-    "imported", "page method for frame", "page query for frame", "page fetch for frame", "page DOMException for frame", "frame method for page",
-    "frame error for page", "frame event for page", "removed 0", "removed 1", "removed 2", "removed 3",
+    "new DOMParser().parseFromString(\"a\", \"text/html\")", "in sizes",
 };
 // Number of wrong objects and their globals; in Chromium "0 "
-constexpr const char* kOpenWalk = "60 addEventListener,blur,cancelAnimationFrame,clearInterval,clearTimeout,close,console,customElements,dispatchEvent,document,fetch,focus,history,location,performance,postMessage,queueMicrotask,removeEventListener,requestAnimationFrame,scroll,scrollBy,scrollTo,setInterval,setTimeout";
-constexpr int kOpenShared = 309; // interfaces and functions that are the same in both windows
+constexpr const char* kOpenWalk = "20 console";
+constexpr int kOpenShared = 0; // interfaces and functions that are the same in both windows
 
 // What each window has for itself
 constexpr const char* kState = R"JS(var out = [], done = false;
@@ -146,7 +133,7 @@ const std::map<std::string, std::string> kStateOfChromium = {
     {"end", ""},
 };
 const std::set<std::string> kOpenState = {
-    "screen", "storage", "names", "attributes", "additions", "changes", "Notification", "active",
+    "attributes",
 };
 
 std::string eval(brwsr::Browser& browser, const std::string& code) {

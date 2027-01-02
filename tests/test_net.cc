@@ -2358,8 +2358,8 @@ void test_storage_origins() {
     for (const char* line : {"page first none,none", "page then page,page", "same first page,page", "cross first none,none", "cross then cross,cross", "box first SecurityError,SecurityError",
                              "box then SecurityError,SecurityError", "data SecurityError", "page end same,same", "finished"})
         CHECK(line_in(got, line));
-    // Each change once, in all documents of the origin but the one that made it
-    for (const char* line : {"same heard ask,,1,/page,true", "blank heard ask,,1,/page,true", "page heard answer,,yes,/same,true", "blank heard answer,,yes,/same,true", "same heard v,same,page,/page,false"}) CHECK(line_in(got, line));
+    // Each change once, in all documents of the origin but the one that made it, with the storage object of the window that hears it
+    for (const char* line : {"same heard ask,,1,/page,true", "blank heard ask,,1,/page,false", "page heard answer,,yes,/same,true", "blank heard answer,,yes,/same,false", "same heard v,same,page,/page,false"}) CHECK(line_in(got, line));
     size_t heard = 0;
     for (size_t at = 0; (at = got.find(" heard ", at)) != std::string::npos; ++at) ++heard;
     CHECK(heard == 6 && !has(got, "cross heard") && !has(got, "box heard") && !has(got, "page heard ask"));

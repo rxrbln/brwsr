@@ -479,6 +479,7 @@ struct DomBridge {
     }
     std::unordered_map<uint32_t, JSObject*> iframe_doc_wrappers;
     std::unordered_map<uint32_t, Node*>     iframe_root_to_el;
+    std::unordered_map<uint32_t, uint32_t>  frame_scopes; // by document: the script scope of the window that shows it, or that made it
     struct IframeDocUrlEntry {
         uint32_t nav_gen = 0;
         std::string url;
@@ -1041,6 +1042,7 @@ void untrack_subtree_all(DomBridge* b, Node* root) {
             b->node_wrappers.erase(id);
             b->iframe_doc_wrappers.erase(id);
             b->iframe_root_to_el.erase(id);
+            b->frame_scopes.erase(id);
             b->iframe_doc_urls.erase(id);
             b->frame_navigators.erase(id);
             b->crypto_nonces.erase(id);
@@ -2107,7 +2109,7 @@ bool is_paint_only_style_prop(std::string_view prop, std::string_view val) {
            prop == "stroke";
 }
 
-JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes);
+JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes, const Node* of = nullptr); // `of`: the node that was asked
 
 void queue_mutation_record(DomBridge* br, const char* type, Node* target, std::string_view attr,
                            const std::string* old_value,
@@ -2335,7 +2337,7 @@ Node* node_arg(JSRuntime* r, const JSVal* a, u32 argc, u32 i, bool nullable = fa
     if (n) return n;
     const auto* b = get_bridge(r);
     const JSObject* o = b && isTag(a[i], TAG_OBJ) ? asPtr<JSObject>(a[i]) : nullptr;
-    while (o && o != b->node_proto) o = o->proto;
+    while (o && r->hostOrigin(fromPtr(TAG_OBJ, const_cast<JSObject*>(o))) != fromPtr(TAG_OBJ, b->node_proto)) o = o->proto;
     if (!o) r->throwTypeError("parameter " + std::to_string(i + 1) + " is not of type 'Node'.");
     return nullptr;
 }
@@ -2983,9 +2985,12 @@ void define_style_members(JSRuntime* rt, JSObject* proto) {
     });
 }
 
+uint32_t window_scope(DomBridge* b, const Node* n);
+JSObject* proto_in(JSRuntime* rt, uint32_t scope, JSObject* proto);
+
 JSVal make_style_proxy(DomBridge* b, uint32_t nid, DomBridge::Bound kind = DomBridge::Bound::Style, const char* pseudo = "") {
     JSRuntime* rt = b->rt;
-    JSObject* target = rt->newObject(0, b->style_proto ? b->style_proto : rt->objProto);
+    JSObject* target = rt->newObject(0, b->style_proto ? proto_in(rt, window_scope(b, find_node(b, nid)), b->style_proto) : rt->objProto);
     JSVal roots[2] = {fromPtr(TAG_OBJ, target), fromPtr(TAG_OBJ, b->style_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
@@ -2997,7 +3002,7 @@ JSVal make_style_proxy(DomBridge* b, uint32_t nid, DomBridge::Bound kind = DomBr
 
 JSVal make_dataset_proxy(DomBridge* b, uint32_t nid) {
     JSRuntime* rt = b->rt;
-    JSObject* target = rt->newObject(0, b->dataset_proto ? b->dataset_proto : rt->objProto);
+    JSObject* target = rt->newObject(0, b->dataset_proto ? proto_in(rt, window_scope(b, find_node(b, nid)), b->dataset_proto) : rt->objProto);
     JSVal roots[2] = {fromPtr(TAG_OBJ, target), fromPtr(TAG_OBJ, b->dataset_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
@@ -3010,7 +3015,7 @@ JSVal make_dataset_proxy(DomBridge* b, uint32_t nid) {
 
 JSVal make_token_list(DomBridge* b, uint32_t nid, const char* attr) {
     JSRuntime* rt = b->rt;
-    JSObject* cl = rt->newObject(0, b->dom_token_list_proto ? b->dom_token_list_proto : rt->objProto);
+    JSObject* cl = rt->newObject(0, b->dom_token_list_proto ? proto_in(rt, window_scope(b, find_node(b, nid)), b->dom_token_list_proto) : rt->objProto);
     JSVal roots[2] = {fromPtr(TAG_OBJ, cl), fromPtr(TAG_OBJ, b->classlist_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
@@ -3441,20 +3446,20 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
 }
 
 // A list for scripts: no array, its elements can not be written (Web IDL 3.9)
-JSVal wrap_list(DomBridge* b, const std::vector<Node*>& nodes, JSObject* proto) {
+JSVal wrap_list(DomBridge* b, const std::vector<Node*>& nodes, JSObject* proto, const Node* of = nullptr) {
     JSRuntime* rt = b->rt;
     JSArray* arr = rt->newArray(static_cast<u32>(nodes.size()));
     JSVal arr_val = fromPtr(TAG_ARR, arr);
     GcFrame gf{rt->gcTop, &arr_val, 1};
     rt->gcTop = &gf;
-    rt->arrSetHostList(arr, proto);
+    rt->arrSetHostList(arr, proto_in(rt, of ? window_scope(b, of) : rt->curRealm ? rt->activeScope() : 0, proto));
     for (size_t i = 0; i < nodes.size(); ++i)
         arr->data[i] = wrap_node(b, nodes[i]);
     rt->gcTop = gf.prev;
     return arr_val;
 }
 
-JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes) { return wrap_list(b, nodes, b->node_list_proto); }
+JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes, const Node* of) { return wrap_list(b, nodes, b->node_list_proto, of); }
 
 // A property of a list by the id or name of an element: [LegacyUnenumerableNamedProperties]. arr has to be rooted
 bool list_name_free(DomBridge* b, JSArray* arr, const std::string& key) {
@@ -3753,7 +3758,7 @@ JSVal live_list(DomBridge* b, Node* root, LiveList::Kind kind, std::string arg =
         l->lower = ascii_lower(l->arg);
         l->ns = std::move(ns);
         l->arr = rt->newArray(0);
-        rt->arrSetHostList(l->arr, l->named() ? b->html_collection_proto : b->node_list_proto);
+        rt->arrSetHostList(l->arr, proto_in(rt, window_scope(b, root), l->named() ? b->html_collection_proto : b->node_list_proto));
     }
     JSVal v = fromPtr(TAG_ARR, l->arr);
     GcFrame gf{rt->gcTop, &v, 1};
@@ -3768,6 +3773,50 @@ bool in_runtime(const DomBridge* b, const Document* doc);
 static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n);
 
 void load_filter_interfaces(DomBridge* b);
+
+// The script scope with the interfaces for nodes of the document, 0 for those of the page
+uint32_t window_scope(DomBridge* b, const Document* doc) {
+    JSRuntime* rt = b->rt;
+    if (!doc || doc == b->doc || !doc->root || b->worker || !b->internal_hooks) return 0;
+    const uint32_t id = static_cast<uint32_t>(doc->root->id);
+    const auto known = b->frame_scopes.find(id);
+    if (known != b->frame_scopes.end() && rt->realmOfScope(known->second)) return rt->scriptScopes[known->second].obj ? known->second : 0;
+    const auto frame = b->iframe_root_to_el.find(id);
+    if (frame == b->iframe_root_to_el.end() || !frame->second) return b->frame_scopes[id] = rt->curRealm ? rt->activeScope() : 0; // without a window: of the script that made it
+    const bool collects = std::exchange(rt->gcEnabled, false);
+    const JSVal open = get_hook(b, rt, "__brwsr_open_frame"), iframe = wrap_node(b, frame->second);
+    if (isTag(open, TAG_FUNC)) rt->call(open, JS_UNDEF, &iframe, 1);
+    rt->gcEnabled = collects;
+    const auto made = b->frame_scopes.find(id);
+    return made != b->frame_scopes.end() && rt->realmOfScope(made->second) ? made->second : 0;
+}
+uint32_t window_scope(DomBridge* b, const Node* n) { return n ? window_scope(b, static_cast<const Document*>(n->owner_doc)) : 0; }
+
+// What the prototype of the page is in the window of that scope
+JSObject* proto_in(JSRuntime* rt, uint32_t scope, JSObject* proto) {
+    const JSVal v = scope && proto ? rt->hostViewIn(scope, fromPtr(TAG_OBJ, proto)) : JS_UNDEF;
+    return isTag(v, TAG_OBJ) ? asPtr<JSObject>(v) : proto;
+}
+
+// No script has seen the document in a frame yet: only an attribute could handle the event
+bool nobody_handles(const DomBridge* b, const Node* n, const std::string& type) {
+    const Document* doc = n ? static_cast<const Document*>(n->owner_doc) : nullptr;
+    if (!doc || doc == b->doc || !doc->root || b->worker) return false;
+    const uint32_t id = static_cast<uint32_t>(doc->root->id);
+    const auto scope = b->frame_scopes.find(id);
+    if (scope != b->frame_scopes.end() && (b->rt->realmOfScope(scope->second) || !b->iframe_root_to_el.count(id))) return false;
+    const std::string handler = "on" + type;
+    for (const Node* cur = n; cur; cur = cur->event_parent())
+        if (cur->is_element() && cur->has_attr(handler)) return false;
+    const Node* body = doc->body();
+    return !body || !body->has_attr(handler);
+}
+
+// An event of the browser is one of the window where its target is
+void event_in(DomBridge* b, JSObject* ev, uint32_t scope) {
+    if (!scope || !isTruthy(b->rt->getObjProp(ev, b->pid_ev_ofBrowser))) return;
+    if (JSObject* proto = proto_in(b->rt, scope, ev->proto); proto != ev->proto) setProtoCore(b->rt, fromPtr(TAG_OBJ, ev), fromPtr(TAG_OBJ, proto), false);
+}
 
 // Prototype of the interface of an element
 JSObject* interface_of(const DomBridge* b, const Node* n) {
@@ -3803,7 +3852,7 @@ JSVal wrap_node(DomBridge* b, Node* n) {
     if (n->type == NodeType::Document) {
         auto dit = b->iframe_doc_wrappers.find(n->id);
         if (dit != b->iframe_doc_wrappers.end() && dit->second)
-            return fromPtr(TAG_OBJ, dit->second);
+            return window_scope(b, n), fromPtr(TAG_OBJ, dit->second);
         if (auto frame = b->iframe_root_to_el.find(n->id); frame != b->iframe_root_to_el.end() && frame->second && frame->second->iframe_doc && frame->second->iframe_doc->root.get() == n)
             return get_or_create_iframe_doc_obj(b, b->rt, frame->second);
     }
@@ -3833,6 +3882,7 @@ JSVal wrap_node(DomBridge* b, Node* n) {
     }
     uint32_t prev_wrapping = b->wrapping_node_id;
     b->wrapping_node_id = n->id;
+    if (n->owner_doc != b->doc || is_inert_document(b, n)) proto = proto_in(rt, window_scope(b, n), proto);
     JSObject* o = rt->newObject(0, proto);
     if (n->tag == "form" && n->is_element()) rt->makeHostNamed(o);
     b->bind(o, n->id, DomBridge::Bound::Node);
@@ -4274,7 +4324,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
         if (setjmp(ef.env) == 0) {
             roots[3] = wrap_node(br, frame->second);
             roots[4] = rt.call(get_hook(br, &rt, "__brwsr_iframe_window"), rt.globalThisVal, &roots[3], 1);
-            rt.call(rt.getProp(roots[4], rt.internProp("dispatchEvent")), roots[4], &roots[2], 1);
+            rt.call(get_hook(br, &rt, "__brwsr_window_send"), roots[4], &roots[2], 1);
         }
         rt.errTop = ef.prev;
     }
@@ -4549,6 +4599,13 @@ uint32_t running_document_id(const JSRuntime* rt, const DomBridge* b) {
     return isNum(rt->alsContext) ? document_of_context(rt->alsContext) : b->root_document;
 }
 
+// The document of the window whose functions run, which can be called from another one
+uint32_t window_document_id(const JSRuntime* rt, const DomBridge* b) {
+    const uint32_t scope = rt->curRealm ? rt->activeScope() : 0;
+    if (scope) for (const auto& [id, of] : b->frame_scopes) if (of == scope) return id;
+    return b->root_document;
+}
+
 // The document that the prelude gives to a hook: its number, -1 for the one of the page, else the one that runs
 uint32_t document_argument(const JSRuntime* rt, const DomBridge* b, const JSVal* a, u32 argc) {
     if (!argc || !isNum(a[0])) return running_document_id(rt, b);
@@ -4714,6 +4771,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         rt->alsContext = JS_UNDEF;
     } else {
         Node* n = find_node(b, start_nid);
+        if (ev_type != "click" && ev_type != "keydown" && nobody_handles(b, n, ev_type)) { pop_gf(); return false; } // those open and close popovers
         // Documents without a window (DOMParser) keep the context of the caller
         const Document* target_doc = n ? static_cast<const Document*>(n->owner_doc) : nullptr;
         if (target_doc && target_doc->root && (target_doc == b->doc || b->iframe_root_to_el.count(target_doc->root->id)))
@@ -4729,6 +4787,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         }
     }
     rt->setObjProp(ev, b->pid_ev_target, target_val);
+    if (is_iframe_event) event_in(b, ev, window_scope(b, find_node(b, start_nid)));
 
     // Build full ancestor propagation path: [target, parent, ..., document, window]
     // WHATWG DOM Standard §4.5: Document's "get the parent" algorithm returns null when
@@ -5035,7 +5094,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     // Capturing listeners from the top down, then the others upwards; a host is the target for its own tree
     const auto call_frame_window = [&](double phase) {
         if (b->detached || !in_frame || !include_win || !isTag(roots[4], TAG_OBJ)) return true;
-        const JSVal fn = rt->getProp(roots[4], rt->internProp("dispatchEvent"));
+        const JSVal fn = get_hook(b, rt, "__brwsr_window_send");
         if (!isTag(fn, TAG_FUNC)) return true;
         if (!seen.empty()) show_targets(seen.size() - 1);
         rt->setObjProp(ev, pid_phase, fromNum(phase));
@@ -5858,7 +5917,7 @@ R"JS(
     get credentialless() { return _hasAttribute(this, 'credentialless'); }
     set credentialless(v) { if (v) _setAttribute(this, 'credentialless', ''); else _removeAttribute(this, 'credentialless'); }
     get contentDocument() {
-      const d = (typeof _H.__brwsr_iframe_doc === 'function') ? _H.__brwsr_iframe_doc(this) : null;
+      const d = (typeof _H.__brwsr_iframe_doc === 'function') ? _H.__brwsr_iframe_doc(this, true) : null;
       if (d && !d.defaultView) _H.__brwsr_iframe_window(this); // completes a new blank document
       return d;
     }
@@ -6275,29 +6334,30 @@ R"JS(
   let _winProps = null;
   // What the browser defines in each window, as it was before the scripts of the page
   const _windowMembers = new Map();
-  if (typeof Proxy === 'function' && typeof Reflect === 'object') {
-    const _winPropsTarget = Object.create(G.EventTarget.prototype);
-    _winProps = new Proxy(_winPropsTarget, {
-      has(target, prop) {
-        if (Reflect.has(target, prop)) return true;
-        if (typeof prop === 'string' && prop.length > 0) {
-          if (prop === 'length') return true;
-          if (prop[0] >= '0' && prop[0] <= '9') return _windowChild(_ownWindow, +prop) !== undefined;
-          if (_H.__brwsr_window_named(prop, true)) return true;
-        }
-        return false;
-      },
-      get(target, prop, receiver) {
-        if (Reflect.has(target, prop)) return Reflect.get(target, prop, receiver);
-        if (typeof prop === 'string' && prop.length > 0) {
-          if (prop === 'length') return _windowLength(_ownWindow); // of its frames
-          if (prop[0] >= '0' && prop[0] <= '9') return _windowOf(_windowChild(_ownWindow, +prop)) || undefined;
-          const hit = _H.__brwsr_window_named(prop, false);
-          if (hit !== undefined) return hit;
-        }
-        return undefined;
+  // Of the window with that number, whose document has the elements of these names
+  const _newWinProps = (number, named) => new Proxy(Object.create(G.EventTarget.prototype), {
+    has(target, prop) {
+      if (Reflect.has(target, prop)) return true;
+      if (typeof prop === 'string' && prop.length > 0) {
+        if (prop === 'length') return true;
+        if (prop[0] >= '0' && prop[0] <= '9') return _windowChild(number(), +prop) !== undefined;
+        if (named(prop, true)) return true;
       }
-    });
+      return false;
+    },
+    get(target, prop, receiver) {
+      if (Reflect.has(target, prop)) return Reflect.get(target, prop, receiver);
+      if (typeof prop === 'string' && prop.length > 0) {
+        if (prop === 'length') return _windowLength(number()); // of its frames
+        if (prop[0] >= '0' && prop[0] <= '9') return _windowOf(_windowChild(number(), +prop)) || undefined;
+        const hit = named(prop, false);
+        if (hit !== undefined) return hit;
+      }
+      return undefined;
+    }
+  });
+  if (typeof Proxy === 'function' && typeof Reflect === 'object') {
+    _winProps = _newWinProps(() => _ownWindow, (prop, probe) => _H.__brwsr_window_named(prop, probe));
     Object.setPrototypeOf(Window.prototype, _winProps);
   }
   class History {}
@@ -9238,7 +9298,11 @@ R"JS(
       throw new G.DOMException("'" + name + "' is not a valid custom element name", 'SyntaxError');
   }
   class CustomElementRegistry {
-    constructor(ownerDoc) {
+    constructor(ownerDoc, like) {
+      if (like) { // what scripts of a frame see of the one that its document has
+        for (const k of ['doc', 'defs', 'ctorToTag', 'obsLists', 'obsSets', 'waiters', 'flags']) this[_hidden + k] = like[_hidden + k];
+        return;
+      }
       this._doc = ownerDoc || null;
       this._defs = ownerDoc ? new Map() : _ceDefs;
       this._ctorToTag = ownerDoc ? new Map() : _ceCtorToTag;
@@ -9313,13 +9377,14 @@ R"JS(
     if (!_storageOp(area, _SET, k, v))
       throw new G.DOMException("Failed to execute 'setItem' on 'Storage': Setting the value of '" + k + "' exceeded the quota.", 'QuotaExceededError');
   }
+  const _needArguments = (given, n, name) => { if (given.length < n) throw new TypeError(`Failed to execute '${name}' on 'Storage': ${n} argument${n > 1 ? 's' : ''} required, but only ${given.length} present.`); };
   class Storage {
     constructor() { throw new TypeError('Illegal constructor'); }
     get length() { return _storageOp(_area(this), _SIZE); }
-    key(i) { return _storageOp(_area(this), _KEY, i >>> 0); }
-    getItem(k) { return _storageOp(_area(this), _GET, String(k)); }
-    setItem(k, v) { _store(_area(this), String(k), String(v)); }
-    removeItem(k) { _storageOp(_area(this), _REMOVE, String(k)); }
+    key(i) { _needArguments(arguments, 1, 'key'); return _storageOp(_area(this), _KEY, i >>> 0); }
+    getItem(k) { _needArguments(arguments, 1, 'getItem'); return _storageOp(_area(this), _GET, String(k)); }
+    setItem(k, v) { _needArguments(arguments, 2, 'setItem'); _store(_area(this), String(k), String(v)); }
+    removeItem(k) { _needArguments(arguments, 1, 'removeItem'); _storageOp(_area(this), _REMOVE, String(k)); }
     clear() { _storageOp(_area(this), _CLEAR); }
   }
   const _storageTraps = {
@@ -9356,8 +9421,11 @@ R"JS(
       return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
     }
   };
-  const _storages = new Map(); // by number of the area
+  const _storagesOf = new WeakMap(); // global object: the objects by number of the area
   function _storageOf(area) {
+    const own = _H.__brwsr_frame_global() || G;
+    let _storages = _storagesOf.get(own);
+    if (!_storages) _storagesOf.set(own, _storages = new Map());
     let storage = _storages.get(area);
     if (!storage) {
       const target = Object.create(Storage.prototype);
@@ -9369,9 +9437,10 @@ R"JS(
   }
   // For the document in a frame, or of the page: another document has changed the area
   _H.__brwsr_storage_event = function(frame, area, key, oldValue, newValue, url) {
-    const state = frame ? _iframeState.get(frame) : null;
+    const state = frame ? _H.__brwsr_shown_state(frame) : null;
     if (frame && !state) return; // no script has a window there
-    (frame ? state.win : G).dispatchEvent(_own('StorageEvent', 'storage', { key, oldValue, newValue, url, storageArea: _storageOf(area) }));
+    const event = _H.__brwsr_for_any(() => _own('StorageEvent', 'storage', { key, oldValue, newValue, url, storageArea: _storageOf(area) }));
+    if (frame) state.send(_H.__brwsr_in_window(state.own, event)); else G.dispatchEvent(event());
   };
   G.Storage = Storage;
   for (const name of ['localStorage', 'sessionStorage'])
@@ -9982,7 +10051,7 @@ R"JS(
 #include "navigator_requests.js.h"
 R"JS(
   // Runs fn with the document of a window, that of the page without `own`
-  _H.__brwsr_in_window = (own, fn) => {
+  _H.__brwsr_in_document = (own, fn) => { // for the document of that window
     const before = _setDocument(own ? _frameContext.get(own) : undefined);
     try { return fn(); } finally { _setDocument(before); }
   };
@@ -10017,60 +10086,19 @@ R"JS(
   Object.defineProperty(G, 'clientInformation', { get() { return G.navigator; }, set(value) { Object.defineProperty(G, 'clientInformation', { value, writable: true, enumerable: true, configurable: true }); }, enumerable: true, configurable: true });
 
   // --- Per-iframe Window Proxy factory (for live scripted <iframe>s) ---
-  // Snapshot shared prototype descriptors on first iframe creation and restore them when an
-  // iframe navigates to a new document so monkey-patchers (e.g. Angular Zone.js patching
-  // EventTarget.prototype / MessagePort.prototype) cannot leak across independent iframe realms.
-  let _sharedProtoSnapshots = null;
-  function _getSharedProtos() {
-    const list = [];
-    for (const nm of ['EventTarget', 'Node', 'Element', 'HTMLElement', 'Document',
-                      'MessagePort', 'XMLHttpRequest', 'MutationObserver']) {
-      if (G[nm] && G[nm].prototype) list.push(G[nm].prototype);
-    }
-    return list;
-  }
-  function _captureSharedProtos() {
-    if (_sharedProtoSnapshots) return;
-    _sharedProtoSnapshots = [];
-    const protos = _getSharedProtos();
-    for (let i = 0; i < protos.length; i++) {
-      const p = protos[i];
-      const descs = new Map();
-      const keys = Object.getOwnPropertyNames(p).concat(Object.getOwnPropertySymbols(p));
-      for (let j = 0; j < keys.length; j++) {
-        const k = keys[j];
-        try {
-          const d = Object.getOwnPropertyDescriptor(p, k);
-          if (d) descs.set(k, d);
-        } catch (_) {}
-      }
-      _sharedProtoSnapshots.push({ proto: p, descs });
-    }
-  }
-  function _restoreSharedProtos() {
-    if (!_sharedProtoSnapshots) return;
-    for (let i = 0; i < _sharedProtoSnapshots.length; i++) {
-      const entry = _sharedProtoSnapshots[i];
-      const p = entry.proto;
-      const descs = entry.descs;
-      const curKeys = Object.getOwnPropertyNames(p).concat(Object.getOwnPropertySymbols(p));
-      for (let j = 0; j < curKeys.length; j++) {
-        const k = curKeys[j];
-        if (!descs.has(k)) {
-          try { delete p[k]; } catch (_) {}
-        }
-      }
-      for (const [k, d] of descs.entries()) {
-        try {
-          const cur = Object.getOwnPropertyDescriptor(p, k);
-          if (!cur || cur.value !== d.value || cur.get !== d.get || cur.set !== d.set) {
-            Object.defineProperty(p, k, d);
-          }
-        } catch (_) {}
-      }
-    }
-  }
-  const _iframeState = new WeakMap();
+  // Interfaces, functions and objects of a frame are its own: made when a script first asks for one of them
+  const _iframeState = new WeakMap(), _sendOf = new WeakMap(); // by iframe; by its window
+  _H.__brwsr_window_send = function(ev) {
+    const send = _sendOf.get(this);
+    if (send && !ev.eventPhase) _H.__brwsr_event_in(this._brwsr_own, ev);
+    return !send || send(ev);
+  };
+  // The window of the document that the frame shows now, undefined if no script has seen that
+  _H.__brwsr_shown_state = (iframe) => {
+    const state = _iframeState.get(iframe);
+    return state && _nodeId(state.doc) === _H.__brwsr_frame_document(iframe) ? state : undefined;
+  };
+  _H.__brwsr_open_frame = (iframe) => { if (_getOrCreateIframeWin(iframe)) _enterRealm(_iframeState.get(iframe).own); };
   // Handlers on <body> that belong to the window
   const _frameListeners = new WeakMap(); // document -> what removes the listeners of its window
   const _bodyWindowEvents = new Set(['blur','error','focus','load','resize','scroll','afterprint','beforeprint',
@@ -10086,12 +10114,27 @@ R"JS(
     'decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval isFinite isNaN parseFloat parseInt unescape').split(' ').filter((name) => name in G);
   const _consoleMembers = Object.getOwnPropertyDescriptors(G.console);
   const _frameContext = new WeakMap(); // global object of a frame -> node id of its document
+  const _frameParts = new WeakMap(); // global object of a frame -> makes the members that work for that window only
+  const _inWindow = _H.__brwsr_in_window; // (global object, function): runs it with the interfaces of that window
+  const _forAny = _H.__brwsr_for_any; // the function works for the window that calls it, not for the one that made it
+  const _place = (own, name, value, enumerable) => Object.defineProperty(own, name, { value, writable: true, enumerable, configurable: true });
   const _enterRealm = _H.__brwsr_enter_realm = (own) => {
     const made = _H.__brwsr_new_realm(own, _frameContext.get(own));
     if (!made) return;
     for (const name of _intrinsics)
-      if (Object.hasOwn(made, name) && !Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
-    if (!Object.hasOwn(own, 'console')) Object.defineProperty(own, 'console', { value: Object.create({}, _consoleMembers), writable: true, enumerable: false, configurable: true });
+      if (Object.hasOwn(made, name) && !Object.hasOwn(own, name)) _place(own, name, made[name], false);
+    if (!Object.hasOwn(own, 'console')) _place(own, 'console', _inWindow(own, _forAny(() => _copyMembers(Object.create({}), _consoleMembers))), false);
+    const parts = _inWindow(own, _frameParts.get(own));
+    for (const name of Object.getOwnPropertyNames(parts))
+      if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, Object.getOwnPropertyDescriptor(parts, name));
+  };
+  // Reads each function by itself, which gives that of the window that runs
+  const _copyMembers = (to, members) => {
+    for (const name of Reflect.ownKeys(members)) {
+      const { value, writable, get, set, enumerable, configurable } = members[name];
+      Object.defineProperty(to, name, get || set ? { get, set, enumerable, configurable } : { value, writable, enumerable, configurable });
+    }
+    return to;
   };
   // `navigator` of a frame and its interfaces, made when they are first asked for
   let _navigatorMembers = null; // as the browser made them
@@ -10099,31 +10142,50 @@ R"JS(
     if (own._hasNavigator) return;
     own._hasNavigator = true;
     const made = { Navigator: class Navigator {} }, proto = made.Navigator.prototype;
-    Object.defineProperties(proto, _navigatorMembers);
+    const languages = Object.freeze([..._navLanguages]);
+    _copyMembers(proto, _navigatorMembers);
+    Object.defineProperty(proto, 'languages', { get() { return languages; }, enumerable: true, configurable: true });
     _navigatorParts(made, proto, _frameContext.get(own), own);
     for (const name of Object.keys(made)) { _nameInterface(name, made[name]); _H.__brwsr_cloneable(made[name], null); }
     made.navigator = made.clientInformation = Object.create(proto);
     for (const name of Object.keys(made)) if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
   };
-  // The members that the browser gives to each window, for the global objects of frames to inherit
+  // What has an own state in each window comes as a whole
+  const _enterers = new Map();
+  // A member that the browser gives to each window
+  const _ownMember = (own, name) => {
+    _enterRealm(own);
+    if (_enterers.has(name)) _inWindow(own, _forAny(() => _enterers.get(name)(own)));
+    if (Object.hasOwn(own, name)) return own[name];
+    let v = _H.__brwsr_member(own, name);
+    if (v === undefined) {
+      // A lazy part comes with that, or an object which depends on the document
+      const here = _inWindow(own, _forAny(() => {
+        const prev = _setDocument(_frameContext.get(own));
+        try { return G[name]; } finally { _setDocument(prev); }
+      }));
+      v = _H.__brwsr_member(own, name);
+      if (v === undefined) return here;
+    }
+    _place(own, name, v, !/^[A-Z]/.test(name));
+    return v;
+  };
+  // Those members by name, for the global objects of frames to inherit
   let _frameBase = null;
+  const _frameNames = new Set();
   function _makeFrameBase() {
-    const base = Object.create(G.EventTarget.prototype), bound = new Set(['getComputedStyle', 'matchMedia', 'atob', 'btoa']);
-    const add = (name, v) => {
-      if (/^on[a-z]/.test(name)) v = null;
-      if (typeof v === 'function' || v === null) Object.defineProperty(base, name, { value: bound.has(name) ? v.bind(G) : v, writable: true, enumerable: false, configurable: true });
-      else Object.defineProperty(base, name, { get() { return G[name]; }, set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: false, configurable: true });
-    };
-    for (const name of Object.getOwnPropertyNames(Window.prototype)) add(name);
-    for (const [name, v] of _windowMembers) add(name, v);
-    add('constructor', Window);
-    const enter = new Map([..._intrinsics, 'console'].map((name) => [name, _enterRealm]));
-    for (const name of ['navigator', 'clientInformation', 'Navigator', ...Object.keys(_navigatorInterfaces)]) enter.set(name, _enterNavigator);
-    for (const [name, make] of _ownParts) enter.set(name, make);
-    for (const name of ['alert', 'confirm', 'prompt', 'print']) enter.set(name, _enterDialogs);
-    for (const [name, make] of enter) Object.defineProperty(base, name, {
-      get() { const own = this._brwsr_own; if (own) make(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
-      set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: false, configurable: true });
+    for (const name of ['navigator', 'clientInformation', 'Navigator', ...Object.keys(_navigatorInterfaces)]) _enterers.set(name, _enterNavigator);
+    for (const [name, make] of _ownParts) _enterers.set(name, make);
+    for (const name of ['alert', 'confirm', 'prompt', 'print']) _enterers.set(name, _enterDialogs);
+    const base = Object.create(null);
+    for (const name of [..._intrinsics, 'console', 'length', ..._windowMembers.keys(), ..._enterers.keys(), 'constructor']) {
+      if (_frameNames.has(name)) continue;
+      if (/^on[a-z]/.test(name)) { _place(base, name, null, false); continue; }
+      if (name !== 'constructor') _frameNames.add(name);
+      Object.defineProperty(base, name, {
+        get() { const own = this._brwsr_own; return own ? _ownMember(own, name === 'constructor' ? 'Window' : name) : undefined; },
+        set(value) { _place(this, name, value, true); }, enumerable: false, configurable: true });
+    }
     for (const [name, value] of [['Infinity', 1 / 0], ['NaN', 0 / 0], ['undefined', undefined]]) Object.defineProperty(base, name, { value });
     Object.defineProperty(base, Symbol.toStringTag, { value: 'Window', configurable: true });
     return base;
@@ -10137,21 +10199,16 @@ R"JS(
       if (urlOverride) existing.place(String(urlOverride));
       return existing.win;
     }
-    if (existing) {
-      _restoreSharedProtos();
-    } else {
-      _captureSharedProtos();
-    }
     const locUrl = String(urlOverride || _H.__brwsr_frame_address(iframe) || (iframe.hasAttribute('srcdoc') ? 'about:srcdoc' : iframe.src || 'about:blank'));
     let iloc = parseUrlParts(locUrl);
     // The browser scrolls to a place in the document, for everything else it loads a new one
-    const iGo = (url, replace) => {
+    const iGo = _forAny((url, replace) => {
       const prev = iloc, next = parseUrlParts(_navigationUrl(url));
       if (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0]) return _navigateWindow(_windowNumber(iframe), next.href, replace);
       iloc = next;
-      if (_H.__brwsr_frame_fragment(iframe, next.hash)) _atPlace((e) => iwinProxy.dispatchEvent(e), null, prev.href, next.href);
-    };
-    const ilocObj = {
+      if (_H.__brwsr_frame_fragment(iframe, next.hash)) _atPlace((e) => _H.__brwsr_window_send.call(iwinProxy, e), null, prev.href, next.href);
+    });
+    const makeLocation = _forAny(() => Object.create(Location.prototype, Object.getOwnPropertyDescriptors({
       get href() { return iloc.href; },
       set href(v) { iGo(v); },
       get protocol() { return iloc.protocol; },
@@ -10173,15 +10230,15 @@ R"JS(
       replace(u) { iGo(u, true); },
       reload() { if (iloc.protocol !== 'about:') _windowNavigate(_windowNumber(iframe), iloc.href, true, true); },
       toString() { return iloc.href; }
-    };
+    })));
     let iHistLen = 1, iHistState = null, iManual = false;
-    const iHist = _makeHistory(
+    const makeHistory = _forAny(() => _makeHistory(
       () => iHistLen,
       () => iHistState,
       function pushState(st, _u, url) { iHistState = st === undefined ? null : G.structuredClone(st); iHistLen++; if (url) iloc = parseUrlParts(String(url), iloc.href); },
       function replaceState(st, _u, url) { iHistState = st === undefined ? null : G.structuredClone(st); if (url) iloc = parseUrlParts(String(url), iloc.href); },
       (manual) => manual === undefined ? iManual : (iManual = manual)
-    );
+    ));
     const iListeners = new Map();
     _frameListeners.set(d, () => { for (const [type, list] of iListeners) for (const entry of list.slice()) own.removeEventListener(type, entry.fn, entry.capture); });
     const _capture = (opts) => !!(opts && typeof opts === "object" ? opts.capture : opts);
@@ -10189,188 +10246,204 @@ R"JS(
     const iCe = new CustomElementRegistry(d);
     d._brwsr_ce_registry = iCe;
     const docId = _nodeId(d);
-    const _inFrame = (fn) => function() {
+    const own = { __proto__: _frameBase || (_frameBase = _makeFrameBase()), frameElement: iframe, name: iframe.getAttribute('name') || '' };
+    // An event for the window, which goes to its handler and its listeners
+    const send = _forAny(function(ev) {
+      if (!ev) return true;
+      const sent = String(ev.type || '');
+      let k = sent;
+      const phase = ev.eventPhase; // 0: sent to the window itself
+      if (!phase) { _H.__brwsr_event_sent(ev); _evSet(ev, 'target', ev.isTrusted && /^(load|unload|pageshow|pagehide)$/.test(k) ? d : iwinProxy); }
+      _evSet(ev, 'currentTarget', iwinProxy);
       const prevCtx = _setDocument(docId);
-      try { return fn.apply(this, arguments); }
-      finally { _setDocument(prevCtx); }
-    };
-    const _evalHere = _inFrame((text) => { _enterRealm(own); return _H.__brwsr_eval_in(own, text); });
-    const _job = (fn) => _inFrame(function() { try { return fn.apply(this, arguments); } catch (e) { _H.__brwsr_report(e); } });
-    const _task = (cb) => { if (typeof cb === 'function') return _job(cb); const text = String(cb); return _job(() => { _evalHere(text); }); };
-    const own = { __proto__: _frameBase || (_frameBase = _makeFrameBase()),
-      document: d,
-      get location() { return ilocObj; },
-      set location(v) { ilocObj.href = v; },
-      history: iHist,
-      performance: null,
-      customElements: iCe,
-      setTimeout(cb, delay) {
-        const args = [];
-        for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
-        return _H.__brwsr_frame_job(iframe, _sys.setTimeout.apply(G, [_task(cb), delay].concat(args)), false);
-      },
-      clearTimeout(id) { return _sys.clearTimeout(id); },
-      setInterval(cb, delay) {
-        const args = [];
-        for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
-        return _H.__brwsr_frame_job(iframe, _sys.setInterval.apply(G, [_task(cb), delay].concat(args)), false);
-      },
-      clearInterval(id) { return _sys.clearInterval(id); },
-      queueMicrotask(cb) {
-        if (typeof cb === 'function') return _sys.queueMicrotask(_job(cb));
-      },
-      fetch: _inFrame(function(input, init) {
-        const base = d.baseURI;
-        if (typeof input === 'string' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input) && base) {
-          try { input = new G.URL(input, base).href; } catch (_) {}
-        } else if (input && typeof input === 'object' && typeof input.url === 'string' &&
-                   !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input.url) && base) {
-          try { input = new G.Request(new G.URL(input.url, base).href, input); } catch (_) {}
+      try {
+        const older = ev.isTrusted && _legacyTypes[k]; // DOM 2.9: for a window that has no listener for the present name
+        if (older && !(iListeners.get(k) || []).length && !own[_windowHandlers.get(k)]) _evSet(ev, 'type', k = older);
+        const prop = _windowHandlers.get(k);
+        let onProp = prop && phase !== 1 ? own[prop] : null;
+        const body = phase !== 1 && !onProp && prop && !Object.hasOwn(own, prop) && _bodyWindowEvents.has(k) ? d.body : null;
+        if (body) {
+          onProp = body['on' + k];
+          const code = !onProp ? body.getAttribute('on' + k) : null;
+          if (code !== null) onProp = _H.__brwsr_inline_handler(body, 'on' + k, code);
         }
-        return _sys.fetch(input, init);
-      }),
-      requestAnimationFrame(cb) {
-        if (typeof cb !== 'function') return 0;
-        const wrapped = _job(cb);
-        const hostRaf = _H.__brwsr_host_raf;
-        return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(line.now())), true);
-      },
-      cancelAnimationFrame(id) { return _sys.cancelAnimationFrame(id); },
-      parent: G,
-      top: G,
-      frameElement: iframe,
-      frames: null,
-      name: iframe.getAttribute('name') || '',
-      get innerWidth() { return iframe.clientWidth; },
-      get innerHeight() { return iframe.clientHeight; },
-      get outerWidth() { return G.outerWidth; },
-      get outerHeight() { return G.outerHeight; },
-      devicePixelRatio: _dpr,
-      scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
-      scrollTo(x, y) { _H.__brwsr_scroll_call(own.document, arguments, false); },
-      scrollBy(x, y) { _H.__brwsr_scroll_call(own.document, arguments, true); },
-      scroll(x, y) { _H.__brwsr_scroll_call(own.document, arguments, false); },
-      focus() {}, blur() {}, close() {},
-      addEventListener(type, fn, opts) {
-        if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
-        const k = String(type || '');
-        if (!iListeners.has(k)) iListeners.set(k, []);
-        const arr = iListeners.get(k);
-        const signal = opts && opts.signal, capture = _capture(opts);
-        if ((signal && signal.aborted) || arr.some(e => e.fn === fn && e.capture === capture)) return;
-        const call = _bindContext(typeof fn === 'function' ? fn : (ev) => fn.handleEvent(ev));
-        const passive = opts && opts.passive !== undefined ? !!opts.passive : _iPassive(k);
-        arr.push({ fn, call, capture, passive, once: !!(opts && opts.once), removed: false });
-        if (!passive && _iPassive(k)) _H.__brwsr_scroll_listener(docId, k, true);
-        if (signal) signal.addEventListener('abort', () => own.removeEventListener(k, fn, capture));
-      },
-      removeEventListener(type, fn, opts) {
-        const k = String(type || ''), capture = _capture(opts);
-        const arr = iListeners.get(k);
-        if (!arr) return;
-        const idx = arr.findIndex(e => e.fn === fn && e.capture === capture);
-        if (idx < 0) return;
-        const entry = arr.splice(idx, 1)[0];
-        entry.removed = true;
-        if (!entry.passive && _iPassive(k)) _H.__brwsr_scroll_listener(docId, k, false);
-      },
-      dispatchEvent(ev) {
-        if (!ev) return true;
-        const sent = String(ev.type || '');
-        let k = sent;
-        const phase = ev.eventPhase; // 0: sent to the window itself
-        if (!phase) { _H.__brwsr_event_sent(ev); _evSet(ev, 'target', ev.isTrusted && /^(load|unload|pageshow|pagehide)$/.test(k) ? d : iwinProxy); }
-        _evSet(ev, 'currentTarget', iwinProxy);
-        const prevCtx = _setDocument(docId);
-        try {
-          const older = ev.isTrusted && _legacyTypes[k]; // DOM 2.9: for a window that has no listener for the present name
-          if (older && !(iListeners.get(k) || []).length && !own[_windowHandlers.get(k)]) _evSet(ev, 'type', k = older);
-          const prop = _windowHandlers.get(k);
-          let onProp = prop && phase !== 1 ? own[prop] : null;
-          const body = phase !== 1 && !onProp && prop && !Object.hasOwn(own, prop) && _bodyWindowEvents.has(k) ? d.body : null;
-          if (body) {
-            onProp = body['on' + k];
-            const code = !onProp ? body.getAttribute('on' + k) : null;
-            if (code !== null) onProp = _H.__brwsr_inline_handler(body, 'on' + k, code);
-          }
-          if (typeof onProp === 'function') {
-            _evSet(ev, 'inPassive', _iPassive(k));
-            const report = k === 'error' && ev instanceof G.ErrorEvent;
-            try {
-              const ret = report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev);
-              if (k === 'beforeunload') { if (ev instanceof _events.BeforeUnloadEvent) _H.__brwsr_unload_answer(ev, ret); }
-              else if (ret === report) ev.preventDefault();
-            } catch (e) { _H.__brwsr_report(e); }
-          }
-          const arr = iListeners.get(k);
-          if (arr) {
-            const snap = [...(phase === 3 ? [] : arr.filter(e => e.capture)), ...(phase === 1 ? [] : arr.filter(e => !e.capture))];
-            for (let i = 0; i < snap.length && !_evGet(ev, 'stopImm'); i++) {
-              const entry = snap[i];
-              if (entry.removed) continue;
-              if (entry.once) own.removeEventListener(k, entry.fn, entry.capture);
-              _evSet(ev, 'inPassive', entry.passive);
-              entry.call.call(iwinProxy, ev);
-            }
-          }
-        } finally {
-          if (k !== sent) _evSet(ev, 'type', sent);
-          _evSet(ev, 'inPassive', false);
-          _setDocument(prevCtx);
+        if (typeof onProp === 'function') {
+          _evSet(ev, 'inPassive', _iPassive(k));
+          const report = k === 'error' && ev instanceof G.ErrorEvent;
+          try {
+            const ret = report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev);
+            if (k === 'beforeunload') { if (ev instanceof _events.BeforeUnloadEvent) _H.__brwsr_unload_answer(ev, ret); }
+            else if (ret === report) ev.preventDefault();
+          } catch (e) { _H.__brwsr_report(e); }
         }
-        return !ev.defaultPrevented;
-      },
-      postMessage(data, targetOrigin, transfer) {
-        _postWindowMessage(data, targetOrigin, transfer, () => {
-          const cur = _iframeState.get(iframe);
-          const origin = cur ? _originKey(iframe, cur.doc) : '';
-          return origin ? [cur.win, origin] : null;
-        });
+        const arr = iListeners.get(k);
+        if (arr) {
+          const snap = [...(phase === 3 ? [] : arr.filter(e => e.capture)), ...(phase === 1 ? [] : arr.filter(e => !e.capture))];
+          for (let i = 0; i < snap.length && !_evGet(ev, 'stopImm'); i++) {
+            const entry = snap[i];
+            if (entry.removed) continue;
+            if (entry.once) own.removeEventListener(k, entry.fn, entry.capture);
+            _evSet(ev, 'inPassive', entry.passive);
+            entry.call.call(iwinProxy, ev);
+          }
+        }
+      } finally {
+        if (k !== sent) _evSet(ev, 'type', sent);
+        _evSet(ev, 'inPassive', false);
+        _setDocument(prevCtx);
       }
-    };
+      return !ev.defaultPrevented;
+    });
+    const makeParts = _forAny(() => {
+      const _inFrame = (fn) => function() {
+        const prevCtx = _setDocument(docId);
+        try { return fn.apply(this, arguments); }
+        finally { _setDocument(prevCtx); }
+      };
+      const _evalHere = _inFrame((text) => { _enterRealm(own); return _H.__brwsr_eval_in(own, text); });
+      const _job = (fn) => _inFrame(function() { try { return fn.apply(this, arguments); } catch (e) { _H.__brwsr_report(e); } });
+      const _task = (cb) => { if (typeof cb === 'function') return _job(cb); const text = String(cb); return _job(() => { _evalHere(text); }); };
+      const place = makeLocation(), replace = (name, value, enumerable) => _place(own, name, value, enumerable);
+      Object.setPrototypeOf(d, HTMLDocument.prototype);
+      Object.setPrototypeOf(Window.prototype, _newWinProps(() => _windowNumber(iframe), (prop, probe) => _H.__brwsr_window_named(prop, probe, d)));
+      for (const o of [own, d]) Object.defineProperty(o, 'location', { get() { return place; }, set(v) { iGo(v); }, enumerable: true, configurable: false });
+      return {
+        get length() { return _windowLength(_windowNumber(iframe)); }, set length(v) { replace('length', v, false); },
+        get parent() { return _windowOf(_windowParent(_windowNumber(iframe))); }, set parent(v) { replace('parent', v, true); },
+        get top() { return _windowNumber(iframe) === undefined ? null : _windowOf(0); }, set top(v) { replace('top', v, true); },
+        history: makeHistory(),
+        performance: _newPerformance(line),
+        customElements: new CustomElementRegistry(d, iCe),
+        visualViewport: _frameViewport(iframe),
+        setTimeout(cb, delay) {
+          const args = [];
+          for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
+          return _H.__brwsr_frame_job(iframe, G.setTimeout.apply(G, [_task(cb), delay].concat(args)), false);
+        },
+        clearTimeout(id) { return G.clearTimeout(id); },
+        setInterval(cb, delay) {
+          const args = [];
+          for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
+          return _H.__brwsr_frame_job(iframe, G.setInterval.apply(G, [_task(cb), delay].concat(args)), false);
+        },
+        clearInterval(id) { return G.clearInterval(id); },
+        queueMicrotask(cb) {
+          if (typeof cb === 'function') return G.queueMicrotask(_job(cb));
+        },
+        fetch: _inFrame(function(input, init) {
+          const base = d.baseURI;
+          if (typeof input === 'string' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input) && base) {
+            try { input = new G.URL(input, base).href; } catch (_) {}
+          } else if (input && typeof input === 'object' && typeof input.url === 'string' &&
+                     !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input.url) && base) {
+            try { input = new G.Request(new G.URL(input.url, base).href, input); } catch (_) {}
+          }
+          return G.fetch(input, init);
+        }),
+        requestAnimationFrame(cb) {
+          if (typeof cb !== 'function') return 0;
+          const wrapped = _job(cb);
+          const hostRaf = _H.__brwsr_host_raf;
+          return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(line.now())), true);
+        },
+        cancelAnimationFrame(id) { return G.cancelAnimationFrame(id); },
+        get innerWidth() { return iframe.clientWidth; },
+        get innerHeight() { return iframe.clientHeight; },
+        get outerWidth() { return G.outerWidth; },
+        get outerHeight() { return G.outerHeight; },
+        devicePixelRatio: _dpr,
+        scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
+        scrollTo(x, y) { _H.__brwsr_scroll_call(own.document, arguments, false); },
+        scrollBy(x, y) { _H.__brwsr_scroll_call(own.document, arguments, true); },
+        scroll(x, y) { _H.__brwsr_scroll_call(own.document, arguments, false); },
+        focus() {}, blur() {}, close() {},
+        addEventListener(type, fn, opts) {
+          if (typeof fn !== 'function' && !(fn && typeof fn.handleEvent === 'function')) return;
+          const k = String(type || '');
+          if (!iListeners.has(k)) iListeners.set(k, []);
+          const arr = iListeners.get(k);
+          const signal = opts && opts.signal, capture = _capture(opts);
+          if ((signal && signal.aborted) || arr.some(e => e.fn === fn && e.capture === capture)) return;
+          const call = _bindContext(typeof fn === 'function' ? fn : (ev) => fn.handleEvent(ev));
+          const passive = opts && opts.passive !== undefined ? !!opts.passive : _iPassive(k);
+          arr.push({ fn, call, capture, passive, once: !!(opts && opts.once), removed: false });
+          if (!passive && _iPassive(k)) _H.__brwsr_scroll_listener(docId, k, true);
+          if (signal) signal.addEventListener('abort', () => own.removeEventListener(k, fn, capture));
+        },
+        removeEventListener(type, fn, opts) {
+          const k = String(type || ''), capture = _capture(opts);
+          const arr = iListeners.get(k);
+          if (!arr) return;
+          const idx = arr.findIndex(e => e.fn === fn && e.capture === capture);
+          if (idx < 0) return;
+          const entry = arr.splice(idx, 1)[0];
+          entry.removed = true;
+          if (!entry.passive && _iPassive(k)) _H.__brwsr_scroll_listener(docId, k, false);
+        },
+        dispatchEvent(ev) { return send(ev); },
+        postMessage(data, targetOrigin, transfer) {
+          _postWindowMessage(data, targetOrigin, transfer, () => {
+            const cur = _iframeState.get(iframe);
+            const origin = cur ? _originKey(iframe, cur.doc) : '';
+            return origin ? [cur.win, origin] : null;
+          });
+        }
+      };
+    });
     own._brwsr_own = own;
     _frameContext.set(own, docId);
+    _frameParts.set(own, makeParts);
     const line = new _Timeline(own, _clockNow());
     _frameLines.set(own, line);
-    own.performance = _newPerformance(line);
     const child = (prop) => _windowChild(_windowNumber(iframe), prop), isIndex = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
-    const replaceable = (name, get, enumerable) => Object.defineProperty(own, name, {
-      get, set(value) { Object.defineProperty(own, name, { value, writable: true, enumerable, configurable: true }); }, enumerable, configurable: true });
-    replaceable('length', () => _windowLength(_windowNumber(iframe)), false);
-    replaceable('parent', () => _windowOf(_windowParent(_windowNumber(iframe))), true);
-    replaceable('top', () => _windowNumber(iframe) === undefined ? null : _windowOf(0), true);
-    const missing = (prop) => _windowOf(child(prop)) || _H.__brwsr_window_named(prop, false, d);
+    const heritage = () => _ownMember(own, 'Window').prototype;
+    const missing = (prop) => {
+      _enterRealm(own); // has more members then
+      if (prop in own) return own[prop];
+      const found = _windowOf(child(prop)) || _H.__brwsr_window_named(prop, false, d);
+      return found === undefined || found === null ? Reflect.get(heritage(), prop, iwinProxy) : found;
+    };
     const iwinProxy = new Proxy(own, {
-      getPrototypeOf() { return Window.prototype; },
+      getPrototypeOf() { return heritage(); },
       get(target, prop) {
-        if (prop === 'eval' && !Object.hasOwn(target, prop)) _enterRealm(own);
+        if (prop === 'document') _enterRealm(own); // a script of another window can see it now
         if (prop in target) return target[prop];
         if (isIndex(prop)) return _windowOf(child(+prop)) || undefined;
-        return typeof prop === 'string' ? missing(prop) : undefined;
+        return typeof prop === 'string' ? missing(prop) : Reflect.get(heritage(), prop, iwinProxy);
       },
       set(target, prop, value) {
+        _enterRealm(own); // it can be a handler
         target[prop] = value;
         return true;
       },
       has(target, prop) {
         if (prop in target) return true;
         if (isIndex(prop)) return child(+prop) !== undefined;
-        return typeof prop === 'string' && (child(prop) !== undefined || _H.__brwsr_window_named(prop, true, d));
+        return (typeof prop === 'string' && (child(prop) !== undefined || _H.__brwsr_window_named(prop, true, d))) || prop in heritage();
+      },
+      ownKeys(target) {
+        const keys = Reflect.ownKeys(target), have = new Set(keys);
+        for (const name of _frameNames) if (!have.has(name)) keys.push(name);
+        return keys;
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (_frameNames.has(prop) && !Object.hasOwn(target, prop)) {
+          const value = _ownMember(target, prop);
+          if (!Object.hasOwn(target, prop)) return { value, writable: true, enumerable: true, configurable: true };
+        }
+        if (prop === 'document') return { get() { return own.document; }, set: undefined, enumerable: true, configurable: true };
+        return Reflect.getOwnPropertyDescriptor(target, prop);
       }
     });
     own._missing = missing;
-    _H.__brwsr_frame_scope(own, iwinProxy);
-    own.window = iwinProxy;
-    own.self = iwinProxy;
-    own.globalThis = iwinProxy;
-    own.frames = iwinProxy;
-    try {
-      d._defaultView = iwinProxy;
-      Object.defineProperty(d, 'location', { get() { return ilocObj; }, set(v) { ilocObj.href = v; }, enumerable: true, configurable: true });
-      d._frameLocation = ilocObj;
-      if (!d._readyState) d._readyState = 'complete';
-    } catch (_) {}
-    _iframeState.set(iframe, { win: iwinProxy, own, doc: d, place(url) { iloc = parseUrlParts(url); } });
+    _H.__brwsr_frame_scope(own, iwinProxy, docId);
+    for (const name of ['window', 'self', 'globalThis', 'frames']) own[name] = iwinProxy;
+    Object.defineProperty(own, 'document', { value: d, writable: false, enumerable: true, configurable: true }); // scripts of the frame read it often
+    d._defaultView = iwinProxy;
+    d._frameLocation = { get href() { return iloc.href; } };
+    if (!d._readyState) d._readyState = 'complete';
+    _sendOf.set(iwinProxy, send);
+    _iframeState.set(iframe, { win: iwinProxy, own, doc: d, send, place(url) { iloc = parseUrlParts(url); } });
     return iwinProxy;
   }
   if (typeof _H.__brwsr_register_iframe_factory === 'function') {
@@ -10425,6 +10498,11 @@ R"JS(
   _handlers(VisualViewport, 'resize scroll');
   G.VisualViewport = VisualViewport;
   G.visualViewport = new VisualViewport(_vw, _vh);
+  function _frameViewport(iframe) {
+    const v = new VisualViewport(0, 0);
+    for (const [k, of] of [['width', 'clientWidth'], ['height', 'clientHeight']]) Object.defineProperty(v, _hidden + k, { get() { return iframe[of]; } });
+    return v;
+  }
   class Touch {
     constructor(init) {
       const o = init || {};
@@ -10584,7 +10662,7 @@ R"JS(
   }).filter((t) => t.name);
   // A request that ended, for the window that made it
   const _addResource = ([iframe, name, initiatorType, nextHopProtocol, timings, start, end, ...rest]) => {
-    const frame = iframe && _iframeState.get(iframe), line = frame ? _frameLines.get(frame.own) : iframe ? null : _pageLine;
+    const frame = iframe && _H.__brwsr_shown_state(iframe), line = frame ? _frameLines.get(frame.own) : iframe ? null : _pageLine;
     if (!line) return;
     const at = (t) => t && Math.max(0, t - line.start), [cached] = rest.splice(-1);
     const v = { name, entryType: 'resource', startTime: at(start), duration: Math.max(0, end - start), initiatorType, nextHopProtocol, deliveryType: cached ? 'cache' : '', workerStart: 0 };
@@ -10696,10 +10774,10 @@ R"JS(
     doc._left = false; // a frame that comes back within the same script keeps its document
   };
   _H.__brwsr_page_step = (name, iframe) => {
-    const frame = iframe && _iframeState.get(iframe);
+    const frame = iframe && _H.__brwsr_shown_state(iframe);
     if (name === 'leave') {
       if (!iframe) _leave(G.document, _pageLine, (e) => _H.__brwsr_dispatch.call(G, e));
-      else if (frame) _leave(frame.doc, _frameLines.get(frame.own), (e) => frame.win.dispatchEvent(e));
+      else if (frame) _leave(frame.doc, _frameLines.get(frame.own), (e) => _H.__brwsr_window_send.call(frame.win, e));
       return;
     }
     if (name === 'visible' || name === 'hidden') {
@@ -10844,8 +10922,8 @@ R"JS(
   // transferred as well.
   _H.__brwsr_cloneable = function(cls, state, read, release) {
     if (typeof cls !== 'function') return;
-    const proto = cls.prototype;
-    if (state === null) { _hostClasses.set(proto, null); return; }
+    const proto = cls.prototype, origin = _H.__brwsr_origin;
+    if (state === null) { _hostClasses.set(origin(proto), null); return; }
     const entry = {
       release,
       name: cls.name,
@@ -10860,7 +10938,7 @@ R"JS(
         return out;
       })
     };
-    _hostClasses.set(proto, entry);
+    _hostClasses.set(origin(proto), entry);
     _hostNames.set(entry.name, entry);
   };
   let _transferring = []; // ports that move with the value being copied
@@ -10868,7 +10946,7 @@ R"JS(
     const port = _transferring.indexOf(v);
     if (port >= 0) return [port];
     for (let p = _protoOf(v); p; p = _protoOf(p)) {
-      const c = _hostClasses.get(p);
+      const c = _hostClasses.get(_H.__brwsr_origin(p));
       if (c) return [c.name, c.write(v)];
       if (c === null) throw new G.DOMException(p.constructor.name + ' object could not be cloned.', 'DataCloneError');
     }
@@ -10883,7 +10961,7 @@ R"JS(
     const ports = [], buffers = [], others = [];
     if (transfer !== undefined && transfer !== null)
       for (const t of transfer) {
-        const cls = t && typeof t === 'object' ? _hostClasses.get(_protoOf(t)) : null;
+        const cls = t && typeof t === 'object' ? _hostClasses.get(_H.__brwsr_origin(_protoOf(t))) : null;
         const list = t instanceof G.MessagePort ? ports : cls && cls.release ? others : buffers;
         if (list.includes(t)) throw new G.DOMException('The transfer list contains an object twice.', 'DataCloneError');
         if (list === ports && t._moved) throw new G.DOMException('A port in the transfer list was transferred before.', 'DataCloneError');
@@ -10897,7 +10975,7 @@ R"JS(
     _transferring = ports;
     try {
       const copy = _H.__brwsr_clone(value, buffers);
-      for (const t of others) _hostClasses.get(_protoOf(t)).release(t);
+      for (const t of others) _hostClasses.get(_H.__brwsr_origin(_protoOf(t))).release(t);
       return [copy, ports];
     } finally { _transferring = prev; }
   }
@@ -12586,6 +12664,8 @@ R"JS(
     return buffer && { status: 200, statusText: 'OK', url, headers: [['content-length', String(buffer.byteLength)], ...(type ? [['content-type', type]] : [])], get body() { return _bytesToUtf8(new Uint8Array(buffer)); }, bodyBuffer: buffer };
   }
   G.fetch = _sys.fetch = function(input, init) {
+    const own = this && this !== G && this._brwsr_own;
+    if (own && own !== _H.__brwsr_frame_global()) return _ownMember(own, 'fetch').apply(own, arguments); // Web IDL: the promise is one of that window
     let req;
     try { req = new Request(input, init); } catch (e) { return Promise.reject(e); }
     const url = req._url, signal = req._signal;
@@ -14005,8 +14085,9 @@ R"JS(    // --- Picture-in-Picture API on Document ---
           if (hasOwn.call(G, k)) Object.defineProperty(G, k, { value: undefined, writable: true, enumerable: true, configurable: true });
         }
         if (typeof _H.__brwsr_load_lazy === 'function') _H.__brwsr_load_lazy(chunkId);
-        for (const k of names) _nameInterface(k, G[k]);
+        for (const k of names) { _nameInterface(k, G[k]); _H.__brwsr_add_member(k, G[k]); }
         _trimWorkerScope(known);
+        _H.__brwsr_end_set_up();
       };
       for (let i = 0; i < names.length; i++) {
         const nm = names[i];
@@ -14015,7 +14096,7 @@ R"JS(    // --- Picture-in-Picture API on Document ---
           configurable: true,
           enumerable: true,
           get() {
-            materialize();
+            _H.__brwsr_in_window(G, materialize); // all windows get copies of what the page has
             return G[nm];
           },
           set(v) {
@@ -14103,6 +14184,11 @@ R"JS(    // --- Picture-in-Picture API on Document ---
   }
   for (const [o, name] of [[G, 'Window'], [G.document, 'HTMLDocument'], [G.navigator, 'Navigator'], [G.location, 'Location'], [G.history, 'History'], [G.screen, 'Screen'], [G.performance, 'Performance'], [G.crypto, 'Crypto']])
     if (o && o[Symbol.toStringTag] !== name) Object.defineProperty(o, Symbol.toStringTag, { value: name, configurable: true });
+  _H.__brwsr_give_members = () => {
+    for (const [name, v] of _windowMembers) if (v !== undefined) _H.__brwsr_add_member(name, v);
+    for (const name of ['CSS', 'NodeFilter', 'crypto', 'screen']) _H.__brwsr_add_member(name, G[name]);
+    _H.__brwsr_host_kind(_ComputedStyleProto);
+  };
   if (_H.__brwsr_worker_port) _enterWorkerScope();
 
 })(globalThis, this);
@@ -18683,6 +18769,7 @@ void run_lazy_prelude_chunk(DomBridge* br, JSRuntime* rt, int chunk_id) {
     if (br->loaded_lazy_mask & bit) return;
     br->loaded_lazy_mask |= bit;
     const JSRuntime::ScopeSwitch scope(rt, u32{0}); // all windows share what it makes
+    rt->hostIsSetUp = false; // until __brwsr_end_set_up()
     const CachedPreludeAst& cached = get_cached_prelude_ast(chunk_id + 1);
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(cached.prog, false);
@@ -20348,7 +20435,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (!n) return wrap_node_list(br, {});
         auto all = query_selector_all(n, sel, n);
         if (!all.empty() && all.front() == n) all.erase(all.begin());
-        return wrap_node_list(br, all);
+        return wrap_node_list(br, all, n);
     }, "querySelectorAll"));
 
     rt->setObjProp(el_proto, rt->internProp("getElementsByTagName"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -21329,9 +21416,51 @@ void init_dom_bindings(DomBridge* b) {
     rt->hostMissingGlobal = frame_missing_global;
     // (global object, window): scripts run with that object are those of a frame
     set_hook(b, rt, "__brwsr_frame_scope", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc > 1) r->scriptScopeFor(a[0], a[1]);
+        if (argc < 3 || !isNum(a[2])) return JS_UNDEF;
+        if (auto* br = get_bridge(r)) br->frame_scopes[static_cast<uint32_t>(toNumber(a[2]))] = r->scriptScopeFor(a[0], a[1]);
         return JS_UNDEF;
     }, "__brwsr_frame_scope"));
+    // (global object of a frame, function): calls it in the realm of the frame
+    set_hook(b, rt, "__brwsr_in_window", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 2) return JS_UNDEF;
+        const JSRuntime::ScopeSwitch scope(r, r->scriptScopeFor(a[0], JS_UNDEF));
+        return r->call(a[1], JS_UNDEF, nullptr, 0);
+    }, "__brwsr_in_window"));
+    set_hook(b, rt, "__brwsr_for_any", make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc && isTag(a[0], TAG_FUNC)) asPtr<JSClosure>(a[0])->realm = JSRuntime::kAnyRealm;
+        return argc ? a[0] : JS_UNDEF;
+    }, "__brwsr_for_any"));
+    // (global object of a frame, name): what the browser defined for each window, undefined if it did not
+    set_hook(b, rt, "__brwsr_member", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 2 || !isTag(a[1], TAG_STR)) return JS_UNDEF;
+        const u32 pid = r->internProp(strView(asPtr<JSString>(a[1])));
+        const JSRuntime::ScopeSwitch in(r, r->scriptScopeFor(a[0], JS_UNDEF));
+        return r->curRealm && r->hostMembers.count(pid) ? r->hostGlobal(pid, JS_UNDEF) : JS_UNDEF;
+    }, "__brwsr_member"));
+    set_hook(b, rt, "__brwsr_add_member", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const auto* br = get_bridge(r);
+        if (br && !br->worker && argc > 1 && isTag(a[0], TAG_STR) && isObjectLike(a[1])) r->addHostMember(r->internProp(strView(asPtr<JSString>(a[0]))), a[1]);
+        return JS_UNDEF;
+    }, "__brwsr_add_member"));
+    // Prototypes that no interface names
+    set_hook(b, rt, "__brwsr_host_kind", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const auto* br = get_bridge(r);
+        if (br && !br->worker && argc) r->addHostKind(a[0]);
+        return JS_UNDEF;
+    }, "__brwsr_host_kind"));
+    set_hook(b, rt, "__brwsr_end_set_up", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        if (const auto* br = get_bridge(r)) r->finishHostSetUp(!br->worker);
+        return JS_UNDEF;
+    }, "__brwsr_end_set_up"));
+    // (global object of a frame, event)
+    set_hook(b, rt, "__brwsr_event_in", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const u32 scope = br && argc > 1 && isTag(a[1], TAG_OBJ) ? r->scriptScopeFor(a[0], JS_UNDEF) : 0;
+        if (r->realmOfScope(scope)) event_in(br, asPtr<JSObject>(a[1]), scope);
+        return JS_UNDEF;
+    }, "__brwsr_event_in"));
+    // What the value of a frame is in the page
+    set_hook(b, rt, "__brwsr_origin", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal { return argc ? r->hostOrigin(a[0]) : JS_UNDEF; }, "__brwsr_origin"));
     // (global object of a frame, its context): an object with the built-in objects of its new realm, undefined if it has one
     set_hook(b, rt, "__brwsr_new_realm", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (argc < 1 || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
@@ -21822,7 +21951,8 @@ void init_dom_bindings(DomBridge* b) {
         if (!br || !br->doc || argc == 0) return wrap_node_list(br, {});
         const JSVal arg = selector_arg(r, a[0]);
         const std::string sel = r->toString(arg);
-        return wrap_node_list(br, query_selector_all(document_root(r, br, th), sel));
+        Node* const root = document_root(r, br, th);
+        return wrap_node_list(br, query_selector_all(root, sel), root);
     }, "querySelectorAll"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("getElementsByTagName"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -22045,9 +22175,10 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_navigate"));
 
-    // null for a document that is not shown
+    // null for a document that is not shown; of the one that runs without an argument
     set_hook(b, rt, "__brwsr_base_uri", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
+        if (!argc) return fromPtr(TAG_STR, r->newString(running_base_url(r, br)));
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
         const Document* doc = n ? n->owner_doc : nullptr;
         if (!doc || !doc->root || (doc != br->doc && !br->iframe_root_to_el.count(doc->root->id))) return JS_NULL;
@@ -25164,9 +25295,15 @@ void init_dom_bindings(DomBridge* b) {
         if (!n || !n->connected) return JS_NULL; // no window, no document
         // Same-Origin Policy (HTML5 §7.2.3): block cross-origin contentDocument access
         if (!caller_can_access_frame(r, br, n)) return JS_NULL;
-        return get_or_create_iframe_doc_obj(br, r, n);
+        const JSVal doc = get_or_create_iframe_doc_obj(br, r, n);
+        if (argc > 1 && doc != JS_NULL) window_scope(br, n->iframe_doc.get()); // for a script, which finds the objects of that window there
+        return doc;
     }, "__brwsr_iframe_doc"));
 
+    set_hook(b, rt, "__brwsr_frame_document", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc > 0 ? unwrap_node(r, a[0]) : nullptr;
+        return n && n->iframe_doc && n->iframe_doc->root ? fromNum(static_cast<uint32_t>(n->iframe_doc->root->id)) : JS_UNDEF;
+    }, "__brwsr_frame_document"));
     // That of the document which a frame shows, whatever its attributes say by now
     set_hook(b, rt, "__brwsr_frame_address", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -25288,8 +25425,9 @@ void init_dom_bindings(DomBridge* b) {
         const auto text = [&](u32 i) { return i < argc && isTag(a[i], TAG_STR) ? strView(asPtr<JSString>(a[i])) : std::string_view(); };
         const auto result = [&](const std::optional<std::string>& v) { return v ? fromPtr(TAG_STR, r->newString(*v)) : JS_NULL; };
         const int op = static_cast<int>(asNum(a[1]));
-        const std::string url = op >= 3 ? document_url(br, context_document_id(r, br)) : std::string();
-        const StorageWriter by{br->storage, running_document_id(r, br), url};
+        const uint32_t writer = op >= 3 ? window_document_id(r, br) : 0;
+        const std::string url = op >= 3 ? document_url(br, responsible_document_id(br, writer)) : std::string();
+        const StorageWriter by{br->storage, writer, url};
         switch (op) {
         case 0: return fromNum(static_cast<double>(area.size()));
         case 1: {
@@ -26053,6 +26191,10 @@ void init_dom_bindings(DomBridge* b) {
         if (JSObject* tp = get_ctor_proto(tc.second)) b->tag_protos[tc.first] = tp;
     }
 
+    // From here on pages can change what they see; other windows get it as it is now
+    if (const JSVal give = get_hook(b, rt, "__brwsr_give_members"); isTag(give, TAG_FUNC)) rt->call(give, JS_UNDEF, nullptr, 0);
+    rt->finishHostSetUp(!b->worker);
+
     // Recalibrate GC counters once after prelude bootstrap completes so permanent
     // Web API prototypes/closures don't trigger an immediate GC cycle on first page script.
     rt->allocSinceGC = 0;
@@ -26208,6 +26350,7 @@ struct JsEngine::Impl {
         b.frame_navigators.clear();
         b.detached_nodes.clear();
         b.inert_documents.clear();
+        b.frame_scopes.clear();
         b.made_by.clear();
     }
 
@@ -26301,6 +26444,7 @@ void cleanup_reclaimed_subtree(DomBridge* b, Node* top) {
             b->iframe_doc_wrappers.erase(id);
             b->iframe_root_to_el.erase(id);
             b->inert_documents.erase(id);
+            b->frame_scopes.erase(id);
             b->made_by.erase(id);
             b->iframe_doc_urls.erase(id);
         });
@@ -26677,13 +26821,15 @@ bool JsEngine::runtimes_are_separate() {
 }
 
 // Of a document, which is that of a frame or the page: what its getter of this name returns
-bool JsEngine::set_document_state(const Node* iframe, std::string_view name, std::string_view value) {
+bool JsEngine::set_document_state(Node* iframe, std::string_view name, std::string_view value) {
     Document* doc = iframe ? iframe->iframe_doc.get() : nullptr;
     if (iframe && (!doc || !doc->root)) return false;
     const auto st = iframe ? _impl->of(doc->root.get()) : _impl->runtimes.page();
     if (!st || !st->rt || !st->bridge.doc || st->bridge.detached) return false;
     JSRuntime& rt = *st->rt;
-    JSVal roots[2] = {iframe ? wrap_node(&st->bridge, doc->root.get()) : fromPtr(TAG_OBJ, st->bridge.doc_obj), JS_UNDEF};
+    // That of a frame is known as such from the start: its window is made when a script asks for it
+    const bool framed = iframe && doc != st->bridge.doc;
+    JSVal roots[2] = {framed ? get_or_create_iframe_doc_obj(&st->bridge, &rt, iframe) : fromPtr(TAG_OBJ, st->bridge.doc_obj), JS_UNDEF};
     GcFrame gf{rt.gcTop, roots, 2};
     rt.gcTop = &gf;
     roots[1] = fromPtr(TAG_STR, rt.newString(value));
@@ -27314,6 +27460,8 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
     if (!is_iframe_same_origin(b, iframe)) return false;
+    if (!event_type.empty() && new_url.empty() && nobody_handles(b, iframe->iframe_doc->root.get(), std::string(event_type)) &&
+        (event_type != "load" || nobody_handles(b, iframe->iframe_doc->root.get(), "pageshow"))) return true;
     ScopedExecDeadline deadline_guard(*rt_ptr);
     JSVal roots[3] = { JS_UNDEF, JS_UNDEF, JS_UNDEF }; // iframe_val, iwin, ev_val
     GcFrame gf{rt_ptr->gcTop, roots, 3};
@@ -27344,7 +27492,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
             for (const char* name : {"scrollY", "pageYOffset"})
                 if (isTag(own, TAG_OBJ)) rt.setObjProp(asPtr<JSObject>(own), rt.internProp(name), fromNum(scroll_y));
         }
-        JSVal disp = event_type.empty() ? JS_UNDEF : rt.getProp(roots[1], rt.internProp("dispatchEvent"));
+        JSVal disp = event_type.empty() ? JS_UNDEF : get_hook(b, &rt, "__brwsr_window_send");
         if (isTag(disp, TAG_FUNC)) {
             for (const std::string_view type : {event_type, std::string_view(event_type == "load" ? "pageshow" : "")}) {
                 if (type.empty()) break;
@@ -27653,8 +27801,11 @@ bool fire_touch_event(DomBridge& br, JSRuntime& rt, std::string_view event_type,
     JSVal roots[5] = { JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF }; // touches, targetTouches, changedTouches, ev, touch
     GcFrame gf{rt.gcTop, roots, 5};
     rt.gcTop = &gf;
+    const uint32_t scope = window_scope(&br, target);
+    std::optional<JSRuntime::ScopeSwitch> in_window;
+    if (scope) in_window.emplace(&rt, scope);
     const auto make = [&](const DomTouch& t) {
-        JSObject* o = rt.newObject(0, br.touch_proto ? br.touch_proto : rt.objProto);
+        JSObject* o = rt.newObject(0, br.touch_proto ? proto_in(&rt, scope, br.touch_proto) : rt.objProto);
         roots[4] = fromPtr(TAG_OBJ, o);
         rt.setObjProp(o, hidden_prop(rt, "identifier"), fromNum(static_cast<double>(t.id)));
         rt.setObjProp(o, hidden_prop(rt, "target"), wrap_node(&br, t.target.get()));
@@ -27681,6 +27832,7 @@ bool fire_touch_event(DomBridge& br, JSRuntime& rt, std::string_view event_type,
     list(roots[0], all);
     list(roots[1], same);
     list(roots[2], {&info.changed});
+    in_window.reset();
 
     JSObject* ev = new_event(br, br.touch_event_proto ? br.touch_event_proto : (rt.eventProto ? rt.eventProto : rt.objProto), event_type, kEventBubbles | (info.cancelable ? kEventCancelable : 0) | kEventComposed);
     roots[3] = fromPtr(TAG_OBJ, ev);
