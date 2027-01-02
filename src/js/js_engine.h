@@ -606,6 +606,7 @@ public:
     void set_resource_log(std::shared_ptr<ResourceLog> log); // of the page that is attached
     // How long virtual time may still stand idle for requests, all of them together; no limit by default
     void set_fetch_patience(double ms);
+    void set_audible(bool audible);    // then its timers run on time though it is hidden
     void set_font_page(uint32_t page); // the number of this page in the font engine
     // Nobody sees the page: document.hidden, and no animation frames. page_step("hidden" or "visible") tells each document
     void set_hidden(bool hidden);

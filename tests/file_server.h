@@ -18,6 +18,7 @@
 struct File {
     std::string type, body;
     std::string after = {}; // another path: the answer waits until that was asked for; 404 if it is not within 3 s
+    std::string status = "200 OK";
 };
 using Files = std::map<std::string, File>;
 
@@ -80,7 +81,7 @@ private:
         _more.notify_all();
         const bool there = &file != &none && (file.after.empty() || _more.wait_for(lock, std::chrono::seconds(3), [&] { return _stop || _asked.find(file.after + '\n') != std::string::npos; }));
         lock.unlock();
-        std::string res = std::string("HTTP/1.1 ") + (there ? "200 OK" : "404 Not Found") + "\r\nConnection: close\r\n";
+        std::string res = std::string("HTTP/1.1 ") + (there ? file.status : "404 Not Found") + "\r\nConnection: close\r\n";
         if (!file.type.empty()) res += "Content-Type: " + file.type + "\r\n";
         res += "Content-Length: " + std::to_string(file.body.size()) + "\r\n\r\n" + file.body;
         for (size_t sent = 0; sent < res.size();) {

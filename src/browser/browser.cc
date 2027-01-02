@@ -511,12 +511,12 @@ ViewportMeta parse_viewport_meta(std::string_view content) {
 
 Browser::Browser(int width, int height, bool headless, DeviceProfile profile,
                  std::shared_ptr<FontEngine> shared_fonts)
-    : _shared(width, height, headless, profile, std::move(shared_fonts)), _page(std::make_unique<Page>(*this, _shared)) {
+    : _shared(width, height, headless, profile, std::move(shared_fonts)) {
     init_rivr_media_jit();
     _shared._dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
     _shared._sw.resize(_shared._w, _shared._h);
-    _shared._tabs.push_back(TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, 1.0f});
-    _shared._active_tab = 0;
+    _shared._tabs.emplace_back();
+    _page = &add_page(_shared._tabs[0]);
 #ifndef BRWSR_KRNL
     _shared._download_dir = default_download_dir();
     if (!_shared._headless) {
@@ -530,13 +530,12 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile,
     }
 #endif
     _page->apply_device_user_agent();
-    _page->update_viewport_metrics();
+    _page->come_to_front();
 }
 
 Browser::~Browser() {
-    _page->_destroying = true;
-    _shared._http.set_async_complete_callback(nullptr);
-    _page->_js_fetches.set_wakeup(nullptr);
+    for (const TabState& t : _shared._tabs) if (t.page) t.page->_destroying = true;
+    set_async_wakeup_callback(nullptr);
     if (const auto downloads = _shared._bg_downloads) {
         downloads->cancel_gen.fetch_add(1, std::memory_order_release);
 #ifndef BRWSR_KRNL
@@ -560,17 +559,34 @@ Browser::~Browser() {
         }
     }
 #endif
-    _page->close_document(); // its last scripts may still ask for the page in front
+    // The last scripts may still ask for the page in front
+    for (const TabState& t : _shared._tabs) if (t.page) t.page->close_document();
 }
 
-Page::Page(Browser& browser, BrowserShared& shared) : _browser(browser), _shared(shared) {
+TabState::TabState() = default;
+TabState::~TabState() = default;
+TabState::TabState(TabState&&) noexcept = default;
+TabState& TabState::operator=(TabState&&) noexcept = default;
+
+Page::Page(Browser& browser, BrowserShared& shared, std::shared_ptr<SessionAreas> session) : _browser(browser), _shared(shared), _session(std::move(session)) {
     _js.set_font_page(_id);
     _js.set_headless(_headless);
 }
 
 Page::~Page() {
+    stop_document_request();
     close_document();
     _fonts.forget_page(_id);
+}
+
+// The window follows the load of the page in front, and stops it
+bool Page::in_front() const { return &_browser.page() == this; }
+bool Page::is_cancelled() const { return in_front() && _is_cancelled && _is_cancelled(); }
+void Page::report_progress(float done, bool has_content) {
+    if (in_front() && _on_progress) _on_progress(done, has_content);
+}
+void Page::tell_navigation(const std::string& url) {
+    if (in_front() && _on_begin_navigation) _on_begin_navigation(url);
 }
 
 // HTML "navigate": a document that is being unloaded goes nowhere else
@@ -673,7 +689,9 @@ void Page::close_document() {
 
 void Browser::set_async_wakeup_callback(AsyncWakeupCallback cb) {
     _shared._http.set_async_complete_callback(cb);
-    _page->_js_fetches.set_wakeup(cb);
+    _shared._documents.set_wakeup(cb);
+    _shared._wakeup = cb;
+    for (const TabState& t : _shared._tabs) if (t.page) t.page->_js_fetches.set_wakeup(cb);
     if (_shared._bg_downloads) {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_shared._bg_downloads->mu);
@@ -832,6 +850,7 @@ void Page::note_glyph_units() {
 }
 
 void Page::update_viewport_metrics() {
+    _fit = window_fit();
     const float view_w = static_cast<float>(std::max(1, _w));
     const float view_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
     _zoom_min = _viewport_meta.min_scale;
@@ -1407,15 +1426,15 @@ bool Page::request_document(Navigation nav) {
         _document_request->id = _shared._documents.start(std::move(request), _id);
         return true;
     }
-    if (_on_progress) _on_progress(0.08f, false);
-    if (_is_cancelled && _is_cancelled()) return false;
+    report_progress(0.08f, false);
+    if (is_cancelled()) return false;
     HttpResponse res = _http.send(nav.request, 8);
-    if (_is_cancelled && _is_cancelled()) return false;
+    if (is_cancelled()) return false;
     if (search_instead(nav, res)) {
         res = _http.send(nav.request, 8);
-        if (_is_cancelled && _is_cancelled()) return false;
+        if (is_cancelled()) return false;
     }
-    if (_on_progress) _on_progress(0.24f, false);
+    report_progress(0.24f, false);
     return show_response(nav, std::move(res));
 }
 
@@ -1538,7 +1557,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _scroll_y = _target_scroll_y = 0.0f;
     _told_scroll_x = _told_scroll_y = 0.0f;
     // The compositor may have seen the new navigation while still showing the old page.
-    ++_scroll_requests;
+    _scroll_requests = ++_shared._scroll_requests;
     _smooth_scrolls.clear();
     _scrolling.clear();
     _vel_x = _vel_y = 0.0f;
@@ -1608,7 +1627,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
 
     _meta_refresh = {};
     if (!_js.available()) open_document(parse_html(html, true), encoding);
-    else if (_on_progress) show_preview(html, encoding);
+    else if (_on_progress && in_front()) show_preview(html, encoding);
     bool more = false;
     if (!_doc) {
         open_document(std::make_unique<Document>(), encoding);
@@ -1616,7 +1635,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         more = _parser->next();
         note_markup(*_doc, *_parser);
     }
-    const bool previewed = _on_progress && _js.available();
+    const bool previewed = _on_progress && in_front() && _js.available();
     if (!previewed && (_current_url.scheme == "http" || _current_url.scheme == "https")) {
         preload_html_subresources(html);
     }
@@ -1628,7 +1647,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     }
 
     if (!_parser) collect_resources(_doc->root.get());
-    if (_is_cancelled && _is_cancelled()) return false;
+    if (is_cancelled()) return false;
 
     _js.set_module_fetcher([this](std::string_view url_str, JsModuleText& out) -> bool {
         if (ascii_istarts_with(url_str, "blob:"))
@@ -1799,7 +1818,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         for (;;) { // in slices: a navigation or the end of the program does not wait
             const int left = static_cast<int>(std::max<int64_t>(0, end - mono_ms()));
             if (_js_fetches.poll(done, std::min(left, 50), runtime) > 0 || left == 0) break;
-            if ((_is_cancelled && _is_cancelled()) || !_js_fetches.has_pending(runtime)) return false;
+            if (is_cancelled() || !_js_fetches.has_pending(runtime)) return false;
         }
         for (auto& c : done) {
             if (c.part != FetchPart::Data) trace_fetch(*c.request, c.response);
@@ -1815,7 +1834,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             }
             out.push_back(std::move(res));
         }
-        return !(_is_cancelled && _is_cancelled());
+        return !is_cancelled();
     };
     _js.set_http_transport(std::move(transport));
     _js.set_document_url_handler([this](uint32_t id) {
@@ -1947,7 +1966,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         pause_removed_media();
         step_in_document();
     });
-    _js.set_cancel_check([this] { return (_is_cancelled && _is_cancelled()) || (_page_is_left && _page_is_left()); });
+    _js.set_cancel_check([this] { return is_cancelled() || (!_hidden && _page_is_left && _page_is_left()); });
     _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) -> std::string {
         if (!n) return {};
         MediaElementPlayer* mp = ensure_media_player(n);
@@ -2892,7 +2911,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         return true;
     });
     _js.set_user_agent(_http.user_agent());
-    if (!_tabs.empty()) _js.set_session(_tabs[static_cast<size_t>(_active_tab)].session);
+    _js.set_session(_session);
     _js.set_resource_log(_resources = std::make_shared<ResourceLog>());
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
@@ -2923,7 +2942,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     _js.set_bootstrap_gc_mode(true);
     if (_parser) run_markup(more);
     run_scripts(_doc->root.get());
-    if (_is_cancelled && _is_cancelled()) { _js.set_bootstrap_gc_mode(false); return false; }
+    if (is_cancelled()) { _js.set_bootstrap_gc_mode(false); return false; }
     if (try_flush_initial_nav()) return true;
     load_iframes(false); // a frame loads in a task of its own, after the scripts above it
     drain_async_fetches();
@@ -2939,15 +2958,15 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         pass_load_time(50.0, load_tick_budget_ms());
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
-        if (mono_ms() < dcl_deadline && !(_is_cancelled && _is_cancelled())) run_scripts(_doc->root.get());
+        if (mono_ms() < dcl_deadline && !is_cancelled()) run_scripts(_doc->root.get());
         if (try_flush_initial_nav()) return true;
     }
-    if (_is_cancelled && _is_cancelled()) { _js.set_bootstrap_gc_mode(false); return false; }
+    if (is_cancelled()) { _js.set_bootstrap_gc_mode(false); return false; }
     if (sync_stylesheets()) _doc->mark_dirty();
     apply_autofocus();
-    if (_on_progress && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint)) {
+    if (_on_progress && in_front() && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint)) {
         update();
-        _on_progress(0.75f, true);
+        report_progress(0.75f, true);
     }
 
     _load_event_pending = true;
@@ -2960,7 +2979,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         pass_load_time(50.0);
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
-        if (!(_is_cancelled && _is_cancelled())) run_scripts(_doc->root.get());
+        if (!is_cancelled()) run_scripts(_doc->root.get());
         if (try_flush_initial_nav()) return true;
         if (!has_pending_navigation() && _meta_refresh.valid && _pending_nav_depth < kMaxInitialNavHops) {
             _pending_nav = {};
@@ -2980,12 +2999,11 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         if (try_flush_initial_nav()) return true;
         finish_initial_load();
         _last_load_ms = mono_ms() - _load_start_ms;
-        _browser.sync_active_tab_meta();
         _browser.record_history(_current_url, _doc ? _doc->title() : std::string());
         log_console("[load] " + _current_url.str() + " (" + std::to_string(_last_load_ms) + " ms)");
         sync_js_console();
         if (_find_open && !_find_query.empty()) update_find_matches(false);
-        _on_progress(1.0f, true);
+        report_progress(1.0f, true);
         return true;
     }
 
@@ -3004,7 +3022,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         if (try_flush_initial_nav()) return true;
         finish_document_load();
         if (try_flush_initial_nav()) return true;
-        if (!_load_event_pending || mono_ms() >= end || (_is_cancelled && _is_cancelled())) break;
+        if (!_load_event_pending || mono_ms() >= end || is_cancelled()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
         run_timers(0.0, kLoadTickMs);
         if (try_flush_initial_nav()) return true;
@@ -3020,7 +3038,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     static constexpr double kSettleSteps[] = { 100.0, 200.0, 1050.0 };
     const int64_t settle_deadline = mono_ms() + 6000;
     for (double step_ms : kSettleSteps) {
-        if (mono_ms() >= settle_deadline || (_is_cancelled && _is_cancelled())) break;
+        if (mono_ms() >= settle_deadline || is_cancelled()) break;
         if (!_js.has_pending_work() && !_http.has_pending_async() &&
             !_doc->needs_style_recompute() && !_doc->dirty_layout) {
             break;
@@ -3028,7 +3046,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         pass_load_time(step_ms);
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
-        if (mono_ms() < settle_deadline && !(_is_cancelled && _is_cancelled())) {
+        if (mono_ms() < settle_deadline && !is_cancelled()) {
             run_scripts(_doc->root.get());
             run_frame_scripts(settle_deadline);
             await_fetches(settle_deadline - mono_ms());
@@ -3075,7 +3093,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     static constexpr double kPostIframeSteps[] = { 50.0, 100.0, 200.0, 16.0, 16.0 };
     const int64_t raf_deadline = mono_ms() + 3500;
     for (double step_ms : kPostIframeSteps) {
-        if (mono_ms() >= raf_deadline || (_is_cancelled && _is_cancelled())) break;
+        if (mono_ms() >= raf_deadline || is_cancelled()) break;
         if (!_js.has_pending_work() && !_http.has_pending_async() &&
             !_doc->needs_style_recompute() && !_doc->dirty_layout && !_doc->dirty_paint) {
             break;
@@ -3102,7 +3120,6 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
     }
     finish_initial_load();
     _last_load_ms = mono_ms() - _load_start_ms;
-    _browser.sync_active_tab_meta();
     _browser.record_history(_current_url, _doc ? _doc->title() : std::string());
     log_console("[load] " + _current_url.str() + " (" + std::to_string(_last_load_ms) + " ms)");
     sync_js_console();
@@ -4108,7 +4125,7 @@ void Page::set_scroll_position(Node& n, IframeState* frame, float x, float y, bo
         view_moved();
         _instant_scroll = false;
         _scroll_request_smooth = false;
-        ++_scroll_requests;
+        _scroll_requests = ++_shared._scroll_requests;
     }
 }
 
@@ -4162,7 +4179,7 @@ void Page::scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how) {
     _target_scroll_x = x;
     _target_scroll_y = y;
     _scroll_request_smooth = true;
-    ++_scroll_requests;
+    _scroll_requests = ++_shared._scroll_requests;
     _dirty_present = true;
 }
 
@@ -5336,7 +5353,7 @@ bool Page::run_arrived_scripts() {
     if (_runs_arrived_scripts) return false;
     _runs_arrived_scripts = true;
     bool any = false;
-    while (_doc && _js.available() && !(_is_cancelled && _is_cancelled()) && !has_pending_navigation()) {
+    while (_doc && _js.available() && !is_cancelled() && !has_pending_navigation()) {
         start_script_fetches(); // also what the last one has inserted
         const int64_t now = mono_ms();
         std::unordered_set<uint32_t> held; // documents where an earlier one in order is under way
@@ -5408,7 +5425,7 @@ void Page::await_fetches(int64_t budget_ms, bool scripts) {
         return (scripts && !_pending_scripts.empty()) ||
                std::any_of(_pending_async_images.begin(), _pending_async_images.end(), [&](const auto& kv) { return kv.second.since > first; });
     };
-    for (const int64_t end = mono_ms() + budget_ms; waits() && mono_ms() < end && !(_is_cancelled && _is_cancelled()) && !has_pending_navigation();)
+    for (const int64_t end = mono_ms() + budget_ms; waits() && mono_ms() < end && !is_cancelled() && !has_pending_navigation();)
         if (!drain_async_fetches()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
@@ -5943,11 +5960,11 @@ void Page::show_preview(std::string_view html, Encoding encoding) {
     update_viewport_metrics();
     sheet_cache_clear();
     collect_resources(_doc->root.get());
-    if (_is_cancelled && _is_cancelled()) return;
+    if (is_cancelled()) return;
     _doc->mark_dirty();
     update_page(/*load_page_iframes=*/false); // srcdoc now would keep the frame without its scripts
-    _on_progress(0.48f, true);
-    if (final || (_is_cancelled && _is_cancelled())) return;
+    report_progress(0.48f, true);
+    if (final || is_cancelled()) return;
 
     close_document();
     _csp = policies;
@@ -6009,13 +6026,13 @@ void Page::note_markup(Document& doc, DocumentParser& parser) {
 void Page::run_markup(bool more) {
     bool runs = true; // a page that is being left reads the rest without them
     while (more) {
-        runs = runs && !(_is_cancelled && _is_cancelled()) && !has_pending_navigation();
+        runs = runs && !is_cancelled() && !has_pending_navigation();
         if (runs) run_scripts(_doc->root.get(), true);
         more = _parser->next();
         note_markup(*_doc, *_parser);
     }
     _parser.reset();
-    if (!(_is_cancelled && _is_cancelled())) collect_resources(_doc->root.get());
+    if (!is_cancelled()) collect_resources(_doc->root.get());
 }
 
 // The same in a frame. Scripts may remove it or open another document in it
@@ -6278,13 +6295,13 @@ void Page::run_scripts(Node* root, bool blocking_only) {
                 if (s.phase == ph) { has_phase_slot = true; break; }
             }
             if (!has_phase_slot) return;
-            if ((_is_cancelled && _is_cancelled()) || has_pending_navigation()) return;
+            if (is_cancelled() || has_pending_navigation()) return;
             if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return;
 
             auto fetched = reqs.empty() ? FetchedMap{} : fetch_resources(reqs, 8);
             for (const auto& slot : slots) {
                 if (slot.phase != ph) continue;
-                if ((_is_cancelled && _is_cancelled()) || has_pending_navigation()) break;
+                if (is_cancelled() || has_pending_navigation()) break;
                 if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) break;
                 NodeRef cur_node = (_doc && slot.node_id != 0) ? _doc->find_by_node_id(slot.node_id) : nullptr;
                 if (slot.blocked) {
@@ -6373,12 +6390,12 @@ void Page::run_scripts(Node* root, bool blocking_only) {
     const int max_rounds = interactive_tick ? 3 : 10;
     if (blocking_only) { // what one of them writes may have more
         const auto& noted = _doc->inserted_scripts;
-        while (std::any_of(noted.begin(), noted.end(), blocks_parser) && !(_is_cancelled && _is_cancelled()) &&
+        while (std::any_of(noted.begin(), noted.end(), blocks_parser) && !is_cancelled() &&
                !has_pending_navigation() && initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs) run_round();
         return;
     }
     for (int round = 0; round < max_rounds; ++round) {
-        if ((_is_cancelled && _is_cancelled()) || has_pending_navigation()) break;
+        if (is_cancelled() || has_pending_navigation()) break;
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) {
             break;
         }
@@ -6387,20 +6404,20 @@ void Page::run_scripts(Node* root, bool blocking_only) {
 
         RoundResult rr = run_round();
         if (rr.ran == 0 && !rr.hit_batch_limit) break;
-        if ((_is_cancelled && _is_cancelled()) || has_pending_navigation()) break;
+        if (is_cancelled() || has_pending_navigation()) break;
 
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) break;
         drain_async_fetches();
         if (sync_stylesheets() && _doc) _doc->mark_dirty();
         run_timers(20.0, _initial_load_done ? 0 : load_tick_budget_ms());
         drain_async_fetches();
-        if (!_initial_load_done && _on_progress && _doc &&
+        if (!_initial_load_done && _on_progress && in_front() && _doc &&
             (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint)) {
             const int64_t now_ms = mono_ms();
             if ((now_ms - last_progress_update_ms) >= 120) {
                 last_progress_update_ms = now_ms;
                 update_page(/*load_page_iframes=*/false);
-                _on_progress(std::min(0.72f, 0.52f + 0.04f * static_cast<float>(round + 1)), true);
+                report_progress(std::min(0.72f, 0.52f + 0.04f * static_cast<float>(round + 1)), true);
             }
         }
     }
@@ -6483,7 +6500,7 @@ void Page::scroll_to_fragment() {
 void Page::scroll_view_to(float y) {
     set_scroll_y(std::max(0.0f, y));
     _scroll_request_smooth = false;
-    ++_scroll_requests;
+    _scroll_requests = ++_shared._scroll_requests;
 }
 
 void Page::restore_scroll_to(float y) {
@@ -6540,7 +6557,7 @@ void Page::traverse_history(int delta, bool from_page, bool asked) {
     _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
     const SessionEntry entry = _history[static_cast<size_t>(to)];
     if (leaves) {
-        if (from_page && _on_begin_navigation) _on_begin_navigation(entry.url.str());
+        if (from_page) tell_navigation(entry.url.str());
         Navigation nav;
         nav.request.url = entry.url;
         nav.request.policy = history_policy(static_cast<int>(to));
@@ -6575,7 +6592,7 @@ RequestPolicy Page::history_policy(int entry) const {
 
 void Page::reload(bool from_page) {
     if (_current_url.valid && may_leave()) {
-        if (from_page && _on_begin_navigation) _on_begin_navigation(_current_url.str());
+        if (from_page) tell_navigation(_current_url.str());
         _http.clear_cache();
         sheet_cache_clear();
         cross_nav_img_clear();
@@ -6588,21 +6605,45 @@ void Page::reload(bool from_page) {
     }
 }
 
-void Page::resize(int width, int height) {
-    _w = std::max(1, width);
-    _h = std::max(1, height);
-    _fullscreen_deadline = 0;
-    _sw.resize(_w, _h);
+void Browser::resize(int width, int height) {
+    _shared._w = std::max(1, width);
+    _shared._h = std::max(1, height);
+    _page->_fullscreen_deadline = 0;
+    _shared._sw.resize(_shared._w, _shared._h);
+    _page->fit_window();
+    _shared._dirty_chrome = _shared._dirty_present = true;
+}
+
+// Pages behind follow when they come to the front
+void Page::fit_window() {
     update_viewport_metrics();
     sheet_cache_clear();
     _loaded_sheet_keys.clear();
     _sheets_synced = false;
-    _dirty_chrome = true;
-    _dirty_present = true;
     if (_doc) _doc->mark_dirty();
     _js.page_resized(static_cast<int>(std::round(_layout_w)), static_cast<int>(std::round(_layout_h)));
     sync_js_visual_viewport();
     _js.dispatch_window_event("resize");
+}
+
+void Page::come_to_front() {
+    _address.set(_current_url.for_display());
+    _scroll_requests = ++_shared._scroll_requests;
+    if (_doc) _doc->dirty_paint = true;
+    fit_if_changed();
+    if (const float sec = std::exchange(_behind_sec, 0.0f); sec > 0.0f) tick_css_animations(sec, std::max(_timeline_ms, _js.page_time_ms())); // nobody has seen them
+    set_hidden(false);
+}
+
+void Page::go_behind() {
+    _touches.clear();
+    _ctx_open = false;
+    _active_node = nullptr;
+    set_hidden(true);
+}
+
+Url Page::shown_url() const {
+    return _document_request && !_doc ? _document_request->request.url : _current_url;
 }
 
 void Page::clamp_scroll(bool allow_overscroll) {
@@ -6744,6 +6785,66 @@ bool Page::needs_redraw() const {
     return false;
 }
 
+// What comes in and what scripts do; `left`: the document may be another one now
+bool Page::step_page(float dt, bool& left) {
+    bool moved = take_document();
+    if (drain_async_fetches()) moved = true;
+    if (!_hidden) {
+        if (tick_css_animations(dt, _js.page_time_ms() + (_headless ? static_cast<double>(dt) * 1000.0 : 0.0))) moved = true; // virtual time goes on behind this
+        if (tick_css_transitions()) moved = true;
+        send_animation_events();
+    }
+    step_script_fonts();
+    if (tick_media_players(dt)) moved = true;
+    if (!_hidden && tick_animated_images(dt)) moved = true;
+    if (!_hidden && _banner_timer_sec > 0.0f) {
+        _banner_timer_sec -= dt;
+        if (_banner_timer_sec <= 0.0f) {
+            _banner_timer_sec = 0.0f;
+            _banner_text.clear();
+            _dirty_chrome = true;
+            _dirty_present = true;
+        }
+    }
+    _js.set_audible(is_audible());
+    run_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16, false);
+    _js.run_animation_frame();
+    for (const NodeRef& link : std::exchange(_script_links, {}))
+        if (link && _doc) execute_javascript_url(link->attr("href"), link);
+    if (!_asked_handlers.empty() && !_hidden) ask_for_handlers();
+    left = has_any_pending_navigation();
+    if (!left && _doc) {
+        if (_pending_interactive_iframes || _frames_left) {
+            _pending_interactive_iframes = false;
+            load_iframes(true);
+        } else if (_headless || _doc->dirty_layout || _doc->dirty_style || new_frames_possible()) {
+            load_iframes(true);
+        }
+        if (_headless || _doc->dirty_layout || _doc->dirty_style || !_doc->inserted_scripts.empty() || _parser) {
+            run_page_scripts(_headless ? 4000 : 1500);
+        }
+        load_inserted_media();
+        run_frame_scripts(mono_ms() + (_headless ? 4000 : 1500));
+        await_fetches(4000);
+        left = has_any_pending_navigation();
+        if (!left) finish_document_load();
+        left = has_any_pending_navigation();
+    }
+    if (left) flush_pending_navigation();
+    return moved;
+}
+
+// Nothing is laid out or drawn. Its timers wake up once a second, when it has been behind for a while
+void Page::tick_behind(float dt_sec) {
+    _behind_sec += dt_sec;
+    bool left = false;
+    step_page(std::max(dt_sec, 0.001f), left);
+}
+
+bool Page::is_audible() const {
+    return std::any_of(_media_players.begin(), _media_players.end(), [](const auto& kv) { return kv.second && !kv.second->paused && !kv.second->muted && kv.second->volume > 0.0; });
+}
+
 bool Page::tick_frame(bool allow_idle_prerender, float dt_sec) {
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
     _effect_watch.tick(dt);
@@ -6861,64 +6962,10 @@ bool Page::tick_frame(bool allow_idle_prerender, float dt_sec) {
             else _js.scroll_ended(n);
         }
 
-    // 4b. Drain completed background subresource fetches & tick CSS animations/transitions/media
-    if (drain_async_fetches()) {
-        moved = true;
-    }
-    if (tick_css_animations(dt, _js.page_time_ms() + (_headless ? static_cast<double>(dt) * 1000.0 : 0.0))) { // virtual time goes on behind this
-        moved = true;
-    }
-    if (tick_css_transitions()) {
-        moved = true;
-    }
-    send_animation_events();
-    step_script_fonts();
-    if (tick_media_players(dt)) {
-        moved = true;
-    }
-    if (tick_animated_images(dt)) {
-        moved = true;
-    }
-    if (_banner_timer_sec > 0.0f) {
-        _banner_timer_sec -= dt;
-        if (_banner_timer_sec <= 0.0f) {
-            _banner_timer_sec = 0.0f;
-            _banner_text.clear();
-            _dirty_chrome = true;
-            _dirty_present = true;
-        }
-    }
-    run_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16, false);
-    _js.run_animation_frame();
-    for (const NodeRef& link : std::exchange(_script_links, {}))
-        if (link && _doc) execute_javascript_url(link->attr("href"), link);
-    if (!_asked_handlers.empty()) ask_for_handlers();
-    if (has_any_pending_navigation()) {
-        flush_pending_navigation();
-        return true;
-    }
+    bool left = false;
+    if (step_page(dt, left)) moved = true;
+    if (left) return true;
     if (_doc) {
-        if (_pending_interactive_iframes || _frames_left) {
-            _pending_interactive_iframes = false;
-            load_iframes(true);
-        } else if (_headless || _doc->dirty_layout || _doc->dirty_style || new_frames_possible()) {
-            load_iframes(true);
-        }
-        if (_headless || _doc->dirty_layout || _doc->dirty_style || !_doc->inserted_scripts.empty() || _parser) {
-            run_page_scripts(_headless ? 4000 : 1500);
-        }
-        load_inserted_media();
-        run_frame_scripts(mono_ms() + (_headless ? 4000 : 1500));
-        await_fetches(4000);
-        if (has_any_pending_navigation()) {
-            flush_pending_navigation();
-            return true;
-        }
-        finish_document_load();
-        if (has_any_pending_navigation()) {
-            flush_pending_navigation();
-            return true;
-        }
         render_dirty_iframes();
         sync_scroll_regions();
     }
@@ -12797,7 +12844,7 @@ bool Page::flush_pending_navigation() {
             return true;
         }
         if (!may_leave()) return false;
-        if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
+        tell_navigation(nav.url.str());
         _push_same = nav.push_same;
         navigate(nav.url.str(), nav.push_history, navigation_policy(client, referrer_policy), false);
         _push_same = false;
@@ -12806,7 +12853,7 @@ bool Page::flush_pending_navigation() {
     if (nav.kind == PendingNavigation::Kind::PostForm) {
         if (!is_url_allowed_from(client, nav.url)) return true;
         if (!may_leave()) return false;
-        if (_on_begin_navigation) _on_begin_navigation(nav.url.str());
+        tell_navigation(nav.url.str());
         Navigation post;
         post.request.url = nav.url;
         post.request.method = "POST";
@@ -13463,7 +13510,7 @@ bool Page::handle_event(const InputEvent& ev) {
     case EventType::Quit:
         return false;
     case EventType::Resize:
-        resize(ev.x, ev.y);
+        _browser.resize(ev.x, ev.y);
         break;
     case EventType::MouseMove:
         update_hover(ev.x, ev.y, &ev);
@@ -13561,151 +13608,100 @@ void Page::copy_page_display_list(DisplayList& out) const {
 
 std::string Browser::tab_label(size_t index) const {
     const TabState& t = _shared._tabs[index];
-    const bool active = static_cast<int>(index) == _shared._active_tab;
-    const std::string title = active && _page->_doc ? _page->_doc->title() : t.title;
+    const std::string title = !t.page ? t.kept->title : t.page->_doc ? t.page->_doc->title() : std::string();
     if (!title.empty()) return title;
-    const Url& u = active ? _page->_current_url : t.url;
+    const Url u = t.page ? t.page->shown_url() : t.kept->url;
     return !u.valid ? kNewTabTitle : u.host.empty() ? u.str() : u.host;
 }
 
-void Browser::save_active_tab_state() {
-    if (_shared._tabs.empty()) {
-        _shared._tabs.push_back(TabState{});
-        _shared._active_tab = 0;
-    }
-    _shared._active_tab = std::clamp(_shared._active_tab, 0, static_cast<int>(_shared._tabs.size()) - 1);
-    TabState& t = _shared._tabs[static_cast<size_t>(_shared._active_tab)];
-    t.url = _page->_current_url;
-    t.title = tab_label(static_cast<size_t>(_shared._active_tab));
-    t.html_cache = _page->_active_html_source;
-    t.encoding = _page->_doc ? _page->_doc->encoding : Encoding::Utf8;
-    t.history = _page->_history;
-    t.history_idx = _page->_history_idx;
-    t.scroll_x = _page->_scroll_x;
-    t.scroll_y = _page->_scroll_y;
-    t.zoom = _page->_zoom;
-    t.nav_policy = {};
+Page& Browser::add_page(TabState& tab) {
+    tab.page = std::make_unique<Page>(*this, _shared, tab.session);
+    tab.page->_js_fetches.set_wakeup(_shared._wakeup);
+    tab.page->update_viewport_metrics();
+    tab.page->set_hidden(true);
+    return *tab.page;
 }
 
-void Browser::sync_active_tab_meta() {
-    if (_shared._tabs.empty()) {
-        _shared._tabs.push_back(TabState{});
-        _shared._active_tab = 0;
+void Browser::show(const Page& page) {
+    const auto& tabs = _shared._tabs;
+    const auto it = std::find_if(tabs.begin(), tabs.end(), [&](const TabState& t) { return t.page.get() == &page; });
+    if (it != tabs.end() && &page != _page) show(static_cast<int>(it - tabs.begin()));
+}
+
+// Brings the page of a tab to the front; one that was given up is loaded again
+void Browser::show(int index) {
+    TabState& tab = _shared._tabs[static_cast<size_t>(index)];
+    const std::unique_ptr<KeptPage> kept = std::move(tab.kept);
+    if (!tab.page) add_page(tab);
+    Page* const before = std::exchange(_page, tab.page.get());
+    Page* const now = _page;
+    _shared._active_tab = index;
+    _shared._url_focused = false;
+    _shared._autocomplete_items.clear();
+    _shared._tiles.clear();
+    _shared._dirty_chrome = _shared._dirty_present = true;
+    if (before && before != now) before->go_behind();
+    if (_page != now) return; // a handler has opened or closed a tab
+    now->come_to_front();
+    if (!kept || _page != now) return;
+    now->_history = std::move(kept->history);
+    Page::Navigation nav;
+    nav.request.url = kept->url;
+    nav.request.policy = now->history_policy(kept->history_idx);
+    nav.push = false;
+    nav.kind = "back_forward";
+    if (now->in_history(kept->history_idx)) {
+        SessionEntry& entry = now->_history[static_cast<size_t>(kept->history_idx)];
+        now->name_entry(entry);
+        nav.entry = entry.id;
     }
-    _shared._active_tab = std::clamp(_shared._active_tab, 0, static_cast<int>(_shared._tabs.size()) - 1);
-    TabState& t = _shared._tabs[static_cast<size_t>(_shared._active_tab)];
-    t.url = _page->_current_url;
-    t.title = tab_label(static_cast<size_t>(_shared._active_tab));
-    t.html_cache = _page->_active_html_source;
-    t.encoding = _page->_doc ? _page->_doc->encoding : Encoding::Utf8;
-    t.history = _page->_history;
-    t.history_idx = _page->_history_idx;
+    now->request_document(std::move(nav));
 }
 
 int Browser::new_tab(std::string_view url, bool switch_to, const RequestPolicy& policy) {
-    save_active_tab_state();
-    const bool had_bar = _page->show_tab_bar();
-    std::string target = trim(url);
-    if (target.empty()) target = kHomePage;
-    Url u = Url::parse(target);
+    Url u = Url::parse(trim(url));
     if (!u.valid) u = Url::parse(kHomePage);
-
-    TabState nt;
-    nt.url = u;
-    nt.title = u.host.empty() ? u.str() : u.host;
-    nt.history.push_back(u);
-    nt.history_idx = 0;
-    nt.zoom = _page->_base_zoom;
-    if (!switch_to) nt.nav_policy = policy;
-    _shared._tabs.push_back(std::move(nt));
-    const int new_idx = static_cast<int>(_shared._tabs.size()) - 1;
-
-    if (switch_to) {
-        _shared._active_tab = new_idx;
-        _page->_history.clear();
-        _page->_history_idx = -1;
-        if (had_bar != _page->show_tab_bar()) _page->update_viewport_metrics();
-        _page->navigate(u.str(), true, policy, false);
-    } else {
-        if (had_bar != _page->show_tab_bar()) {
-            _page->update_viewport_metrics();
-            if (_page->_doc) _page->_doc->mark_dirty();
-        }
-        show_banner("Opened in new tab: " + u.str(), 2.5f);
-    }
+    _shared._tabs.emplace_back();
+    const int index = static_cast<int>(_shared._tabs.size()) - 1;
+    Page& page = add_page(_shared._tabs.back());
+    if (switch_to) show(index);
+    else _page->fit_if_changed(); // the bar of the tabs
+    page.navigate(u.str(), true, policy, false);
+    if (!switch_to) show_banner("Opened in new tab: " + u.str(), 2.5f);
     _shared._dirty_chrome = true;
     _shared._dirty_present = true;
-    return new_idx;
+    return index;
 }
 
 void Browser::close_tab(int index) {
-    if (_shared._tabs.empty()) return;
     if (index < 0) index = _shared._active_tab;
-    if (index < 0 || index >= static_cast<int>(_shared._tabs.size())) return;
-    if (index == _shared._active_tab && !_page->may_leave()) return;
-
-    if (_shared._tabs.size() == 1) {
-        _shared._tabs[0] = TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, _page->_base_zoom};
-        _shared._active_tab = 0;
-        _page->_history.clear();
-        _page->_history_idx = -1;
-        _page->navigate(kHomePage, true, {}, false);
-        _shared._dirty_chrome = true;
-        return;
+    if (index >= static_cast<int>(_shared._tabs.size())) return;
+    Page* const page = _shared._tabs[static_cast<size_t>(index)].page.get();
+    if (page && !page->may_leave()) return;
+    if (page) page->leave_document(nullptr);
+    // Its handlers may have opened or closed others
+    const auto at = [&] {
+        const auto& tabs = _shared._tabs;
+        return page ? static_cast<int>(std::find_if(tabs.begin(), tabs.end(), [&](const TabState& t) { return t.page.get() == page; }) - tabs.begin()) : index;
+    };
+    if ((index = at()) >= static_cast<int>(_shared._tabs.size())) return;
+    if (_shared._tabs.size() == 1) new_tab(kHomePage, true); // the last one leaves a new one
+    else if (index == _shared._active_tab) show(index + 1 < static_cast<int>(_shared._tabs.size()) ? index + 1 : index - 1);
+    if ((index = at()) >= static_cast<int>(_shared._tabs.size()) || index == _shared._active_tab) return;
+    if (page) {
+        page->_closed = true;
+        _closed_pages.push_back(std::move(_shared._tabs[static_cast<size_t>(index)].page));
     }
-
-    const bool had_bar = _page->show_tab_bar();
-    const bool closing_active = (index == _shared._active_tab);
     _shared._tabs.erase(_shared._tabs.begin() + index);
-    if (index < _shared._active_tab) {
-        --_shared._active_tab;
-    } else if (_shared._active_tab >= static_cast<int>(_shared._tabs.size())) {
-        _shared._active_tab = static_cast<int>(_shared._tabs.size()) - 1;
-    }
-
-    if (had_bar != _page->show_tab_bar()) {
-        _page->update_viewport_metrics();
-        if (_page->_doc) _page->_doc->mark_dirty();
-    }
-
-    if (closing_active) {
-        const TabState target = _shared._tabs[static_cast<size_t>(_shared._active_tab)];
-        _page->_history = target.history;
-        _page->_history_idx = target.history_idx;
-        if (!target.html_cache.empty()) {
-            _page->load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, _page->history_policy(_page->_history_idx).referrer);
-        } else {
-            _page->navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
-        }
-        if (target.zoom > 0.0f) {
-            _page->_zoom = _page->_target_zoom = std::clamp(target.zoom, _page->_zoom_min, _page->_zoom_max);
-        }
-        _page->set_scroll_x(target.scroll_x);
-        _page->set_scroll_y(target.scroll_y);
-    }
+    if (index < _shared._active_tab) --_shared._active_tab;
+    _page->fit_if_changed();
     _shared._dirty_chrome = true;
     _shared._dirty_present = true;
 }
 
 void Browser::switch_tab(int index) {
     if (index < 0 || index >= static_cast<int>(_shared._tabs.size()) || index == _shared._active_tab) return;
-    save_active_tab_state();
-    _shared._active_tab = index;
-    const TabState target = _shared._tabs[static_cast<size_t>(_shared._active_tab)];
-    _page->_history = target.history;
-    _page->_history_idx = target.history_idx;
-    if (!target.html_cache.empty()) {
-        _page->load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, _page->history_policy(_page->_history_idx).referrer);
-    } else {
-        _page->navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy, false);
-    }
-    if (target.zoom > 0.0f) {
-        _page->_zoom = _page->_target_zoom = std::clamp(target.zoom, _page->_zoom_min, _page->_zoom_max);
-    }
-    _page->set_scroll_x(target.scroll_x);
-    _page->set_scroll_y(target.scroll_y);
-    _shared._dirty_chrome = true;
-    _shared._dirty_present = true;
+    show(index);
 }
 
 void Browser::cycle_tab(bool backwards) {
@@ -13713,6 +13709,38 @@ void Browser::cycle_tab(bool backwards) {
     const int n = static_cast<int>(_shared._tabs.size());
     const int next = (_shared._active_tab + (backwards ? (n - 1) : 1)) % n;
     switch_tab(next);
+}
+
+bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
+    _closed_pages.clear();
+    Page* const front = _page;
+    bool changed = front->tick_frame(allow_idle_prerender, dt_sec);
+    std::vector<Page*> behind;
+    for (const TabState& t : _shared._tabs) if (t.page && t.page.get() != front) behind.push_back(t.page.get());
+    for (Page* p : behind) if (!p->_closed && p != _page) p->tick_behind(dt_sec);
+    return changed || _page != front;
+}
+
+bool Browser::has_active_work() const {
+    return std::any_of(_shared._tabs.begin(), _shared._tabs.end(), [](const TabState& t) { return t.page && t.page->has_active_work(); });
+}
+
+double Browser::next_js_wakeup_ms() const {
+    double next = -1.0;
+    for (const TabState& t : _shared._tabs)
+        if (const double ms = t.page ? t.page->next_js_wakeup_ms() : -1.0; ms >= 0.0) next = next < 0.0 ? ms : std::min(next, ms);
+    return next;
+}
+
+// The window closes: each page may ask, and nothing is left before all have agreed
+bool Browser::close_page() {
+    std::vector<Page*> pages;
+    for (const TabState& t : _shared._tabs) if (t.page) pages.push_back(t.page.get());
+    for (Page* p : pages) {
+        if (!p->_closed && !p->may_leave()) return false;
+    }
+    for (Page* p : pages) if (!p->_closed) p->leave_document(nullptr);
+    return true;
 }
 
 // ---------------------------------------------------------------------------

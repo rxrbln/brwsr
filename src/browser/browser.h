@@ -80,18 +80,26 @@ struct SessionEntry {
 
 std::string document_origin(const Url& u); // "null" for one that has none
 
-struct TabState {
+class Page;
+
+// What is left of a page that was given up for its memory
+struct KeptPage {
     Url url;
     std::string title;
-    std::string html_cache;
     std::vector<SessionEntry> history;
     int history_idx = -1;
-    float scroll_x = 0.0f;
-    float scroll_y = 0.0f;
-    float zoom = 1.0f;
-    RequestPolicy nav_policy{}; // of the link that opened a tab that was not loaded yet
+    float scroll_x = 0.0f, scroll_y = 0.0f, zoom = 1.0f;
+};
+
+struct TabState {
+    std::unique_ptr<Page> page; // or
+    std::unique_ptr<KeptPage> kept;
     std::shared_ptr<SessionAreas> session = JsEngine::new_session();
-    Encoding encoding = Encoding::Utf8; // of the bytes html_cache was made of
+
+    TabState();
+    ~TabState();
+    TabState(TabState&&) noexcept;
+    TabState& operator=(TabState&&) noexcept;
 };
 
 struct FindMatch {
@@ -193,6 +201,8 @@ struct BrowserShared {
     ProtocolHandlers _handlers;
     std::vector<TabState> _tabs;
     int _active_tab = 0;
+    uint64_t _scroll_requests = 0, _dl_gen = 0; // numbers that no two pages have
+    AsyncWakeupCallback _wakeup;
     std::string _config_dir;
     bool _config_dir_explicit = false;
     std::vector<BookmarkEntry> _bookmarks;
@@ -245,7 +255,7 @@ class Browser;
 // One page: its document with frames, scripts, styles and layout, where it is scrolled to and how it is used
 class Page {
 public:
-    explicit Page(Browser& browser, BrowserShared& shared);
+    Page(Browser& browser, BrowserShared& shared, std::shared_ptr<SessionAreas> session);
     ~Page();
     Page(const Page&) = delete;
     Page& operator=(const Page&) = delete;
@@ -1031,6 +1041,7 @@ private:
     decltype(BrowserShared::_address)& _address = _shared._address;
     decltype(BrowserShared::_on_progress)& _on_progress = _shared._on_progress;
     decltype(BrowserShared::_on_begin_navigation)& _on_begin_navigation = _shared._on_begin_navigation;
+    uint64_t& _dl_gen = _shared._dl_gen;
     FontEngine& _fonts = _shared._fonts;
     decltype(BrowserShared::_is_cancelled)& _is_cancelled = _shared._is_cancelled;
     decltype(BrowserShared::_page_is_left)& _page_is_left = _shared._page_is_left;
@@ -1164,6 +1175,27 @@ private:
     void ask_for_handlers();
     Url openable(Url url, std::string_view written) const; // the page for an address of another kind, if the user allowed one
     bool _hidden = false;
+    bool _closed = false;     // its tab is gone, a function of it may still run
+    float _behind_sec = 0.0f; // since it was seen last
+    struct WindowFit {
+        int w = 0, h = 0;
+        float dpr = 0.0f, bars = 0.0f;
+        DeviceProfile profile = DeviceProfile::Desktop;
+        bool operator==(const WindowFit&) const = default;
+    } _fit; // that it was laid out for
+    WindowFit window_fit() const { return {_w, _h, _dpr, chrome_height(), _profile}; }
+    void fit_window();
+    void fit_if_changed() { if (_fit != window_fit()) fit_window(); }
+    void come_to_front();
+    bool in_front() const;
+    bool is_cancelled() const;
+    void report_progress(float done, bool has_content);
+    void tell_navigation(const std::string& url);
+    void go_behind();
+    void tick_behind(float dt_sec);
+    bool step_page(float dt, bool& left);
+    bool is_audible() const;
+    Url shown_url() const; // also of a document that is on its way
     int _unloading = 0; // beforeunload, pagehide or unload run: no dialogs
     JsEngine::DialogResult script_dialog(const JsEngine::DialogCall& call);
     DialogAnswer ask(Dialog d);
@@ -1238,7 +1270,6 @@ private:
     std::shared_ptr<DisplayList> _paint_seen; // by note_first_paint()
     bool _first_paint = false, _first_content = false;
     std::shared_ptr<ResourceLog> _resources; // the requests of this page that ended
-    uint64_t _dl_gen = 0;
     std::shared_ptr<const DisplayList> _page_dl_snap;
     EffectWatch _effect_watch;
     std::shared_ptr<const std::vector<ScrollableRegion>> _scrollable_regions_snap;
@@ -1327,6 +1358,7 @@ private:
 
     // Multi-Tab UI state
     std::string                     _active_html_source;
+    std::shared_ptr<SessionAreas>   _session; // of its tab
 
     // Find-in-Page state
     bool                            _find_open = false;
@@ -1498,6 +1530,7 @@ public:
     Browser& operator=(const Browser&) = delete;
 
     Page& page() { return *_page; }
+    uint32_t page_id() const { return _page->_id; } // no two pages have the same
     const Page& page() const { return *_page; }
 
     void set_progress_callback(ProgressCallback cb) { _shared._on_progress = std::move(cb); }
@@ -1550,10 +1583,10 @@ public:
     void go_back() { _page->go_back(); }
     void go_forward() { _page->go_forward(); }
     void reload(bool from_page = false) { _page->reload(from_page); }
-    void resize(int width, int height) { _page->resize(width, height); }
+    void resize(int width, int height);
     bool handle_event(const InputEvent& ev) { return _page->handle_event(ev); }
     void update() { _page->update(); }
-    bool tick_frame(bool allow_idle_prerender = true, float dt_sec = 1.0f / 60.0f) { return _page->tick_frame(allow_idle_prerender, dt_sec); }
+    bool tick_frame(bool allow_idle_prerender = true, float dt_sec = 1.0f / 60.0f);
     bool needs_redraw() const { return _page->needs_redraw(); }
     void set_scroll_x(float x) { _page->set_scroll_x(x); }
     void set_scroll_y(float y) { _page->set_scroll_y(y); }
@@ -1572,7 +1605,7 @@ public:
     void render_software() { _page->render_software(); }
     void render_gl(GlRenderer& gl) { _page->render_gl(gl); }
     void set_hidden(bool hidden) { _page->set_hidden(hidden); }
-    bool close_page() { return _page->close_page(); }
+    bool close_page(); // with the window: false if the user wants to stay
     bool has_pending_navigation() const { return _page->has_pending_navigation(); }
     bool has_any_pending_navigation() const { return _page->has_any_pending_navigation(); }
     bool flush_pending_navigation() { return _page->flush_pending_navigation(); }
@@ -1618,8 +1651,8 @@ public:
     const std::vector<std::string>& console_messages() const { return _page->console_messages(); }
     size_t active_transition_count() const { return _page->active_transition_count(); }
     bool has_animated_images() const { return _page->has_animated_images(); }
-    bool has_active_work() const { return _page->has_active_work(); }
-    double next_js_wakeup_ms() const { return _page->next_js_wakeup_ms(); }
+    bool has_active_work() const;
+    double next_js_wakeup_ms() const;
     void set_cancel_token(CancelToken token) { _page->set_cancel_token(std::move(token)); }
     const DisplayList& display_list() const { return _page->display_list(); }
     const SoftwareRenderer& software_renderer() const { return _page->software_renderer(); }
@@ -1649,8 +1682,6 @@ public:
 
 private:
     friend class Page;
-    void save_active_tab_state();
-    void sync_active_tab_meta();
     void load_persistent_data();
     void save_bookmarks() const;
     void save_history() const;
@@ -1659,7 +1690,11 @@ private:
     void save_handlers() const;
 
     BrowserShared _shared;
-    std::unique_ptr<Page> _page; // in front
+    Page* _page = nullptr; // in front
+    std::vector<std::unique_ptr<Page>> _closed_pages; // until none of their functions can run
+    Page& add_page(TabState& tab);
+    void show(int index);
+    void show(const Page& page);
 };
 
 } // namespace brwsr

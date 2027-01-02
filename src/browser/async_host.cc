@@ -253,6 +253,7 @@ void AsyncBrowserHost::publish_snapshot(Browser& browser, EngineSnapCache& cache
     snap->loading = loading;
     snap->load_progress = progress;
     snap->nav_gen = nav_gen;
+    snap->page = browser.page_id();
     snap->has_overlay = browser.has_interactive_overlay();
 
     // Reuse a shared empty overlay vector when no overlays/banners are active
@@ -381,6 +382,7 @@ void AsyncBrowserHost::engine_loop() {
         snap->loading = true;
         snap->load_progress = 0.08f;
         snap->nav_gen = active_nav_gen;
+        snap->page = browser->page_id();
         snap->overlay_cmds = snap_cache.empty_overlay;
         last_pub_loading = true;
         last_pub_nav_gen = active_nav_gen;
@@ -716,7 +718,7 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
     std::shared_ptr<const FrameSnapshot> latest = latest_snapshot();
     if (!latest || latest == _active_snap) return;
 
-    const bool nav_changed = (latest->nav_gen != _last_nav_gen);
+    const bool nav_changed = latest->nav_gen != _last_nav_gen || latest->page != _last_page;
     _active_snap = std::move(latest);
     _base_zoom = _active_snap->base_zoom;
     _zoom_min = _active_snap->zoom_min;
@@ -725,6 +727,7 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
 
     if (nav_changed) {
         _last_nav_gen = _active_snap->nav_gen;
+        _last_page = _active_snap->page;
         _scroll_x = _target_scroll_x = _active_snap->view_scroll_x;
         _scroll_y = _target_scroll_y = _active_snap->view_scroll_y;
         _vel_x = _vel_y = 0.0f;

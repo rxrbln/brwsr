@@ -2398,14 +2398,19 @@ void test_storage_of_tabs() {
     b.new_tab(srv.url("/two"), true);
     CHECK(line("session 1 local 3 own none"));
     b.switch_tab(static_cast<int>(b.tabs().size()) - 2);
+    b.reload();
     CHECK(line("session 3 local 4 own 2"));
     b.switch_tab(static_cast<int>(b.tabs().size()) - 1);
+    b.reload();
     CHECK(line("session 2 local 5 own 3"));
-    // The closed tab takes its storage along, the page of the other tab comes back to its own
+    // The closed tab takes its storage along, the other one comes back to its own
     const std::weak_ptr<brwsr::SessionAreas> closed = b.tabs().back().session;
     CHECK(!closed.expired());
     b.close_tab();
-    CHECK(line("session 4 local 6 own 4") && closed.expired());
+    b.tick_frame(true, 0.016f);
+    CHECK(closed.expired());
+    b.reload();
+    CHECK(line("session 4 local 6 own 4"));
     b.new_tab(srv.url("/three"), true);
     CHECK(line("session 1 local 7 own none"));
     // The last tab: closing it leaves a new one

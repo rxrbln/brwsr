@@ -55,6 +55,8 @@ Node* Page::frame_of_document(uint32_t document_id) const {
 // Nothing of the page goes on meanwhile, and the limits for its load do not count the time
 DialogAnswer Page::ask(Dialog d) {
     if (!_dialogs || _page_dialogs.blocked) return {};
+    if (_hidden && d.kind != Dialog::Kind::Leave) return {};
+    _browser.show(*this); // the user sees what the question is about
     d.may_block = _page_dialogs.shown > 0 && d.kind != Dialog::Kind::Leave;
     ++_page_dialogs.shown;
     const auto start = std::chrono::steady_clock::now();

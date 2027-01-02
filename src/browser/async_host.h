@@ -65,6 +65,7 @@ struct FrameSnapshot : WindowState {
     bool  loading = false;
     float load_progress = 0.0f;
     uint64_t nav_gen = 0;
+    uint32_t page = 0; // another one is another tab, with a view of its own
     bool  has_overlay = false;
     std::shared_ptr<const std::vector<DrawCmd>> overlay_cmds;
     std::shared_ptr<const std::vector<ScrollableRegion>> scrollable_regions;
@@ -254,6 +255,7 @@ private:
     std::vector<DrawCmd>                 _chrome_cmds;
     uint64_t      _last_dl_gen = 0;
     uint64_t      _last_nav_gen = 0;
+    uint32_t      _last_page = 0;
     uint64_t      _last_scroll_request = 0;
 
     float _scroll_x = 0.0f, _target_scroll_x = 0.0f;

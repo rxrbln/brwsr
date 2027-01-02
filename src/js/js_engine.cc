@@ -636,6 +636,8 @@ struct EngineState {
     double fetch_patience_ms = std::numeric_limits<double>::infinity();
     uint32_t font_page = 0; // FontEngine::new_page()
     bool hidden = false; // HTML 6.2: nobody sees the page; its frames are not drawn then
+    bool audible = false;
+    double hidden_since_ms = 0.0; // in the time of the page
     uint64_t layout_serial = 1; // raised by each layout and scrolling
     FrameRouter<RuntimeState> runtimes;
     std::shared_ptr<ResourceLog> resources; // finished requests, for the performance objects
@@ -819,6 +821,7 @@ static OriginPlace origin_place(const StorageKey& key, const char* kind) {
 inline DomBridge* get_bridge(JSRuntime* rt);
 double task_limit(JSRuntime& rt);
 double task_patience(JSRuntime& rt);
+double timer_due(const JSRuntime& rt, const DomBridge& br, double at);
 
 // The time that dialogs took; no script pays for it
 double& dialogs_held_ms() {
@@ -1142,6 +1145,13 @@ double task_limit(JSRuntime& rt) {
 double task_patience(JSRuntime& rt) {
     const DomBridge* b = get_bridge(&rt);
     return b && b->engine ? b->engine->patience_ms : kScriptPatienceMs;
+}
+
+// Timers of a page that was hidden for a while run together once a second, as in Chromium, unless it is heard
+double timer_due(const JSRuntime& rt, const DomBridge& br, double at) {
+    constexpr double kAfterMs = 10000.0, kStepMs = 1000.0;
+    if (!br.engine->hidden || br.engine->audible || br.worker || vmNowMs() - rt.startTimeMs - br.engine->hidden_since_ms < kAfterMs) return at;
+    return rt.startTimeMs + std::ceil((at - rt.startTimeMs) / kStepMs) * kStepMs;
 }
 
 double virtual_utc_ms(JSRuntime* rt) {
@@ -20680,7 +20690,8 @@ JSVal start_timer(JSRuntime* rt, const JSVal* a, u32 argc, bool repeat) {
     tm.delayMs = std::max(delay, repeat ? 1 : 0);
     tm.id = rt->nextTimerId++;
     tm.seq = rt->nextTimerSeq++;
-    tm.fireAtMs = vmNowMs() + tm.delayMs;
+    DomBridge* const br = get_bridge(rt);
+    tm.fireAtMs = br ? timer_due(*rt, *br, vmNowMs() + tm.delayMs) : vmNowMs() + tm.delayMs;
     tm.isInterval = repeat;
     if (repeat) tm.intervalMs = tm.delayMs;
     tm.alsSnap = context_without_task(rt, get_bridge(rt));
@@ -29162,7 +29173,11 @@ void JsEngine::set_cancel_check(CancelCheck fn, double after_ms) {
 void JsEngine::set_resource_log(std::shared_ptr<ResourceLog> log) { _impl->state.resources = std::move(log); }
 void JsEngine::set_fetch_patience(double ms) { _impl->state.fetch_patience_ms = ms; }
 void JsEngine::set_font_page(uint32_t page) { _impl->state.font_page = page; }
-void JsEngine::set_hidden(bool hidden) { _impl->state.hidden = hidden; }
+void JsEngine::set_hidden(bool hidden) {
+    _impl->state.hidden = hidden;
+    _impl->state.hidden_since_ms = page_time_ms();
+}
+void JsEngine::set_audible(bool audible) { _impl->state.audible = audible; }
 
 double JsEngine::page_time_ms() const {
     const auto page = _impl->runtimes.page();
@@ -29457,7 +29472,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
             if (tm.isInterval && !tm.cancelled && !rt.cancelledTimers.count(tm.id)) {
                 tm.seq = rt.nextTimerSeq++;
                 const double interval = std::max(1.0, tm.intervalMs), now = vmNowMs();
-                tm.fireAtMs = std::max(tm.fireAtMs, now - interval) + interval;
+                tm.fireAtMs = timer_due(rt, br, std::max(tm.fireAtMs, now - interval) + interval);
                 rt.pushTimer(std::move(tm));
             } else {
                 rt.cancelledTimers.erase(tm.id);
@@ -29718,6 +29733,7 @@ void JsEngine::set_resource_log(std::shared_ptr<ResourceLog>) {}
 void JsEngine::set_fetch_patience(double) {}
 void JsEngine::set_font_page(uint32_t) {}
 void JsEngine::set_hidden(bool) {}
+void JsEngine::set_audible(bool) {}
 void JsEngine::tree_changed_by_host() {}
 void JsEngine::run_animation_frame() {}
 double JsEngine::next_wakeup_ms() const { return -1.0; }
