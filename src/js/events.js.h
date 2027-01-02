@@ -220,7 +220,8 @@ R"JS(
     legacy(StorageEvent, 'initStorageEvent', ['key', 'oldValue', 'newValue', 'url', 'storageArea']);
   }
   // Event handler attributes: each is a listener from the time it was first set (HTML 8.1.8.1)
-  function _handlerAttributes(proto, types) {
+  // started: called with the object of a new one
+  function _handlerAttributes(proto, types, started) {
     for (const type of types) {
       const handlers = new WeakMap();
       Object.defineProperty(proto, 'on' + type, {
@@ -235,6 +236,7 @@ R"JS(
             const made = { fn: v, run: function(ev) { if (typeof made.fn === 'function' && made.fn.call(this, ev) === false) ev.preventDefault(); } };
             handlers.set(this, made);
             _H.__brwsr_listen.call(this, type, made.run);
+            if (started) started(this);
           }
         },
         enumerable: true, configurable: true

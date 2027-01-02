@@ -1028,6 +1028,62 @@ void test_frame_reach() {
     CHECK(p.expect(p.in_frame("x", "return ['kept' in [], [].kept === own, typeof secret, document.getElementById('inner').localName, document.querySelector('iframe')].join()"), "true,true,undefined,p,"));
 }
 
+// Chromium's answers; also in a runtime of its own (data:), which hears of it by another way
+void test_frame_resized() {
+    const std::string html = "<body style='margin:8px'><p id=p>x</p><script>const list = [], m = matchMedia('(min-width: 500px)'), say = s => list.push([s, innerWidth, innerHeight, document.documentElement.clientWidth, p.offsetWidth, visualViewport.width, m.matches, matchMedia('(max-height: 0px)').matches]);"
+                             "say('start'); onresize = () => say('resize'); visualViewport.onresize = () => say('viewport'); m.onchange = e => say('media ' + e.matches);</script>";
+    for (const bool own : {false, true}) {
+        Framed p("<style>iframe { width: 600px; height: 200px; border: 0 }</style><div id=d hidden>" + (own ? Framed::data_box("f", html) : Framed::box("f", "", html)) + "</div>");
+        const auto take = [&](const char* change) {
+            p.eval(change);
+            for (int i = 0; i < 3; ++i) {
+                p.browser.update();
+                p.settle(1);
+            }
+            return p.in_frame("f", "return list.splice(0).join(' ')");
+        };
+        CHECK(p.expect(take(""), "start,0,0,0,0,0,false,true"));
+        CHECK(p.expect(take("d.hidden = false"), "resize,600,200,600,584,600,true,false viewport,600,200,600,584,600,true,false media true,600,200,600,584,600,true,false"));
+        CHECK(p.expect(take("f.style.width = '20px'"), "resize,20,200,20,4,20,false,false viewport,20,200,20,4,20,false,false media false,20,200,20,4,20,false,false"));
+        CHECK(p.expect(take("f.style.color = 'red'"), ""));
+        CHECK(p.expect(take("d.hidden = true"), ""));
+        CHECK(p.expect(p.in_frame("f", "return [document.compatMode, innerWidth, document.documentElement.clientWidth, document.body.clientWidth, p.offsetWidth, p.getBoundingClientRect().width, p.getClientRects().length, visualViewport.width, getComputedStyle(p).color].join()"),
+                       own ? "BackCompat,20,0,20,0,0,0,20,rgb(0, 0, 0)" : "CSS1Compat,20,20,0,0,0,0,20,rgb(0, 0, 0)"));
+        // It keeps the size it had, and one that is shown from the beginning has its size at once
+        CHECK(p.expect(take("d.hidden = false"), ""));
+        // A list of the page has the size of the page
+        CHECK(p.expect(p.eval("[matchMedia('(min-width: 700px)').matches, innerWidth].join()"), "true,800"));
+    }
+    for (const bool own : {false, true}) {
+        Framed p("<style>iframe { width: 600px; height: 20px; border: 0 }</style>" + (own ? Framed::data_box("f", html) : Framed::box("f", "", html)));
+        p.browser.update();
+        p.settle();
+        CHECK(p.expect(p.in_frame("f", "return list.splice(0).join(' ')"), "start,600,20,600,584,600,true,false"));
+    }
+}
+
+// Each handler attribute is a listener, at the place where it was first set (HTML 8.1.8.1)
+void test_interface_handlers() {
+    Framed p("");
+    CHECK(p.expect(p.eval(R"JS((() => {
+        const out = [], db = indexedDB.open('handlers'), a = new Animation();
+        const all = { visualViewport, orientation: screen.orientation, reader: new FileReader(), source: new EventSource('data:,'), media: new MediaSource(), stream: new MediaStream(), db, a, list: matchMedia('all'),
+                      context: new OfflineAudioContext(1, 1, 8000), peer: new RTCPeerConnection(), note: new Notification('x') };
+        const types = { orientation: 'change', reader: 'load', source: 'open', media: 'sourceopen', stream: 'addtrack', db: 'success', a: 'finish', list: 'change', context: 'complete', peer: 'track', note: 'click' };
+        for (const [name, o] of Object.entries(all)) {
+            const type = types[name] || 'resize', on = 'on' + type, e = new Event(type, { cancelable: true }); let s = '';
+            if (!(on in o) || o[on] !== null) s += '?';
+            o.addEventListener(type, () => s += 1);
+            o[on] = function (x) { s += this === o && x === e ? 2 : '!'; return false; };
+            o.addEventListener(type, () => s += 3);
+            const sent = o.dispatchEvent(e); s += sent;
+            o[on] = null; o.dispatchEvent(new Event(type));
+            out.push(name + ' ' + s);
+        }
+        return out.join();
+    })())JS"), "visualViewport 123false13,orientation 123false13,reader 123false13,source 123false13,media 123false13,stream 123false13,db 123false13,a 123false13,list 123false13,context 123false13,peer 123false13,note 123false13"));
+}
+
 // A frame lists its own frames, not those of the page, also in the runtime of the page
 void test_frame_windows() {
     Framed p("<iframe id=a srcdoc=\"<iframe name=inner srcdoc='x'></iframe>\"></iframe><iframe id=b name=second></iframe>");
@@ -2089,6 +2145,8 @@ void run_frame_tests() {
     test_frame_globals();
     test_frame_scope();
     test_frame_windows();
+    test_frame_resized();
+    test_interface_handlers();
     test_ancestor_origins();
     test_nested_frames();
     test_document_write();

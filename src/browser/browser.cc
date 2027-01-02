@@ -2064,11 +2064,9 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             }
             return true;
         };
-        if (!n->owner_doc || n->owner_doc == _doc.get()) return in(_layout.get(), _styles, _scroll_x, _scroll_y);
-        flush_iframe_layout_if_dirty(n);
-        for (const auto& kv : _iframes)
-            if (kv.second.doc_keepalive.get() == n->owner_doc) return in(kv.second.layout.get(), kv.second.styles, 0.0f, kv.second.scroll_y);
-        return false;
+        IframeState* fr = nullptr;
+        const LayoutBox* layout = flushed_layout(*n, &fr);
+        return fr ? in(layout, fr->styles, 0.0f, fr->scroll_y) : in(layout, _styles, _scroll_x, _scroll_y);
     });
     _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines) -> bool {
         if (!n || !n->connected) return false; // no box, whatever the last layout says
@@ -2090,11 +2088,9 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
             }
             return true;
         };
-        if (!n->owner_doc || n->owner_doc == _doc.get()) return in(_layout.get(), _styles, _scroll_x, _scroll_y);
-        flush_iframe_layout_if_dirty(n);
-        for (const auto& kv : _iframes)
-            if (kv.second.doc_keepalive.get() == n->owner_doc) return in(kv.second.layout.get(), kv.second.styles, 0.0f, kv.second.scroll_y);
-        return false;
+        IframeState* fr = nullptr;
+        const LayoutBox* layout = flushed_layout(*n, &fr);
+        return fr ? in(layout, fr->styles, 0.0f, fr->scroll_y) : in(layout, _styles, _scroll_x, _scroll_y);
     });
     // CSS Viewport 1: for scripts an element has its sizes without zoom; those of the window have none
     const auto zoom_of = [this](Node& n) {
@@ -3821,6 +3817,10 @@ const LayoutBox* Page::flushed_layout(Node& n, IframeState** frame) {
     flush_iframe_layout_if_dirty(&n);
     auto* fr = const_cast<IframeState*>(frame_of(&n));
     if (frame) *frame = fr;
+    for (const Node* up = containing_frame(n.owner_doc); up; up = containing_frame(up->owner_doc)) { // nothing has a box in a hidden frame
+        const LayoutBox* around = layout_around(*up);
+        if (around && !around->truncated && !around->find_box(up)) return nullptr;
+    }
     return fr ? fr->layout.get() : nullptr;
 }
 
@@ -3940,15 +3940,16 @@ Node* Page::scroll_target(Node& n) {
 bool Page::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
     IframeState* fr = nullptr;
     const LayoutBox* layout = n.connected || (n.owner_doc && &n == n.owner_doc->root.get()) ? flushed_layout(n, &fr) : nullptr;
-    if (!layout) return false;
+    if (!layout && !fr) return false;
     Node* const target = scroll_target(n);
+    if (!layout && target != n.owner_doc->root.get()) return false;
     if (target == n.owner_doc->root.get()) {
         out.x = fr ? 0.0f : _scroll_x;
         out.y = fr ? fr->scroll_y : _scroll_y;
         out.view_w = fr ? static_cast<float>(fr->width) : _layout_w;
         out.view_h = fr ? static_cast<float>(fr->height) : _layout_h;
-        out.width = std::max({out.view_w, layout->border_box.w, layout->scroll_w});
-        out.height = std::max({out.view_h, layout->border_box.h, layout->scroll_h});
+        out.width = layout ? std::max({out.view_w, layout->border_box.w, layout->scroll_w}) : out.view_w;
+        out.height = layout ? std::max({out.view_h, layout->border_box.h, layout->scroll_h}) : out.view_h;
         return true;
     }
     const LayoutBox* box = layout->find_box(&n);
@@ -7807,8 +7808,8 @@ void Page::frame_size(const Node& frame, int& w, int& h) const {
     const LayoutBox* box = layout ? layout->find_box(&frame) : nullptr;
     if (!box) return;
     const float fw = box->content_box.w / box->style->zoom, fh = box->content_box.h / box->style->zoom; // its picture is scaled
-    if (fw >= 32.0f) w = static_cast<int>(std::min(fw, kFrameSideMax));
-    if (fh >= 32.0f) h = static_cast<int>(std::min(fh, kFrameSideMax));
+    w = static_cast<int>(std::clamp(fw, 0.0f, kFrameSideMax));
+    h = static_cast<int>(std::clamp(fh, 0.0f, kFrameSideMax));
 }
 
 bool Page::fit_frame(Node& frame, IframeState& st) {
@@ -8214,8 +8215,6 @@ struct Page::PendingFrame {
     HttpRequest req;
     uint32_t client_document = 0;
     int priority = 0; // 0 = local/same-origin, 1 = visible cross-origin, 2 = hidden/zero-size cross-origin
-    int width = 300;
-    int height = 150;
     Sandbox sandbox;
     std::string csp; // of its header
     ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
@@ -8334,14 +8333,8 @@ void Page::collect_frames(FrameHost& host, int64_t deadline, bool allow_remote) 
         }
         float w = -1.0f, h = -1.0f;
         bool hidden = n->has_attr("hidden");
-        if (n->has_attr("width") && parse_float(n->attr("width"), w)) {
-            hidden |= w <= 1.0f;
-            item.width = static_cast<int>(std::clamp(w, 16.0f, kFrameSideMax));
-        }
-        if (n->has_attr("height") && parse_float(n->attr("height"), h)) {
-            hidden |= h <= 1.0f;
-            item.height = static_cast<int>(std::clamp(h, 16.0f, kFrameSideMax));
-        }
+        if (n->has_attr("width") && parse_float(n->attr("width"), w)) hidden |= w <= 1.0f;
+        if (n->has_attr("height") && parse_float(n->attr("height"), h)) hidden |= h <= 1.0f;
         if (const auto it = styles.find(n); it != styles.end()) hidden |= it->second.display == Display::None || !it->second.visible;
         if (!hidden && n->has_attr("style")) {
             const std::string style = ascii_lower(n->attr("style"));
@@ -8354,7 +8347,6 @@ void Page::collect_frames(FrameHost& host, int64_t deadline, bool allow_remote) 
             _frames_left = true;
             return false;
         }
-        frame_size(*n, item.width, item.height);
         item.priority = same_origin ? 0 : hidden ? (same_site ? 1 : 2) : (same_site ? 0 : 1);
         host.pending.push_back(std::move(item));
         return true;
@@ -8521,9 +8513,11 @@ bool Page::start_frame(PendingFrame& item, int64_t deadline, bool allow_remote) 
     _frame_bases.erase(n->id);
     st.base_url.query_encoding = item.encoding;
     st.around_base = st.base_url;
+    sdoc->is_srcdoc = srcdoc;
     st.parser = std::make_shared<DocumentParser>(*sdoc, item.html, item.sandbox.allows("allow-scripts"));
-    st.width = item.width;
-    st.height = item.height;
+    if (const auto before = _iframes.find(n->id); before != _iframes.end()) st.width = before->second.width, st.height = before->second.height;
+    flushed_layout(*n); // its scripts ask for the size at once
+    frame_size(*n, st.width, st.height);
 
     // The old document goes before the new one is there, so nobody who hears of its nodes sees half a frame
     const uint32_t id = n->id;

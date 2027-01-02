@@ -359,7 +359,13 @@ void run_message_task(DomBridge& b, const char* hook, JSVal* args, u32 argc) {
     rt.gcTop = &gf;
     run_guarded(rt, b, [&] {
         const JSVal fn = get_hook(&b, &rt, hook);
-        if (isTag(fn, TAG_FUNC)) rt.call(fn, rt.globalThisVal, args, argc);
+        if (isTag(fn, TAG_FUNC)) {
+            ErrFrame ef;
+            rt.pushErrFrame(ef);
+            if (setjmp(ef.env) == 0) rt.call(fn, rt.globalThisVal, args, argc);
+            else if (!rt.execTimedOut) std::fprintf(stderr, "[js-hook] %s: %s\n", hook, uncaught_message(rt, "", rt.thrownVal).c_str()); // a fault of ours
+            rt.errTop = ef.prev;
+        }
         if (!b.detached) rt.drainMicrotasks();
     });
     rt.gcTop = gf.prev;
@@ -383,6 +389,12 @@ void deliver_messages(DomBridge& b, double end_ms) {
     if (std::exchange(b.resized, false)) {
         JSVal args[2] = {fromNum(b.vw), fromNum(b.vh)};
         run_message_task(b, "__brwsr_frame_resized", args, 2);
+    }
+    for (const uint32_t window : std::exchange(b.resized_windows, {})) {
+        Node* frame = window_element(e, window);
+        if (b.detached || !frame || !frame->connected) continue;
+        JSVal arg = wrap_node(&b, frame);
+        run_message_task(b, "__brwsr_inner_resized", &arg, 1);
     }
     for (size_t n = e.hub.waiting(realm); n && !b.detached && vmNowMs() < end_ms; --n) {
         WindowMessage m;

@@ -788,7 +788,7 @@ struct DocumentParser::State {
 
 DocumentParser::DocumentParser(Document& doc, std::string html, bool scripting)
     : _state(new State{{.doc = doc, .src = {}, .scripting = scripting}}), _text(std::move(html)) {
-    doc.quirks = true; // until a doctype says otherwise
+    doc.quirks = !doc.is_srcdoc; // until a doctype says otherwise
     _state->parser.stops = _state->parser.places = true;
     _state->parser.tree.noting = true;
     _state->parser.tree.start_document();

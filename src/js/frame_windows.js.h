@@ -127,11 +127,21 @@ R"JS(
   };
 
   _H.__brwsr_frame_resized = function(w, h) {
-    G.innerWidth = G.outerWidth = w;
-    G.innerHeight = G.outerHeight = h;
+    G.innerWidth = w;
+    G.innerHeight = h;
     G.visualViewport._width = w;
     G.visualViewport._height = h;
     _fireWindow(_own('Event', 'resize'));
+    G.visualViewport.dispatchEvent(_own('Event', 'resize'));
+    _reportMedia();
+  };
+  // A frame that has its scripts in this runtime
+  _H.__brwsr_inner_resized = function(iframe) {
+    const state = _iframeState.get(iframe);
+    if (!state) return;
+    state.send(_own('Event', 'resize'));
+    if (Object.hasOwn(state.own, 'visualViewport')) state.own.visualViewport.dispatchEvent(_own('Event', 'resize'));
+    _reportMedia();
   };
 
   // What is dragged from one runtime to another

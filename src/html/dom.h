@@ -516,6 +516,7 @@ struct Document {
     std::unique_ptr<Node> root;
     Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8
     bool quirks = false; // HTML quirks mode
+    bool is_srcdoc = false; // of an iframe, which has no quirks (HTML 13.2.6.4.1)
     // The places right after the start tags of inline scripts and of elements with on... attributes, by node id
     std::unordered_map<uint32_t, SourcePlace> script_places;
     // Set for everything, or only since the style sheets changed: then their rules tell which elements that can concern

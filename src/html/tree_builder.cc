@@ -477,7 +477,7 @@ void TreeBuilder::doctype(std::string_view name, std::string_view pub, std::stri
     skip_newline = false;
     if (mode != Mode::Initial || fragment) return;
     note(doc.root->append_child(doc.create_doctype(name, pub, sys)));
-    doc.quirks = quirks;
+    doc.quirks = quirks && !doc.is_srcdoc;
     mode = Mode::BeforeHtml;
 }
 

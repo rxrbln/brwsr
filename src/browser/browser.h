@@ -1066,8 +1066,8 @@ private:
         Url url;
         Url base_url;
         Url around_base; // without the <base> of the document
-        int width = 300;
-        int height = 150;
+        int width = 0; // the last one, if it is hidden
+        int height = 0;
         std::vector<Stylesheet> sheets;
         std::vector<std::string> loaded_sheet_keys;
         bool sheets_synced = false;

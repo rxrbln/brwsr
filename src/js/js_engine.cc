@@ -555,6 +555,7 @@ struct DomBridge {
     uint32_t realm = 0;         // FrameRouter's number of this runtime
     uint32_t window = 0;        // number of the window that shows `doc`
     bool resized = false;       // the scripts do not know the new size yet
+    std::vector<uint32_t> resized_windows; // the same for frames with their scripts in this runtime
     std::vector<std::string> outgoing; // messages which are written, but not sent
     std::string incoming;              // the one being delivered
     std::unordered_map<uint32_t, std::unique_ptr<WebSocketClient>> websockets;
@@ -4458,6 +4459,7 @@ void publish_unhandled_rejection(JSRuntime* rt, DomBridge* br, JSObject* pObj, J
         rt->errTop = ef.prev;
     } else {
         rt->errTop = ef.prev;
+        if (isTag(ev_arg, TAG_OBJ)) rt->setObjProp(asPtr<JSObject>(ev_arg), event_key(get_bridge(rt), "threw"), JS_TRUE); // IndexedDB asks
         report_uncaught_error(*rt, rt->thrownVal);
     }
 }
@@ -5407,10 +5409,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     const key = _hidden + name;
     Object.defineProperty(C.prototype, name, { get() { return this[key]; }, set: convert && function(v) { this[key] = convert(v); }, enumerable: true, configurable: true });
   } };
-  const _handlers = _H.__brwsr_handlers = (C, types) => { for (const type of types.split(' ')) {
-    const key = _hidden + 'on_' + type;
-    Object.defineProperty(C.prototype, 'on' + type, { get() { return this[key] || null; }, set(v) { this[key] = typeof v === 'function' || (typeof v === 'object' && v) ? v : null; }, enumerable: true, configurable: true });
-  } };
+  const _handlers = _H.__brwsr_handlers = (C, types) => _handlerAttributes(C.prototype, types.split(' '));
 
   // For the prelude itself: a page may replace those of the window, and build them on postMessage
   const _sys = _H.__brwsr_sys = {
@@ -7147,102 +7146,15 @@ R"JS(
 #include "cssom.js.h"
 R"JS(
   // --- Layout geometry getters ---
-  function _isShadowTreeConnected(el) {
-    let cur = el;
-    for (let depth = 0; cur && depth < 512; depth++) {
-      if (cur.nodeType === 9) return true;
-      if (cur.isConnected) return true;
-      cur = cur.parentNode || cur.host || null;
-    }
-    return false;
-  }
-  function _computedPxFallback(el, prop) {
-    if (!el || !_isShadowTreeConnected(el)) return 0;
-    if (typeof _H.__brwsr_computed_style === 'function') {
-      const disp = _H.__brwsr_computed_style(el, 'display', '');
-      if (disp === 'none') return 0;
-      const raw = _H.__brwsr_computed_style(el, prop, '');
-      if (typeof raw === 'string' && raw.endsWith('px')) {
-        const v = parseFloat(raw);
-        if (isFinite(v) && v > 0) return Math.round(v);
-      }
-    }
-    const st = el.style;
-    if (st) {
-      if (st.display === 'none') return 0;
-      const sv = st[prop];
-      if (typeof sv === 'string' && sv.endsWith('px')) {
-        const v = parseFloat(sv);
-        if (isFinite(v) && v > 0) return Math.round(v);
-      }
-    }
-    // Inside an iframe's ShadowRoot, computed_style_query may not yet have a layout box
-    // synchronously after DOM insertion; fall back to the iframe viewport dimensions for
-    // connected custom elements so chart/canvas widgets do not divide by zero/negative widths.
-    const od = el.ownerDocument;
-    if (od && od !== _mainDoc && el.localName && el.localName.indexOf('-') >= 0) {
-      const dv = od.defaultView;
-      if (prop === 'width') return (dv && dv.innerWidth > 0) ? dv.innerWidth : (G.innerWidth || _vw);
-      if (prop === 'height') return (dv && dv.innerHeight > 0) ? dv.innerHeight : (G.innerHeight || _vh);
-    }
-    return 0;
-  }
-  // In a tree with display: none nothing has a size
-  function _isHidden(el) {
-    for (let e = el; e && e.nodeType === 1; e = e.assignedSlot || e.parentElement || (e.getRootNode().host || null))
-      if (_H.__brwsr_computed_style(e, 'display', '') === 'none') return true;
-    return false;
-  }
-  function _elemWidth(el) {
-    if (el && typeof _H.__brwsr_layout_rect === 'function') {
-      const r = _H.__brwsr_layout_rect(el);
-      if (r && r[2] > 0) return Math.round(r[2]);
-      if (!r || (el.localName && el.localName.indexOf('-') >= 0)) {
-        if (!r && _isHidden(el)) return 0;
-        const fb = _computedPxFallback(el, 'width');
-        if (fb > 0) return fb;
-      }
-      if (r) return 0;
-    }
-    const t = el && el.localName;
-    if (t === 'html' || t === 'body') return G.innerWidth || _vw;
-    if (t === 'canvas') {
-      const a = el.getAttribute('width');
-      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 300; }
-      return 300;
-    }
-    return 0;
-  }
-  function _elemHeight(el) {
-    if (el && typeof _H.__brwsr_layout_rect === 'function') {
-      const r = _H.__brwsr_layout_rect(el);
-      if (r && r[3] > 0) return Math.round(r[3]);
-      if (!r || (el.localName && el.localName.indexOf('-') >= 0)) {
-        if (!r && _isHidden(el)) return 0;
-        const fb = _computedPxFallback(el, 'height');
-        if (fb > 0) return fb;
-      }
-      if (r) return 0;
-    }
-    const t = el && el.localName;
-    if (t === 'html' || t === 'body') return G.innerHeight || _vh;
-    if (t === 'canvas') {
-      const a = el.getAttribute('height');
-      if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 150; }
-      return 150;
-    }
-    return 0;
-  }
-  Object.defineProperty(HTMLElement.prototype, 'offsetWidth', { get() { return _elemWidth(this); }, enumerable: true, configurable: true });
-  Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { get() { return _elemHeight(this); }, enumerable: true, configurable: true });
-  // Places in what __brwsr_scroll_metrics() returns; an inline element has no such box, but one that is not laid out yet may have a size
-  [['clientLeft', 4], ['clientTop', 5], ['clientWidth', 6, _elemWidth], ['clientHeight', 7, _elemHeight],
-   ['scrollWidth', 2, _elemWidth], ['scrollHeight', 3, _elemHeight]].forEach(([name, at, other]) => {
+  const _boxSide = (el, at) => { const r = _H.__brwsr_layout_rect(el); return r ? Math.round(r[at]) : 0; };
+  Object.defineProperty(HTMLElement.prototype, 'offsetWidth', { get() { return _boxSide(this, 2); }, enumerable: true, configurable: true });
+  Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { get() { return _boxSide(this, 3); }, enumerable: true, configurable: true });
+  // Places in what __brwsr_scroll_metrics() returns; an inline element has no such box
+  [['clientLeft', 4], ['clientTop', 5], ['clientWidth', 6], ['clientHeight', 7], ['scrollWidth', 2], ['scrollHeight', 3]].forEach(([name, at]) => {
     Object.defineProperty(Element.prototype, name, {
       get() {
         const m = _scrollMetrics(this);
-        if (m) return Math.round(m[at]);
-        return other && !(typeof _H.__brwsr_layout_rect === 'function' && _H.__brwsr_layout_rect(this)) ? other(this) : 0;
+        return m ? Math.round(m[at]) : 0;
       },
       enumerable: true, configurable: true
     });
@@ -7517,7 +7429,6 @@ R"JS(
       this.id = '';
       this.timeline = timeline === undefined ? _animTimeline : timeline;
       this.replaceState = 'active';
-      this.onfinish = this.oncancel = this.onremove = null;
       this._start = this._hold = null;
       this._rate = 1;
       this._number = 0;
@@ -7703,10 +7614,7 @@ R"JS(
     persist() { this.replaceState = 'persisted'; }
     _tell(type, time) {
       const ev = new AnimationPlaybackEvent(type, { currentTime: time, timelineTime: _animClock() });
-      const send = () => {
-        if (typeof this['on' + type] === 'function') this['on' + type](ev);
-        this.dispatchEvent(ev);
-      };
+      const send = () => { this.dispatchEvent(ev); };
       if (this._due) _animTold.push(send); else G.setTimeout(send, 0);
     }
     // Brings the state of the promise and of what is shown in line with the times
@@ -7782,6 +7690,7 @@ R"JS(
       if (state === 'finished' && set.size > 1) G.setTimeout(() => this._cover(), 0);
     }
   }
+  _handlers(Animation, 'finish cancel remove');
   // Those that a style started, once a script has asked for them
   const _animOfStyles = new Map(), _animMade = {};
   class CSSAnimation extends Animation {
@@ -10169,10 +10078,8 @@ R"JS(
       this.data = o.data === undefined ? null : G.structuredClone(o.data);
       this.silent = o.silent === undefined || o.silent === null ? null : !!o.silent;
       this.requireInteraction = !!o.requireInteraction;
-      this.onclick = this.onshow = this.onerror = this.onclose = null;
       _sys.setTimeout(() => { // without permission
         const ev = _own('Event', 'error');
-        if (typeof this.onerror === 'function') this.onerror(ev);
         this.dispatchEvent(ev);
       }, 0);
     }
@@ -10185,6 +10092,7 @@ R"JS(
       return Promise.resolve(state);
     }
   }
+  _handlers(Notification, 'click show error close');
   G.Notification = Notification;
   class GeolocationPositionError {
     constructor(key) {
@@ -10584,8 +10492,8 @@ R"JS(
           return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(line.now())), true);
         },
         cancelAnimationFrame(id) { return G.cancelAnimationFrame(id); },
-        get innerWidth() { return iframe.clientWidth; },
-        get innerHeight() { return iframe.clientHeight; },
+        get innerWidth() { return _frameSide(iframe, 6); },
+        get innerHeight() { return _frameSide(iframe, 7); },
         get outerWidth() { return G.outerWidth; },
         get outerHeight() { return G.outerHeight; },
         devicePixelRatio: _dpr,
@@ -10736,9 +10644,11 @@ R"JS(
   _handlers(VisualViewport, 'resize scroll');
   G.VisualViewport = VisualViewport;
   G.visualViewport = new VisualViewport(_vw, _vh);
+  // Of its window, which also a hidden frame has
+  function _frameSide(iframe, at) { const m = iframe.contentDocument && _scrollMetrics(iframe.contentDocument); return m ? Math.round(m[at]) : 0; }
   function _frameViewport(iframe) {
     const v = new VisualViewport(0, 0);
-    for (const [k, of] of [['width', 'clientWidth'], ['height', 'clientHeight']]) Object.defineProperty(v, _hidden + k, { get() { return iframe[of]; } });
+    for (const [k, of] of [['width', 6], ['height', 7]]) Object.defineProperty(v, _hidden + k, { get() { return _frameSide(iframe, of); } });
     return v;
   }
   class Touch {
@@ -10778,9 +10688,9 @@ R"JS(
     return _H.__brwsr_computed_block(el, pseudo === null ? '' : String(pseudo));
   };
   const _mediaLists = new Set(); // with listeners, they live as long as the page
-  let _reportMedia;
+  let _reportMedia, _watchMedia;
   class MediaQueryList extends G.EventTarget {
-    #media; #last;
+    #media; #last; #window = _H.__brwsr_running_window();
     static {
       _reportMedia = () => { // CSSOM View 4.2
         for (const list of [..._mediaLists]) {
@@ -10790,6 +10700,7 @@ R"JS(
           list.dispatchEvent(_own('MediaQueryListEvent', 'change', { media: list.media, matches }));
         }
       };
+      _watchMedia = (list) => { list.#last = list.matches; _mediaLists.add(list); };
     }
     constructor(key, media) {
       super();
@@ -10797,16 +10708,16 @@ R"JS(
       this.#media = media.trim(); this.#last = this.matches;
     }
     get media() { return this.#media; }
-    get matches() { return !!_H.__brwsr_match_media(this.#media); }
+    get matches() { return !!_H.__brwsr_match_media(this.#media, this.#window); }
     addEventListener(type, ...rest) {
       super.addEventListener(type, ...rest);
-      if (type === 'change') { this.#last = this.matches; _mediaLists.add(this); }
+      if (type === 'change') _watchMedia(this);
     }
     addListener(fn) { if (fn) this.addEventListener('change', fn); }
     removeListener(fn) { if (fn) this.removeEventListener('change', fn); }
   }
   _H.__brwsr_media_changed = _reportMedia;
-  _handlerAttributes(MediaQueryList.prototype, ['change']);
+  _handlerAttributes(MediaQueryList.prototype, ['change'], _watchMedia);
   G.MediaQueryList = MediaQueryList;
   G.matchMedia = function matchMedia(query) { return new MediaQueryList(_mediaLists, String(query)); };
 
@@ -11450,17 +11361,14 @@ R"JS(
     if (kind === 'message') {
       const ev = _own('MessageEvent', 'message', { data, origin: new G.URL(ws.url).origin });
       ws.dispatchEvent(ev);
-      if (typeof ws.onmessage === 'function') ws.onmessage(ev);
     } else if (kind === 'close') {
       ws._readyState = 3;
       _wsRegistry.delete(id);
       const ev = _own('CloseEvent', 'close', { code: code || 1000, reason: reason || '', wasClean: !code || code === 1000 });
       ws.dispatchEvent(ev);
-      if (typeof ws.onclose === 'function') ws.onclose(ev);
     } else if (kind === 'error') {
       const ev = _own('Event', 'error');
       ws.dispatchEvent(ev);
-      if (typeof ws.onerror === 'function') ws.onerror(ev);
     }
   }
 
@@ -11487,7 +11395,6 @@ R"JS(
               this._readyState = 1; // OPEN
               const ev = _own('Event', 'open');
               this.dispatchEvent(ev);
-              if (typeof this.onopen === 'function') this.onopen(ev);
             }
           });
           return;
@@ -11497,10 +11404,8 @@ R"JS(
         this._readyState = 3; // CLOSED
         const e1 = _own('Event', 'error');
         this.dispatchEvent(e1);
-        if (typeof this.onerror === 'function') this.onerror(e1);
         const e2 = _own('CloseEvent', 'close', { code: 1006 });
         this.dispatchEvent(e2);
-        if (typeof this.onclose === 'function') this.onclose(e2);
       });
     }
     send(data) {
@@ -11521,7 +11426,6 @@ R"JS(
       this._readyState = 3;
       const ev = _own('CloseEvent', 'close', { code: code !== undefined ? (code | 0) : 1000, reason: reason ? String(reason) : '', wasClean: true });
       this.dispatchEvent(ev);
-      if (typeof this.onclose === 'function') this.onclose(ev);
     }
   }
   _members(WebSocket, 'url readyState bufferedAmount extensions protocol');
@@ -11548,8 +11452,6 @@ R"JS(
     }
     _tell(ev) {
       this.dispatchEvent(ev);
-      const f = this['on' + ev.type];
-      if ((ev.type === 'open' || ev.type === 'error' || ev.type === 'message') && typeof f === 'function') f.call(this, ev);
     }
     _connect() {
       const parser = this._parser;
@@ -12269,8 +12171,6 @@ R"JS(
     _fire(type, loaded, total) {
       const ev = _own('ProgressEvent', type, { lengthComputable: total >= 0, loaded: loaded || 0, total: total || 0 });
       this.dispatchEvent(ev);
-      const h = this['on' + type];
-      if (typeof h === 'function') h.call(this, ev);
     }
     _startRead(blob, mode, encoding) {
       if (this._readyState === 1) {
@@ -16101,7 +16001,6 @@ constexpr const char* kLazyServiceWorker = R"JS(
       this._state = st;
       const ev = _own('Event', 'statechange');
       this.dispatchEvent(ev);
-      if (typeof this.onstatechange === 'function') this.onstatechange.call(this, ev);
     }
     postMessage(message) {
       const cloned = (typeof G.structuredClone === 'function') ? G.structuredClone(message) : message;
@@ -16140,7 +16039,6 @@ constexpr const char* kLazyServiceWorker = R"JS(
           this._lastScriptBody = r.body;
           const ev = _own('Event', 'updatefound');
           this.dispatchEvent(ev);
-          if (typeof this.onupdatefound === 'function') this.onupdatefound.call(this, ev);
         }
       }
       return Promise.resolve(this);
@@ -16153,7 +16051,6 @@ constexpr const char* kLazyServiceWorker = R"JS(
         this._container._controller = null;
         const ev = _own('Event', 'controllerchange');
         this._container.dispatchEvent(ev);
-        if (typeof this._container.oncontrollerchange === 'function') this._container.oncontrollerchange.call(this._container, ev);
       }
       this._active = null;
       return Promise.resolve(true);
@@ -16231,7 +16128,6 @@ constexpr const char* kLazyServiceWorker = R"JS(
         if (changed) {
           const ev = _own('Event', 'controllerchange');
           this.dispatchEvent(ev);
-          if (typeof this.oncontrollerchange === 'function') this.oncontrollerchange.call(this, ev);
         }
         if (this._readyResolvers.length > 0) {
           const list = this._readyResolvers.splice(0);
@@ -16423,10 +16319,6 @@ constexpr const char* kLazyIndexedDB = R"JS(
     const ev = type === 'upgradeneeded' ? _own('IDBVersionChangeEvent', type, init) : _own('Event', type, init);
     if (source) _H.__brwsr_event_set(ev, 'source', source); // the request, also for its transaction
     target.dispatchEvent(ev);
-    if (typeof target['on' + type] === 'function') {
-      try { target['on' + type](ev); }
-      catch (e) { _H.__brwsr_event_set(ev, 'threw', true); G.reportError(e); }
-    }
     return ev;
   }
   function _idbClone(v) {
@@ -17011,13 +16903,6 @@ constexpr const char* kLazyMedia = R"JS(
   const _sys = _H.__brwsr_sys, _bufferArgument = _H.__brwsr_buffer_argument;
   // --- MediaSource Extensions (MSE) backed by native C++ MseRegistry & MediaElementPlayer ---
   _H.__brwsr_event_class('OfflineAudioCompletionEvent', { renderedBuffer: [null, (v) => v] });
-  function _fireEv(target, ev) {
-    const h = target['on' + ev.type];
-    if (typeof h === 'function') {
-      try { h.call(target, ev); } catch (_) {}
-    }
-    target.dispatchEvent(ev);
-  }
   class TimeRanges {
     constructor(ranges) { this._r = ranges || []; }
     get length() { return this._r.length; }
@@ -17080,7 +16965,7 @@ constexpr const char* kLazyMedia = R"JS(
       let task = 0;
       task = _st(() => {
         if (!this._updating || this._pendingTask !== task) return;
-        _fireEv(this, _own('Event', 'updatestart'));
+        this.dispatchEvent(_own('Event', 'updatestart'));
         if (!this._updating || this._pendingTask !== task) return;
         let ok = false;
         if (typeof _H.__brwsr_mse_append === 'function') {
@@ -17092,11 +16977,11 @@ constexpr const char* kLazyMedia = R"JS(
         this._pendingTask = 0;
         this._updating = false;
         if (ok || !this._ms._mediaEl) {
-          _fireEv(this, _own('Event', 'update'));
+          this.dispatchEvent(_own('Event', 'update'));
         } else {
-          _fireEv(this, _own('Event', 'error'));
+          this.dispatchEvent(_own('Event', 'error'));
         }
-        _fireEv(this, _own('Event', 'updateend'));
+        this.dispatchEvent(_own('Event', 'updateend'));
       }, 0);
       this._pendingTask = task;
     }
@@ -17109,7 +16994,7 @@ constexpr const char* kLazyMedia = R"JS(
       let task = 0;
       task = _st(() => {
         if (!this._updating || this._pendingTask !== task) return;
-        _fireEv(this, _own('Event', 'updatestart'));
+        this.dispatchEvent(_own('Event', 'updatestart'));
         if (!this._updating || this._pendingTask !== task) return;
         if (typeof _H.__brwsr_mse_remove === 'function') {
           _H.__brwsr_mse_remove(this._ms._id, this._id, s, e);
@@ -17119,8 +17004,8 @@ constexpr const char* kLazyMedia = R"JS(
         if (!this._updating || this._pendingTask !== task) return;
         this._pendingTask = 0;
         this._updating = false;
-        _fireEv(this, _own('Event', 'update'));
-        _fireEv(this, _own('Event', 'updateend'));
+        this.dispatchEvent(_own('Event', 'update'));
+        this.dispatchEvent(_own('Event', 'updateend'));
       }, 0);
       this._pendingTask = task;
     }
@@ -17133,8 +17018,8 @@ constexpr const char* kLazyMedia = R"JS(
       }
       this._updating = false;
       _sys.setTimeout(() => {
-        _fireEv(this, _own('Event', 'abort'));
-        _fireEv(this, _own('Event', 'updateend'));
+        this.dispatchEvent(_own('Event', 'abort'));
+        this.dispatchEvent(_own('Event', 'updateend'));
       }, 0);
     }
   }
@@ -17177,7 +17062,7 @@ constexpr const char* kLazyMedia = R"JS(
       if (isFinite(this._duration) && this._duration >= 0 && typeof _H.__brwsr_mse_set_duration === 'function') {
         _H.__brwsr_mse_set_duration(this._id, this._duration);
       }
-      Promise.resolve().then(() => _fireEv(this, _own('Event', 'sourceopen')));
+      Promise.resolve().then(() => this.dispatchEvent(_own('Event', 'sourceopen')));
     }
     addSourceBuffer(mime) {
       const m = String(mime || '');
@@ -17204,7 +17089,7 @@ constexpr const char* kLazyMedia = R"JS(
       if (typeof _H.__brwsr_mse_eos === 'function') {
         _H.__brwsr_mse_eos(this._id);
       }
-      _fireEv(this, _own('Event', 'sourceended'));
+      this.dispatchEvent(_own('Event', 'sourceended'));
     }
   }
   _members(MediaSource, 'readyState sourceBuffers activeSourceBuffers');
@@ -17255,7 +17140,6 @@ constexpr const char* kLazyMedia = R"JS(
       if (this._readyState === 'ended') return;
       this._readyState = 'ended';
       const ev = _own('Event', 'ended');
-      if (typeof this.onended === 'function') this.onended(ev);
       this.dispatchEvent(ev);
     }
   }
@@ -17361,7 +17245,6 @@ constexpr const char* kLazyMedia = R"JS(
     start() {
       this._state = 'recording';
       const ev = _own('Event', 'start');
-      if (typeof this.onstart === 'function') this.onstart(ev);
       this.dispatchEvent(ev);
     }
     requestData() {
@@ -17373,7 +17256,6 @@ constexpr const char* kLazyMedia = R"JS(
         } catch (_) {}
       }
       const ev = _own('BlobEvent', 'dataavailable', { data: new G.Blob([bytes], { type: this._mimeType }), timecode: G.performance.now() });
-      if (typeof this.ondataavailable === 'function') this.ondataavailable(ev);
       this.dispatchEvent(ev);
     }
     stop() {
@@ -17381,7 +17263,6 @@ constexpr const char* kLazyMedia = R"JS(
       this.requestData();
       this._state = 'inactive';
       const ev = _own('Event', 'stop');
-      if (typeof this.onstop === 'function') this.onstop(ev);
       this.dispatchEvent(ev);
     }
     pause() { if (this._state === 'recording') this._state = 'paused'; }
@@ -17423,7 +17304,6 @@ constexpr const char* kLazyMedia = R"JS(
     close() {
       this._readyState = 'closed';
       const ev = _own('Event', 'close');
-      if (typeof this.onclose === 'function') this.onclose(ev);
       this.dispatchEvent(ev);
     }
   }
@@ -17495,7 +17375,6 @@ constexpr const char* kLazyMedia = R"JS(
       this._transceivers.push(new RTCRtpTransceiver(track ? track.kind : 'video', sender, recv, 'sendrecv'));
       Promise.resolve().then(() => {
         const ev = _own('Event', 'negotiationneeded');
-        if (typeof this.onnegotiationneeded === 'function') this.onnegotiationneeded(ev);
         this.dispatchEvent(ev);
       });
       return sender;
@@ -17547,7 +17426,6 @@ constexpr const char* kLazyMedia = R"JS(
       this._iceGatheringState = 'complete';
       Promise.resolve().then(() => {
         const ev = _own('RTCPeerConnectionIceEvent', 'icecandidate');
-        if (typeof this.onicecandidate === 'function') this.onicecandidate(ev);
         this.dispatchEvent(ev);
       });
       return Promise.resolve();
@@ -17948,17 +17826,17 @@ constexpr const char* kLazyMedia = R"JS(
     }
     resume() {
       _H.__brwsr_wa_state(this._id, 'resume');
-      _fireEv(this, _own('Event', 'statechange'));
+      this.dispatchEvent(_own('Event', 'statechange'));
       return Promise.resolve();
     }
     suspend() {
       _H.__brwsr_wa_state(this._id, 'suspend');
-      _fireEv(this, _own('Event', 'statechange'));
+      this.dispatchEvent(_own('Event', 'statechange'));
       return Promise.resolve();
     }
     close() {
       _H.__brwsr_wa_state(this._id, 'close');
-      _fireEv(this, _own('Event', 'statechange'));
+      this.dispatchEvent(_own('Event', 'statechange'));
       return Promise.resolve();
     }
   }
@@ -17994,7 +17872,7 @@ constexpr const char* kLazyMedia = R"JS(
         }
       }
       const ev = _own('OfflineAudioCompletionEvent', 'complete', { renderedBuffer: ab });
-      _fireEv(this, ev);
+      this.dispatchEvent(ev);
       return Promise.resolve(ab);
     }
   }
@@ -18002,7 +17880,7 @@ constexpr const char* kLazyMedia = R"JS(
   _handlers(OfflineAudioContext, 'complete');
   _H.__brwsr_wa_on_ended = function(ctxId, nodeId) {
     const node = _H.__brwsr_wa_nodes && _H.__brwsr_wa_nodes.get(ctxId + ':' + nodeId);
-    if (node) _fireEv(node, _own('Event', 'ended'));
+    if (node) node.dispatchEvent(_own('Event', 'ended'));
   };
   G.AudioBuffer = AudioBuffer;
   G.AudioParam = AudioParam;
@@ -24570,7 +24448,9 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_match_media", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc == 0) return JS_FALSE;
-        MediaEnv env{static_cast<float>(br->vw), static_cast<float>(br->vh), br->dpr, br->coarse_pointer};
+        const auto frame = argc > 1 && toNumber(a[1]) != br->window ? br->engine->windows.find(static_cast<uint32_t>(toNumber(a[1]))) : br->engine->windows.end();
+        const bool inner = frame != br->engine->windows.end();
+        MediaEnv env{static_cast<float>(inner ? frame->second.vw : br->vw), static_cast<float>(inner ? frame->second.vh : br->vh), br->dpr, br->coarse_pointer};
         env.virtual_screen = br->coarse_pointer || br->headless;
         return eval_media_query(r->toString(a[0]), env) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_match_media"));
@@ -27064,12 +26944,22 @@ void JsEngine::start_frame(Node* iframe) {
     if (const auto state = _impl->start(iframe); state && state->bridge.doc != &doc) state->bridge.iframe_root_to_el[doc.root->id] = iframe;
 }
 
-void JsEngine::frame_resized(const Node& iframe, int vw, int vh) {
+void JsEngine::frame_resized(Node& iframe, int vw, int vh) {
+    const uint32_t window = enter_window(_impl->state, &iframe);
+    FrameWindow& w = _impl->state.windows[window];
+    if (w.vw == vw && w.vh == vh) return;
+    w.vw = vw;
+    w.vh = vh;
     const auto state = iframe.iframe_doc && iframe.iframe_doc->root ? _impl->of(iframe.iframe_doc->root.get()) : nullptr;
-    if (!state || window_element(_impl->state, state->bridge.window) != &iframe || (state->bridge.vw == vw && state->bridge.vh == vh)) return;
-    state->bridge.vw = vw;
-    state->bridge.vh = vh;
-    state->bridge.resized = true;
+    if (!state) return;
+    DomBridge& br = state->bridge;
+    if (br.window == window) {
+        br.vw = vw;
+        br.vh = vh;
+        br.resized = true;
+    } else if (std::find(br.resized_windows.begin(), br.resized_windows.end(), window) == br.resized_windows.end()) {
+        br.resized_windows.push_back(window);
+    }
 }
 
 // Takes the mark bits of a pool away; what is marked then was reached by somebody else
@@ -27402,7 +27292,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::start(Node* frame) {
     const uint32_t window = enter_window(state, frame);
     const FrameWindow w = state.windows[window];
     const DomBridge& page = main->bridge;
-    auto st = create(doc, w.url.empty() ? "about:blank" : w.url, w.vw > 0 ? w.vw : page.vw, w.vh > 0 ? w.vh : page.vh,
+    auto st = create(doc, w.url.empty() ? "about:blank" : w.url, w.vw, w.vh,
                      page.dpr, page.coarse_pointer, page.canvas_fonts);
     st->bridge.root_document = id;
     st->bridge.window = window;
@@ -27445,19 +27335,16 @@ void JsEngine::drain_console_logs(std::vector<std::string>& out) {
 }
 
 namespace {
-[[gnu::noinline]] void fire_vv_event_safe(JSRuntime* rt_ptr, JSVal vv, JSVal fn, JSVal arg, u32 on_pid) {
+[[gnu::noinline]] void fire_vv_event_safe(JSRuntime* rt_ptr, JSVal vv, JSVal fn, JSVal arg) {
     JSRuntime* volatile r = rt_ptr;
     JSVal volatile vv_v = vv;
     JSVal volatile fn_v = fn;
     JSVal volatile arg_v = arg;
-    u32 volatile pid_v = on_pid;
     ErrFrame ef;
     r->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
         JSVal a = arg_v;
         r->call(fn_v, vv_v, &a, 1);
-        JSVal h = r->getProp(vv_v, pid_v);
-        if (isTag(h, TAG_FUNC)) r->call(h, vv_v, &a, 1);
         r->drainMicrotasks();
         r->errTop = ef.prev;
     } else {
@@ -28187,7 +28074,7 @@ void fire_visual_viewport_event(JSRuntime& rt, const char* type) {
     const JSVal fn = rt.getObjProp(o, rt.internProp("dispatchEvent"));
     if (!isTag(fn, TAG_FUNC)) return;
     JSObject* ev = new_event(*get_bridge(&rt), nullptr, type, 0);
-    fire_vv_event_safe(&rt, vv, fn, fromPtr(TAG_OBJ, ev), rt.internProp(std::string("on") + type));
+    fire_vv_event_safe(&rt, vv, fn, fromPtr(TAG_OBJ, ev));
 }
 
 // in_script: the events wait for the next frame
@@ -29335,7 +29222,7 @@ double JsEngine::next_wakeup_ms() const {
     double due = std::numeric_limits<double>::infinity();
     for (const auto& state : all) {
         if (state->bridge.detached) continue;
-        if (state->bridge.resized || (state->bridge.worker && !state->bridge.worker->started)) return 0.0;
+        if (state->bridge.resized || !state->bridge.resized_windows.empty() || (state->bridge.worker && !state->bridge.worker->started)) return 0.0;
         if (!state->rt->timers.empty()) due = std::min(due, state->rt->timers.front().fireAtMs);
         if (frame_is_due(state->bridge)) due = std::min(due, state->bridge.next_frame_ms);
         const auto& audio = state->bridge.audio_contexts;
@@ -29704,7 +29591,7 @@ void JsEngine::set_navigate_handler(NavigateHandler) {}
 void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler, WindowTargetHandler) {}
 void JsEngine::frame_loaded(Node*, std::string_view, int, int) {}
 void JsEngine::start_frame(Node*) {}
-void JsEngine::frame_resized(const Node&, int, int) {}
+void JsEngine::frame_resized(Node&, int, int) {}
 bool JsEngine::runtimes_are_separate() { return true; }
 JsEngine::Census JsEngine::census() const { return {}; }
 void JsEngine::set_ready_state(Node*, std::string_view) {}
