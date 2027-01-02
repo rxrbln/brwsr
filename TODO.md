@@ -136,6 +136,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Scroll timelines: no `ScrollTimeline` and `ViewTimeline` in scripts (`animate({timeline})`), a sticky subject has the range of its place in the flow, transforms of the subject are left out only as far as they moved boxes.
 - [ ] [checked] Not supported: `zoom`, `offset-*`, `text-underline-position`, `touch-action`, `initial-letter`, `view-transition-name`, `shape-outside`.
 - [ ] [checked] Nested rules are dropped when they are 10 levels deep or more.
+- [ ] [checked] Rows of a grid without a height grow over its `max-height` (`minmax(20px, auto)`), as in Chromium; by CSS Grid 11.6 they would grow up to it.
 - [ ] No line breaks by dictionary for Thai, Lao, Khmer and Burmese; `text-transform` ignores `lang`.
 
 ### Drawing, SVG and forms
