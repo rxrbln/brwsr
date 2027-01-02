@@ -33,8 +33,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ### rivr
 - [ ] [checked] Code in nested `finally` blocks doubles with each level: 18 levels take 113 MB to compile, about 25 take all memory.
 - [ ] WebAssembly: instances share the code of their module within one thread; a Worker compiles its own.
-- [ ] WebAssembly: the optimizer runs on the thread of the page while quick code could go on. Kotlin-compose of JetStream: first round 6.3 s, later ones 1.4 s on average; they were at 1.1 s when all code was optimized at once, with a first round of 16.8 s. [checked]
-- [ ] `FinalizationRegistry.unregister()` goes through all entries: 3 % of the time of Kotlin-compose. `GcHeap::find()` of WebAssembly looks each word up in a hash table: 5 %. [checked]
 - [ ] zalando: 61 to 65 G with the JIT, 50.7 G without. Functions are compiled more than once; the thresholds are not the cause.
 - [ ] Compiling takes 44 % of all processor time on kick.com, on four helper threads: optimiser 45 %, registers 21 %, code output 10 %.
 - [ ] Some programs of the random test reach the time limit, 5 of 600; one cause is known (section 3).
