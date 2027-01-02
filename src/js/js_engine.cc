@@ -4289,6 +4289,12 @@ uint32_t running_document_id(const JSRuntime* rt, const DomBridge* b) {
     return isNum(rt->alsContext) ? static_cast<uint32_t>(asNum(rt->alsContext)) : b->root_document;
 }
 
+// The document that the prelude gives to a hook: its number, -1 for the one of the page, else the one that runs
+uint32_t document_argument(const JSRuntime* rt, const DomBridge* b, const JSVal* a, u32 argc) {
+    if (!argc || !isNum(a[0])) return running_document_id(rt, b);
+    return asNum(a[0]) < 0 ? b->root_document : static_cast<uint32_t>(asNum(a[0]));
+}
+
 // The document that contains an iframe element, or the one that runs while the element is in no document
 uint32_t embedding_document_id(const DomBridge* b, const Node* iframe) {
     const Node* top = iframe;
@@ -9968,6 +9974,18 @@ R"JS(
       if (Object.hasOwn(made, name) && !Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
     if (!Object.hasOwn(own, 'console')) Object.defineProperty(own, 'console', { value: Object.create({}, _consoleMembers), writable: true, enumerable: false, configurable: true });
   };
+  // `navigator` of a frame and its interfaces, made when they are first asked for
+  let _navigatorMembers = null; // as the browser made them
+  const _enterNavigator = (own) => {
+    if (own._hasNavigator) return;
+    own._hasNavigator = true;
+    const made = { Navigator: class Navigator {} }, proto = made.Navigator.prototype;
+    Object.defineProperties(proto, _navigatorMembers);
+    _navigatorParts(made, proto, _frameContext.get(own), own);
+    for (const name of Object.keys(made)) { _nameInterface(name, made[name]); _H.__brwsr_cloneable(made[name], null); }
+    made.navigator = Object.create(proto);
+    for (const name of Object.keys(made)) if (!Object.hasOwn(own, name)) Object.defineProperty(own, name, { value: made[name], writable: true, enumerable: false, configurable: true });
+  };
   // The members that the browser gives to each window, for the global objects of frames to inherit
   let _frameBase = null;
   function _makeFrameBase() {
@@ -9980,8 +9998,9 @@ R"JS(
     for (const name of Object.getOwnPropertyNames(Window.prototype)) add(name);
     for (const [name, v] of _windowMembers) add(name, v);
     add('constructor', Window);
-    for (const name of [..._intrinsics, 'console']) Object.defineProperty(base, name, {
-      get() { const own = this._brwsr_own; if (own) _enterRealm(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
+    const made = ['navigator', 'Navigator', ...Object.keys(_navigatorInterfaces)];
+    for (const name of [..._intrinsics, 'console', ...made]) Object.defineProperty(base, name, {
+      get() { const own = this._brwsr_own; if (own) (made.includes(name) ? _enterNavigator : _enterRealm)(own); return own && Object.hasOwn(own, name) ? own[name] : G[name]; },
       set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: false, configurable: true });
     for (const [name, value] of [['Infinity', 1 / 0], ['NaN', 0 / 0], ['undefined', undefined]]) Object.defineProperty(base, name, { value });
     Object.defineProperty(base, Symbol.toStringTag, { value: 'Window', configurable: true });
@@ -10708,8 +10727,8 @@ R"JS(
   }
 
   // --- structuredClone(): realm_message.h copies the built-in types, classes of the prelude register here ---
-  const _hostClasses = new Map(), _hostNames = new Map(); // by prototype; by name
-  _hostClasses.get = Map.prototype.get; _hostNames.get = Map.prototype.get;
+  const _hostClasses = new WeakMap(), _hostNames = new Map(); // by prototype; by name
+  _hostClasses.get = WeakMap.prototype.get; _hostNames.get = Map.prototype.get;
   const _protoOf = Object.getPrototypeOf, _setProto = Object.setPrototypeOf, _heir = Object.create;
   // state: the fields that make up an instance, or a function that returns its state; null refuses the class.
   // read makes an instance of a copied state, it is not needed for fields. Classes with a release can be
@@ -11951,8 +11970,7 @@ R"JS(
     cache: ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached']
   };
   // The address that relative URLs of the running script refer to
-  function _apiBase() {
-    const own = _H.__brwsr_frame_global();
+  function _apiBase(own = _H.__brwsr_frame_global()) {
     if (own && own.location && own.location.href && own.location.href !== 'about:blank') return own.location.href;
     return (G.document && G.document.baseURI) || G.location.href;
   }
@@ -13899,6 +13917,8 @@ R"JS(
       configurable: !!_H.__brwsr_worker_port
     });
   }
+  _navigatorMembers = Object.getOwnPropertyDescriptors(G.Navigator.prototype);
+  delete _navigatorMembers.constructor;
   // Lazy globals stay unread
   for (const name of Object.getOwnPropertyNames(G)) {
     const d = Object.getOwnPropertyDescriptor(G, name);
@@ -25283,7 +25303,7 @@ void init_dom_bindings(DomBridge* b) {
 
     set_hook(b, rt, "__brwsr_document_shown", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const auto* br = get_bridge(r);
-        return br && !br->detached && argc && isNum(a[0]) && document_shown(br, static_cast<uint32_t>(asNum(a[0]))) ? JS_TRUE : JS_FALSE;
+        return br && !br->detached && document_shown(br, document_argument(r, br, a, argc)) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_document_shown"));
 
     set_hook(b, rt, "__brwsr_idb_damaged", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {

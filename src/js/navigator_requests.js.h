@@ -14,10 +14,10 @@ R"JS(
     if (!_handlerSchemes.has(low) && !/^web\+[a-z]+$/.test(low)) fail("The scheme '" + scheme + "' cannot have a handler.", 'SecurityError');
     if (!url.includes('%s')) fail("The url provided ('" + url + "') does not contain '%s'.", 'SyntaxError');
     let to;
-    try { to = new G.URL(url, _apiBase()); } catch (_) { fail("The url provided ('" + url + "') is not valid.", 'SyntaxError'); }
+    try { to = new G.URL(url, _apiBase(own)); } catch (_) { fail("The url provided ('" + url + "') is not valid.", 'SyntaxError'); }
     if (!/^https?:$/.test(to.protocol) || to.origin !== _originKey()) fail("The url provided is not of the document's origin.", 'SecurityError');
   }
-  if (_secure) Object.assign(Navigator.prototype, {
+  if (_secure) Object.assign(proto, {
     registerProtocolHandler(scheme, url) { _checkHandler('registerProtocolHandler', scheme, url, arguments.length); },
     unregisterProtocolHandler(scheme, url) { _checkHandler('unregisterProtocolHandler', scheme, url, arguments.length); },
     // Encrypted Media 3.2.1: there is no key system
@@ -36,4 +36,8 @@ R"JS(
       throw new G.DOMException('There is no access to MIDI devices.', 'NotSupportedError');
     }
   });
+  return W;
+  };
+  const _navigatorInterfaces = _navigatorParts({}, Navigator.prototype, _H.__brwsr_worker_port ? undefined : -1);
+  Object.assign(G, _navigatorInterfaces);
 )JS"

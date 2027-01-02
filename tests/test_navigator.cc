@@ -228,6 +228,42 @@ void test_refused_requests() {
     CHECK(open.says("say(() => ['registerProtocolHandler', 'unregisterProtocolHandler', 'requestMediaKeySystemAccess', 'requestMIDIAccess'].filter((k) => k in navigator).length)", "0"));
 }
 
+// Each window has a navigator and interfaces of its own, also the frames of the origin
+void test_navigator_of_frames() {
+    Browser b(400, 300, true);
+    b.load_html("<iframe id=f srcdoc='<script>var made = navigator.credentials, refused = navigator.credentials.get(); refused.catch((e) => { kind = [e instanceof DOMException, e.name]; }); var kind;"
+                "var wrong = []; try { navigator.vibrate(); } catch (e) { wrong.push(e instanceof TypeError); } try { navigator.userActivation.constructor.prototype.isActive; } catch (e) { wrong.push(e instanceof TypeError); }"
+                "var mine = [refused instanceof Promise, navigator.getGamepads() instanceof Array, navigator instanceof Navigator, made instanceof CredentialsContainer];</script>'></iframe><iframe id=blank></iframe>",
+                Url::parse("https://example.com/dir/page"));
+    for (int i = 0; i < 6; ++i) b.tick_frame(true, 0.016f);
+    const auto says = [&](const std::string& code, const std::string& want) {
+        std::string got, err;
+        b.js_engine().eval("said.length = 0; " + code + "; 0", nullptr, &err);
+        for (int i = 0; i < 6; ++i) b.tick_frame(true, 0.016f);
+        if (err.empty()) b.js_engine().eval("said.join('|')", &got, &err);
+        if (got != want || !err.empty()) std::fprintf(stderr, "  got:  %s%s\n  want: %s\n", got.c_str(), err.c_str(), want.c_str());
+        return got == want && err.empty();
+    };
+    b.js_engine().eval(std::string(kSay) + "; var f = document.getElementById('f'), w = f.contentWindow, v = document.getElementById('blank').contentWindow; 0");
+    CHECK(says("say(() => w.mine); say(() => w.kind); say(() => w.wrong)", "true,true,true,true|true,NotSupportedError|true,true"));
+    CHECK(says("for (const x of [w, v]) say(() => [x.navigator === navigator, x.navigator === x.navigator, x.Navigator === Navigator, x.navigator instanceof x.Navigator, x.navigator instanceof Navigator, Object.keys(x.Navigator.prototype).length === Object.keys(Navigator.prototype).length, x.navigator]);"
+               "say(() => v.navigator === w.navigator || v.Navigator === w.Navigator)",
+               "false,true,false,true,false,true,[object Navigator]|false,true,false,true,false,true,[object Navigator]|false"));
+    CHECK(says("say(() => Object.entries({ storage: 'StorageManager', userActivation: 'UserActivation', credentials: 'CredentialsContainer', mediaSession: 'MediaSession', mediaCapabilities: 'MediaCapabilities', wakeLock: 'WakeLock' })"
+               ".filter(([k, c]) => w.navigator[k] === navigator[k] || w.navigator[k] !== w.navigator[k] || w[c] === window[c] || !(w.navigator[k] instanceof w[c])).length);"
+               "say(() => ['Credential', 'MediaMetadata', 'ChapterInformation'].filter((c) => typeof w[c] !== 'function' || w[c] === window[c]).length); say(() => structuredClone(w.navigator.storage)); say(() => new w.StorageManager)",
+               "0|0|DataCloneError|TypeError"));
+    // The state is the one of the window; objects of another window are taken
+    CHECK(says("navigator.mediaSession.playbackState = 'playing'; w.navigator.mediaSession.metadata = new MediaMetadata({ title: 'p' });"
+               "say(() => [w.navigator.mediaSession.playbackState, navigator.mediaSession.metadata, w.navigator.mediaSession.metadata.title]); say(() => w.navigator.storage.estimate.call(navigator.storage).then((e) => e.quota > 0))", "none,,p|true"));
+    // What the page changes is not changed in the frame, and the other way round
+    CHECK(says("Navigator.prototype.own = 1; Object.defineProperty(v.Navigator.prototype, 'language', { value: 'xx' }); v.navigator.vibrate = null; say(() => ['own' in navigator, 'own' in w.navigator, navigator.language === w.navigator.language, v.navigator.language, typeof navigator.vibrate])",
+               "true,false,true,xx,function"));
+    // Without its frame the document is not fully active
+    CHECK(says("const c = w.navigator.credentials, l = w.navigator.wakeLock, n = w.navigator; f.remove(); say(() => c.get()); say(() => c.preventSilentAccess()); say(() => l.request()); say(() => [n.userActivation.isActive, n.vibrate(5)]); say(() => navigator.credentials.get())",
+               "InvalidStateError|InvalidStateError|InvalidStateError|false,false|NotSupportedError"));
+}
+
 } // namespace
 
 void run_navigator_tests() {
@@ -239,4 +275,5 @@ void run_navigator_tests() {
     test_media_capabilities();
     test_missing_devices();
     test_refused_requests();
+    test_navigator_of_frames();
 }

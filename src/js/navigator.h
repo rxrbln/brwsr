@@ -38,18 +38,18 @@ void init_navigator(DomBridge* b) {
     // HTML "secure context": the address of the page decides, also for its frames and Workers
     set_hook(b, rt, "__brwsr_secure", is_trustworthy_url(Url::parse(document_url(b, 0))) ? JS_TRUE : JS_FALSE);
 
-    // Of the window that runs: 0 never, 1 has been, 2 is active
-    hook("__brwsr_user_activation", [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+    // Of a document: 0 never, 1 has been, 2 is active
+    hook("__brwsr_user_activation", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const auto* br = get_bridge(r);
         if (!br || br->detached) return fromNum(0);
-        const auto it = br->engine->activated.find(running_document_id(r, br));
+        const auto it = br->engine->activated.find(document_argument(r, br, a, argc));
         return fromNum(it == br->engine->activated.end() ? 0 : vmNowMs() - it->second < kTransientActivationMs ? 2 : 1);
     });
 
-    // For the document that runs: [bytes in localStorage, most bytes of all, bytes of the IndexedDB file or -1], undefined without storage
-    hook("__brwsr_storage_sizes", [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+    // For a document: [bytes in localStorage, most bytes of all, bytes of the IndexedDB file or -1], undefined without storage
+    hook("__brwsr_storage_sizes", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        const StorageKey key = br && !br->detached && br->storage ? storage_key(br, context_document_id(r, br)) : StorageKey();
+        const StorageKey key = br && !br->detached && br->storage ? storage_key(br, argc && isNum(a[0]) ? responsible_document_id(br, document_argument(r, br, a, argc)) : context_document_id(r, br)) : StorageKey();
         if (key.empty()) return JS_UNDEF;
         const OriginFile file(origin_place(key, "idb"));
         const uint64_t local = br->storage->local(key, origin_place(key, "ls")).bytes_used(), others = file.group_bytes();
