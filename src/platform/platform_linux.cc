@@ -548,87 +548,44 @@ void PlatformWindow::set_clipboard_text(std::string_view text) {
 }
 
 struct PlatformAudio::Impl {
-    uint32_t rate = 48000;
-    uint32_t ch = 2;
-    bool open_ok = false;
+    Fill fill;
 #ifdef BRWSR_HAS_SDL2
     SDL_AudioDeviceID dev = 0;
+
+    static void SDLCALL wants(void* self, Uint8* to, int bytes) {
+        static_cast<Impl*>(self)->fill(reinterpret_cast<float*>(to), static_cast<size_t>(bytes) / (2 * sizeof(float)));
+    }
 #endif
 };
 
 PlatformAudio::PlatformAudio() : _impl(std::make_unique<Impl>()) {}
 PlatformAudio::~PlatformAudio() { close(); }
 
-bool PlatformAudio::open(uint32_t sample_rate, uint32_t channels) {
+bool PlatformAudio::open(uint32_t sample_rate, Fill fill) {
     close();
-    _impl->rate = sample_rate ? sample_rate : 48000;
-    _impl->ch = (channels >= 1 && channels <= 2) ? channels : 2;
+    _impl->fill = std::move(fill);
 #ifdef BRWSR_HAS_SDL2
-    if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) {
-        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) return false;
-    }
+    if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) && SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) return false;
     SDL_AudioSpec want{}, have{};
-    want.freq = static_cast<int>(_impl->rate);
-    want.format = AUDIO_S16SYS;
-    want.channels = static_cast<Uint8>(_impl->ch);
+    want.freq = static_cast<int>(sample_rate);
+    want.format = AUDIO_F32SYS;
+    want.channels = 2;
     want.samples = 1024;
+    want.callback = Impl::wants;
+    want.userdata = _impl.get();
     _impl->dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
-    if (_impl->dev == 0) return false;
-    _impl->rate = static_cast<uint32_t>(have.freq);
-    _impl->ch = static_cast<uint32_t>(have.channels);
-    SDL_PauseAudioDevice(_impl->dev, 0);
-    _impl->open_ok = true;
-    return true;
+    if (_impl->dev != 0) SDL_PauseAudioDevice(_impl->dev, 0);
+    return _impl->dev != 0;
 #else
+    (void)sample_rate;
     return false;
 #endif
 }
 
 void PlatformAudio::close() {
 #ifdef BRWSR_HAS_SDL2
-    if (_impl->dev != 0) {
-        SDL_CloseAudioDevice(_impl->dev);
-        _impl->dev = 0;
-    }
-#endif
-    _impl->open_ok = false;
-}
-
-bool PlatformAudio::is_open() const { return _impl->open_ok; }
-uint32_t PlatformAudio::sample_rate() const { return _impl->rate; }
-uint32_t PlatformAudio::channels() const { return _impl->ch; }
-
-void PlatformAudio::queue_s16(const int16_t* interleaved, size_t sample_count) {
-    if (!_impl->open_ok || !interleaved || sample_count == 0) return;
-#ifdef BRWSR_HAS_SDL2
-    if (_impl->dev != 0) {
-        SDL_QueueAudio(_impl->dev, interleaved, static_cast<Uint32>(sample_count * sizeof(int16_t)));
-    }
-#endif
-}
-
-void PlatformAudio::queue_f32(const float* interleaved, size_t sample_count) {
-    if (!_impl->open_ok || !interleaved || sample_count == 0) return;
-    std::vector<int16_t> tmp(sample_count);
-    for (size_t i = 0; i < sample_count; ++i) {
-        float v = interleaved[i];
-        if (v < -1.0f) v = -1.0f;
-        else if (v > 1.0f) v = 1.0f;
-        tmp[i] = static_cast<int16_t>(v * 32767.0f);
-    }
-    queue_s16(tmp.data(), tmp.size());
-}
-
-size_t PlatformAudio::queued_bytes() const {
-#ifdef BRWSR_HAS_SDL2
-    if (_impl->dev != 0) return static_cast<size_t>(SDL_GetQueuedAudioSize(_impl->dev));
-#endif
-    return 0;
-}
-
-void PlatformAudio::clear() {
-#ifdef BRWSR_HAS_SDL2
-    if (_impl->dev != 0) SDL_ClearQueuedAudio(_impl->dev);
+    if (_impl->dev != 0) SDL_CloseAudioDevice(_impl->dev);
+    _impl->dev = 0;
 #endif
 }
 

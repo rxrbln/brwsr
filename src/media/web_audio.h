@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "media/audio_output.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -134,6 +136,8 @@ enum class AudioContextState : uint8_t {
 
 class WebAudioContext {
 public:
+    std::unique_ptr<AudioVoice> voice; // of the output, once it sounds
+
     // Live AudioContext when offline_length == 0; OfflineAudioContext when offline_length > 0.
     WebAudioContext(uint32_t sample_rate = 48000, uint32_t channels = 2, uint32_t offline_length = 0);
     ~WebAudioContext();

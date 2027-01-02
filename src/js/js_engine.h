@@ -27,6 +27,7 @@ namespace brwsr {
 
 class FontEngine;
 class SessionAreas; // js/web_storage.h
+class AudioOutput;
 
 // The Worker that sends a request; client_document is the document that made it
 struct JsWorkerClient {
@@ -196,7 +197,7 @@ public:
     using MediaOpHandler = std::function<std::string(Node* media_node, std::string_view op, std::string_view arg)>;
     using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len, std::string_view mime_type)>;
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
-    using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
+    using AudioOutputSource = std::function<AudioOutput*()>; // null: no sound
     // What is drawn there in the document of root, from the top; only the first one without `all`
     using HitQuery = std::function<void(Node* root, float x, float y, bool all, std::vector<Node*>& out)>;
     using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines)>;
@@ -345,7 +346,7 @@ public:
     void set_media_op_handler(MediaOpHandler fn);
     void set_media_append_handler(MediaAppendHandler fn);
     void set_audio_decode_handler(AudioDecodeHandler fn);
-    void set_audio_push_handler(AudioPushHandler fn);
+    void set_audio_output(AudioOutputSource fn);
     void set_layout_rect_query(LayoutRectQuery fn);
     void set_svg_query(SvgQuery fn);
     void set_hit_query(HitQuery fn);

@@ -963,7 +963,9 @@ private:
     const uint32_t _font_page = _fonts.new_page(); // other pages use the engine, too
     mutable PageGlyphs _glyphs{_fonts};
     JsEngine   _js;
-    PlatformAudio _audio;
+    std::shared_ptr<AudioOutput> _audio; // opened by the first sound
+    AudioOutput* audio_output();         // null without a sound device
+    int64_t _audio_retry_ms = 0;
     SoftwareRenderer _sw;
     TileCache  _tiles;
     std::unordered_map<uint32_t, std::unique_ptr<MediaElementPlayer>> _media_players;

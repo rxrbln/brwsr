@@ -426,7 +426,7 @@ struct DomBridge {
     std::shared_ptr<struct RemovedTrees> removed_trees; // while a collection runs
     JsEngine::MediaAppendHandler* media_append_handler = nullptr;
     JsEngine::AudioDecodeHandler* audio_decode_handler = nullptr;
-    JsEngine::AudioPushHandler* audio_push_handler = nullptr;
+    JsEngine::AudioOutputSource* audio_output = nullptr;
     JsEngine::LayoutRectQuery*  layout_rect_query = nullptr;
     JsEngine::HitQuery*         hit_query = nullptr;
     JsEngine::SvgQuery*         svg_query = nullptr;
@@ -8983,6 +8983,11 @@ R"JS(
   if (typeof _registerCeHooksNative === 'function') {
     _registerCeHooksNative(_upgradeSubtree, _disconnectSubtree, _notifyAttrChanged);
   }
+  function _checkCeName(name) {
+    if (!/^[a-z][^A-Z\0\t\n\f\r />]*$/.test(name) || !name.includes('-') ||
+        /^(annotation-xml|color-profile|font-face(-src|-uri|-format|-name)?|missing-glyph)$/.test(name))
+      throw new G.DOMException("'" + name + "' is not a valid custom element name", 'SyntaxError');
+  }
   class CustomElementRegistry {
     constructor(ownerDoc) {
       this._doc = ownerDoc || null;
@@ -8996,9 +9001,7 @@ R"JS(
     define(name, ctor) {
       const k = String(name);
       if (typeof ctor !== 'function' || !ctor.prototype) throw new TypeError("Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not a constructor.");
-      if (!/^[a-z][^A-Z\0\t\n\f\r />]*$/.test(k) || k.indexOf('-') < 0 ||
-          /^(annotation-xml|color-profile|font-face(-src|-uri|-format|-name)?|missing-glyph)$/.test(k))
-        throw new G.DOMException("'" + k + "' is not a valid custom element name", 'SyntaxError');
+      _checkCeName(k);
       if (this._defs.has(k) || this._ctorToTag.has(ctor))
         throw new G.DOMException("the name '" + k + "' or this constructor has already been used with this registry", 'NotSupportedError');
       this._defs.set(k, ctor);
@@ -9027,22 +9030,21 @@ R"JS(
       const ws = this._waiters.get(k);
       if (ws) {
         this._waiters.delete(k);
-        for (const res of ws) res(ctor);
+        ws.resolve(ctor);
       }
     }
-    get(name) { return this._defs.get(String(name).toLowerCase()); }
+    get(name) { return this._defs.get(String(name)); }
     getName(ctor) { return this._ctorToTag.get(ctor) || null; }
     upgrade(root) {
       if (!root || typeof root !== 'object') return;
       _upgradeSubtree(root, !!root.isConnected, null, this);
     }
     whenDefined(name) {
-      const k = String(name).toLowerCase();
+      const k = String(name);
+      try { _checkCeName(k); } catch (e) { return Promise.reject(e); }
       if (this._defs.has(k)) return Promise.resolve(this._defs.get(k));
-      return new Promise(res => {
-        if (!this._waiters.has(k)) this._waiters.set(k, []);
-        this._waiters.get(k).push(res);
-      });
+      if (!this._waiters.has(k)) this._waiters.set(k, Promise.withResolvers());
+      return this._waiters.get(k).promise;
     }
   }
   G.CustomElementRegistry = CustomElementRegistry;
@@ -23595,23 +23597,6 @@ void init_dom_bindings(DomBridge* b) {
         return roots[0];
     }, "__brwsr_audio_decode"));
 
-    set_hook(b, rt, "__brwsr_audio_push", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || !br->audio_push_handler || !*br->audio_push_handler || argc < 3) return JS_UNDEF;
-        uint32_t sr = static_cast<uint32_t>(std::max(8000.0, toNumber(a[1])));
-        uint32_t ch = static_cast<uint32_t>(std::clamp(toNumber(a[2]), 1.0, 2.0));
-        if (isTag(a[0], TAG_TYPED)) {
-            JSTypedArray* ta = asPtr<JSTypedArray>(a[0]);
-            uint8_t* p = nullptr;
-            size_t blen = 0;
-            if (ta && ta->kind == TA_F32 && ta_valid_bytes(ta, p, blen)) {
-                const size_t n = blen / taElemSize(ta->kind);
-                if (n > 0) (*br->audio_push_handler)(reinterpret_cast<const float*>(p), n, sr, ch);
-            }
-        }
-        return JS_UNDEF;
-    }, "__brwsr_audio_push"));
-
     // --- Native MediaSource Extensions (MSE) Stream Registry Hooks ---
     set_hook(b, rt, "__brwsr_mse_is_supported", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (argc < 1) return JS_FALSE;
@@ -26187,7 +26172,7 @@ struct JsEngine::Impl {
     JsEngine::TaskHandler before_task;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
-    JsEngine::AudioPushHandler audio_push_handler;
+    JsEngine::AudioOutputSource audio_output;
     JsEngine::LayoutRectQuery  layout_rect_query;
     JsEngine::HitQuery         hit_query;
     JsEngine::SvgQuery         svg_query;
@@ -26861,8 +26846,8 @@ void JsEngine::set_audio_decode_handler(AudioDecodeHandler fn) {
     _impl->audio_decode_handler = std::move(fn);
 }
 
-void JsEngine::set_audio_push_handler(AudioPushHandler fn) {
-    _impl->audio_push_handler = std::move(fn);
+void JsEngine::set_audio_output(AudioOutputSource fn) {
+    _impl->audio_output = std::move(fn);
 }
 
 std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::string& url, int vw, int vh,
@@ -26918,7 +26903,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.before_task = &before_task;
     st->bridge.media_append_handler = &media_append_handler;
     st->bridge.audio_decode_handler = &audio_decode_handler;
-    st->bridge.audio_push_handler = &audio_push_handler;
+    st->bridge.audio_output = &audio_output;
     st->bridge.layout_rect_query = &layout_rect_query;
     st->bridge.hit_query = &hit_query;
     st->bridge.svg_query = &svg_query;
@@ -28623,6 +28608,7 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     for (size_t i = 0; i < br.frame_running.size() && !br.detached; ++i) {
         JSVal v[3] = { br.frame_running[i].fn, fromNum(ts), rt.alsContext };
         if (!is_callable(v[0])) continue; // cancelled by an earlier callback
+        if (const uint32_t window = br.frame_running[i].window; window && !window_open(*br.engine, window)) continue;
         GcFrame gf{rt.gcTop, v, 3};
         rt.gcTop = &gf;
         ScopedExecDeadline guard(rt);
@@ -28877,11 +28863,11 @@ static void step_live_web_audio(JSRuntime* rt_ptr, DomBridge& br, double dt_sec)
         WebAudioContext* ctx = kv.second.get();
         if (!ctx || ctx->is_offline() || ctx->state() != AudioContextState::Running) continue;
         br.audio_step_scratch.clear();
-        const size_t frames = ctx->render_live_step(dt_sec, br.audio_step_scratch);
-        if (frames > 0 && br.audio_push_handler && *br.audio_push_handler) {
-            (*br.audio_push_handler)(br.audio_step_scratch.data(), br.audio_step_scratch.size(),
-                                     ctx->sample_rate(), ctx->output_channels());
-        }
+        constexpr double kAheadSec = 0.1; // for the time in which this thread does other work
+        if (AudioOutput* const out = !ctx->voice && br.audio_output && *br.audio_output ? (*br.audio_output)() : nullptr) ctx->voice = out->new_voice();
+        const double step_sec = ctx->voice ? kAheadSec - ctx->voice->waiting() / AudioOutput::kRate : dt_sec;
+        const size_t frames = step_sec > 0 ? ctx->render_live_step(step_sec, br.audio_step_scratch) : 0;
+        if (frames > 0 && ctx->voice) ctx->voice->push(br.audio_step_scratch.data(), frames, ctx->output_channels(), ctx->sample_rate());
         std::vector<uint32_t> ended;
         ctx->drain_ended_nodes(ended);
         for (uint32_t nid : ended) ended_events.push_back({kv.first, nid});
@@ -28916,7 +28902,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
     const RunningScope running(br);
     advance_ms += std::exchange(br.missed_ms, 0.0);
 
-    // Step active live Web Audio contexts (silent/headless-safe when audio_push_handler ignores headless)
+    // Without an output Web Audio goes by the time of the page
     if (!br.audio_contexts.empty()) {
         double audio_dt_sec = 0.0;
         if (br.virtual_time) {
@@ -29065,6 +29051,12 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 advance_clock(rt, br, wait);
                 remaining -= wait;
                 --fired; // moving the clock is not a callback
+                continue;
+            }
+            // Its frame was removed since the tick began
+            if (const auto own = br.frame_timers.find(tm.id); own != br.frame_timers.end() && !window_open(*br.engine, own->second)) {
+                br.frame_timers.erase(own);
+                rt.cancelledTimers.erase(tm.id);
                 continue;
             }
 
@@ -29236,7 +29228,7 @@ void JsEngine::set_busy_nodes_handler(BusyNodesHandler) {}
 void JsEngine::set_task_handler(TaskHandler) {}
 void JsEngine::set_media_append_handler(MediaAppendHandler) {}
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}
-void JsEngine::set_audio_push_handler(AudioPushHandler) {}
+void JsEngine::set_audio_output(AudioOutputSource) {}
 void JsEngine::set_layout_rect_query(LayoutRectQuery) {}
 void JsEngine::set_svg_query(SvgQuery) {}
 void JsEngine::set_hit_query(HitQuery) {}
