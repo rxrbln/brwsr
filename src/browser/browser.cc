@@ -1099,6 +1099,7 @@ void Browser::start_navigation(PendingNavigation nav, const Node& from, std::str
     if (nav.url.scheme == "blob") return log_console("blob: addresses can be shown in frames only: " + nav.url.str());
     if (to == Navigable::Page && nav.kind == PendingNavigation::Kind::Get && nav.fragment && same_document(nav.url)) return go_to_fragment(nav.url, false);
     nav.new_tab = to == Navigable::NewTab;
+    if (nav.new_tab) _js.consume_user_activation();
     const auto policy = nav.referrer_policy;
     _pending_nav = std::move(nav);
     set_pending_nav_client(client);
@@ -11846,6 +11847,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
     auto pe = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
                                  ev.button, _pointer_buttons, 1, "mouse",
                                  ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
+    if (hit->owner_doc) _js.note_user_activation(*hit->owner_doc);
     if (!ev.from_touch) _js.pointer_down(hit, pe);
     bool pd_ok = ev.from_touch || _js.dispatch_pointer_event(hit, "pointerdown", pe);
     if (has_pending_navigation()) return;
@@ -12705,6 +12707,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
     if (!target) target = _doc->document_element();
 
     auto ke = make_keyboard_event(ev);
+    if (is_down && ev.key != KeyCode::Escape && target && target->owner_doc) _js.note_user_activation(*target->owner_doc);
     bool allowed = _js.dispatch_keyboard_event(target, is_down ? "keydown" : "keyup", ke);
     if (!is_down || !allowed) return;
     foc = _doc->focused_node; // the handler may have moved focus
@@ -12924,6 +12927,7 @@ bool Browser::send_touch(int64_t id, std::string_view type, std::string_view poi
     te.shift = ev.shift;
     te.alt = ev.alt;
     te.meta = ev.meta;
+    if (type == "touchend" && target->owner_doc) _js.note_user_activation(*target->owner_doc);
     if (!touch->panning) {
         DomPointerEvent pe = pointer(*touch);
         NodeRef to = target;

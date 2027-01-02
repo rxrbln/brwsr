@@ -380,6 +380,9 @@ public:
     uint32_t active_document_id() const;
     uint32_t running_document_id() const; // that document itself, also if it has its origin from another one
     uint32_t responsible_document_id(const Document& doc) const;
+    // HTML 6.4: before an event by which the user acts in the document; and when that was used up, as by a new tab
+    void note_user_activation(const Document& doc);
+    void consume_user_activation();
     // Document whose origin about:blank and srcdoc have in this frame
     uint32_t blank_frame_owner(const Node& iframe) const;
     // The iframe element whose document this is, nullptr if a script never saw it

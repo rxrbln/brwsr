@@ -195,16 +195,8 @@ bool has_ctl_chars(std::string_view s) {
 
 bool is_http_url(const Url& u) { return u.scheme == "http" || u.scheme == "https"; }
 
-// Sec-Fetch-* is only sent to potentially trustworthy URLs.
-bool is_trustworthy_url(const Url& u) {
-    if (u.scheme == "https") return true;
-    const std::string h = ascii_lower(u.host);
-    return h == "localhost" || h.ends_with(".localhost") || h == "[::1]" || h == "::1" ||
-           (h.starts_with("127.") && host_is_ip_literal(h));
-}
-
 // Secure cookies also work on the own computer without TLS, as in Chrome
-bool keeps_secure_cookies(const Url& u) { return u.scheme == "wss" || is_trustworthy_url(u); }
+bool keeps_secure_cookies(const Url& u) { return is_trustworthy_url(u); }
 
 // Url drops the userinfo while parsing, so look for it in the raw Location.
 bool location_has_userinfo(std::string_view loc) {

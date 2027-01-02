@@ -59,6 +59,7 @@
 #include "js/web_storage.h"
 #include "net/http.h"
 #include "net/public_suffix.h"
+#include "net/security.h"
 #include "url/url.h"
 
 // Embed rivr's ES6+ SSA JIT directly without duplicating its 45KLOC source.
@@ -631,6 +632,7 @@ struct EngineState {
     std::function<uint32_t(DomBridge& maker, std::unique_ptr<WorkerScope>)> start_worker; // number of the maker's port, 0 = failed
     std::function<void(DomBridge& maker, uint32_t port)> end_worker;
     std::unordered_map<uint32_t, uint32_t> window_of;  // by the root node id of the document
+    std::unordered_map<uint32_t, double> activated;    // when the user last acted in it, by running_document_id()
 
     DomBridge* bridge_of(uint32_t document) const {
         const auto r = runtimes.of(document);
@@ -9760,8 +9762,8 @@ R"JS(
   const _navPlugins = [];
   const _navMimeTypes = [];
   // Nobody is asked: what the browser can not do is denied
-  const _permissionStates = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', 'persistent-storage': 'denied', 'window-management': 'denied' };
-  for (const name of ['camera', 'microphone', 'clipboard-read', 'clipboard-write', 'storage-access', 'screen-wake-lock', 'background-sync', 'accelerometer', 'gyroscope', 'magnetometer'])
+  const _permissionStates = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', 'persistent-storage': 'denied', 'screen-wake-lock': 'denied', 'window-management': 'denied' };
+  for (const name of ['camera', 'microphone', 'clipboard-read', 'clipboard-write', 'storage-access', 'background-sync', 'accelerometer', 'gyroscope', 'magnetometer'])
     _permissionStates[name] = 'granted';
   class PermissionStatus extends G.EventTarget {
     constructor(name, state) {
@@ -9893,6 +9895,11 @@ R"JS(
     }
   });
   Navigator.prototype.javaEnabled = function() { return false; };
+)JS"
+#include "navigator.js.h"
+#include "navigator_media.js.h"
+#include "navigator_requests.js.h"
+R"JS(
   G.navigator = Object.create(Navigator.prototype);
 
   // --- Per-iframe Window Proxy factory (for live scripted <iframe>s) ---
@@ -10274,7 +10281,6 @@ R"JS(
   G.scrollX = 0; G.scrollY = 0; G.pageXOffset = 0; G.pageYOffset = 0;
   G.screenX = 0; G.screenY = 0; G.screenLeft = 0; G.screenTop = 0;
   G.top = G; G.parent = G; G.frames = G; G.frameElement = null; G.opener = null; G.name = '';
-  G.isSecureContext = locationObj.protocol === 'https:';
 )JS"
 #include "frame_windows.js.h"
 #include "worker_scope.js.h"
@@ -13854,7 +13860,7 @@ R"JS(
       return e;
     });
     for (const c of [G.EventTarget, G.Event, G.Node, G.Request, G.Response, G.Headers, G.FormData, G.Range, G.Selection, G.Location, G.History,
-                     G.Navigator, G.CSSStyleSheet, G.CSSStyleDeclaration, G.NodeList, G.HTMLCollection]) _H.__brwsr_cloneable(c, null);
+                     G.Navigator, G.StorageManager, G.UserActivation, G.CredentialsContainer, G.Credential, G.MediaSession, G.MediaMetadata, G.ChapterInformation, G.MediaCapabilities, G.WakeLock, G.CSSStyleSheet, G.CSSStyleDeclaration, G.NodeList, G.HTMLCollection]) _H.__brwsr_cloneable(c, null);
     regLazy(0, ['CanvasGradient', 'CanvasPattern', 'CanvasRenderingContext2D', 'Path2D', 'ImageBitmap', 'createImageBitmap', 'ImageData', 'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D']);
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
@@ -15697,7 +15703,17 @@ constexpr const char* kLazyServiceWorker = R"JS(
   G.Cache = Cache; G.CacheStorage = CacheStorage;
   G.ServiceWorker = ServiceWorker; G.ServiceWorkerRegistration = ServiceWorkerRegistration;
   G.ServiceWorkerContainer = ServiceWorkerContainer;
-  if (!G.caches) G.caches = new CacheStorage();
+  const _caches = new CacheStorage();
+  if (!G.caches) G.caches = _caches;
+  _H.__brwsr_cache_bytes = () => {
+    let sum = 0;
+    for (const cache of _caches._c.values())
+      for (const e of cache._entries) {
+        const body = e.response._data;
+        sum += e.url.length + (typeof body === 'string' || body instanceof Uint8Array ? body.length : body && Number(e.response._headers.get('content-length')) || 0);
+      }
+    return sum;
+  };
 
 })(globalThis, this);
 )JS";
@@ -15736,6 +15752,10 @@ constexpr const char* kLazyIndexedDB = R"JS(
     }
     return area;
   }
+  _H.__brwsr_idb_bytes = () => { // about what a file of the databases would need
+    const area = _idbAreas.get(_H.__brwsr_idb_area());
+    return area && area.dbs.size ? JSON.stringify(Object.fromEntries(area.dbs), (_, v) => typeof v === 'bigint' ? String(v) : v).length : 0;
+  };
   // Runs fn as a microtask, or as a timer if the time limit ends a script before that
   function _idbSoon(area, fn) {
     area.todo.push(_bind(fn));
@@ -20922,6 +20942,7 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 
 #include "frame_windows.h"
 #include "worker_scope.h"
+#include "navigator.h"
 
 #include "modules.h"
 
@@ -23497,6 +23518,9 @@ void init_dom_bindings(DomBridge* b) {
         return MseRegistry::is_type_supported(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_mse_is_supported"));
 
+    set_hook(b, rt, "__brwsr_decodes_smoothly", make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc && isNum(a[0]) && decodes_smoothly(asNum(a[0])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_decodes_smoothly"));
     set_hook(b, rt, "__brwsr_can_play_type", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const MediaSupport s = argc < 1 ? MediaSupport::No : play_support(r->toString(a[0]));
         return fromPtr(TAG_STR, r->newString(s == MediaSupport::Probably ? "probably" : s == MediaSupport::Maybe ? "maybe" : ""));
@@ -25358,6 +25382,7 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_crypto_pbkdf2"));
 
     init_worker_hooks(b);
+    init_navigator(b);
 
 #ifndef RIVR_JS_WASM
     // --- Fallback WebAssembly 1.0 interpreter hooks (superseded by rivr Wasm 2.0 JIT when RIVR_JS_WASM is enabled) ---
@@ -26182,6 +26207,7 @@ struct JsEngine::Impl {
         const uint32_t realm = runtimes.realm_of(document);
         const auto ended = runtimes.leave(document);
         state.window_of.erase(document);
+        state.activated.erase(document);
         if (ended) {
             end(*ended);
             state.hub.drop(realm);
@@ -26230,6 +26256,7 @@ struct JsEngine::Impl {
         state.windows.clear();
         state.window_number.clear();
         state.window_of.clear();
+        state.activated.clear();
         state.console.clear();
         state.console_groups = 0;
         state.page = nullptr;
@@ -26454,6 +26481,12 @@ uint32_t JsEngine::active_document_id() const {
 uint32_t JsEngine::running_document_id() const {
     const DomBridge* b = _impl->state.running;
     return !b ? 0u : b->detached ? ~0u : ::brwsr::running_document_id(b->rt, b);
+}
+
+void JsEngine::note_user_activation(const Document& doc) { note_activation(_impl->state, doc); }
+
+void JsEngine::consume_user_activation() {
+    for (auto& [document, when] : _impl->state.activated) when = -std::numeric_limits<double>::infinity();
 }
 
 Node* JsEngine::frame_element(const Document& doc) const {
@@ -29093,6 +29126,8 @@ uint32_t JsEngine::active_document_id() const { return 0; }
 uint32_t JsEngine::running_document_id() const { return 0; }
 uint32_t JsEngine::blank_frame_owner(const Node&) const { return 0; }
 Node* JsEngine::frame_element(const Document&) const { return nullptr; }
+void JsEngine::note_user_activation(const Document&) {}
+void JsEngine::consume_user_activation() {}
 uint32_t JsEngine::responsible_document_id(const Document& doc) const { return doc.root ? static_cast<uint32_t>(doc.root->id) : 0u; }
 void JsEngine::detach() {}
 void JsEngine::set_module_fetcher(ModuleFetcher) {}
