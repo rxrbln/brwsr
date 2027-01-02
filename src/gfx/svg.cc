@@ -13,6 +13,7 @@
 #include "gfx/display_index.h"
 #include "gfx/glyph_outline.h"
 #include "gfx/image_sampler.h"
+#include "gfx/layer_ops.h"
 #include "gfx/path_raster.h"
 #include "gfx/pixel_ops.h"
 #include "gfx/svg_file.h"
@@ -147,11 +148,17 @@ struct SvgStyle {
 };
 
 // Effects of one element, which are not inherited.
+struct FilterStep {
+    std::string id;  // of a <filter>, or
+    FilterList  ops; // functions, in user units
+};
+
 struct SvgEffects {
     bool  display_none = false;
     bool  open = false; // overflow
     float opacity = 1.0f;
-    std::string clip_path, mask, filter; // IDs
+    std::string clip_path, mask; // IDs
+    std::vector<FilterStep> filters;
     std::shared_ptr<const ClipPath> clip_shape;
     bool clipped() const { return clip_shape || !clip_path.empty(); }
     MaskMode mask_mode = MaskMode::MatchSource;
@@ -167,6 +174,14 @@ bool is_transform_property(std::string_view p) {
 bool has_transforms(std::string_view css) {
     return css.find("transform") != css.npos || css.find("translate") != css.npos || css.find("rotate") != css.npos || css.find("scale") != css.npos;
 }
+
+// Whether this value of `filter` may draw outside of the shapes
+bool may_spread(std::string_view value) {
+    const std::string low = ascii_lower(value);
+    for (const char* f : {"url(", "blur(", "drop-shadow(", "var("}) if (low.find(f) != low.npos) return true;
+    return false;
+}
+bool filters_spread(std::string_view css) { return css.find("filter") != css.npos && may_spread(css); }
 
 struct SvgContext {
     const Node* svg_root = nullptr;
@@ -201,11 +216,13 @@ struct SvgContext {
             if (!id.empty() && id_map.find(id) == id_map.end()) {
                 id_map.emplace(std::string(id), n);
             }
-            if (n->tag == "filter" || n->tag == "marker" || n->has_attr("filter")) spreads = true;
+            spreads = spreads || n->tag == "filter" || n->tag == "marker" || may_spread(n->attr("filter")) || filters_spread(n->attr("style"));
+            if (n->svg_css) for (const auto& [name, value] : *n->svg_css) spreads = spreads || (name == "filter" && may_spread(value));
             css_transforms = css_transforms || has_transforms(n->attr("style"));
             if (collect_styles && n->tag == "style") {
                 std::string css = n->text_content();
                 css_transforms = css_transforms || has_transforms(css);
+                spreads = spreads || filters_spread(css);
                 if (!css.empty()) sheets.push_back(parse_css(css));
             }
         }
@@ -875,6 +892,42 @@ std::shared_ptr<const ClipPath> parse_clip_shape(std::string_view value, const S
     return clip.kind == ClipPath::Kind::None || clip.kind == ClipPath::Kind::Url ? nullptr : std::make_shared<const ClipPath>(clip);
 }
 
+// The functions and references of `filter`; those of an <svg> with a box are drawn with the box unless it has references too.
+void parse_filters(std::string_view value, const SvgStyle& st, const SvgContext& ctx, bool boxed, std::vector<FilterStep>& out) {
+    std::vector<FilterStep> steps;
+    std::string functions;
+    bool references = false;
+    const auto flush = [&] {
+        FilterStep step;
+        if (trim_view(functions).empty()) return true;
+        if (!parse_css_filter(functions, st.font.size, ctx.vb_w, ctx.vb_h, step.ops)) return false;
+        for (FilterOp& op : step.ops) if (op.current_color) op.color = st.current_color;
+        functions.clear();
+        if (!step.ops.empty()) steps.push_back(std::move(step));
+        return true;
+    };
+    while (!(value = trim_view(value)).empty()) {
+        size_t end = 0;
+        char quote = 0;
+        for (int depth = 0; end < value.size(); ++end) {
+            const char c = value[end];
+            if (quote) quote = c == quote ? '\0' : quote;
+            else if (c == '"' || c == '\'') quote = c;
+            else if (c == '(') ++depth;
+            else if (c == ')' && --depth <= 0) break;
+        }
+        const std::string_view part = value.substr(0, end + 1);
+        value.remove_prefix(part.size());
+        if (!ascii_istarts_with(part, "url(")) { functions.append(part).append(" "); continue; }
+        if (!flush()) return;
+        references = true;
+        steps.push_back({std::string(extract_url_or_ref_id(part)), {}});
+    }
+    if (!flush()) return;
+    if (boxed && !references) steps.clear();
+    out = std::move(steps);
+}
+
 // `fx` gets the effects of `node` alone, `st` is inherited.
 void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects& fx) {
     fx = {};
@@ -966,7 +1019,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         } else if (ascii_ieq(k, "mask-mode")) {
             fx.mask_mode = ascii_ieq(v, "alpha") ? MaskMode::Alpha : ascii_ieq(v, "luminance") ? MaskMode::Luminance : MaskMode::MatchSource;
         } else if (ascii_ieq(k, "filter")) {
-            fx.filter = extract_url_or_ref_id(v);
+            parse_filters(v, st, ctx, node == ctx.svg_root && ctx.has_box, fx.filters);
         } else if (ascii_istarts_with(k, "marker") && !ascii_ieq(v, "inherit")) {
             const Node* mk = ctx.find_by_id(extract_url_or_ref_id(v));
             if (mk && mk->tag != "marker") mk = nullptr;
@@ -994,7 +1047,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         st.evenodd = st.clip_evenodd;
         for (auto& marker : st.markers) marker = nullptr;
         fx.mask.clear();
-        fx.filter.clear();
+        fx.filters.clear();
     }
     if (node->svg_font) {
         st.font = *node->svg_font;
@@ -1896,8 +1949,82 @@ void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContex
 
 void draw_picture(const Node* n, const Rect& box, const Mat2D& m, float opacity, SvgContext& ctx, uint8_t* rgba, int w, int h);
 
+struct Bounds {
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    bool empty() const { return x1 < x0 || y1 < y0; }
+    void add(const Bounds& o) { x0 = std::min(x0, o.x0), y0 = std::min(y0, o.y0), x1 = std::max(x1, o.x1), y1 = std::max(y1, o.y1); }
+    void cut(const Bounds& o) { x0 = std::max(x0, o.x0), y0 = std::max(y0, o.y0), x1 = std::min(x1, o.x1), y1 = std::min(y1, o.y1); }
+    void grow(float dx, float dy) { x0 -= dx, y0 -= dy, x1 += dx, y1 += dy; }
+};
+
+Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx, bool is_ref_root, bool bare = false);
+
+struct FilterUse {
+    const Node*       node = nullptr;
+    const FilterList* ops = nullptr;
+};
+
+std::vector<FilterUse> filters_of(const SvgEffects& fx, SvgContext& ctx) {
+    std::vector<FilterUse> out;
+    for (const FilterStep& step : fx.filters) {
+        if (!step.ops.empty()) out.push_back({nullptr, &step.ops});
+        else if (const Node* f = ctx.find_by_id(step.id); f && f->tag == "filter") out.push_back({f, nullptr});
+    }
+    return out;
+}
+
+// What has to be drawn for the functions `ops` to give the pixels of a picture of w x h
+PixelRect filter_source(const FilterList& ops, const Mat2D& m, const Bounds& content, int w, int h) {
+    const float out = std::min(std::ceil(filter_outset(ops) * m.max_scale()), static_cast<float>(std::max(w, h)));
+    Bounds b = content;
+    b.cut({0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)});
+    if (out > 0.0f) {
+        b = content;
+        b.grow(out, out);
+        b.cut({-out, -out, static_cast<float>(w) + out, static_cast<float>(h) + out});
+    }
+    if (b.empty()) return {};
+    return {static_cast<int>(std::floor(b.x0)), static_cast<int>(std::floor(b.y0)), static_cast<int>(std::ceil(b.x1)), static_cast<int>(std::ceil(b.y1))};
+}
+
+void premultiply(std::vector<uint8_t>& px) {
+    for (size_t i = 0; i < px.size(); i += 4) {
+        const uint8_t from[4] = {px[i], px[i + 1], px[i + 2], px[i + 3]};
+        premultiply_px(from, px.data() + i);
+    }
+}
+
+void unpremultiply(std::vector<uint8_t>& px) {
+    for (size_t i = 0; i < px.size(); i += 4) {
+        const uint32_t a = px[i + 3];
+        if (a && a < 255) for (size_t k = i; k < i + 3; ++k) px[k] = static_cast<uint8_t>(std::min((px[k] * 255u + a / 2) / a, 255u));
+    }
+}
+
+// Draws the element with the first `count` filters of `uses`, the last one on what those before it give.
 void render_filtered(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
-                     bool is_ref_root, const Node& filter, const Mat2D& m, Color current_color) {
+                     bool is_ref_root, const std::vector<FilterUse>& uses, size_t count, const Mat2D& m, Color current_color) {
+    const auto source = [&](const Mat2D& shift, uint8_t* to, int tw, int th) {
+        if (count == 1) render_svg_rec(n, shift.mul(xf), st, ctx, to, tw, th, is_ref_root, kAllDone);
+        else render_filtered(n, shift.mul(xf), st, ctx, to, tw, th, is_ref_root, uses, count - 1, shift.mul(m), current_color);
+    };
+    if (const FilterList* ops = uses[count - 1].ops) {
+        const Bounds content = painted_bounds(n, xf, st, ctx, is_ref_root);
+        const Bounds whole{0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
+        const PixelRect b = filter_source(*ops, m, content.empty() ? whole : content, w, h); // not all shapes have known bounds
+        if (b.empty()) return;
+        const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+        const LayerScope scope(ctx, bw, bh, static_cast<int>(std::min<size_t>(ops->size(), 1000)));
+        if (!scope.ok) return;
+        std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u);
+        source({1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)}, layer.data(), bw, bh);
+        premultiply(layer);
+        apply_filters(layer.data(), bw, bh, *ops, m);
+        unpremultiply(layer);
+        composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f);
+        return;
+    }
+    const Node& filter = *uses[count - 1].node;
     const Rect box = object_bbox(n, m, ctx);
     SvgFilterFrame frame{m, box.x, box.y, box.w, box.h, ctx.vb_w, ctx.vb_h, current_color};
     int layer_w = 0, layer_h = 0;
@@ -1924,7 +2051,7 @@ void render_filtered(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgCont
     const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
     frame.to_px = shift.mul(m);
     std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u);
-    render_svg_rec(n, shift.mul(xf), st, ctx, layer.data(), bw, bh, is_ref_root, kAllDone);
+    source(shift, layer.data(), bw, bh);
     apply_svg_filter(filter, frame, layer.data(), bw, bh);
     composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f);
 }
@@ -2173,7 +2300,7 @@ SvgPlace place_in_svg(const Node* n, const Node* root, const Mat2D& root_to, con
         apply_svg_style(e, p.st, ctx, fx);
         p.shown = p.shown && !fx.display_none;
         for (const char* tag : {"defs", "symbol", "clippath", "mask", "pattern", "marker"}) p.drawn = p.drawn && e->tag != tag;
-        p.cut = p.cut || (i > 0 && (fx.clipped() || !fx.mask.empty() || !fx.filter.empty() || fx.opacity < 0.999f || (e->tag == "svg" && !fx.open)));
+        p.cut = p.cut || (i > 0 && (fx.clipped() || !fx.mask.empty() || !fx.filters.empty() || fx.opacity < 0.999f || (e->tag == "svg" && !fx.open)));
         Mat2D m = own_transform(e, ctx);
         if (i == 0 && e->tag == "svg") {
             m = root_to.mul(m);
@@ -2314,14 +2441,14 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             return;
         }
     }
-    const Node* filter = (done & kFilterDone) || fx.filter.empty() ? nullptr : ctx.find_by_id(fx.filter);
-    if (filter && filter->tag != "filter") filter = nullptr;
+    std::vector<FilterUse> filters;
+    if (!(done & kFilterDone)) filters = filters_of(fx, ctx);
 
     // SVG group / container opacity: clip offscreen buffer tightly to container bounding box
     const bool is_container = (n->tag == "g" || n->tag == "svg" || n->tag == "use" ||
                                n->tag == "symbol" || n->tag == "a" || !n->children.empty());
     if (!(done & kOpacityDone) && fx.opacity < 0.999f) {
-        if (is_container || filter) {
+        if (is_container || !filters.empty()) {
             int bx0 = 0, by0 = 0, bw = w, bh = h;
             compute_clipped_layer_box(n, xf, ctx, w, h, st.stroke_w, is_ref_root, bx0, by0, bw, bh);
             if (bw <= 0 || bh <= 0) return;
@@ -2338,8 +2465,8 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
         }
         st.opacity *= fx.opacity;
     }
-    if (filter) {
-        render_filtered(n, xf, orig_st, ctx, rgba, w, h, is_ref_root, *filter, m, st.current_color);
+    if (!filters.empty()) {
+        render_filtered(n, xf, orig_st, ctx, rgba, w, h, is_ref_root, filters, filters.size(), m, st.current_color);
         return;
     }
 
@@ -2452,14 +2579,6 @@ void fit_svg_picture(float& w, float& h) {
 
 namespace {
 
-struct Bounds {
-    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-    bool empty() const { return x1 < x0 || y1 < y0; }
-    void add(const Bounds& o) { x0 = std::min(x0, o.x0), y0 = std::min(y0, o.y0), x1 = std::max(x1, o.x1), y1 = std::max(y1, o.y1); }
-    void cut(const Bounds& o) { x0 = std::max(x0, o.x0), y0 = std::max(y0, o.y0), x1 = std::min(x1, o.x1), y1 = std::min(y1, o.y1); }
-    void grow(float dx, float dy) { x0 -= dx, y0 -= dy, x1 += dx, y1 += dy; }
-};
-
 // The geometry of a subtree in pixels; empty if it has no bounds
 Bounds shape_bounds(const Node* n, const Mat2D& xf, SvgContext& ctx, bool is_ref_root) {
     bool bounded = true, any = false;
@@ -2470,8 +2589,8 @@ Bounds shape_bounds(const Node* n, const Mat2D& xf, SvgContext& ctx, bool is_ref
     return b;
 }
 
-// What a subtree paints, with strokes, clips and the usual room of filters. With `bare` only its shapes and their strokes, exactly
-Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx, bool is_ref_root, bool bare = false) {
+// What a subtree paints, with strokes, clips and filters. With `bare` only its shapes and their strokes, exactly
+Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx, bool is_ref_root, bool bare) {
     Bounds all;
     if (!n->is_element() || stack_low() || (!ctx.active.empty() && !ctx.may_repeat(n))) return all;
     const bool group = n->tag == "g" || n->tag == "a" || n->tag == "switch" || n->tag == "svg" || (is_ref_root && (n->tag == "symbol" || (bare && n->tag == "clippath")));
@@ -2539,7 +2658,15 @@ Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& c
         }
     }
     if (all.empty() || bare) return all;
-    if (!fx.filter.empty()) all.grow((all.x1 - all.x0) * 0.1f, (all.y1 - all.y0) * 0.1f);
+    for (const FilterUse& use : filters_of(fx, ctx)) {
+        if (use.node) {
+            const Rect box = object_bbox(n, own, ctx);
+            const PixelRect area = svg_filter_area(*use.node, {own, box.x, box.y, box.w, box.h, ctx.vb_w, ctx.vb_h, st.current_color});
+            all = {static_cast<float>(area.x0), static_cast<float>(area.y0), static_cast<float>(area.x1), static_cast<float>(area.y1)};
+        } else if (const float out = filter_outset(*use.ops) * own.max_scale(); out > 0.0f) {
+            all.grow(out, out);
+        }
+    }
     if (fx.clip_shape) {
         Bounds left;
         for (const Subpath& sp : clip_shape_edge(n, *fx.clip_shape, own, outer, st, ctx, is_ref_root)) for (const auto& [x, y] : sp.pts) left.add(Bounds{x, y, x, y});

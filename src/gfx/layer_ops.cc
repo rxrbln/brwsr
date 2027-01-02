@@ -83,15 +83,20 @@ gfx::Matrix matrix_of(const FilterOp& op) {
     return m;
 }
 
-gfx::Offset shadow_offset(const FilterOp& op, float scale) {
-    const auto px = [scale](float v) { return static_cast<int>(std::round(std::clamp(v * scale, -1e8f, 1e8f))); };
-    return {px(op.dx), px(op.dy)};
+gfx::Offset shadow_offset(const FilterOp& op, const Affine& to_px) {
+    const auto px = [](float v) { return static_cast<int>(std::round(std::clamp(v, -1e8f, 1e8f))); };
+    return {px(to_px.a * op.dx + to_px.c * op.dy), px(to_px.b * op.dx + to_px.d * op.dy)};
 }
 
-void drop_shadow(uint8_t* px, int w, int h, const FilterOp& op, float scale) {
-    const auto [dx, dy] = shadow_offset(op, scale);
+gfx::Blur blur_of(const FilterOp& op, const Affine& to_px, gfx::Edge edge) {
+    return {op.amount * std::hypot(to_px.a, to_px.b), op.amount * std::hypot(to_px.c, to_px.d), edge};
+}
+
+void drop_shadow(uint8_t* px, int w, int h, const FilterOp& op, const Affine& to_px) {
+    const auto [dx, dy] = shadow_offset(op, to_px);
+    const gfx::Blur blur = blur_of(op, to_px, gfx::Edge::Zero);
     // Room for content that moves out of the buffer but still blurs back into it.
-    const int m = std::min(gfx::blur_reach(op.amount * scale), std::max(w, h));
+    const int m = std::min(gfx::blur_reach(std::max(blur.sigma_x, blur.sigma_y)), std::max(w, h));
     const int left = std::clamp(-dx, 0, m), top = std::clamp(-dy, 0, m);
     const int aw = w + left + std::clamp(dx, 0, m), ah = h + top + std::clamp(dy, 0, m);
     std::vector<uint8_t> a(static_cast<size_t>(aw) * static_cast<size_t>(ah));
@@ -100,7 +105,7 @@ void drop_shadow(uint8_t* px, int w, int h, const FilterOp& op, float scale) {
         for (int x = std::max(0, left + dx); x < std::min(aw, w + left + dx); ++x)
             a[static_cast<size_t>(y) * static_cast<size_t>(aw) + static_cast<size_t>(x)] = from[static_cast<size_t>(x - left - dx) * 4u];
     }
-    gfx::blur(gfx::Surface::memory(a.data(), aw, ah, gfx::Format::A8), {op.amount * scale, op.amount * scale, gfx::Edge::Zero});
+    gfx::blur(gfx::Surface::memory(a.data(), aw, ah, gfx::Format::A8), blur);
     const uint8_t straight[4] = {op.color.r, op.color.g, op.color.b, op.color.a};
     uint8_t c[4];
     premultiply_px(straight, c);
@@ -163,7 +168,7 @@ void filter_chain(const FilterList& filters, float scale, bool repeat_edge, std:
             for (size_t k = 0; k < 3; ++k) shade.m[k * 5 + 4] = static_cast<float>(c[k]) / 255.0f;
             shade.m[18] = static_cast<float>(f.color.a) / 255.0f;
             out.push_back(gfx::Effect::of(shade));
-            out.push_back(gfx::Effect::of(shadow_offset(f, scale)));
+            out.push_back(gfx::Effect::of(shadow_offset(f, {scale, 0, 0, scale})));
             if (blur.sigma_x > gfx::kNoBlur) out.push_back(gfx::Effect::of(blur));
             out.push_back(gfx::Effect::of(gfx::Composite{}));
             out.back().in = content, out.back().in2 = gfx::Effect::kBefore;
@@ -172,14 +177,18 @@ void filter_chain(const FilterList& filters, float scale, bool repeat_edge, std:
 }
 
 void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale, bool repeat_edge) {
+    apply_filters(px, w, h, filters, Affine{scale, 0, 0, scale}, repeat_edge);
+}
+
+void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, const Affine& to_px, bool repeat_edge) {
     const gfx::Surface all = gfx::Surface::memory(px, w, h, gfx::Format::Rgba8);
     for (const FilterOp& f : filters) {
         switch (f.kind) {
         case FilterOp::Kind::Blur:
-            gfx::blur(all, {f.amount * scale, f.amount * scale, repeat_edge ? gfx::Edge::Repeat : gfx::Edge::Zero});
+            gfx::blur(all, blur_of(f, to_px, repeat_edge ? gfx::Edge::Repeat : gfx::Edge::Zero));
             break;
         case FilterOp::Kind::DropShadow:
-            drop_shadow(px, w, h, f, scale);
+            drop_shadow(px, w, h, f, to_px);
             break;
         default:
             gfx::apply(all, matrix_of(f));

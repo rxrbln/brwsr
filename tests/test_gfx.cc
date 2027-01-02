@@ -1057,6 +1057,33 @@ void test_svg_filter() {
     CHECK(o.is(50, 50, 127, 127, 255, 2) && o.is(75, 50, 255, 127, 127, 2));
 }
 
+// Filter functions on the elements of an <svg>, in their own units; the pixels are those of Chromium
+void test_svg_filter_functions() {
+    Page p(R"_(<style>svg{display:block}.g{filter:drop-shadow(10px 0 0 lime)}.v{--f:grayscale(1);filter:var(--f)}</style>
+        <svg width=600 height=300 viewBox="0 0 300 150"><defs><filter id=o x=-1 y=-1 width=3 height=3><feOffset dx=10 dy=0 /></filter></defs>
+        <rect x=20 y=20 width=20 height=20 style="filter:blur(4px)"/>
+        <rect x=60 y=20 width=20 height=20 fill=blue filter="drop-shadow(5px 10px red)"/>
+        <rect x=100 y=20 width=20 height=20 fill=red class=v />
+        <rect x=140 y=20 width=20 height=20 fill=blue style="filter:url(#o) drop-shadow(0 15px 0 red)"/>
+        <g class=g><rect x=200 y=20 width=20 height=20 fill=red /><rect x=200 y=50 width=20 height=20 fill=blue /></g>
+        <rect width=20 height=20 fill=blue transform="translate(280 20) rotate(90)" style="filter:drop-shadow(25px 0 red)"/>
+        <g color=purple><rect x=20 y=80 width=20 height=20 fill=blue opacity=.5 style="filter:drop-shadow(10px 0)"/></g>
+        <rect x=60 y=80 width=20 height=20 fill=#804020 style="filter:brightness(2) invert(1)"/>
+        <rect x=100 y=80 width=20 height=20 fill=red style="filter:bogus(1)"/>
+        <rect x=140 y=80 width=20 height=20 fill=red style="filter:url(#none) hue-rotate(90deg)"/>
+        <rect x=200 y=80 width=20 height=20 fill=red clip-path="inset(0 0 10px 0)" style="filter:drop-shadow(0 -10px blue)"/></svg>)_");
+    const struct { int x, y, r, g, b; } is[] = {
+        {40, 60, 121, 121, 121}, {36, 60, 171, 171, 171}, {60, 60, 0, 0, 0}, {30, 60, 227, 227, 227}, // blur() of 8 pixels
+        {135, 45, 0, 0, 255}, {165, 95, 255, 0, 0}, {165, 65, 255, 0, 0}, {220, 60, 54, 54, 54},
+        {320, 60, 0, 0, 255}, {320, 95, 255, 0, 0}, {320, 115, 255, 255, 255},
+        {430, 60, 255, 0, 0}, {450, 60, 0, 255, 0}, {450, 120, 0, 255, 0},
+        {540, 60, 0, 0, 255}, {540, 110, 255, 0, 0}, {540, 135, 255, 255, 255}, // turned with the element
+        {60, 180, 126, 126, 255}, {90, 180, 191, 126, 191}, {140, 180, 0, 127, 191}, {220, 180, 255, 0, 0}, {300, 180, 0, 91, 0},
+        {420, 170, 255, 0, 0}, {420, 185, 255, 255, 255}, {420, 145, 255, 255, 255},
+    };
+    for (const auto& e : is) CHECK(p.is(e.x, e.y, e.r, e.g, e.b, 4));
+}
+
 void test_svg_default_fill() {
     Page p("<style>svg{display:block} .cur{fill:currentColor} .none{fill:none}</style><div style=\"color:red\">"
            "<svg width=300 height=20><rect width=100 height=20 /><rect x=100 width=100 height=20 fill=currentColor />"
@@ -3904,6 +3931,7 @@ void run_gfx_tests() {
     test_svg_filter_primitives();
     test_svg_filter_image();
     test_svg_filter();
+    test_svg_filter_functions();
     test_svg_default_fill();
     test_svg_fill_change();
     test_canvas_size();
