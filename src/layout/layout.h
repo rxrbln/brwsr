@@ -100,6 +100,7 @@ struct LayoutBox {
     struct Shift { float border_x = 0.0f, border_y = 0.0f, content_x = 0.0f, content_y = 0.0f; double dx = 0.0, dy = 0.0; bool on = false; } shift;
     float pad_t = 0, pad_r = 0, pad_b = 0, pad_l = 0;
     float mar_t = 0, mar_r = 0, mar_b = 0, mar_l = 0;
+    float auto_x = 0.0f, auto_y = 0.0f; // what each automatic margin of an item of a flex box takes, 0 in those above
     MarginSet top_mar, bot_mar; // with those of the children that meet them
     bool  collapses = false; // nothing is between the two
     float flow_h = 0.0f;     // height of the content, whatever the height of the box

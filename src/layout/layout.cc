@@ -4727,8 +4727,10 @@ struct LayoutCtx {
                     float mb = ci.mar_b_auto ? auto_m_share : ci.mar_b;
                     float item_w = ci.laid->border_box.w + ci.mar_l + ci.mar_r;
                     float ix = line_x + ci.mar_l;
+                    ci.laid->auto_y = auto_m_share;
                     if (ci.mar_l_auto || ci.mar_r_auto) {
                         float free_x = std::max(0.0f, line_w - item_w);
+                        ci.laid->auto_x = ci.mar_l_auto && ci.mar_r_auto ? free_x * 0.5f : free_x;
                         if (ci.mar_l_auto && ci.mar_r_auto) ix = line_x + free_x * 0.5f;
                         else if (ci.mar_l_auto) ix = line_x + free_x;
                         else ix = line_x + ci.mar_l;
@@ -5026,8 +5028,10 @@ struct LayoutCtx {
                 if (back && al == AlignItems::Stretch && !fi.node->is_text() && !fi.laid->style->height.is_auto()) al = AlignItems::FlexStart;
                 al = used_align(al, line_cross_h - item_h, back);
                 float iy = cur_y + fi.laid->mar_t;
+                fi.laid->auto_x = auto_m_share;
                 if (mt_auto || mb_auto) {
                     float free_y = std::max(0.0f, line_cross_h - item_h);
+                    fi.laid->auto_y = mt_auto && mb_auto ? free_y * 0.5f : free_y;
                     if (mt_auto && mb_auto) iy = cur_y + free_y * 0.5f;
                     else if (mt_auto) iy = cur_y + free_y;
                     else iy = cur_y + fi.laid->mar_t;

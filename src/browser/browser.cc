@@ -2580,16 +2580,18 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         // The layout moves a box by its automatic margins and keeps none for them
         const auto took_auto = [&](bool across, bool far) {
             const Length &own = across ? (far ? st.margin.right : st.margin.left) : far ? st.margin.bottom : st.margin.top;
-            if (!box || !own.is_auto() || !box->parent || box->parent->style->display == Display::Flex || box->parent->style->display == Display::InlineFlex) return false;
+            if (!box || !own.is_auto() || !box->parent) return false;
             const bool absolute = st.position == Position::Absolute || st.position == Position::Fixed;
+            const Display in = box->parent->style->display;
+            if (!absolute && (in == Display::Flex || in == Display::InlineFlex)) return out = fmt_px(across ? box->auto_x : box->auto_y), true;
             const Length &from = across ? st.left : st.top, &to = across ? st.right : st.bottom;
-            if (absolute ? from.is_auto() || to.is_auto() : !across || st.float_mode != FloatMode::None || box->parent->style->display == Display::Grid) return false;
+            if (absolute ? from.is_auto() || to.is_auto() : !across || st.float_mode != FloatMode::None || in == Display::Grid || in == Display::InlineGrid) return false; // other browsers keep 0 in a grid
             const Rect cb = box->containing_block(vw, vh);
             const float size = across ? cb.w : cb.h;
             const auto inset = [&](const Length& l) { return absolute ? l.resolve(size, st.font_size, root_font_px, vw, vh) : 0.0f; };
             const float at = across ? box->border_box.x - box->moved_x - box->rel_x - cb.x + (absolute ? 0.0f : box->parent->scroll_left) : box->border_box.y - box->moved_y - box->rel_y - cb.y;
             const float room = far ? size - at - (across ? box->border_box.w : box->border_box.h) - inset(to) : at - inset(from);
-            out = fmt_px(std::max(0.0f, room));
+            out = fmt_px(room); // below 0 behind the end of a box that is too wide
             return true;
         };
         if (prop == "margin-left" && took_auto(true, false)) return true;

@@ -6935,6 +6935,46 @@ void test_border_painting() {
     CHECK(at(270, 60) == 0x9a9a9a && at(270, 89) == 0xeeeeee && at(320, 60) == 0x808080 && at(320, 75) == 0x808080);
 }
 
+// CSSOM 9: the resolved value of a margin is the used one, with what an automatic one takes; the values are those of Chromium
+void test_used_margins() {
+    Browser b(1000, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><body><style>div{width:300px;height:100px;position:relative}b{display:block;width:100px;height:20px;margin:auto}</style>
+<div style="display:flex"><b></b><b style="margin:5px auto auto 7px"></b></div><div style="display:flex;flex-direction:column"><b></b><b style="margin:0 0 auto auto"></b></div>
+<div style="display:flex;flex-direction:row-reverse"><b style="margin-right:10px"></b></div><div style="display:grid;grid:80px/200px"><b></b><b style="width:400px"></b></div>
+<div style="display:flex;width:50px"><b style="flex:none"></b></div><div style="display:flex"><b style="position:absolute;inset:0"></b><b style="position:absolute;left:10px"></b></div>
+<div style="display:inline-flex"><b></b></div><div style="display:inline-grid"><b style="margin:auto 0 0 auto"></b></div><div style="display:flex;flex-wrap:wrap"><b style="width:200px"></b><b style="width:200px;margin-left:0"></b></div>
+<div><b></b></div><div><b style="width:400px"></b></div><div style="display:grid"><b style="position:absolute;inset:0 20px"></b></div><div style="display:flex;direction:rtl"><b style="margin-left:0"></b></div><div><b style="position:absolute;inset:0;width:400px;height:150px"></b></div><div style="direction:rtl"><b style="position:absolute;inset:0;width:400px"></b><b style="width:400px"></b><b style="margin-right:5px"></b></div><div><b style="float:left"></b><b style="margin-left:5px;width:400px"></b></div><div style="display:grid;grid:80px/200px;justify-content:end"><b style="margin-left:5px"></b></div>)_", Url{});
+    std::string got, err;
+    b.js_engine().eval("[...document.querySelectorAll('b')].map(e=>{const c=getComputedStyle(e);return [c.marginTop,c.marginRight,c.marginBottom,c.marginLeft].join(' ')}).join('\\n')", &got, &err);
+    const std::string want = R"(40px 31px 40px 31px
+5px 31px 75px 7px
+20px 100px 20px 100px
+0px 0px 20px 200px
+40px 10px 40px 190px
+0px 0px 0px 0px
+0px 0px 0px 0px
+40px 0px 40px 0px
+40px 100px 40px 100px
+0px 0px 0px 0px
+40px 100px 40px 100px
+0px 0px 0px 0px
+15px 50px 15px 50px
+15px 100px 15px 0px
+0px 100px 0px 100px
+0px -100px 0px 0px
+40px 80px 40px 80px
+40px 200px 40px 0px
+-25px -100px -25px 0px
+40px 0px 40px -100px
+0px 0px 0px -100px
+0px 5px 0px 195px
+0px 0px 0px 0px
+0px -105px 0px 5px
+0px 0px 0px 5px)";
+    if (got != want) std::fprintf(stderr, "%s\n", got.c_str());
+    CHECK(got == want);
+}
+
 // CSS Shapes 1, 3.1.1.2 and 3.4: a quarter of the way between two values
 void test_clip_path_mixes() {
     static constexpr const char* kCases[][3] = {
@@ -12803,6 +12843,7 @@ void run_css_tests() {
     test_border_painting();
     test_painted_texts();
     test_clip_path_mixes();
+    test_used_margins();
     test_timing_functions();
     test_css_animations();
     test_hover_events();
