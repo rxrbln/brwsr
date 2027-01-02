@@ -38,6 +38,7 @@ AsyncBrowserHost::~AsyncBrowserHost() {
 void AsyncBrowserHost::shutdown() {
     if (_quit.exchange(true)) return;
     _cancel_gen.fetch_add(1, std::memory_order_release);
+    _quit_gen.fetch_add(1, std::memory_order_release);
     _cmd_cv.notify_all();
     if (_engine_thread.joinable()) _engine_thread.join();
 }
@@ -94,6 +95,29 @@ void AsyncBrowserHost::update_autocomplete() {
 
 bool AsyncBrowserHost::changes_tab(const UiCmd& cmd) {
     return cmd.kind == CmdKind::NewTab || cmd.kind == CmdKind::CloseTab || cmd.kind == CmdKind::SwitchTab || cmd.kind == CmdKind::CycleTab;
+}
+
+// The number of what the user starts or stops now. It ends the load of the page in front, unless the user has left that for another tab
+uint64_t AsyncBrowserHost::user_gen() {
+    const std::lock_guard<std::mutex> lk(_cmd_mu);
+    _user_gen = ++_last_gen;
+    if (_tab_commands.load(std::memory_order_relaxed) == 0) _cancel_gen.store(_last_gen, std::memory_order_release);
+    return _last_gen;
+}
+
+// The same for what a page starts
+uint64_t AsyncBrowserHost::engine_gen() {
+    const std::lock_guard<std::mutex> lk(_cmd_mu);
+    _cancel_gen.store(++_last_gen, std::memory_order_release);
+    return _last_gen;
+}
+
+// False if the user has started something newer meanwhile
+bool AsyncBrowserHost::take_gen(const UiCmd& cmd, uint64_t& active) {
+    const std::lock_guard<std::mutex> lk(_cmd_mu);
+    if (cmd.gen < _user_gen) return false;
+    active = _cancel_gen.load(std::memory_order_relaxed);
+    return true;
 }
 
 void AsyncBrowserHost::enqueue(UiCmd cmd) {
@@ -157,7 +181,7 @@ void AsyncBrowserHost::set_initial_zoom(float zoom) {
 }
 
 void AsyncBrowserHost::navigate(std::string_view url, bool typed) {
-    uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    uint64_t g = user_gen();
     _address.set(shown_address(typed ? typed_address(url).url : std::string(url)));
     _url_focused = false;
     _local_loading = true;
@@ -177,7 +201,7 @@ void AsyncBrowserHost::navigate(std::string_view url, bool typed) {
 void AsyncBrowserHost::stop_load() {
     UiCmd c;
     c.kind = CmdKind::Stop;
-    c.gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    c.gen = user_gen();
     enqueue(std::move(c));
     _local_loading = false;
     _local_progress = 0.0f;
@@ -198,7 +222,8 @@ WindowState AsyncBrowserHost::window_state(const Browser& browser, const WindowS
     st.title = browser.window_title();
     st.cursor = browser.cursor();
     st.fills_window = browser.fills_window();
-    st.url = browser.current_url().valid ? browser.current_url().str() : std::string();
+    const Url url = browser.shown_url();
+    st.url = url.valid ? url.str() : std::string();
     st.can_back = browser.can_go_back();
     st.can_forward = browser.can_go_forward();
     st.active_tab = browser.active_tab_index();
@@ -363,20 +388,21 @@ void AsyncBrowserHost::engine_loop() {
         _cmd_cv.notify_one();
     });
     browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+    browser->set_quit_token(CancelToken{&_quit_gen, 0});
+    browser->set_navigate_async(true);
     browser->set_cancel_check([this, &active_nav_gen]() -> bool {
         return _quit.load(std::memory_order_acquire) ||
                _cancel_gen.load(std::memory_order_acquire) != active_nav_gen;
     });
     browser->set_dialog_handler([this, &active_nav_gen](const Dialog& dialog) { return ask_user(dialog, active_nav_gen); });
     browser->set_leave_check([this] { return _tab_commands.load(std::memory_order_relaxed) > 0; });
-    browser->set_begin_navigation_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_loading, &last_pub_nav_gen](std::string_view url) {
+    browser->set_begin_navigation_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_loading, &last_pub_nav_gen](std::string_view) {
         if (_quit.load(std::memory_order_acquire)) return;
-        active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        active_nav_gen = engine_gen();
         browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
         auto snap = std::make_shared<FrameSnapshot>();
         // The old tabs and page stay visible until the new page arrives
         static_cast<WindowState&>(*snap) = window_state(*browser, snap_cache.published);
-        snap->url = std::string(url);
         snap_cache.published = *snap;
         snap->dl = browser->page_display_list_snapshot();
         snap->loading = true;
@@ -404,7 +430,7 @@ void AsyncBrowserHost::engine_loop() {
     };
 
     auto finish_nav_publish = [&]() {
-        if (_cancel_gen.load(std::memory_order_acquire) != active_nav_gen) return;
+        if (_cancel_gen.load(std::memory_order_acquire) != active_nav_gen || browser->waits_for_document()) return;
         const Document* d = browser->document();
         const bool doc_dirty = d && (d->needs_style_recompute() || d->dirty_layout || d->dirty_paint);
         const uint64_t cur_gen = browser->display_list().generation;
@@ -460,13 +486,12 @@ void AsyncBrowserHost::engine_loop() {
         while (!batch.empty() && !_quit.load(std::memory_order_acquire)) {
             UiCmd cmd = std::move(batch.front());
             batch.pop_front();
-            if (changes_tab(cmd)) --_tab_commands;
 
             switch (cmd.kind) {
             case CmdKind::Stop: // the page stays, its scripts and requests go on
-                if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
-                active_nav_gen = cmd.gen;
+                if (!take_gen(cmd, active_nav_gen)) break;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                browser->stop_load();
                 break;
             case CmdKind::SetDpr:
                 browser->set_dpr(cmd.fx);
@@ -483,8 +508,7 @@ void AsyncBrowserHost::engine_loop() {
                 sync_view(cmd);
                 break;
             case CmdKind::Navigate:
-                if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
-                active_nav_gen = cmd.gen;
+                if (!take_gen(cmd, active_nav_gen)) break;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 last_pub_loading = true;
                 last_pub_nav_gen = active_nav_gen;
@@ -496,8 +520,7 @@ void AsyncBrowserHost::engine_loop() {
                 }
                 break;
             case CmdKind::Back:
-                if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
-                active_nav_gen = cmd.gen;
+                if (!take_gen(cmd, active_nav_gen)) break;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 last_pub_loading = true;
                 last_pub_nav_gen = active_nav_gen;
@@ -509,8 +532,7 @@ void AsyncBrowserHost::engine_loop() {
                 }
                 break;
             case CmdKind::Forward:
-                if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
-                active_nav_gen = cmd.gen;
+                if (!take_gen(cmd, active_nav_gen)) break;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 last_pub_loading = true;
                 last_pub_nav_gen = active_nav_gen;
@@ -522,8 +544,7 @@ void AsyncBrowserHost::engine_loop() {
                 }
                 break;
             case CmdKind::Reload:
-                if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
-                active_nav_gen = cmd.gen;
+                if (!take_gen(cmd, active_nav_gen)) break;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 last_pub_loading = true;
                 last_pub_nav_gen = active_nav_gen;
@@ -605,39 +626,23 @@ void AsyncBrowserHost::engine_loop() {
                 }
                 break;
             case CmdKind::NewTab:
-                active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
-                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
-                browser->new_tab(cmd.text.empty() ? kHomePage : cmd.text, true);
-                browser->update();
-                last_pub_dl_gen = browser->display_list().generation;
-                publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
-                batch_needs_update = false;
-                break;
             case CmdKind::CloseTab:
-                active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
-                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
-                browser->close_tab(cmd.w);
-                browser->update();
-                last_pub_dl_gen = browser->display_list().generation;
-                publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
-                batch_needs_update = false;
-                break;
             case CmdKind::SwitchTab:
-                active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
-                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
-                browser->switch_tab(cmd.w);
-                browser->update();
-                last_pub_dl_gen = browser->display_list().generation;
-                publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
-                batch_needs_update = false;
-                break;
             case CmdKind::CycleTab:
-                active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                if (cmd.kind == CmdKind::NewTab) browser->new_tab(cmd.text.empty() ? kHomePage : cmd.text, true);
+                else if (cmd.kind == CmdKind::CloseTab) browser->close_tab(cmd.w);
+                else if (cmd.kind == CmdKind::SwitchTab) browser->switch_tab(cmd.w);
+                else browser->cycle_tab(cmd.w != 0);
+                {
+                    const std::lock_guard<std::mutex> lk(_cmd_mu);
+                    if (--_tab_commands == 0) _cancel_gen.store(_last_gen, std::memory_order_release);
+                }
+                active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
-                browser->cycle_tab(cmd.w != 0);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
-                publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
+                last_pub_loading = browser->waits_for_document();
+                publish_snapshot(*browser, snap_cache, last_pub_loading, last_pub_loading ? 0.08f : 1.0f, active_nav_gen);
                 batch_needs_update = false;
                 break;
             case CmdKind::ToggleBookmark:
@@ -694,10 +699,12 @@ void AsyncBrowserHost::engine_loop() {
         bool changed = browser->tick_frame(false, dt);
         if (changed || batch_needs_update || force_publish) browser->update();
         const uint64_t cur_gen = browser->display_list().generation;
-        if (cur_gen != last_pub_dl_gen || force_publish ||
+        const bool loading = browser->waits_for_document();
+        if (cur_gen != last_pub_dl_gen || force_publish || loading != last_pub_loading ||
             window_state(*browser, snap_cache.published) != snap_cache.published) {
             last_pub_dl_gen = cur_gen;
-            publish_snapshot(*browser, snap_cache, false, 0.0f, active_nav_gen);
+            last_pub_loading = loading;
+            publish_snapshot(*browser, snap_cache, loading, loading ? 0.08f : 0.0f, active_nav_gen);
         }
 
         if (had_cmds || changed || force_publish || browser->needs_redraw() || browser->has_any_pending_navigation()) {
@@ -760,7 +767,7 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
     if (!_url_focused && !_active_snap->url.empty()) {
         _address.set(shown_address(_active_snap->url));
     }
-    if (_active_snap->nav_gen == _cancel_gen.load(std::memory_order_acquire)) {
+    if (_active_snap->nav_gen >= _user_gen) {
         _local_loading = _active_snap->loading;
         _local_progress = _active_snap->load_progress;
         _last_progress_paint_ms = now_monotonic_ms();
@@ -1151,7 +1158,6 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
             for (int i = 0; i < ntabs; ++i) {
                 float tx = 6.0f + static_cast<float>(i) * (tab_w + 3.0f);
                 if (ev.x >= static_cast<int>(tx) && ev.x < static_cast<int>(tx + tab_w)) {
-                    _cancel_gen.fetch_add(1, std::memory_order_acq_rel);
                     UiCmd c;
                     if (ev.button == 1 || ev.x >= static_cast<int>(tx + tab_w - 18.0f)) {
                         c.kind = CmdKind::CloseTab;
@@ -1203,7 +1209,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
     const float pad_y = tbh + (tlh - 28.0f) * 0.5f;
     if (ev.button == 0 && ev.y >= static_cast<int>(pad_y) && ev.y <= static_cast<int>(pad_y + 28.0f)) {
         if (ev.x >= 8 && ev.x <= 36) {
-            uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+            uint64_t g = user_gen();
             _local_loading = true;
             _local_progress = 0.08f;
             _last_progress_paint_ms = now_monotonic_ms();
@@ -1212,7 +1218,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
             return true;
         }
         if (ev.x >= 42 && ev.x <= 70) {
-            uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+            uint64_t g = user_gen();
             _local_loading = true;
             _local_progress = 0.08f;
             _last_progress_paint_ms = now_monotonic_ms();
@@ -1224,7 +1230,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
             if (_local_loading) {
                 stop_load();
             } else {
-                uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                uint64_t g = user_gen();
                 _local_loading = true;
                 _local_progress = 0.08f;
                 _last_progress_paint_ms = now_monotonic_ms();
@@ -1253,7 +1259,6 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
         }
         if (show_inline_plus) {
             if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
-                _cancel_gen.fetch_add(1, std::memory_order_acq_rel);
                 UiCmd c; c.kind = CmdKind::NewTab; c.text = kHomePage; enqueue(std::move(c));
                 return true;
             }
@@ -1319,7 +1324,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         return true;
     }
     if (ev.key == KeyCode::F5 || (ev.ctrl && ev.key == KeyCode::CharR)) {
-        uint64_t g = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        uint64_t g = user_gen();
         _local_loading = true;
         _local_progress = 0.08f;
         _last_progress_paint_ms = now_monotonic_ms();

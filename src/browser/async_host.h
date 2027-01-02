@@ -213,6 +213,9 @@ private:
     void publish(std::shared_ptr<const FrameSnapshot> snap);
     void publish_snapshot(Browser& browser, EngineSnapCache& cache, bool loading, float progress, uint64_t nav_gen);
     static bool changes_tab(const UiCmd& cmd);
+    uint64_t user_gen();
+    uint64_t engine_gen();
+    bool take_gen(const UiCmd& cmd, uint64_t& active);
     void enqueue(UiCmd cmd);
     void sync_snapshot_on_main();
     void clamp_scroll(bool allow_overscroll = false);
@@ -329,7 +332,9 @@ private:
     std::atomic<uint8_t>    _close{CloseWaits};
     std::atomic<bool>       _async_wakeup{false};
     std::atomic<bool>       _on_gpu{false}; // render_gl() draws the window
-    std::atomic<uint64_t>   _cancel_gen{0};
+    std::atomic<uint64_t>   _cancel_gen{0}; // a load with an older number ends
+    std::atomic<uint64_t>   _quit_gen{0};
+    uint64_t                _last_gen = 0, _user_gen = 0; // under _cmd_mu, and the second one is changed by the window alone
     std::atomic<int>        _tab_commands{0}; // that wait for the engine
     std::atomic<bool>       _quit{false};
     std::thread             _engine_thread;

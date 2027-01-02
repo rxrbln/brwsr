@@ -572,8 +572,9 @@ public:
     std::vector<std::shared_ptr<const HttpResponse>> fetch_batch_shared(const std::vector<HttpRequest>& reqs, int max_concurrent = 6, CancelToken cancel = {}, int max_total_ms = 8000) {
         return _all.fetch_batch_shared(reqs, max_concurrent, token(cancel), max_total_ms);
     }
-    HttpStreamResult fetch_stream(const HttpRequest& req, const HttpHeadersCallback& on_headers, const HttpChunkCallback& on_chunk) {
-        return _all.fetch_stream(req, on_headers, on_chunk, 8, token({}));
+    HttpStreamResult fetch_stream(const HttpRequest& req, const HttpHeadersCallback& on_headers, const HttpChunkCallback& on_chunk,
+                                  int max_redirects = 8, CancelToken cancel = {}, int idle_timeout_ms = 10000) {
+        return _all.fetch_stream(req, on_headers, on_chunk, max_redirects, token(cancel), idle_timeout_ms);
     }
     uint64_t fetch_async_shared(const HttpRequest& req, int max_redirects = 8, AsyncCancelGroup group = AsyncCancelGroup::Navigation) { return _all.enqueue_async(req, max_redirects, group, true, _group); }
     void preconnect(const std::string& url) { _all.preconnect(url, _group); }

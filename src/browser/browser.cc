@@ -581,9 +581,17 @@ Page::~Page() {
 
 // The window follows the load of the page in front, and stops it
 bool Page::in_front() const { return &_browser.page() == this; }
-bool Page::is_cancelled() const { return in_front() && _is_cancelled && _is_cancelled(); }
+bool Page::is_cancelled() const { return in_front() ? _is_cancelled && _is_cancelled() : _shared._quit.is_cancelled(); }
 void Page::report_progress(float done, bool has_content) {
     if (in_front() && _on_progress) _on_progress(done, has_content);
+}
+void Page::set_wakeup(const BrowserShared::AsyncWakeupCallback& cb) {
+    _js_fetches.set_wakeup(cb);
+    _http.group().set_complete_callback(cb);
+}
+void Browser::set_cancel_token(CancelToken token) {
+    _shared._cancel = token;
+    _page->_http.group().set_cancel_token(token);
 }
 void Page::tell_navigation(const std::string& url) {
     if (in_front() && _on_begin_navigation) _on_begin_navigation(url);
@@ -688,10 +696,9 @@ void Page::close_document() {
 }
 
 void Browser::set_async_wakeup_callback(AsyncWakeupCallback cb) {
-    _shared._http.set_async_complete_callback(cb);
     _shared._documents.set_wakeup(cb);
     _shared._wakeup = cb;
-    for (const TabState& t : _shared._tabs) if (t.page) t.page->_js_fetches.set_wakeup(cb);
+    for (const TabState& t : _shared._tabs) if (t.page) t.page->set_wakeup(cb);
     if (_shared._bg_downloads) {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_shared._bg_downloads->mu);
@@ -803,7 +810,7 @@ void Page::cross_nav_img_clear() {
 }
 
 void Page::apply_device_user_agent() {
-    _http.set_user_agent(_profile == DeviceProfile::Mobile   ? kUserAgentMobile
+    _http.all().set_user_agent(_profile == DeviceProfile::Mobile   ? kUserAgentMobile
                          : _profile == DeviceProfile::Tablet ? kUserAgentTablet
                                                              : kUserAgentDesktop);
 }
@@ -1414,13 +1421,14 @@ bool Page::navigate(std::string_view url_str, bool push_history, const RequestPo
     nav.request.policy = policy;
     nav.push = push_history;
     nav.search = search;
+    nav.by_browser = ask;
     return request_document(std::move(nav));
 }
 
 // The document that is there stays until the answer has come. Nobody waits for that of a page behind
 bool Page::request_document(Navigation nav) {
     stop_document_request();
-    if (_hidden) {
+    if (_hidden || _shared._navigate_async) {
         HttpRequest request = nav.request;
         _document_request = std::make_unique<Navigation>(std::move(nav));
         _document_request->id = _shared._documents.start(std::move(request), _id);
@@ -1846,14 +1854,14 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         [this](const std::string& url_str) -> std::string {
             Url u = url_str.empty() ? _current_url : Url::parse(url_str);
             if (!u.valid) u = _current_url;
-            return _http.cookie_header_for_js(u);
+            return _http.all().cookie_header_for_js(u);
         },
         [this](const std::string& url_str, const std::string& cookie) {
             Url u = url_str.empty() ? _current_url : Url::parse(url_str);
             if (!u.valid) u = _current_url;
-            _http.set_cookie_from_js(u, cookie);
+            _http.all().set_cookie_from_js(u, cookie);
         },
-        [this](const std::string& url) { return _http.cookies_for_js(Url::parse(url)); });
+        [this](const std::string& url) { return _http.all().cookies_for_js(Url::parse(url)); });
     _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
     _js.set_markup_handlers({[this](Document& doc) { return open_markup(doc); },
                              [this](Document& doc, std::string_view text) { return write_markup(doc, text); },
@@ -2910,7 +2918,7 @@ bool Page::load_html(std::string_view html, const Url& base_url, std::string_vie
         if (_doc) { scope.doc->dirty_layout = _doc->dirty_layout = _doc->dirty_paint = true; }
         return true;
     });
-    _js.set_user_agent(_http.user_agent());
+    _js.set_user_agent(_http.all().user_agent());
     _js.set_session(_session);
     _js.set_resource_log(_resources = std::make_shared<ResourceLog>());
     _js.attach(_doc.get(), _current_url.str(),
@@ -3475,7 +3483,7 @@ void Page::preload_html_subresources(std::string_view html, MarkupScope scope) {
                     is_pna_allowed(_current_url, u) && !u.host.empty() && !is_tracker_host(u.host)) {
                     if (is_dns_prefetch && dns_queued < kMaxDnsPrefetch) {
                         if (seen_dns.insert(ascii_lower(u.host)).second) {
-                            _http.prefetch_dns(u.host);
+                            _http.all().prefetch_dns(u.host);
                             ++dns_queued;
                         }
                     }
@@ -6545,6 +6553,7 @@ void Page::traverse_history(int delta, bool from_page, bool asked) {
     const int64_t to = static_cast<int64_t>(_history_idx) + delta;
     if (!in_history(_history_idx) || !in_history(to)) return;
     const bool leaves = leaves_document(to);
+    if (leaves && from_page && yields_to_user(false)) return;
     bool taken = asked;
     name_entry(_history[static_cast<size_t>(to)]);
     if (!asked && _doc) {
@@ -6564,6 +6573,7 @@ void Page::traverse_history(int delta, bool from_page, bool asked) {
         nav.push = false;
         nav.kind = "back_forward";
         nav.entry = entry.id;
+        nav.by_browser = !from_page;
         request_document(std::move(nav));
         return;
     }
@@ -6593,7 +6603,7 @@ RequestPolicy Page::history_policy(int entry) const {
 void Page::reload(bool from_page) {
     if (_current_url.valid && may_leave()) {
         if (from_page) tell_navigation(_current_url.str());
-        _http.clear_cache();
+        _http.all().clear_cache();
         sheet_cache_clear();
         cross_nav_img_clear();
         Navigation nav;
@@ -6601,6 +6611,7 @@ void Page::reload(bool from_page) {
         nav.request.policy = from_page ? navigation_policy(_current_url, _referrer_policy) : history_policy(_history_idx);
         nav.push = false;
         nav.kind = "reload";
+        nav.by_browser = !from_page;
         request_document(std::move(nav));
     }
 }
@@ -6631,11 +6642,16 @@ void Page::come_to_front() {
     _scroll_requests = ++_shared._scroll_requests;
     if (_doc) _doc->dirty_paint = true;
     fit_if_changed();
+    _http.group().set_cancel_token(_shared._cancel);
+    _http.group().set_behind(false);
     if (const float sec = std::exchange(_behind_sec, 0.0f); sec > 0.0f) tick_css_animations(sec, std::max(_timeline_ms, _js.page_time_ms())); // nobody has seen them
     set_hidden(false);
 }
 
 void Page::go_behind() {
+    _http.group().set_cancel_token(_shared._quit);
+    _http.group().set_behind(true);
+    if (_fills_window) leave_fullscreen();
     _touches.clear();
     _ctx_open = false;
     _active_node = nullptr;
@@ -6643,7 +6659,7 @@ void Page::go_behind() {
 }
 
 Url Page::shown_url() const {
-    return _document_request && !_doc ? _document_request->request.url : _current_url;
+    return _document_request && (!_doc || _document_request->by_browser) ? _document_request->request.url : _current_url;
 }
 
 void Page::clamp_scroll(bool allow_overscroll) {
@@ -9012,7 +9028,7 @@ void Page::load_media_element(NodeRef node, std::string_view override_src, bool 
             m_low.find("mp4") != std::string::npos || m_low.find("webm") != std::string::npos ||
             m_low.find("mpegurl") != std::string::npos;
         if (!needs_container_demux) {
-            if (mp->start_live_stream(_http, u, node, mime_hint, &req.policy)) {
+            if (mp->start_live_stream(_http.all(), u, node, mime_hint, &req.policy)) {
                 if (node->has_attr("autoplay")) {
                     if (!mp->play_waiting) mp->play();
                     _js.dispatch_event(node, "play");
@@ -9115,7 +9131,7 @@ static void take_media(std::vector<NodeRef>& from, std::vector<NodeRef>& to) {
 
 void Page::run_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
     pause_removed_media(); // a timer may look whether it has
-    if (const uint64_t n = _http.cookie_changes(); n != _cookies_seen) _cookies_seen = n, _js.cookies_changed();
+    if (const uint64_t n = _http.all().cookie_changes(); n != _cookies_seen) _cookies_seen = n, _js.cookies_changed();
     tick_fullscreen();
     _js.tick_timers(advance_ms, budget_ms, run_frames);
 }
@@ -12822,6 +12838,7 @@ bool Page::flush_pending_navigation() {
     const Url client = nav.in_frame ? nav.client : _current_url;
     const ReferrerPolicy referrer_policy = nav.referrer_policy.value_or(_referrer_policy);
 
+    if (nav.kind != PendingNavigation::Kind::Traverse && !nav.new_tab && yields_to_user(nav.by_user)) return false;
     if (nav.kind == PendingNavigation::Kind::Reload) {
         reload(true);
         return true;
@@ -13616,9 +13633,9 @@ std::string Browser::tab_label(size_t index) const {
 
 Page& Browser::add_page(TabState& tab) {
     tab.page = std::make_unique<Page>(*this, _shared, tab.session);
-    tab.page->_js_fetches.set_wakeup(_shared._wakeup);
+    tab.page->set_wakeup(_shared._wakeup);
     tab.page->update_viewport_metrics();
-    tab.page->set_hidden(true);
+    tab.page->go_behind();
     return *tab.page;
 }
 
@@ -14396,6 +14413,11 @@ bool Page::save_downloaded_bytes(std::string_view url_str, std::string_view sugg
 }
 
 bool Page::has_active_work() const {
+    if (_hidden) { // nothing of it is drawn
+        return has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed()) ||
+               _http.has_completed() || _js.has_pending_work() || _js_fetches.has_ready() || !_fullscreen_asks.empty() ||
+               std::any_of(_media_players.begin(), _media_players.end(), [](const auto& kv) { return kv.second && !kv.second->paused; });
+    }
     if (_effect_watch.waits() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& f) { return f.second.watch.waits(); }) || needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
     if (_doc && (!_doc->image_changes.empty() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& kv) { return kv.second.doc_keepalive && !kv.second.doc_keepalive->image_changes.empty(); }))) return true;
     if ((_fonts.wants_fonts(_id) || !_requested_fonts.empty()) && !_font_watch.empty()) return true;

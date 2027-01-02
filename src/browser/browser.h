@@ -222,6 +222,8 @@ struct BrowserShared {
     ProgressCallback _on_progress;
     BeginNavigationCallback _on_begin_navigation;
     CancelCheck _is_cancelled, _page_is_left;
+    bool _navigate_async = false;
+    CancelToken _cancel, _quit; // of the page in front, and of those behind
     struct BgDownloadState {
         std::atomic<uint64_t> cancel_gen{0};
         std::atomic<int> active_count{0};
@@ -405,8 +407,6 @@ public:
     bool has_animated_images() const { return _has_animated_images; }
     bool has_active_work() const;
     double next_js_wakeup_ms() const { return _js.next_wakeup_ms(); }
-    void set_cancel_token(CancelToken token) { _http.set_cancel_token(token); }
-    void clear_cancel_token() { _http.clear_cancel_token(); }
     // `source`: the activated element, which may belong to a frame
     bool execute_javascript_url(std::string_view href, const Node* source = nullptr);
 
@@ -1065,7 +1065,7 @@ private:
     FetchQueue _js_fetches{[this](const HttpRequest& req, CancelToken cancel, const HttpBodySink* sink) {
         if (req.policy.destination == RequestDestination::Script) return HttpResponse(*_http.fetch_shared(req, 20, cancel)); // it may be on its way already
         return _http.fetch_for_page(req, 20, cancel, sink);
-    }, 256, 6, [this](const Url& url) { return _http.has_h2_session(url); }};
+    }, 256, 6, [this](const Url& url) { return _http.all().has_h2_session(url); }};
     const uint32_t _id = _fonts.new_page(); // of this page, in what it shares with the others
     mutable PageGlyphs _glyphs{_fonts};
     JsEngine   _js;
@@ -1192,6 +1192,7 @@ private:
     void report_progress(float done, bool has_content);
     void tell_navigation(const std::string& url);
     void go_behind();
+    void set_wakeup(const BrowserShared::AsyncWakeupCallback& cb);
     void tick_behind(float dt_sec);
     bool step_page(float dt, bool& left);
     bool is_audible() const;
@@ -1501,12 +1502,14 @@ private:
         Url typed;                     // what the search is for, and why it did not load
         std::string error;
         const char* kind = "navigate";
+        bool by_browser = false;
         uint64_t id = 0;
     };
     std::unique_ptr<Navigation> _document_request; // that runs
     bool request_document(Navigation nav);
     void stop_document_request();
     bool take_document();
+    bool yields_to_user(bool by_user) const { return !by_user && _document_request && _document_request->by_browser; } // a script goes nowhere else then
     bool search_instead(Navigation& nav, const HttpResponse& res) const;
     bool show_response(const Navigation& nav, HttpResponse res);
 };
@@ -1653,7 +1656,12 @@ public:
     bool has_animated_images() const { return _page->has_animated_images(); }
     bool has_active_work() const;
     double next_js_wakeup_ms() const;
-    void set_cancel_token(CancelToken token) { _page->set_cancel_token(std::move(token)); }
+    void set_cancel_token(CancelToken token); // for the page in front
+    void set_navigate_async(bool on) { _shared._navigate_async = on; } // navigate() and the like return before the answer has come
+    bool waits_for_document() const { return _page->_document_request != nullptr; }
+    void stop_load() { _page->stop_document_request(); }
+    Url shown_url() const { return _page->shown_url(); }
+    void set_quit_token(CancelToken token) { _shared._quit = token; } // for those behind
     const DisplayList& display_list() const { return _page->display_list(); }
     const SoftwareRenderer& software_renderer() const { return _page->software_renderer(); }
     const TileCache& tile_cache() const { return _page->tile_cache(); }
