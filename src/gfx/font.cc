@@ -473,16 +473,18 @@ struct PreparedFont {
     std::shared_ptr<const FontFile>     file;
     std::shared_ptr<const FaceKernFast> kern;
     bool has_latin = false; // else a font of symbols
+    uint32_t index = 0;     // of the font in a collection
 };
 
 namespace {
 
-std::shared_ptr<const PreparedFont> make_prepared(std::shared_ptr<const FontFile> file) {
+std::shared_ptr<const PreparedFont> make_prepared(std::shared_ptr<const FontFile> file, uint32_t index) {
     if (!file) return nullptr;
     KernTable kt;
     parse_sfnt_kern(file->bytes().p, file->bytes().n, kt);
     auto out = std::make_shared<PreparedFont>();
     out->file = std::move(file);
+    out->index = index;
     auto kern = std::make_shared<FaceKernFast>();
     kern->build(*out->file, std::move(kt));
     out->kern = std::move(kern);
@@ -491,7 +493,7 @@ std::shared_ptr<const PreparedFont> make_prepared(std::shared_ptr<const FontFile
 }
 
 std::shared_ptr<const PreparedFont> make_prepared(std::vector<uint8_t> sfnt, uint32_t index = 0) {
-    return make_prepared(FontFile::load(std::move(sfnt), index));
+    return make_prepared(FontFile::load(std::move(sfnt), index), index);
 }
 
 // Characters that take part in shaping only and are never drawn
@@ -718,7 +720,7 @@ std::shared_ptr<const PreparedFont> load_installed_font(const SystemFont& font) 
 #endif
     static auto* files = new std::unordered_map<const SystemFont*, std::shared_ptr<const PreparedFont>>();
     if (const auto it = files->find(&font); it != files->end()) return it->second;
-    return files->emplace(&font, make_prepared(FontFile::open(font.path, font.index))).first->second;
+    return files->emplace(&font, make_prepared(FontFile::open(font.path, font.index), font.index)).first->second;
 }
 
 struct FontEngine::Impl {
@@ -1327,7 +1329,7 @@ struct FontEngine::Impl {
 #ifdef BRWSR_HAS_FREETYPE
                 if (!std::exchange(ft_init_attempted, true) && FT_Init_FreeType(&ft) != 0) ft = nullptr;
                 const FontBytes bytes = font->file->bytes();
-                if (ft && FT_New_Memory_Face(ft, bytes.p, static_cast<FT_Long>(bytes.n), 0, &face->ft) == 0) ft_faces.push_back(face->ft);
+                if (ft && FT_New_Memory_Face(ft, bytes.p, static_cast<FT_Long>(bytes.n), static_cast<FT_Long>(font->index), &face->ft) == 0) ft_faces.push_back(face->ft);
                 else face->ft = nullptr;
 #endif
                 sys_faces[f][s] = std::move(face);
