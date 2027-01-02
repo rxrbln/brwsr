@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "layout/field_text.h"
 
+#include "core/line_breaks.h"
 #include "core/text.h"
 #include "core/str.h"
 #include "html/form_values.h"
@@ -116,11 +117,11 @@ float FieldText::place(size_t line, size_t at) const {
 // Spaces at the end of a line hang; a word that is wider than the field is cut between characters
 void FieldText::wrap(size_t from, size_t to, float full) {
     float left = lines.empty() ? _indent : 0.0f, width = full - left;
-    utf8::LineBreaks breaks(shown.data() + from, to - from);
+    const LineBreaks breaks(std::string_view(shown).substr(from, to - from));
     size_t start = from, done = from;
     float w = 0.0f, done_w = 0.0f; // of the line with its last spaces, and without them
     for (bool last = false; !last;) { // once for an empty line, too
-        const size_t end = breaks.next() ? from + breaks.at() : to;
+        const size_t end = from + breaks.behind(done - from, to - from);
         last = end == to;
         size_t text_end = end;
         while (text_end > done && (shown[text_end - 1] == ' ' || shown[text_end - 1] == '\t')) --text_end;

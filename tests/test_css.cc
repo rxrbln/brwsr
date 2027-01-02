@@ -8713,6 +8713,90 @@ void test_line_breaks() {
     }
 }
 
+// Where lines end between two texts and boxes, with the widths by content in characters. As in Chromium
+void test_breaks_between_texts() {
+    const struct { const char *html, *want; } kCases[] = {
+        {"a/b/c", "a/b/c 5 5"},
+        {"a?b=c", "a?|b=c 3 5"},
+        {"ab-cd", "ab-|cd 3 5"},
+        {"-5 a-5", "-5_|a-|5 2 6"},
+        {"x -5", "x_|-5 2 4"},
+        {"a.(b)", "a.|(b) 3 5"},
+        {"a|b", "a|b 3 3"},
+        {"a--b", "a-|-|b 2 4"},
+        {"x( a", "x(_|a 2 4"},
+        {"a ! b", "a_|!_|b 1 5"},
+        {"é.[1]", "é.|[1] 3 5"},
+        {"é -5 a-5", "é_|-5_|a-|5 2 8"},
+        {"é/b", "é/b 3 3"},
+        {"a b é ( c", "a_|b_|é_|(_|c 1 9"},
+        {"« é »", "«_|é_|» 1 5"},
+        {"a<i></i>b", "a|b 1 3"},
+        {"a <i></i> b", "a_|b 1 5"},
+        {"<i></i><i></i>", " 1 2"},
+        {"<b class=n>a<i></i></b>b", "a|b 2 3"},
+        {"<b class=n>a<i></i></b><b class=n><i></i>b</b>", "a|b 2 4"},
+        {"<b class=n><i></i><i></i></b><i></i>", " 2 3"},
+        {"a<wbr>b", "a|b 1 2"},
+        {"<b class=n>a<wbr>b</b>", "a|b 1 2"},
+        {"<b class=n>a<wbr></b>b", "a|b 1 2"},
+        {"a<b class=n><wbr>b</b>", "a|b 1 2"},
+        {"<b class=n>a b </b>c", "a_b_c 5 5"},
+        {"a<b class=n> b</b>", "a_b 3 3"},
+        {"a <b class=n>b</b>", "a_|b 1 3"},
+        {"<b class=n>a </b><b class=n>b</b>", "a_b 3 3"},
+        {"<b class=n>a</b> <b class=n>b</b>", "a_|b 1 3"},
+        {"a<b class=n> </b>b", "a_b 3 3"},
+        {"<b class=n>a-</b>b", "a-|b 2 3"},
+        {"a-<b class=n>b</b>", "a-|b 2 3"},
+        {"<b class=n>a-<b class=w>b</b></b>", "a-b 3 3"},
+        {"<b class=n>a <b class=w>b c</b></b>d", "a_b_|cd 3 6"},
+        {"<b class=n>a-<b class=n>b</b>-</b>c", "a-b-|c 4 5"},
+        {"<b class=n>a.</b><b class=n>[b]</b><b class=n>[c]</b>", "a.|[b]|[c] 3 8"},
+        {"<b class=n>a.</b><b class=\"n o\">[b]</b><b class=\"n o\">[c]</b>", "a.[b][c] 8 8"},
+        {"a-<b class=o>b-</b>c", "a-b-|c 4 5"},
+        {"a <b class=o>b </b>c", "a_|b_|c 1 5"},
+        {"a<b class=p>-</b>b", "a-|b 4 5"},
+        {"a-<b class=p></b>b", "a-|b 4 5"},
+        {"a <b class=p></b> b", "a_|b 3 5"},
+        {"a-<b class=n></b>b", "a-|b 2 3"},
+        {"a-<b class=o></b>b", "a-|b 2 3"},
+        {"a-<b class=p><b class=n>b</b>-</b>c", "a-|b-|c 4 7"},
+        {"<b class=p>a-<b class=p></b></b>b", "a-|b 6 7"},
+        {"<b class=p>a </b>b", "a_|b 3 5"},
+        {"a<span style=position:absolute></span>-b", "a-|b 2 3"},
+        {"<b class=o>a-<b class=o></b></b>b", "a-|b 2 3"},
+        {"<b class=n>a b<br>c </b>d", "a_b|c_d 3 3"},
+        {"<b class=pre>aa\nb c</b>d", "aa_|b_cd 4 4"},
+        {"<b class=pre>aa\n</b>b-d", "aa_|b-|d 2 3"},
+        {"<b class=g></b>c", "c 2 3"},
+        {"<b class=\"n g\">a</b>c", "ac 4 4"},
+        {"<b style=word-break:break-all>abc</b>d", "a|b|c|d 1 4"},
+    };
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><meta charset=utf-8><style>
+            div{font:10px/10px monospace;position:absolute}i{display:inline-block;width:1ch;height:5px}.n{white-space:nowrap}.w{white-space:normal}.o{unicode-bidi:isolate}.p{padding:0 1ch}.pre{white-space:pre}.g::before{content:'a-'}
+            b{font-weight:400}</style><body>)_", Url::parse("https://lines.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval(R"_(window.go = html => { const p = document.createElement('div'); p.innerHTML = html; document.body.append(p); p.style.width = '1ch';
+        const ch = p.getBoundingClientRect().width, w = document.createTreeWalker(p, 4); p.style.width = '0'; let y = null, r = '', n;
+        while (n = w.nextNode()) for (let i = 0; i < n.length; i++) {
+            const q = document.createRange(); q.setStart(n, i); q.setEnd(n, i + 1);
+            const b = q.getClientRects()[0];
+            if (b && b.width > 0 && n.data[i] > ' ') { const at = Math.round((b.y + b.height) / 10); if (y !== null && at > y) r += '|'; y = at; r += n.data[i]; }
+            else if (r && !/_$/.test(r)) r += '_';
+        }
+        const size = k => (p.style.width = k, Math.round(p.getBoundingClientRect().width / ch * 10) / 10);
+        const got = r.replace(/_$/, '') + ' ' + size('min-content') + ' ' + size('max-content'); p.remove(); return got; }; 0)_", &out, &err);
+    for (const auto& c : kCases) {
+        out.clear();
+        b.js_engine().eval("go(`" + std::string(c.html) + "`)", &out, &err);
+        CHECK(out == c.want);
+        if (out != c.want) std::fprintf(stderr, "  %s: %s, in Chromium %s\n", c.html, out.c_str(), c.want);
+    }
+}
+
 // Media queries of a frame follow its size
 void test_frame_media_queries() {
     Browser b(1600, 700, true);
@@ -13121,6 +13205,7 @@ void run_css_tests() {
     test_frame_media_queries();
     test_width_by_ratio();
     test_line_breaks();
+    test_breaks_between_texts();
     test_computed_transform();
     test_scroll_positions();
     test_scroll_events();

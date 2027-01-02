@@ -8,6 +8,7 @@
 #include "layout/space3d.h"
 #include "unicode/bidi.h"
 #include "unicode/text.h"
+#include "core/line_breaks.h"
 #include "core/memory_profile.h"
 #include "core/stack.h"
 #include "core/str.h"
@@ -1795,7 +1796,7 @@ struct LayoutCtx {
         float shift = 0.0f;   // of the baseline, upwards from that of the block
         VerticalAlign valign = VerticalAlign::Baseline; // Top and Bottom only: aligned to the line
         float opacity = 1.0f;
-        bool wrap = true;     // Box: lines may break around it
+        bool wrap = true;     // Text, Box: the innermost element around it and the text or box before lets lines wrap
         bool slotted = false; // as in InlineRun
         bool after = false;   // pseudo is ::after
         size_t floats = SIZE_MAX; // Br: those before it
@@ -2026,6 +2027,20 @@ struct LayoutCtx {
         return pst && pst->has_content && pst->display != Display::None && is_out_of_flow(*pst);
     }
 
+    // The innermost element around the last text or box of a line and the next one
+    struct Joint { const ComputedStyle* around = nullptr; size_t seen = 0; };
+    Joint joint{};
+
+    // At a text or box directly in an element of this style. Returns if lines can wrap before it
+    bool join(const ComputedStyle& in) {
+        const bool wrap = !joint.around || wraps(*joint.around);
+        joint.around = &in;
+        ++joint.seen;
+        return wrap;
+    }
+    // Behind an element that had seen that many at its start
+    void leave(const ComputedStyle& parent, size_t seen) { if (joint.seen != seen) joint.around = &parent; }
+
     // ::before or ::after of an element, whose style is `parent`
     void collect_pseudo(const Node* owner, const ComputedStyle& pst, const ComputedStyle& parent, bool after, std::vector<InlinePiece>& out,
                         float avail_w, float containing_h, float shift, VerticalAlign valign, float opacity) {
@@ -2056,7 +2071,7 @@ struct LayoutCtx {
                 const float above = box_baseline(*pb, true);
                 shift += baseline_shift(pst, parent, above, pb->border_box.h + pb->mar_t + pb->mar_b - above);
                 InlinePiece& p = add(InlinePiece::Kind::Box);
-                p.wrap = parent.white_space != WhiteSpace::NoWrap && parent.white_space != WhiteSpace::Pre;
+                p.wrap = join(parent);
                 p.box = std::move(pb);
             }
             return;
@@ -2064,6 +2079,7 @@ struct LayoutCtx {
         float above = 0.0f, below = 0.0f;
         text_extent(pst, above, below);
         shift += baseline_shift(pst, parent, above, below);
+        const size_t seen = joint.seen;
         const float start = start_edge(pst, avail_w), end = end_edge(pst, avail_w);
         const bool boxes = needs_inline_box(pst), edges = boxes || start != 0.0f || end != 0.0f || pst.unicode_bidi != UnicodeBidi::Normal;
         if (edges) {
@@ -2072,7 +2088,11 @@ struct LayoutCtx {
             p.boxes = boxes;
         }
         auto add_text = [&](const std::string& text) {
-            if (std::string txt = inline_text(text, pst, out); !txt.empty()) add(InlinePiece::Kind::Text).text = std::move(txt);
+            std::string txt = inline_text(text, pst, out);
+            if (txt.empty()) return;
+            InlinePiece& p = add(InlinePiece::Kind::Text);
+            p.wrap = join(pst);
+            p.text = std::move(txt);
         };
         if (!pst.content_parts) add_text(pst.content);
         else for (const auto& part : stand_in_for(owner, pst, after, false)->children) {
@@ -2080,11 +2100,12 @@ struct LayoutCtx {
                 add_text(part->text);
             } else if (auto img = layout_element(part.get(), avail_w, containing_h, 0.0f, 0.0f, true)) {
                 InlinePiece& p = add(InlinePiece::Kind::Box);
-                p.wrap = pst.white_space != WhiteSpace::NoWrap && pst.white_space != WhiteSpace::Pre;
+                p.wrap = join(pst);
                 p.box = std::move(img);
             }
         }
         if (edges) add(InlinePiece::Kind::Close).w = end;
+        leave(parent, seen);
     }
 
     // CSS Pseudo 4 2.2: ::first-letter for the next text, and the element that it belongs to
@@ -2141,7 +2162,9 @@ struct LayoutCtx {
                     text_extent(letter, up, down);
                     const size_t begin = out.size();
                     if (edges) add(InlinePiece::Kind::Open, pnode, letter).w = start;
-                    add(InlinePiece::Kind::Text, pnode, letter).text = txt.substr(from, to - from);
+                    InlinePiece& p = add(InlinePiece::Kind::Text, pnode, letter);
+                    p.wrap = join(pst);
+                    p.text = txt.substr(from, to - from);
                     if (edges) add(InlinePiece::Kind::Close, pnode, letter).w = end;
                     for (size_t i = begin; i < out.size(); ++i) out[i].shift += baseline_shift(letter, pst, up, down);
                 }
@@ -2149,6 +2172,7 @@ struct LayoutCtx {
             }
             if (!txt.empty()) {
                 InlinePiece& p = add(InlinePiece::Kind::Text, pnode, pst);
+                p.wrap = join(pst);
                 p.text = std::move(txt);
                 p.slotted = pnode->shadow_root != nullptr;
             }
@@ -2168,7 +2192,9 @@ struct LayoutCtx {
         }
         if (node->tag == "br" || node->tag == "wbr") {
             const size_t before = float_sink && &float_sink->pieces == &out ? float_sink->floats.size() : SIZE_MAX;
-            add(node->tag == "br" ? InlinePiece::Kind::Br : InlinePiece::Kind::Wbr, node, st).floats = before;
+            InlinePiece& p = add(node->tag == "br" ? InlinePiece::Kind::Br : InlinePiece::Kind::Wbr, node, st);
+            p.wrap = join(parent);
+            p.floats = before;
             return;
         }
         const bool line_aligned = st.vertical_align == VerticalAlign::Top || st.vertical_align == VerticalAlign::Bottom;
@@ -2178,7 +2204,7 @@ struct LayoutCtx {
                 const float above = box_baseline(*ib, false);
                 shift += baseline_shift(st, parent, above, ib->border_box.h + ib->mar_t + ib->mar_b - above);
                 InlinePiece& p = add(InlinePiece::Kind::Box, node, st);
-                p.wrap = parent.white_space != WhiteSpace::NoWrap && parent.white_space != WhiteSpace::Pre;
+                p.wrap = join(parent);
                 p.box = std::move(ib);
             }
             return;
@@ -2202,6 +2228,7 @@ struct LayoutCtx {
             p.lasting = lasting;
             if (st.position != Position::Static) p.pending = pending = std::make_shared<std::vector<PendingOof>>();
         }
+        const size_t seen = joint.seen;
         auto* saved = cur_pending_abs;
         if (pending) cur_pending_abs = pending.get();
         const float inner = boxed ? 1.0f : opacity * st.opacity;
@@ -2209,6 +2236,7 @@ struct LayoutCtx {
         for (const Node* ch : chs) collect_inline_pieces(ch, out, avail_w, containing_h, shift, valign, inner);
         if (st.after_style) collect_pseudo(node, *st.after_style, st, true, out, avail_w, containing_h, shift, valign, inner);
         cur_pending_abs = saved;
+        leave(parent, seen);
         if (edges) add(InlinePiece::Kind::Close, node, st).w = end;
     }
 
@@ -2229,23 +2257,6 @@ struct LayoutCtx {
         return st.spacing().any() ? std::max(0.0f, w + st.spacing().of(text)) : w;
     }
 
-    // The breaks of UAX 14 in the text of a paragraph; none are looked up for ASCII, whose rules are in next_token()
-    struct TextBreaks {
-        std::vector<size_t> at;
-        size_t size = 0;
-        bool used = false;
-        explicit TextBreaks(std::string_view text) : size(text.size()), used(!is_ascii(text)) {
-            if (!used) return;
-            for (utf8::LineBreaks b(text.data(), size); b.next() && b.at() < size;) at.push_back(b.at());
-        }
-        // The first one behind `pos`
-        size_t behind(size_t pos) const {
-            const auto it = std::upper_bound(at.begin(), at.end(), pos);
-            return it != at.end() ? *it : std::string_view::npos;
-        }
-        bool has(size_t pos) const { return pos > 0 && behind(pos - 1) == pos; }
-    };
-
     // word-break: keep-all has no break between letters, also not between those of Chinese and Japanese
     static bool between_letters(std::string_view t, size_t pos) {
         const auto letter = [](std::string_view c) {
@@ -2255,45 +2266,40 @@ struct LayoutCtx {
                letter(t.substr(pos, next_grapheme(t, pos) - pos));
     }
 
-    // End of the token at i: a space, a preserved newline, or text without a break opportunity. t is at `base` in the text of the breaks
-    static size_t next_token(std::string_view t, size_t i, const ComputedStyle& st, bool& break_after, const TextBreaks& breaks, size_t base = 0) {
-        const bool keep_nl = st.white_space != WhiteSpace::Normal && st.white_space != WhiteSpace::NoWrap;
-        break_after = false;
-        if (keep_nl && t[i] == '\n') return i + 1;
-        const bool tabs = !collapses_spaces(st);
-        if (tabs && t[i] == '\t') {
-            break_after = st.white_space == WhiteSpace::PreWrap;
-            return i + 1;
-        }
-        if (st.white_space == WhiteSpace::Pre) return std::min(t.find_first_of("\n\t", i), t.size());
-        if (st.white_space == WhiteSpace::NoWrap) return t[i] == ' ' ? i + 1 : t.find_last_not_of(" ") + 1; // spaces at its ends can be at those of a line
-        if (t[i] == ' ') {
-            break_after = !breaks.used || base + i + 1 >= breaks.size || breaks.has(base + i + 1);
-            return i + 1;
-        }
-        if (breaks.used) {
-            const size_t space = std::min(t.find_first_of(tabs ? " \n\t" : keep_nl ? " \n" : " ", i), t.size());
-            size_t end = breaks.behind(base + i);
-            while (st.word_break == WordBreak::KeepAll && end != std::string_view::npos && end - base < space && between_letters(t, end - base)) end = breaks.behind(end);
-            while (st.hyphens == Hyphens::None && end != std::string_view::npos && end - base < space && t.substr(0, end - base).ends_with("\xC2\xAD")) end = breaks.behind(end);
-            if (end == std::string_view::npos || end - base > space) return space;
-            break_after = end - base < space || space == t.size();
-            return end - base;
-        }
-        const auto never_first = [](char c) { return std::string_view("!),.:;?]}%").find(c) != std::string_view::npos; };
-        char prev = 0;
-        for (size_t p = i; p < t.size(); ++p) {
-            const char c = t[p];
-            if (c == ' ' || (keep_nl && c == '\n') || (tabs && c == '\t')) return p;
-            const bool digit = c >= '0' && c <= '9';
-            if (p > i && !never_first(c) && !digit && ((prev == '/' && c != '/') || (prev == '-' && p > i + 1 && c != '-'))) {
-                break_after = true;
-                return p;
+    static bool breaks_at(const LineBreaks& breaks, size_t at, const ComputedStyle& st) {
+        if (st.word_break == WordBreak::BreakAll && between_letters(breaks.text(), at)) return true;
+        return breaks.has(at) && !(st.word_break == WordBreak::KeepAll && between_letters(breaks.text(), at)) &&
+               !(st.hyphens == Hyphens::None && breaks.text().substr(0, at).ends_with("\xC2\xAD"));
+    }
+
+    // End of the token at i: a space, a preserved newline, or text without a break opportunity. t is at `base` in the text of the breaks.
+    // `break_after`: there is one behind it, whether `st` lets lines wrap or not
+    static size_t next_token(std::string_view t, size_t i, const ComputedStyle& st, bool& break_after, const LineBreaks& breaks, size_t base = 0) {
+        const bool keep_nl = st.white_space != WhiteSpace::Normal && st.white_space != WhiteSpace::NoWrap, tabs = !collapses_spaces(st);
+        size_t end = i + 1;
+        if (st.white_space == WhiteSpace::Pre) {
+            if (t[i] != '\n' && t[i] != '\t') end = std::min(t.find_first_of("\n\t", i), t.size());
+        } else if (t[i] != ' ' && !(keep_nl && t[i] == '\n') && !(tabs && t[i] == '\t')) {
+            if (st.white_space == WhiteSpace::NoWrap) {
+                end = t.find_last_not_of(' ') + 1; // spaces at its ends can be at those of a line
+            } else {
+                const size_t space = base + std::min(t.find_first_of(tabs ? " \n\t" : keep_nl ? " \n" : " ", i), t.size());
+                end = breaks.behind(base + i, space);
+                while (end < space && !breaks_at(breaks, end, st)) end = breaks.behind(end, space);
+                end -= base;
             }
-            prev = c;
         }
-        break_after = prev == '-';
-        return t.size();
+        break_after = (t[i] == '\t' && st.white_space == WhiteSpace::PreWrap) || breaks_at(breaks, base + end, st);
+        return end;
+    }
+
+    static bool wraps(const ComputedStyle& st) { return st.white_space != WhiteSpace::NoWrap && st.white_space != WhiteSpace::Pre; }
+
+    // CSS Text 3 5.1: can a line end between two texts where the characters allow it? A space follows the element that it is in, others
+    // the innermost one around both. `inside`: behind the control character that isolates the next text (CSS Writing Modes 3 2.4.2)
+    static bool wraps_between(const LineBreaks& breaks, size_t at, const ComputedStyle& before, bool around, bool inside) {
+        const char c = breaks.text()[at - 1];
+        return c == ' ' || c == '\t' ? wraps(before) : around && !inside;
     }
 
     float tab_width(const ComputedStyle& st, float from) const { return brwsr::tab_width(st, space_width(st), from); }
@@ -2318,7 +2324,7 @@ struct LayoutCtx {
     // Width of a line of text that begins `from` the edge, as the sum of the tokens that the line builder places
     float measure_words(std::string_view text, const ComputedStyle& st, float from = 0.0f) const {
         const float space_w = space_width(st);
-        const TextBreaks breaks(text);
+        const LineBreaks breaks(text);
         float w = 0.0f;
         for (size_t i = 0; i < text.size();) {
             bool brk = false;
@@ -2824,9 +2830,12 @@ struct LayoutCtx {
         const float containing_w = box_right > box_left ? box_right - box_left : avail_w; // floats make only the lines shorter
         std::vector<InlinePiece> own;
         std::vector<InlinePiece>& pieces = earlier ? *earlier : own;
+        const InlineNode* const head = nodes.empty() ? nullptr : &nodes.front();
+        const Joint outside = std::exchange(joint, {head && head->in && head->edge != InlineNode::Edge::Open ? head->in->open.style : &ps});
         for (const InlineNode& n : nodes) {
             const DividedInline* d = n.in;
             if (n.edge != InlineNode::Edge::None) {
+                if (n.edge == InlineNode::Edge::Close && joint.around == d->open.style) joint.around = d->outer ? d->outer->open.style : &ps;
                 InlinePiece e;
                 const bool opens = n.edge == InlineNode::Edge::Open;
                 e.kind = opens ? Kind::Open : Kind::Close;
@@ -2849,6 +2858,7 @@ struct LayoutCtx {
             else collect_inline_pieces(n.node, pieces, containing_w, containing_h, shift, valign, opacity);
             cur_pending_abs = saved;
         }
+        joint = outside;
         const bool visible = std::any_of(pieces.begin(), pieces.end(), [&](const InlinePiece& p) {
             return p.kind == Kind::Box || p.kind == Kind::Br || (p.kind == Kind::Open && p.w != 0.0f) || (p.kind == Kind::Close && p.w != 0.0f) ||
                    (p.kind == Kind::Text && (!collapses_spaces(*p.style) || !trim_view(p.text).empty()));
@@ -2976,12 +2986,29 @@ struct LayoutCtx {
             bool break_before = false, space = false, newline = false, tab = false;
         };
         std::vector<Tok> toks;
-        bool can_break = false; // before the next token
-        // Words go on through inline elements, so the breaks are those of the whole text
-        std::string all;
-        if (!plain)
-            for (const InlinePiece& p : pieces) all += p.kind == Kind::Text ? std::string_view(p.text) : p.kind == Kind::Box ? "\xEF\xBF\xBC" : p.kind == Kind::Br ? "\n" : "";
-        const TextBreaks breaks(all);
+        // Words go on through inline elements, so the breaks are those of the whole text. A box is a control character there
+        const auto text_of = [](const InlinePiece& p) {
+            return p.kind == Kind::Text ? std::string_view(p.text) : std::string_view(p.kind == Kind::Box ? "\x01" : p.kind == Kind::Br ? "\n" : "");
+        };
+        std::string_view whole;
+        std::string joined;
+        for (const InlinePiece& p : pieces) {
+            const std::string_view text = text_of(p);
+            if (text.empty()) continue;
+            if (!whole.empty() && joined.empty()) joined = whole;
+            if (whole.empty()) whole = text;
+            else joined += text;
+        }
+        const LineBreaks breaks(joined.empty() ? whole : std::string_view(joined));
+        // Between two texts or boxes the line can end before the first element that only the next one is in
+        const ComputedStyle* text_before = nullptr; // of the last text
+        bool after = false, at_box = false, must = false, inside = false; // a break is there; a box is there; whatever is around; as in wraps_between()
+        std::vector<size_t> opened;
+        const auto put = [&](Tok t, bool can) {
+            (opened.empty() ? t : toks[opened.front()]).break_before = can;
+            opened.clear();
+            toks.push_back(t);
+        };
         size_t base = 0, stretch = 0;
         const auto place_in_order = [&](const InlinePiece& p, size_t i) {
             const auto& all = order->stretches;
@@ -2994,7 +3021,7 @@ struct LayoutCtx {
                 const ComputedStyle& st = *p.style;
                 const float space_w = space_width(st);
                 for (size_t i = 0; i < p.text.size();) {
-                    bool after = false;
+                    const bool can = must || (i > 0 ? after && wraps(st) : at_box ? p.wrap : text_before && after && wraps_between(breaks, base, *text_before, p.wrap, inside));
                     const size_t end = next_token(p.text, i, st, after, breaks, base);
                     Tok t{&p, std::string_view(p.text).substr(i, end - i)};
                     const size_t at = order ? place_in_order(p, i) : 0;
@@ -3010,24 +3037,37 @@ struct LayoutCtx {
                         if (t.space) t.space_w = t.w, t.lead = 0.0f;
                     }
                     if (order) order->add_word(at, t.word.size(), t.w);
-                    t.break_before = can_break || t.newline;
-                    can_break = after || t.newline;
-                    toks.push_back(t);
+                    must = t.newline;
+                    put(t, can || t.newline);
                     i = end;
                 }
+                text_before = &st;
+                at_box = inside = false;
                 base += p.text.size();
                 continue;
             }
-            base += p.kind == Kind::Box ? 3 : p.kind == Kind::Br ? 1 : 0;
+            base += text_of(p).size();
             Tok t{&p, {}};
             if (order) order->add_word(p.kind == Kind::Box ? place_in_order(p, 0) : order->words.empty() ? 0 : order->words.back().to, 0, 0.0f);
             t.newline = p.kind == Kind::Br;
             t.w = p.kind == Kind::Box ? p.box->border_box.w + p.box->mar_l + p.box->mar_r : p.w;
-            if (p.kind == Kind::Box) t.break_before = p.wrap && !toks.empty();
-            else if (p.kind == Kind::Open) t.break_before = can_break;
-            else t.break_before = t.newline;
-            if (p.kind == Kind::Box || p.kind == Kind::Br || p.kind == Kind::Wbr) can_break = p.wrap;
-            else if (p.kind == Kind::Open) can_break = false;
+            if (p.kind == Kind::Box || t.newline) {
+                put(t, must || t.newline || p.wrap);
+                at_box = !t.newline;
+                must = t.newline;
+                inside = false;
+                continue;
+            }
+            if (p.kind == Kind::Open) {
+                opened.push_back(toks.size());
+                inside = inside || p.style->unicode_bidi != UnicodeBidi::Normal;
+            } else if (p.kind == Kind::Close) {
+                if (!opened.empty()) opened.pop_back();
+                inside = false;
+            } else if (p.kind == Kind::Wbr) {
+                opened.clear();
+                must = true;
+            }
             toks.push_back(t);
         }
 
@@ -3841,58 +3881,115 @@ struct LayoutCtx {
             return clamp_intrinsic_w(node, st, std::max(0.0f, res) + pad, pad, max_w, true, depth > 0);
         }
         float best = 0.0f, best_across = 0.0f; // the other one of elements across all columns
-        float cur_word_w = 0.0f;
         float indent = content_indent(node); // of the first line, until something is in it
+        // The word so far, as on a line of the line builder. Of it: the spaces that hang at its end; apart: edges of elements that begin behind it, a hyphen
+        float word = 0.0f, hang = 0.0f, edges = 0.0f, hyphen = 0.0f;
+        size_t opened = 0;
+        std::string before; // the end of the last text, as much as decides about a break
+        const ComputedStyle* text_before = nullptr;
+        bool at_box = false, must = false, inside = false; // as in layout_inline_group()
         auto flush_word = [&]() {
-            if (cur_word_w > 0.0f) cur_word_w += std::exchange(indent, 0.0f);
-            best = std::max(best, cur_word_w);
-            cur_word_w = 0.0f;
+            float w = word - hang + hyphen;
+            if (w > 0.0f) w += std::exchange(indent, 0.0f);
+            best = std::max(best, w);
+            word = hang = hyphen = 0.0f;
+        };
+        auto put = [&](float w, bool can) {
+            if (can) flush_word();
+            word += std::exchange(edges, 0.0f) + w;
+            hang = hyphen = 0.0f;
+            opened = 0;
+        };
+        auto end_line = [&]() {
+            word += std::exchange(edges, 0.0f);
+            flush_word();
+            opened = 0;
+            before.clear();
+            text_before = nullptr;
+            at_box = must = inside = false;
+        };
+        auto open = [&](const ComputedStyle& of) {
+            ++opened;
+            edges += start_edge(of, 0.0f);
+            inside = inside || of.unicode_bidi != UnicodeBidi::Normal;
+        };
+        auto close = [&](const ComputedStyle& of) {
+            (opened > 0 ? edges : word) += end_edge(of, 0.0f);
+            if (opened > 0 && --opened == 0) word += std::exchange(edges, 0.0f);
+            inside = false;
         };
         auto add_text = [&](const std::string& text, const ComputedStyle& pst) {
-            std::string t = apply_text_transform(collapse_whitespace(text), pst.text_transform);
+            const bool collapses = collapses_spaces(pst);
+            std::string t = !collapses ? text : pst.white_space == WhiteSpace::PreLine ? collapse_spaces_keep_newlines(text) : collapse_whitespace(text);
+            if (collapses && !t.empty() && t.front() == ' ' && (text_before ? before.back() == ' ' && collapses_spaces(*text_before) : !at_box)) t.erase(0, 1);
             if (t.empty()) return;
-            if (pst.white_space == WhiteSpace::NoWrap || pst.white_space == WhiteSpace::Pre) {
-                if (t.front() == ' ') flush_word();
-                std::string_view tv = trim_view(t);
-                if (!tv.empty()) {
-                    cur_word_w += measure_text_spaced(tv, pst);
-                }
-                if (t.back() == ' ') flush_word();
-                return;
-            }
-            const bool any = pst.word_break >= WordBreak::BreakAll || pst.overflow_wrap == OverflowWrap::Anywhere;
-            const TextBreaks breaks(t);
+            t = apply_text_transform(std::move(t), pst.text_transform);
+            const bool around = join(pst), any = wraps(pst) && (pst.word_break >= WordBreak::BreakAll || pst.overflow_wrap == OverflowWrap::Anywhere);
+            const size_t base = before.size();
+            before += t;
+            const LineBreaks breaks(before);
+            bool can = must || (at_box ? around : text_before && breaks_at(breaks, base, *text_before) && wraps_between(breaks, base, *text_before, around, inside));
             for (size_t pos = 0; pos < t.size();) {
                 bool after = false;
-                const size_t end = next_token(t, pos, pst, after, breaks);
+                const size_t end = next_token(t, pos, pst, after, breaks, base);
                 const std::string_view w = std::string_view(t).substr(pos, end - pos);
                 pos = end;
-                if (w == " " || w == "\n" || (w == "\t" && after)) flush_word();
-                else if (w == "\t") cur_word_w += tab_width(pst, cur_word_w);
-                else if (any) best = std::max({best, widest_character(w, pst), measure_text_spaced(w.substr(0, next_grapheme(w, 0)), pst) + std::exchange(indent, 0.0f)});
-                else cur_word_w += measure_text_spaced(w, pst);
-                if (after && w.ends_with("\xC2\xAD")) cur_word_w += measure_text_spaced(pst.shown_hyphen(), pst);
-                if (after) flush_word();
+                if (w == "\n" && (!collapses || pst.white_space == WhiteSpace::PreLine)) {
+                    put(0.0f, false);
+                    flush_word();
+                    can = true;
+                    continue;
+                }
+                if (const bool tab = w == "\t" && !collapses; w == " " || tab) {
+                    const float spaces = can ? 0.0f : hang, space = tab ? tab_width(pst, can ? 0.0f : word) : space_width(pst);
+                    put(space, can);
+                    if (wraps(pst) || collapses) hang = spaces + space;
+                } else if (const size_t first = any ? next_grapheme(w, 0) : w.size(); first < w.size()) {
+                    put(measure_text_spaced(w.substr(0, first), pst), can);
+                    best = std::max(best, widest_character(w, pst));
+                    flush_word();
+                    word = measure_text_spaced(w.substr(previous_grapheme(w, w.size())), pst);
+                } else {
+                    put(measure_text_spaced(w, pst), can);
+                    if (after && w.ends_with("\xC2\xAD")) hyphen = measure_text_spaced(pst.shown_hyphen(), pst);
+                }
+                can = after && wraps(pst);
             }
+            constexpr size_t kDecides = 32;
+            if (before.size() > kDecides) {
+                size_t from = before.size() - kDecides;
+                while ((static_cast<uint8_t>(before[from]) & 0xC0u) == 0x80u) ++from;
+                before.erase(0, from);
+            }
+            text_before = &pst;
+            at_box = must = inside = false;
         };
-        auto add_box = [&](const Node* n, int d) {
-            flush_word();
+        auto add_box = [&](const Node* n, const ComputedStyle& parent, int d) {
             const ComputedStyle& nst = style_of(n);
-            float w = compute_min_content_width(n, inner_max, d + 1) + margins_w(nst);
-            if (nst.float_mode == FloatMode::None) {
-                const float in = std::exchange(indent, 0.0f);
-                if (!is_block_level(nst.display)) w += in;
+            const float w = compute_min_content_width(n, inner_max, d + 1) + margins_w(nst);
+            const bool block = is_block_level(nst.display);
+            if (block || nst.float_mode != FloatMode::None) {
+                if (block && nst.float_mode == FloatMode::None) end_line(), indent = 0.0f;
+                float& to = nst.column_span_all && n->parent == node && has_columns(st) ? best_across : best;
+                to = std::max(to, w);
+                return;
             }
-            float& to = nst.column_span_all && n->parent == node && has_columns(st) ? best_across : best;
-            to = std::max(to, w);
+            const bool around = join(parent);
+            put(w, must || around || nst.display == Display::TableCell);
+            before.clear();
+            text_before = nullptr;
+            at_box = true;
+            must = inside = false;
         };
-        auto add_generated = [&](const Node* owner, const std::shared_ptr<ComputedStyle>& pst, int d) {
+        auto add_generated = [&](const Node* owner, const std::shared_ptr<ComputedStyle>& pst, const ComputedStyle& parent, int d) {
             if (is_inline_content(pst) && pst->display == Display::Inline && !pst->content_parts) {
-                cur_word_w += inline_edge(*pst, true, 0.0f);
+                const size_t seen = joint.seen;
+                open(*pst);
                 add_text(pst->content, *pst);
-                cur_word_w += inline_edge(*pst, false, 0.0f);
+                close(*pst);
+                leave(parent, seen);
             } else if (is_inline_content(pst) || is_block_content(pst) || is_float_content(pst)) {
-                add_box(stand_in_for(owner, *pst, is_after(owner, *pst), false), d);
+                add_box(stand_in_for(owner, *pst, is_after(owner, *pst), false), parent, d);
             }
         };
         std::function<void(const Node*, int)> walk = [&](const Node* n, int d) {
@@ -3901,31 +3998,43 @@ struct LayoutCtx {
             if (!n->is_element()) return;
             const auto& nst = style_of(n);
             if (nst.display == Display::None || is_out_of_flow(nst)) return;
-            if (n->tag == "br") { flush_word(); indent = 0.0f; return; }
+            if (n->tag == "br") { end_line(); indent = 0.0f; return; }
+            if (n->tag == "wbr") {
+                word += std::exchange(edges, 0.0f);
+                opened = 0;
+                must = true;
+                return;
+            }
+            const ComputedStyle& parent = n->parent ? style_of(n->parent) : nst;
             if (n != node && (is_block_level(nst.display) || nst.float_mode != FloatMode::None || nst.display == Display::InlineBlock || nst.display == Display::TableCell ||
                               nst.display == Display::InlineFlex || nst.display == Display::InlineGrid ||
                               is_atomic_inline(n))) {
-                return add_box(n, d);
+                return add_box(n, parent, d);
             }
             std::vector<const Node*> chs;
             collect_flow_children(n, chs);
-            cur_word_w += inline_edge(nst, true, 0.0f);
-            add_generated(n, nst.before_style, d);
+            const size_t seen = joint.seen;
+            open(nst);
+            add_generated(n, nst.before_style, nst, d);
             for (const Node* ch : chs) walk(ch, d + 1);
-            add_generated(n, nst.after_style, d);
-            cur_word_w += inline_edge(nst, false, 0.0f);
+            add_generated(n, nst.after_style, nst, d);
+            close(nst);
+            leave(parent, seen);
         };
+        const Joint outside = std::exchange(joint, {node->is_text() ? &text_style(node) : &st});
         if (node->is_text()) {
             walk(node, depth);
-            flush_word();
+            end_line();
+            joint = outside;
             return best;
         }
         std::vector<const Node*> root_chs;
         collect_flow_children(node, root_chs);
-        add_generated(node, st.before_style, depth);
+        add_generated(node, st.before_style, st, depth);
         for (const Node* ch : root_chs) walk(ch, depth + 1);
-        add_generated(node, st.after_style, depth);
-        flush_word();
+        add_generated(node, st.after_style, st, depth);
+        end_line();
+        joint = outside;
         return clamp_intrinsic_w(node, st, std::max(columns_width(st, best, true), best_across) + pad, pad, max_w, true, depth > 0);
     }
 
