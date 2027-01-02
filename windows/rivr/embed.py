@@ -26,7 +26,7 @@ for header in ('arpa/inet.h', 'netdb.h', 'netinet/in.h', 'poll.h', 'pwd.h',
                'sys/socket.h', 'sys/utsname.h', 'sys/wait.h'):
     js = js.replace(f'#include <{header}>\n', '')
 for first, stop in (
-    ('// --- Node.js path module', 'static bool globalOnTarget('),
+    ('// --- Node.js path module', '// --- Global objects, see JSRuntime::globalTargetObj() ---'),
     ('// --- Node.js process global', '// --- Node.js EventEmitter'),
     ('// --- Node.js os (', '// --- eval, new Function'),
     ('  if (enableNodeHostAPIs) {\n    // Live Proxy-backed process.env', '  initTier1Builtins();'),
